@@ -103,7 +103,10 @@ def test_execution_audits_before_evidence(monkeypatch):
             "tool": "customers.search", "status": "completed", "result": [{"id": 1}]
         },
     )
-    monkeypatch.setattr("app.chat.assistant.nodes.record_audit", lambda *args, **kwargs: order.append("audit"))
+    monkeypatch.setattr(
+        "app.chat.assistant.nodes.record_audit",
+        lambda *args, **kwargs: order.append(kwargs["action"]),
+    )
     result = execute(
         {
             "actor_role": "admin",
@@ -119,7 +122,7 @@ def test_execution_audits_before_evidence(monkeypatch):
             "evidence": [],
         }
     )
-    assert order == ["handler", "audit"]
+    assert order == ["internal_chat.execution_started", "handler", "internal_chat.execution"]
     assert result["evidence"][0]["status"] == "completed"
     assert result["status"] == "completed"
 

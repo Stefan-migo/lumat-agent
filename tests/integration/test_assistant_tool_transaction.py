@@ -78,14 +78,16 @@ def test_marked_tool_releases_the_turn_session_before_dispatch(monkeypatch):
     """S1+S3: the wait happens with no transaction of the turn open, and the start row is durable."""
     events = _plan_and_dispatch(monkeypatch, "chatbot.simulate", {"messages": ["hola"]})
 
+    assert events.count(("add", "internal_chat.execution_started")) == 1
     assert events.index(("add", "internal_chat.execution_started")) < events.index("commit")
     assert events.index("commit") < events.index("tool")
 
 
-def test_unmarked_tool_keeps_the_turn_transaction_for_the_next_boundary(monkeypatch):
-    """The existing contract: a cheap tool records only its completed row, after the handler."""
+def test_unmarked_tool_records_start_before_dispatch_without_releasing_session(monkeypatch):
+    """Every dispatch gets a durable start audit, while ordinary tools keep the turn transaction."""
     events = _plan_and_dispatch(monkeypatch, "customers.list", {"limit": 1})
 
-    assert ("add", "internal_chat.execution_started") not in events
+    start_row = ("add", "internal_chat.execution_started")
+    assert events.count(start_row) == 1
+    assert events.index(start_row) < events.index("tool")
     assert "commit" not in events
-    assert "tool" in events
