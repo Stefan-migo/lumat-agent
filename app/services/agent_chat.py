@@ -9,7 +9,7 @@ from typing import NamedTuple
 from uuid import uuid4
 
 from sqlalchemy import select, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db import release_transaction
@@ -384,7 +384,9 @@ def publish_live(session_factory, thread_id: int, run_id: str, *, stage=None, pr
     """Best-effort short transaction for progress visible to SSE clients."""
     session = session_factory()
     try:
-        thread = session.get(InternalChatThread, thread_id)
+        thread = session.get(
+            InternalChatThread, thread_id, with_for_update={"nowait": True}
+        )
         if thread is None:
             return
         state = dict(thread.assistant_state or {})
@@ -398,6 +400,11 @@ def publish_live(session_factory, thread_id: int, run_id: str, *, stage=None, pr
                 live[key] = value
         thread.assistant_state = {**state, "live": live}
         session.commit()
+    except OperationalError as exc:
+        session.rollback()
+        if getattr(getattr(exc, "orig", None), "sqlstate", None) != "55P03":
+            logger.exception("Unable to publish assistant live progress")
+        # Progress is best-effort: a turn holding this row must not wait for it.
     except Exception:
         session.rollback()
         logger.exception("Unable to publish assistant live progress")
@@ -533,6 +540,16 @@ def _run_agent_turn_session(
         })
         thread.active_run_id = run_id
     except Exception as exc:
+        # A turn whose database work died cannot record the failure it is here to record: the write
+        # itself raises again and only the masked wrapper survives (production, 2026-11-28: the idle
+        # guard killed the connection, so `run_failed` kept `PendingRollbackError` and nothing else).
+        # Roll back only that case — a provider failure leaves the session healthy, and rolling it back
+        # would discard the usage the turn already measured, which this message keeps because the
+        # request failed (`test_stream_disconnect_keeps_known_usage_and_failed_request`). A raw
+        # `execute()` error aborts the server transaction without marking the session, so the exception
+        # type is what names it; `is_active` covers the failed-flush case.
+        if isinstance(exc, SQLAlchemyError) or not getattr(session, "is_active", True):
+            session.rollback()
         message.status = "failed"
         message.error = "El agente no pudo procesar este mensaje. Reinténtalo."
         message.completed_at = datetime.now(timezone.utc)
@@ -1034,7 +1051,28 @@ def _failed_run_reason(error: Exception | None, operator_content: str | None = N
     """Keep a bounded diagnostic while excluding operator text and structured payloads."""
     if error is None:
         return "OrphanedRun: no exception available"
-    message = str(error).strip()
+
+    # SQLAlchemy wrappers often expose the useful DBAPI failure only through
+    # `.orig`; prefer the deepest causal exception over wrapper diagnostics.
+    pending = [error]
+    seen: set[int] = set()
+    root = error
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        root = current
+        nested = [
+            cause for cause in (
+                getattr(current, "__cause__", None),
+                getattr(current, "__context__", None),
+                getattr(current, "orig", None),
+            )
+            if isinstance(cause, BaseException) and id(cause) not in seen
+        ]
+        pending.extend(nested)
+    message = str(root).splitlines()[0].strip()
     if operator_content:
         variants = {operator_content, repr(operator_content), json.dumps(operator_content)}
         variants.add(operator_content.encode("unicode_escape").decode("ascii", "ignore"))
@@ -1044,7 +1082,7 @@ def _failed_run_reason(error: Exception | None, operator_content: str | None = N
     if "{" in message or "}" in message or "[" in message or "]" in message:
         message = "[details redacted]"
     message = " ".join(message.split())[:FAILED_RUN_REASON_LIMIT]
-    return f"{type(error).__name__}: {message}"[:FAILED_RUN_REASON_LIMIT]
+    return f"{type(root).__name__}: {message}"[:FAILED_RUN_REASON_LIMIT]
 
 
 def _record_run_failed_audit(session: Session, thread_id: int, run_id: str | None, reason: str) -> None:
