@@ -222,11 +222,34 @@ def run_assistant(*, thread_id: int, user_id: int, content: str, run_id: str, re
         "verify_effects": "verifying",
     }
     current_stage = "planning"
+    previous_update_at = None
+    previous_update_node = None
     for mode, chunk in graph.stream(state, stream_mode=["values", "updates"]):
         if mode == "values":
             last_state = chunk
         else:
-            for node in chunk:
+            update_at = time.monotonic()
+            if previous_update_at is not None and previous_update_node is not None:
+                elapsed = update_at - previous_update_at
+                if elapsed > SLOW_ASSISTANT_NODE_SECONDS:
+                    logger.warning(
+                        "Slow assistant step %s took %.0f ms",
+                        previous_update_node,
+                        elapsed * 1000,
+                    )
+            nodes = list(chunk)
+            for node in nodes:
                 current_stage = stage_nodes.get(node, current_stage)
                 on_stage(current_stage)
+            if nodes:
+                previous_update_node = nodes[-1]
+                previous_update_at = update_at
+    if previous_update_at is not None and previous_update_node is not None:
+        elapsed = time.monotonic() - previous_update_at
+        if elapsed > SLOW_ASSISTANT_NODE_SECONDS:
+            logger.warning(
+                "Slow assistant step %s took %.0f ms",
+                previous_update_node,
+                elapsed * 1000,
+            )
     return last_state
