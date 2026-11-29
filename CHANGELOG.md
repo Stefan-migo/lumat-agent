@@ -8,6 +8,25 @@ and this project uses CalVer in the `YYYY.MM.N` format.
 
 _(sin otros cambios después de este release)_
 
+## [2026.11.24] - 2026-11-28
+
+### Corregido
+
+- El **turno del asistente del panel deja de morir a los tres minutos por un lock que se arma contra sí
+  mismo**. El corte de `v2026.11.23` cubrió el I/O externo, no el orden de locks: un tool de artefacto toma
+  `SELECT … FOR UPDATE` sobre la fila del hilo dentro de la transacción del turno, y el progreso en vivo
+  —que corre **entre nodos**, en su propia sesión— actualiza esa misma fila, así que esperaba al turno. El
+  turno quedaba `idle in transaction`, PostgreSQL le cortaba la conexión a los 180 s y el commit del nodo
+  siguiente moría con `PendingRollbackError`; el camino de fallo, escribiendo sobre la sesión ya envenenada,
+  sólo alcanzaba a guardar `PendingRollbackError: [details redacted]` (medido en producción el 28/11: hilo 66
+  de `test-del-agente`, mensajes 336 y 337, 188 s y 187 s; el mismo patrón el 24/11 y el 27/11). El progreso en
+  vivo toma la fila con `NOWAIT` y se saltea cuando el turno la tiene lockeada, que es lo que su contrato
+  "best-effort" ya decía; el turno fallido hace `rollback` antes de registrar —y sólo cuando su trabajo de base
+  murió, para no perder el uso ya medido— y `_failed_run_reason` nombra la causa raíz. Para que el próximo
+  atasco se atribuya solo, **todo** despacho de tool deja su fila `internal_chat.execution_started` (antes
+  sólo los marcados como I/O externo) y `run_assistant` loguea `Slow assistant step`, que es el hueco entre
+  nodos donde ocurrió la espera.
+
 ## [2026.11.23] - 2026-11-27
 
 ### Corregido
