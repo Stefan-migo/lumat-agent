@@ -48,7 +48,7 @@ describe("AssistantWorkspace", () => {
     expect(await screen.findByRole("button", { name: "Iniciar chat en Active One" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Iniciar chat en Archived One" })).not.toBeInTheDocument();
     await userEvent.setup().click(screen.getByRole("button", { name: "Acciones de Active One" }));
-    expect(await screen.findByRole("menuitem", { name: "Mover contexto y archivos" })).toBeInTheDocument();
+    expect(await screen.findByRole("menuitem", { name: "Contexto y archivos" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "Eliminar proyecto" })).toBeInTheDocument();
   });
 
@@ -582,18 +582,21 @@ describe("AssistantWorkspace", () => {
     expect(project).toBeInTheDocument();
     expect(projectPane.getByText("Archivo")).toBeInTheDocument();
 
-    fireEvent.change(screen.getByRole("searchbox", { name: "Buscar proyecto" }), { target: { value: "arch" } });
+    await userEvent.click(projectPane.getByRole("button", { name: "Buscar proyectos" }));
+    const projectSearch = screen.getByRole("searchbox", { name: "Buscar proyectos" });
+    fireEvent.change(projectSearch, { target: { value: "arch" } });
     await waitFor(() => expect(projectPane.queryByText("Operaciones")).not.toBeInTheDocument());
     expect(projectPane.getByText("Archivo")).toBeInTheDocument();
 
-    fireEvent.change(screen.getByRole("searchbox", { name: "Buscar proyecto" }), { target: { value: "operaciones" } });
+    fireEvent.change(projectSearch, { target: { value: "operaciones" } });
     await waitFor(() => expect(projectPane.getByText("Operaciones")).toBeInTheDocument());
     fireEvent.click(projectPane.getByText("Operaciones").closest("button")!);
-    expect(screen.getByRole("button", { name: "Contexto y archivos" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Historial de hilos" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Buscar hilos de Operaciones" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Contexto y archivos" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Agregar agente" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Contraer Operaciones" }));
-    expect(screen.queryByRole("link", { name: "Contexto y archivos" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Historial de hilos" })).not.toBeInTheDocument();
   });
 
   it("opens project context as a tab and closes it without changing thread tab behavior", async () => {
@@ -608,7 +611,8 @@ describe("AssistantWorkspace", () => {
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
     render(<AgentChat role="admin" />);
     fireEvent.click(await screen.findByRole("button", { name: "Expandir Operaciones" }));
-    fireEvent.click(screen.getByRole("button", { name: "Contexto y archivos" }));
+    await userEvent.click(screen.getByRole("button", { name: "Acciones de Operaciones" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Contexto y archivos" }));
     expect(window.location.search).toBe("?context=operaciones");
     expect(await screen.findByRole("button", { name: "Configuración · Operaciones" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Instrucciones del proyecto" })).toBeInTheDocument();
@@ -808,6 +812,7 @@ describe("AssistantWorkspace", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Expandir Operaciones" }));
     fireEvent.click(screen.getByRole("button", { name: "Historial de hilos" }));
     expect(await screen.findByRole("button", { name: "Agenda semanal" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Buscar hilos de Operaciones" }));
     fireEvent.change(screen.getByRole("searchbox", { name: "Buscar hilos de Operaciones" }), { target: { value: "inventario" } });
     await waitFor(() => expect(screen.queryByRole("button", { name: "Agenda semanal" })).not.toBeInTheDocument());
     expect(screen.getByRole("button", { name: "Revisar inventario" })).toBeInTheDocument();
@@ -884,7 +889,8 @@ describe("AssistantWorkspace", () => {
     render(<AgentChat role="admin" />);
 
     const history = await screen.findByRole("region", { name: /Historial de Operaciones/i });
-    const search = await within(history).findByRole("searchbox", { name: "Buscar hilos de Operaciones" });
+    await userEvent.click(await within(history).findByRole("button", { name: "Buscar hilos de Operaciones" }));
+    const search = within(history).getByRole("searchbox", { name: "Buscar hilos de Operaciones" });
     fireEvent.change(search, { target: { value: "Coincidencia" } });
 
     expect(await within(history).findByText("Página 1 de 2")).toBeInTheDocument();
@@ -908,9 +914,172 @@ describe("AssistantWorkspace", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Expandir Operaciones" }));
     const historyTrigger = screen.getByRole("button", { name: "Historial de hilos" });
     fireEvent.click(historyTrigger);
-    const historyBlock = await screen.findByRole("searchbox", { name: "Buscar hilos de Operaciones" });
+    const panelId = historyTrigger.getAttribute("aria-controls")!;
+    const historyBlock = await waitFor(() => {
+      const element = document.getElementById(panelId);
+      if (!element || element.hidden) throw new Error("history panel is not visible yet");
+      return element;
+    });
 
+    expect(within(historyBlock).getByRole("button", { name: "Hilo de prueba" })).toBeInTheDocument();
     expect(historyTrigger.compareDocumentPosition(historyBlock) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("keeps project search compact until opened, then filters, clears and folds back", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/panel/api/projects")) return new Response(JSON.stringify({ projects: [
+        { id: 1, slug: "operaciones", name: "Operaciones", purpose: "Gestión", status: "active", created_at: null, updated_at: null },
+        { id: 2, slug: "archivo", name: "Archivo", purpose: "Registro", status: "active", created_at: null, updated_at: null },
+      ] }), { status: 200 });
+      return new Response(JSON.stringify({ threads: [], active_runs: [] }), { status: 200 });
+    });
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
+    render(<AgentChat role="admin" />);
+
+    const pane = within(await screen.findByRole("complementary", { name: "Proyectos" }));
+    await pane.findByText("Operaciones");
+    expect(pane.queryByRole("searchbox")).not.toBeInTheDocument();
+    const trigger = pane.getByRole("button", { name: "Buscar proyectos" });
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+    await userEvent.click(trigger);
+    const field = pane.getByRole("searchbox", { name: "Buscar proyectos" });
+    expect(field).toHaveFocus();
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+
+    await userEvent.type(field, "arch");
+    await waitFor(() => expect(pane.queryByText("Operaciones")).not.toBeInTheDocument());
+    expect(pane.getByText("Archivo")).toBeInTheDocument();
+
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(pane.getByText("Operaciones")).toBeInTheDocument());
+    expect(pane.getByRole("searchbox", { name: "Buscar proyectos" })).toHaveValue("");
+
+    await userEvent.keyboard("{Escape}");
+    expect(pane.queryByRole("searchbox")).not.toBeInTheDocument();
+    expect(pane.getByRole("button", { name: "Buscar proyectos" })).toHaveFocus();
+  });
+
+  it("starts a project conversation from the row actions without expanding the row", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/panel/api/projects")) return new Response(JSON.stringify({ projects: [
+        { id: 1, slug: "operaciones", name: "Operaciones", purpose: "Gestión", status: "active", created_at: null, updated_at: null },
+        { id: 2, slug: "archivo", name: "Archivo", purpose: "Registro", status: "active", created_at: null, updated_at: null },
+      ] }), { status: 200 });
+      return new Response(JSON.stringify({ threads: [], active_runs: [] }), { status: 200 });
+    });
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
+    render(<AgentChat role="admin" />);
+
+    const pane = within(await screen.findByRole("complementary", { name: "Proyectos" }));
+    const row = (await pane.findByText("Operaciones")).closest(".assistant-workspace__project-row") as HTMLElement;
+    const actions = row.querySelector(".assistant-workspace__project-actions") as HTMLElement;
+    expect(actions).not.toBeNull();
+    expect(within(actions).getByRole("button", { name: "Iniciar chat en Operaciones" })).toBeInTheDocument();
+
+    // Opening the row's own menu never expands the project as a side effect.
+    // (Radix hides the rest of the pane from the accessible tree while open, so
+    // the row is re-queried after the menu closes.)
+    const menuTrigger = within(actions).getByRole("button", { name: "Acciones de Operaciones" });
+    await userEvent.click(menuTrigger);
+    expect(menuTrigger).toHaveAttribute("data-state", "open");
+    expect(screen.getByRole("menuitem", { name: "Contexto y archivos" })).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    expect(pane.getByRole("button", { name: "Expandir Operaciones" })).toHaveAttribute("aria-expanded", "false");
+    expect(pane.queryByRole("button", { name: "Historial de hilos" })).not.toBeInTheDocument();
+
+    await userEvent.click(within(actions).getByRole("button", { name: "Iniciar chat en Operaciones" }));
+    // The project-scoped action routes to that project's composer, never to the
+    // global conversation (`/panel/app/chat` with no project).
+    expect(window.location.search).toBe("?proyecto=operaciones");
+  });
+
+  it("opens the existing context view from the project menu and never offers a transfer", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/panel/api/projects/operaciones")) return new Response(JSON.stringify({ project: { id: 1, slug: "operaciones", name: "Operaciones", purpose: "Gestión", status: "active", config: { instructions: "Instrucciones del proyecto", skills: [] }, created_at: null, updated_at: null } }), { status: 200 });
+      if (url.includes("/panel/api/projects")) return new Response(JSON.stringify({ projects: [{ id: 1, slug: "operaciones", name: "Operaciones", purpose: "Gestión", status: "active", created_at: null, updated_at: null }] }), { status: 200 });
+      if (url.includes("/threads")) return new Response(JSON.stringify({ threads: [] }), { status: 200 });
+      if (url.includes("/project-files")) return new Response(JSON.stringify({ files: [] }), { status: 200 });
+      if (url.includes("/kb")) return new Response(JSON.stringify({ docs: [] }), { status: 200 });
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
+    render(<AgentChat role="admin" />);
+
+    const pane = within(await screen.findByRole("complementary", { name: "Proyectos" }));
+    await userEvent.click(await pane.findByRole("button", { name: "Expandir Operaciones" }));
+    const projectNav = pane.getByRole("navigation", { name: "Navegación de Operaciones" });
+    expect(within(projectNav).queryByRole("button", { name: "Contexto y archivos" })).not.toBeInTheDocument();
+
+    await userEvent.click(pane.getByRole("button", { name: "Acciones de Operaciones" }));
+    expect(screen.queryByRole("menuitem", { name: "Mover contexto y archivos" })).not.toBeInTheDocument();
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Contexto y archivos" }));
+
+    expect(window.location.search).toBe("?context=operaciones");
+    expect(await screen.findByRole("button", { name: "Configuración · Operaciones" })).toBeInTheDocument();
+    expect(fetchMock.mock.calls.every(([input]) => !String(input).includes("move-files"))).toBe(true);
+  });
+
+  it("exposes thread history as a per-project disclosure with its own compact search", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("proyecto=operaciones")) return new Response(JSON.stringify({ threads: [
+        { id: 81, title: "Agenda semanal", proyecto: "operaciones", created_at: null, updated_at: null, run_status: null, approval_status: null },
+        { id: 82, title: "Revisar inventario", proyecto: "operaciones", created_at: null, updated_at: null, run_status: null, approval_status: null },
+      ] }), { status: 200 });
+      if (url.includes("proyecto=archivo")) return new Response(JSON.stringify({ threads: [
+        { id: 91, title: "Archivo histórico", proyecto: "archivo", created_at: null, updated_at: null, run_status: null, approval_status: null },
+      ] }), { status: 200 });
+      if (url.includes("/panel/api/projects")) return new Response(JSON.stringify({ projects: [
+        { id: 1, slug: "operaciones", name: "Operaciones", purpose: "Gestión", status: "active", created_at: null, updated_at: null },
+        { id: 2, slug: "archivo", name: "Archivo", purpose: "Registro", status: "active", created_at: null, updated_at: null },
+      ] }), { status: 200 });
+      return new Response(JSON.stringify({ threads: [], active_runs: [] }), { status: 200 });
+    });
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
+    render(<AgentChat role="admin" />);
+
+    const pane = within(await screen.findByRole("complementary", { name: "Proyectos" }));
+    const card = (name: string) => pane.getByText(name).closest(".assistant-workspace__project-card") as HTMLElement;
+    await userEvent.click(await pane.findByRole("button", { name: "Expandir Operaciones" }));
+
+    const disclosure = within(card("Operaciones")).getByRole("button", { name: "Historial de hilos" });
+    const panelId = disclosure.getAttribute("aria-controls")!;
+    expect(disclosure).toHaveAttribute("aria-expanded", "false");
+    expect(document.getElementById(panelId)).toHaveAttribute("hidden");
+    expect(pane.queryByRole("button", { name: "Agenda semanal" })).not.toBeInTheDocument();
+
+    disclosure.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(disclosure).toHaveAttribute("aria-expanded", "true");
+    expect(document.getElementById(panelId)).not.toHaveAttribute("hidden");
+    expect(await pane.findByRole("button", { name: "Agenda semanal" })).toBeInTheDocument();
+
+    await userEvent.click(pane.getByRole("button", { name: "Buscar hilos de Operaciones" }));
+    await userEvent.type(pane.getByRole("searchbox", { name: "Buscar hilos de Operaciones" }), "inventario");
+    await waitFor(() => expect(pane.queryByRole("button", { name: "Agenda semanal" })).not.toBeInTheDocument());
+    expect(pane.getByRole("button", { name: "Revisar inventario" })).toBeInTheDocument();
+
+    disclosure.focus();
+    await userEvent.keyboard(" ");
+    expect(disclosure).toHaveAttribute("aria-expanded", "false");
+    expect(pane.queryByRole("searchbox")).not.toBeInTheDocument();
+
+    await userEvent.click(pane.getByRole("button", { name: "Expandir Archivo" }));
+    await userEvent.click(within(card("Archivo")).getByRole("button", { name: "Historial de hilos" }));
+    expect(pane.queryByRole("searchbox", { name: "Buscar hilos de Archivo" })).not.toBeInTheDocument();
+    await userEvent.click(pane.getByRole("button", { name: "Buscar hilos de Archivo" }));
+    expect(pane.getByRole("searchbox", { name: "Buscar hilos de Archivo" })).toHaveValue("");
+
+    await userEvent.click(pane.getByRole("button", { name: "Expandir Operaciones" }));
+    await userEvent.click(within(card("Operaciones")).getByRole("button", { name: "Historial de hilos" }));
+    // The query survived the collapse and never leaked into the other project.
+    expect(pane.getByRole("searchbox", { name: "Buscar hilos de Operaciones" })).toHaveValue("inventario");
+    expect(pane.queryByRole("button", { name: "Agenda semanal" })).not.toBeInTheDocument();
+    expect(pane.getByRole("button", { name: "Revisar inventario" })).toBeInTheDocument();
   });
 
   it("renders open tabs with idle status and enriches matching runs with their stage", async () => {

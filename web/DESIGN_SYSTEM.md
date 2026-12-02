@@ -368,6 +368,15 @@ Breakpoints respond to content, not device names. Never hide emergency, handoff,
 
 ### Asistente Lumat — chat
 
+The left pane is navigation; project actions live in menus.
+
+- The pane keeps three top-level blocks: `Nueva conversación`, conversation history, and the `Proyectos` section. Projects and threads are navigation nodes, not toolbars.
+- The `Proyectos` section header carries its own menu (`Nuevo proyecto`, `Administrar proyectos`) and a compact search trigger. Each project row carries its own expand affordance, the project name, a project-scoped new-conversation action, and that project's own overflow menu (`Contexto y archivos`, `Eliminar proyecto`). Section actions and per-project actions are different menus; never merge them.
+- `Contexto y archivos` opens the existing project context view (`?context=<slug>`). It is navigation: it never moves files, copies content, or starts a transfer. Moving project files belongs to the project-administration transfer flow, not to this pane.
+- Search starts as an icon-only trigger with an accessible name, focuses the field it reveals, clears an existing query with `Escape`, and folds the field away with a second `Escape`, returning focus to the trigger. `Escape` never hides an active filter, and leaving the field never clears it.
+- Under an expanded project, `Historial de hilos` is a disclosure row (`aria-expanded`, `aria-controls`, leading chevron) that reveals that project's threads without opening them. Its compact search filters only that project's threads and keeps its query while the node is collapsed.
+- With a fine pointer, a project row's two trailing actions appear on hover, on keyboard focus anywhere in the row, and while that project's menu is open, and their space stays reserved. Coarse-pointer devices show them always. They are never nested inside the row's expand button.
+
 - The person who owns the pending plan approves or rejects it; the plan waits for that explicit action before execution.
 - A project write requires an explicit project decision as part of approval: the first gate is informed consent to create or reuse a project, and a detected purpose conflict is shown as a second gate for the owner to resolve.
 - Keep the project choice limited to the options and candidates returned with the pending approval. Never infer consent or choose a project on the owner's behalf.
