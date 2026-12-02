@@ -6,7 +6,23 @@ and this project uses CalVer in the `YYYY.MM.N` format.
 
 ## [Unreleased]
 
-_(sin otros cambios después de este release)_
+### Corregido
+
+- Un **síntoma descrito sin el «no» delante** deja de leerse como consulta de horario. En producción (conversación
+  54) «no estoy seguro, pero dejo de prender hace un par de días» respondía a la pregunta de diagnóstico del bot y
+  recibía la oferta de KB miss («No tengo ese dato. ¿Prefieres que te tome los datos…?»): la palabra «días» alcanzaba
+  para clasificar el turno como consulta de agenda, la búsqueda volvía sin fragmentos y el cliente leía una pregunta
+  que no correspondía. El vocabulario mixto reconoce ahora `prender`, `encender` y `calentar` sin exigir la negación
+  delante, así que el turno sigue en la captura de la visita.
+- Los **artefactos fuera de alcance** dejan de viajar en la respuesta del menú. «No reparamos lavadoras,
+  lavadoras-secadoras ni refrigeradores» vivía dentro del párrafo «Otros servicios» de la base de conocimiento, así
+  que acompañaba la respuesta a «¿qué otros servicios ofrecen?» (conversación 54, mensaje 878). La frase se movió a
+  su propia sección: sigue siendo la autoridad para una consulta directa por una lavadora, sin colarse en el listado.
+- La **pregunta de cierre se hace una vez**. En producción (conversación 53) el cliente respondió «No» a «¿Te puedo
+  ayudar en algo más?» y volvió a leer la misma pregunta, porque la compuerta de cierre exigía dos rechazos
+  consecutivos con otro pregunta del bot entre medio. Ahora un rechazo que responde la pregunta de cierre cierra la
+  conversación y despide; la pregunta se reconoce por los textos configurados (`messages.smalltalk`,
+  `messages.smalltalk_decline`), que producción ya tiene sobreescritos, y no por un default.
 
 ## [2026.12.1] - 2026-12-02
 
