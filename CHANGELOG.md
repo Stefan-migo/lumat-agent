@@ -6,7 +6,14 @@ and this project uses CalVer in the `YYYY.MM.N` format.
 
 ## [Unreleased]
 
-_(sin otros cambios después de este release)_
+### Corregido
+
+- El **resumen guardado** de la conversación y del caso nombra la visita que la agenda tiene. En producción
+  (conversación 52) el resumen decía «Siguiente paso: confirmar la coordinación de la visita con el cliente (aún no
+  agendada)» mientras la visita estaba reservada para el sábado 05/12 a las 10:00: el resumen se regeneraba al
+  confirmar, pero su contexto no incluía la cita, así que el modelo la deducía de la preferencia capturada. Ahora el
+  contexto lee la agenda (`booked`, futura, del cliente) y la nombra con fecha, hora local y técnico —«por asignar»
+  cuando nadie está asignado— reusando el mismo formateo que la respuesta de visita agendada.
 
 ## [2026.11.24] - 2026-11-28
 

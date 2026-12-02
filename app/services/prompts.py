@@ -146,6 +146,7 @@ FALLBACKS = {
         "Intencion: {{intent}}\n"
         "Clasificacion del caso: {{case}}\n"
         "Datos capturados: {{captured}}\n"
+        "Visita en la agenda: {{booked_visit}}\n"
         "Escalada: {{escalate}} ({{escalate_reason}})"
     ),
 }
