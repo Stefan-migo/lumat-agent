@@ -659,6 +659,33 @@ def _validate_address_candidate(
     return _reask_pending(captured, ["address"], state, advance=advance)
 
 
+def keep_extracted_and_batch(state: ConversationState) -> None:
+    """Persist this turn's extraction and pending batch without asking anything.
+
+    Called by the graph when the answer already asked something (S13), which is the
+    one case where the capture node does not run. The normal ask runs anyway — for
+    its bookkeeping only — so the pending field, its attempt counter and the stored
+    state are exactly the ones the flow would have produced. The reply is dropped:
+    the turn was already answered. `chat-horario-y-direccion` S1 measures the data
+    loss this avoids.
+    """
+    captured = dict(state.captured)
+    extracted = dict(state.extracted)
+    if _asks_about_availability(_current_text(state)):
+        # A named-day availability question is answered by the configured reply,
+        # not saved as the answer to the pending capture field.
+        extracted = {
+            field: value
+            for field, value in extracted.items()
+            if field != "availability"
+        }
+    with session_scope() as session:
+        _merge_extracted(
+            captured, extracted, [], state, get_coverage_communes(session)
+        )
+    _ask_next(captured, state)
+
+
 def capture(state: ConversationState) -> dict:
     """Merge this turn's extraction and ask the next missing fields (CI-3b)."""
     captured = dict(state.captured)

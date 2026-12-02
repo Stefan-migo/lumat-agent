@@ -1038,7 +1038,12 @@ def test_s4_availability_question_is_answered_and_kept_as_a_preference(
     `odd/tasks/saturday-day-continuity.md`), and the day the customer named in
     question form stays on record as a *preference*, never as a booked date:
     `captura-pregunta` S9 and `agenda-respeta-horario` S3 decided the value is
-    kept and only the wording must not promise. The pending field still resumes.
+    kept and only the wording must not promise.
+
+    Owner decision (`odd/tasks/chat-horario-y-direccion.md`, S1): the preview is
+    the turn's answer, so the acknowledgement and the pending field are not glued
+    to it. The batch is not lost — it is derived again from the captured state on
+    the next turn, which is what this test now pins.
     """
     from app.chat.nodes import classify_intent
 
@@ -1075,17 +1080,22 @@ def test_s4_availability_question_is_answered_and_kept_as_a_preference(
     answer = " ".join(replies)
 
     assert re.search(
-        r"Para el sábado 27/\d{2} no me quedan horarios\. Si te sirve otro día, dime cuál "
-        r"y te tomo los datos para reservarlo\.",
+        r"Para el sábado 27/\d{2} no me quedan horarios\. ¿Te sirve otro día\?",
         answer,
     )
-    assert "Anoté sábado 27 como preferencia" in answer
-    assert "todavía no queda agendada" in answer
-    assert "Cuéntame qué pasa con el equipo" in answer
+    assert len(replies) == 1
+    assert "Anoté sábado 27 como preferencia" not in answer
+    assert "Cuéntame qué pasa con el equipo" not in answer
     assert MESSAGE_DEFAULTS["kb_miss_offer"] not in answer
     captured = _conversation_captured(conv_id)
     assert captured["availability"] == "sábado 27"
+
     assert captured["_pending"] == ["failure"]
+
+    follow_up = _turn(conv_id, "no enciende desde ayer", "wamid.s4.availability.follow")
+    joined = " ".join(follow_up)
+    assert MESSAGE_DEFAULTS["kb_miss_offer"] not in joined
+    assert any("equipo" in reply.lower() for reply in follow_up), follow_up
 
 
 def test_s8_new_capture_data_does_not_charge_the_pending_field_attempt(

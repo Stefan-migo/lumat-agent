@@ -64,7 +64,7 @@ from langgraph.graph import END, START, StateGraph
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
-from app.chat.nodes.capture import capture
+from app.chat.nodes.capture import capture, keep_extracted_and_batch
 from app.chat.nodes.booking import booking
 from app.chat.nodes.classify_intent import classify_intent
 from app.chat.nodes.cost_gate import cost_gate
@@ -264,10 +264,17 @@ def _after_research_triage(state: ConversationState) -> str:
     against `chat.conduct.max_preguntas_por_mensaje` (1). The capture question is
     not lost: `_pending` stays in the captured state, so the agenda asks it on the
     customer's next message.
+
+    `chat-horario-y-direccion` S1: the turn ends here, but what it extracted is
+    persisted before that. Without it the availability preview, which answers
+    "este sábado 27, ¿tienen disponibilidad?" from the agenda, stopped storing the
+    day the customer named as a preference — the data was only written when the
+    capture node ran, and S13 is exactly the case where it does not.
     """
     if not state.capture_paused or state.escalate:
         return END
     if state.replies and state.replies[-1].rstrip().endswith("?"):
+        keep_extracted_and_batch(state)
         return END
     return "capture"
 
