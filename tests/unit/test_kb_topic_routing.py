@@ -155,3 +155,16 @@ def test_no_topic_query_retains_existing_raw_then_service_order(monkeypatch):
     )
     assert respond.retrieve_for_queries(None, queries) == [hit]
     assert calls == ["hola, consulta", "mantención de caldera"]
+
+
+def test_a_symptom_answer_is_not_a_schedule_question():
+    """Production #54: answering the diagnostic question read as "¿hace cuántos días?".
+
+    "hace un par de días" matched the schedule vocabulary and the turn went to
+    research with zero chunks, so the customer got the KB-miss offer instead of
+    continuing the visit capture.
+    """
+    assert not respond.asks_about_schedule(
+        "no estoy seguro, pero dejo de prender hace un par de dias"
+    )
+    assert not respond.asks_about_schedule("dejo de prender hace un par de dias")

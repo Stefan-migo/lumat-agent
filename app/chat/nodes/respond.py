@@ -90,7 +90,12 @@ _SCHEDULE_QUESTION = re.compile(
 )
 _SCHEDULE_MIXED_CONTENT = re.compile(
     r"\b(?:caldera|calefont|calefaccion|equipo|falla|fallando|"
-    r"no\s+(?:enciende|calienta|funciona)|problema|mala|malo)\b"
+    r"no\s+(?:enciende|calienta|funciona)|problema|mala|malo|"
+    # A fault described without the "no" in front of the verb. Measured
+    # (conversación #54): "dejo de prender hace un par de dias" answered the
+    # diagnostic question, matched the schedule vocabulary through "dias" and
+    # was routed to research, where zero chunks produced the kb_miss offer.
+    r"prend\w*|enciend\w*|calient\w*)\b"
 )
 
 
