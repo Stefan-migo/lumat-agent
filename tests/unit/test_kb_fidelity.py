@@ -384,3 +384,16 @@ def test_the_instrument_makes_the_retrieval_production_makes(monkeypatch):
     assert calls == production_calls
     assert [query for query, _ in calls] == [RAW, SERVICE]
     assert all(kwargs["global_only"] is True for _, kwargs in calls)
+
+
+def test_out_of_scope_appliances_do_not_ride_along_with_the_services_menu():
+    """Production #54: the menu answer ended with what the business does not repair.
+
+    The sentence must stay in the document as the authority for a direct question
+    about a washing machine, but it must not sit in the section retrieved for
+    "¿qué otros servicios ofrecen?".
+    """
+    services = (REPO_ROOT / "docs/kb/lumat-servicios.md").read_text(encoding="utf-8")
+    menu = services.split("## Otros servicios", 1)[1].split("\n## ", 1)[0]
+
+    assert "lavadoras" not in menu
