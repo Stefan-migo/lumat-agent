@@ -88,17 +88,29 @@ def test_the_catalog_covers_booking_manage_handoff_and_capture():
     assert set(REPLY_TEXT_SLOTS) == EXPECTED_KEYS
 
 
-def test_availability_preview_default_and_slot_contract_are_pinned():
+def test_availability_preview_defaults_follow_the_owner_chosen_question_shape():
+    """The owner chose questions that make the availability preview the answer."""
     assert REPLY_TEXT_DEFAULTS["availability_preview"] == (
-        "Tengo disponibilidad el {{dias}}. Si quieres, te tomo los datos y te reservo."
+        "Tengo disponibilidad el {{dias}}. ¿Te sirve alguno de esos días?"
     )
     assert REPLY_TEXT_DEFAULTS["availability_preview_day"] == (
-        "El {{dia}} tengo estas horas libres: {{horas}}. "
-        "Si te sirve alguna, te tomo los datos y te reservo."
+        "Para el {{dia}} tengo {{horas}}. ¿Cuál te acomoda?"
     )
     assert REPLY_TEXT_DEFAULTS["availability_preview_day_none"] == (
-        "Para {{dia}} no me quedan horarios. Si te sirve otro día, dime cuál y te tomo "
-        "los datos para reservarlo."
+        "Para {{dia}} no me quedan horarios. ¿Te sirve otro día?"
+    )
+    assert all(
+        REPLY_TEXT_DEFAULTS[key].endswith("?")
+        for key in (
+            "availability_preview",
+            "availability_preview_day",
+            "availability_preview_day_none",
+        )
+    )
+    assert REPLY_TEXT_DEFAULTS["availability_preview_day"].replace(
+        "{{dia}}", "sábado 5"
+    ).replace("{{horas}}", "a las 09:00, 09:30 y 10:00") == (
+        "Para el sábado 5 tengo a las 09:00, 09:30 y 10:00. ¿Cuál te acomoda?"
     )
     assert REPLY_TEXT_SLOTS["availability_preview"] == frozenset({"dias"})
     assert REPLY_TEXT_SLOTS["availability_preview_day"] == frozenset({"dia", "horas"})

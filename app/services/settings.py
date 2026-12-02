@@ -109,16 +109,14 @@ EMERGENCY_PROTOCOL_FIELDS: tuple[str, ...] = (*EMERGENCY_PROTOCOL_LISTS, "notify
 REPLY_TEXTS_KEY = "reply.texts"
 REPLY_TEXT_DEFAULTS: dict[str, str] = {
     "availability_preview": (
-        "Tengo disponibilidad el {{dias}}. Si quieres, te tomo los datos y te reservo."
+        "Tengo disponibilidad el {{dias}}. ¿Te sirve alguno de esos días?"
     ),
     # A customer who names a day asked for that day, so the hours are the answer.
     "availability_preview_day": (
-        "El {{dia}} tengo estas horas libres: {{horas}}. "
-        "Si te sirve alguna, te tomo los datos y te reservo."
+        "Para el {{dia}} tengo {{horas}}. ¿Cuál te acomoda?"
     ),
     "availability_preview_day_none": (
-        "Para {{dia}} no me quedan horarios. Si te sirve otro día, dime cuál y te tomo "
-        "los datos para reservarlo."
+        "Para {{dia}} no me quedan horarios. ¿Te sirve otro día?"
     ),
     "booking_offer": (
         "Tengo estos horarios disponibles para la visita técnica:\n"

@@ -3,8 +3,10 @@ from datetime import datetime, timedelta, timezone
 import psycopg
 import pytest
 
+from app.chat.graph import _after_research_triage
 from app.chat.nodes.orchestrate import orchestrate
 from app.chat.state import ConversationState
+from app.services.settings import REPLY_TEXT_DEFAULTS
 from app.db import SessionLocal
 from app.models import (
     Appointment,
@@ -26,6 +28,30 @@ def clean_db(migrated_db):
             "cases, messages, conversations, customers, users RESTART IDENTITY CASCADE"
         )
     yield
+
+
+def test_availability_preview_question_is_the_only_message_before_capture_resumes():
+    """A boundary test is used because the classifier double cannot reach this preview reliably.
+
+    The named-day preview comes from configuration; its question mark must make the
+    graph end this turn instead of adding the capture acknowledgement and next field.
+    """
+    preview = REPLY_TEXT_DEFAULTS["availability_preview_day"].replace(
+        "{{dia}}", "sábado 5"
+    ).replace("{{horas}}", "a las 09:00, 09:30 y 10:00")
+    state = ConversationState(
+        customer_id=1,
+        conversation_id=2,
+        phone="+56912345678",
+        capture_paused=True,
+        replies=[preview],
+    )
+
+    assert state.replies == [
+        "Para el sábado 5 tengo a las 09:00, 09:30 y 10:00. ¿Cuál te acomoda?"
+    ]
+    assert _after_research_triage(state) == "__end__"
+    assert len(state.replies) == 1
 
 
 def test_s4_orchestrate_uses_database_for_upcoming_appointment():
