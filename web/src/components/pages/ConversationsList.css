@@ -1,14 +1,13 @@
 .conversations-list__queue { display: grid; min-width: 0; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
 .conversations-list__queue .tabs { display: grid; min-width: 0; gap: var(--space-2); }
-/* Keep the queue scrollable without exposing either the page or tab scrollbar. */
+/* Queue filters wrap within the available column instead of hiding tabs in a horizontal scroller. */
 html:has(.conversations-inbox__queue),
-.conversations-inbox__queue,
-.conversations-list__queue .tabs [role="tablist"] { scrollbar-width: none; }
+.conversations-inbox__queue { scrollbar-width: none; }
 html:has(.conversations-inbox__queue)::-webkit-scrollbar,
-.conversations-inbox__queue::-webkit-scrollbar,
-.conversations-list__queue .tabs [role="tablist"]::-webkit-scrollbar { display: none; }
-.conversations-list__queue .tabs [role="tablist"] { overflow-x: auto; overflow-y: hidden; padding-inline: var(--space-1); }
-.conversations-list__queue .tabs__tab { flex: 0 0 auto; padding-inline: var(--space-2); white-space: nowrap; }
+.conversations-inbox__queue::-webkit-scrollbar { display: none; }
+.conversations-list__queue .tabs [role="tablist"] { flex-wrap: wrap; gap: var(--space-1); overflow: visible; padding-inline: var(--space-1); }
+.conversations-list__queue .tabs__tab { min-width: 0; flex: 0 1 auto; padding-inline: var(--space-2); white-space: normal; }
+.conversations-list__queue .tabs__tab-copy { min-width: 0; }
 .conversations-list__queue .conversations-list__card { display: grid; gap: var(--space-2); padding: var(--space-1) 0 0; border: 0; background: transparent; }
 
 /* Offline banner lives in primitives.css (`.conversations-offline`) — shared by the list and the thread. */
@@ -67,6 +66,8 @@ html:has(.conversations-inbox__queue)::-webkit-scrollbar,
   .conversations-list__queue { padding: var(--space-2); }
   .conversations-list__queue .conversations-list__card { overflow: visible; }
   .conversations-list__filter { justify-self: stretch; }
+  .conversations-list__queue .tabs [role="tablist"] { overflow-x: visible; overflow-y: visible; scrollbar-width: auto; }
+  .conversations-list__queue .tabs__tab { white-space: normal; }
 }
 
 .conversations-inbox { min-width: 0; }
@@ -81,7 +82,6 @@ html:has(.conversations-inbox__queue)::-webkit-scrollbar,
   .conversations-inbox__queue { min-width: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--space-4); border-inline-end: 1px solid var(--border); }
   .conversations-inbox__queue .table-toolbar { grid-template-columns: minmax(0, 1fr); }
   .conversations-inbox__queue .conversations-list__filter { justify-self: start; }
-  .conversations-inbox__queue .tabs__tab { flex: 0 0 auto; white-space: nowrap; }
   .conversations-list__queue .conversations-list__card { overflow: visible; }
   .conversations-list__compact { display: grid; gap: var(--space-2); }
   .conversations-inbox__thread { padding: var(--space-4); }
