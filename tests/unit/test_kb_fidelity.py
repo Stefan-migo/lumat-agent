@@ -384,3 +384,34 @@ def test_the_instrument_makes_the_retrieval_production_makes(monkeypatch):
     assert calls == production_calls
     assert [query for query, _ in calls] == [RAW, SERVICE]
     assert all(kwargs["global_only"] is True for _, kwargs in calls)
+
+
+def test_out_of_scope_appliances_do_not_ride_along_with_the_services_menu():
+    """Production #54: the menu answer ended with what the business does not repair.
+
+    The sentence must stay in the document as the authority for a direct question
+    about a washing machine, but it must not sit in the section retrieved for
+    "¿qué otros servicios ofrecen?".
+    """
+    services = (REPO_ROOT / "docs/kb/lumat-servicios.md").read_text(encoding="utf-8")
+    menu = services.split("## Otros servicios", 1)[1].split("\n## ", 1)[0]
+
+    assert "lavadoras" not in menu
+
+
+def test_the_services_menu_chunk_does_not_carry_the_out_of_scope_appliances():
+    """Separation is what the fix buys: the two texts land in different chunks.
+
+    Chunking is size-based, so the heading is not a hard boundary; this asserts
+    the boundary the measured conversation needs, not a guarantee about every
+    retrieval.
+    """
+    from app.services import kb
+
+    services = (REPO_ROOT / "docs/kb/lumat-servicios.md").read_text(encoding="utf-8")
+    chunks = kb.chunk_text(services)
+    menu_indexes = [i for i, chunk in enumerate(chunks) if "Otros servicios que cotizamos" in chunk]
+    appliance_indexes = [i for i, chunk in enumerate(chunks) if "No reparamos lavadoras" in chunk]
+
+    assert menu_indexes and appliance_indexes
+    assert set(menu_indexes).isdisjoint(appliance_indexes)
