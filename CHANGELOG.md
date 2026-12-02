@@ -6,6 +6,10 @@ and this project uses CalVer in the `YYYY.MM.N` format.
 
 ## [Unreleased]
 
+_(sin otros cambios después de este release)_
+
+## [2026.12.1] - 2026-12-02
+
 ### Corregido
 
 - El **resumen guardado** de la conversación y del caso nombra la visita que la agenda tiene. En producción
