@@ -1,4 +1,4 @@
-"""T5/T6 address capture integration tests against the migrated database."""
+"""T5/T6 address capture tests; the owner asked for the rejected-address reason."""
 
 from datetime import datetime, timezone
 
@@ -91,6 +91,7 @@ def test_valid_address_persists_validated_outcome_in_database():
     assert stored["direccion_estado"] == "validada"
     assert stored["direccion_fuente"] == "callejero"
     assert stored["direccion_validada_at"] is not None
+    assert not result.get("replies")
 
 
 def test_wrong_number_reasks_and_keeps_previous_address_outcome_untouched():
@@ -107,7 +108,11 @@ def test_wrong_number_reasks_and_keeps_previous_address_outcome_untouched():
     assert result["captured"].get("address") is None
     assert result["captured"]["_pending"] == ["address"]
     assert result["captured"]["_asked"]["address"] == 2
-    assert any("dirección" in reply.lower() for reply in result["replies"])
+    reply = result["replies"][0]
+    assert "No pude validar esa dirección" in reply
+    assert "ese número no aparece en esa calle" in reply
+    assert "¿Cuál es tu dirección?" not in reply
+    assert "pin de WhatsApp" in reply
     assert after == before
 
 

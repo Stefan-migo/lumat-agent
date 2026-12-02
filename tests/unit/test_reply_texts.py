@@ -68,6 +68,8 @@ EXPECTED_KEYS = {
     "capture_consent",
     "capture_consent_refused",
     "capture_consent_unclear",
+    "capture_address_unverified",
+    "capture_address_pin_offer",
     "capture_ack",
     # Answer to a question about the visit the customer already holds
     # (odd/tasks/appointment-status-query.md).
@@ -183,7 +185,7 @@ def test_the_slot_vocabulary_is_closed():
     assert set().union(*REPLY_TEXT_SLOTS.values()) == {
         "opciones", "fecha", "visita", "accion", "tecnico", "comuna",
         "nombre", "equipo", "problema", "disponibilidad", "momento",
-        "direccion", "email", "dias", "dia", "horas", "servicio",
+        "direccion", "email", "dias", "dia", "horas", "servicio", "motivo",
     }
 
 

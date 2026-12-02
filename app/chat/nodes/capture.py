@@ -623,6 +623,7 @@ def _validate_address_candidate(
         outcome.state == "sin_referencia"
         and (captured.get("_asked") or {}).get("address", 0) < MAX_ASKS_PER_FIELD
     ):
+        captured["_address_validation_reason"] = outcome.reason
         # The master cannot speak for this commune. Persist that uncertainty
         # without treating the typed address as trusted or replacing an older
         # address; the customer still gets the normal reformulation.
@@ -653,6 +654,7 @@ def _validate_address_candidate(
     captured.pop("address", None)
     captured.pop("direccion_estado", None)
     captured.pop("direccion_fuente", None)
+    captured["_address_validation_reason"] = outcome.reason
     captured["_pending"] = ["address"]
     return _reask_pending(captured, ["address"], state, advance=advance)
 
@@ -885,14 +887,33 @@ def capture(state: ConversationState) -> dict:
     return _ask_next(captured, state)
 
 
-def _address_reask_question(question: str, *, offer_pin: bool) -> str:
-    """Reuse the configured address ask, adding the WhatsApp pin offer on retry."""
-    if not offer_pin:
-        return question
-    return (
-        question.rstrip().removesuffix("?")
-        + " o, si te es más fácil, puedes enviarme tu ubicación con el pin de WhatsApp?"
-    )
+def _address_reason_motive(reason: str | None) -> str:
+    """Map a validator reason to a neutral, customer-facing Spanish fragment."""
+    motives = {
+        "unparseable": "no se pudo leer la dirección",
+        "street_not_found": "no encontré esa calle en esa comuna",
+        "street_fuzzy_match": "no encontré exactamente esa calle en esa comuna",
+        "street_has_no_numbering": "esa calle no tiene numeración registrada",
+        "number_outside_ranges": "ese número no aparece en esa calle",
+        "commune_not_covered": "no tengo el mapa de calles de esa comuna",
+    }
+    return motives.get(reason or "", "no pude comprobarla")
+
+
+def _address_reask_question(
+    question: str, *, reason: str | None, texts: dict[str, str], offer_pin: bool
+) -> str:
+    """Explain rejected addresses and append the independently editable pin offer."""
+    if reason:
+        question = render_reply(
+            texts,
+            "capture_address_unverified",
+            motivo=_address_reason_motive(reason),
+        )
+    if offer_pin:
+        pin_offer = render_reply(texts, "capture_address_pin_offer")
+        question = f"{question.rstrip()} {pin_offer.strip()}"
+    return question
 
 
 def _should_derive_pending(captured: dict, pending: list[str], text: str) -> bool:
@@ -942,8 +963,12 @@ def _reask_pending(
             current_text=_current_text(state),
         )
         if pending == ["address"]:
+            reason = captured.pop("_address_validation_reason", None)
             ask = _address_reask_question(
-                ask, offer_pin=asked.get("address", 0) >= MAX_ASKS_PER_FIELD
+                ask,
+                reason=reason,
+                texts=get_reply_texts(session),
+                offer_pin=asked.get("address", 0) >= MAX_ASKS_PER_FIELD,
             )
         _persist_captured(session, state, captured)
     return {"captured": captured, "replies": [ask]}
