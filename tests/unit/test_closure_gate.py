@@ -245,3 +245,20 @@ def test_without_a_previous_reply_there_is_no_closing_question():
     window = [{"direction": "inbound", "text": "No"}]
 
     assert not _answered_closing_question(window, 0, {"¿te puedo ayudar en algo mas?"})
+
+
+def test_the_closing_text_is_the_configured_one():
+    """Production overrides `messages.smalltalk`; a hardcoded default would not close."""
+    from app.chat.nodes.closure_gate import _answered_closing_question
+
+    window = [
+        {"direction": "outbound", "text": "De nada. ¿Algo más en que te ayude?"},
+        {"direction": "inbound", "text": "No"},
+    ]
+
+    assert _answered_closing_question(window, 1, {"de nada. ¿algo mas en que te ayude?"})
+    assert not _answered_closing_question(
+        window,
+        1,
+        {"con gusto. ¿en que mas te puedo ayudar?", "¿te puedo ayudar en algo mas?"},
+    )

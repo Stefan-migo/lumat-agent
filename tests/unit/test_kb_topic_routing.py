@@ -1,5 +1,6 @@
 """Deterministic topic routing for customer KB retrieval (S2)."""
 
+import pytest
 from app.chat.nodes import respond
 from app.services import kb
 
@@ -168,3 +169,21 @@ def test_a_symptom_answer_is_not_a_schedule_question():
         "no estoy seguro, pero dejo de prender hace un par de dias"
     )
     assert not respond.asks_about_schedule("dejo de prender hace un par de dias")
+
+
+def test_the_bots_own_word_for_the_symptom_is_not_a_schedule_question():
+    """The diagnostic question itself says "no enciende": the infinitive counts too."""
+    assert not respond.asks_about_schedule("dejo de encender hace un par de dias")
+    assert not respond.asks_about_schedule("el calefont dejo de encender, no estoy seguro")
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "necesito agua caliente, atienden el sabado",
+        "no tengo agua caliente, que dias tienen disponibles",
+    ],
+)
+def test_water_temperature_words_keep_the_schedule_question(phrase):
+    """"caliente" is an adjective: the symptom vocabulary must not swallow it."""
+    assert respond.asks_about_schedule(phrase)

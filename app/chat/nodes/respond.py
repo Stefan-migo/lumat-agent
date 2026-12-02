@@ -95,7 +95,10 @@ _SCHEDULE_MIXED_CONTENT = re.compile(
     # (conversación #54): "dejo de prender hace un par de dias" answered the
     # diagnostic question, matched the schedule vocabulary through "dias" and
     # was routed to research, where zero chunks produced the kb_miss offer.
-    r"prend\w*|enciend\w*|calient\w*)\b"
+    # The stems are the fault verbs only: "encender" and "enciende" are two
+    # different stems in Spanish, and "caliente" is an adjective -- "necesito
+    # agua caliente, atienden el sabado" is still a schedule question.
+    r"prend\w*|encend\w*|enciend\w*|calent\w*|calient(?:a|an|o|as))\b"
 )
 
 
