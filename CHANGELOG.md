@@ -14,6 +14,12 @@ and this project uses CalVer in the `YYYY.MM.N` format.
   confirmar, pero su contexto no incluía la cita, así que el modelo la deducía de la preferencia capturada. Ahora el
   contexto lee la agenda (`booked`, futura, del cliente) y la nombra con fecha, hora local y técnico —«por asignar»
   cuando nadie está asignado— reusando el mismo formateo que la respuesta de visita agendada.
+- Una **frase que sólo cuenta cuánto lleva la falla** deja de recibir la política de horarios. «Dejo de encender
+  hace un par de días» se respondía con `Las visitas se agendan según la disponibilidad de los técnicos.` porque la
+  respuesta de horarios miraba la palabra «días» sin preguntar si el turno era una pregunta. Ahora la respuesta exige
+  marca de interrogación o verbo de consulta, o una palabra de horario (`horario`, `abren`, `trabajan`); una duración
+  dentro de un relato cae al flujo de captura, que es donde corresponde. Un día nombrado en una pregunta
+  («¿hasta qué hora abren el sábado?») sigue recibiendo la semana configurada.
 
 ## [2026.11.24] - 2026-11-28
 
