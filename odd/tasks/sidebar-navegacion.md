@@ -105,12 +105,12 @@ browser, not inferred from unit tests.»
 
 ## Tasks
 
-- T1 → S1-S6, S26-S28 · mapa de archivos verificados + feature doc + rama (`odd/sidebar-navegacion`)
-- T2 → S7-S9 · búsqueda compacta de proyectos (icono → input, limpiar/Escape, foco)
-- T3 → S10-S15 · filas de proyecto: acciones reveladas por hover/foco, tacto, sin toggle accidental
-- T4 → S16-S19 · «Contexto y archivos» se muda al menú del proyecto; se retira «Mover contexto y archivos»
-- T5 → S20-S25 · «Historial de hilos» como disclosure con búsqueda compacta por proyecto
-- T6 → S28-S29 · DESIGN_SYSTEM.md, tests de aceptación, gate de frontend y verificación renderizada
+- T1 → S1-S6, S26-S28 · mapa de archivos verificados + feature doc + rama (`odd/sidebar-navegacion`) · `ad94e549a`
+- T2 → S7-S9 · búsqueda compacta de proyectos (icono → input, limpiar/Escape, foco) · `02a8f83fc`
+- T3 → S10-S15 · filas de proyecto: acciones reveladas por hover/foco, tacto, sin toggle accidental · `02a8f83fc`
+- T4 → S16-S19 · «Contexto y archivos» se muda al menú del proyecto; se retira «Mover contexto y archivos» · `02a8f83fc`
+- T5 → S20-S25 · «Historial de hilos» como disclosure con búsqueda compacta por proyecto · `02a8f83fc`
+- T6 → S28-S29 · DESIGN_SYSTEM.md, tests de aceptación, gate de frontend y verificación renderizada · `91d72f9bc`
 
 ## Log
 
@@ -132,3 +132,40 @@ implementing» a «10. Delivery»), que es la fuente de S4-S29.
 L2 — consentimiento de worktree, verbatim: «Sí, crear worktree odd/sidebar-navegacion». Creado por
 `rapso worktree create sidebar-navegacion --yes` → `/home/stefan/repos/lumat-agent-odd-sidebar-navegacion`,
 rama `odd/sidebar-navegacion`, base `eafa5530d`.
+
+L3 — Graph Check (obligatorio antes de tocar frontend). `graphify-out` estaba construido sobre
+`0e0833c6` con HEAD `eafa5530d`: `graphify . --update` (1738 archivos cacheados, 179 re-extraídos) y
+`graphify cluster-only .` regeneraron `graph.json` (15440 nodos, 38886 aristas, 1001 comunidades) y
+`GRAPH_REPORT.md`. Consultas `graphify query`: `AssistantWorkspace sidebar projects`,
+`GroupedThreadList thread search`, `SearchInput primitive`. Nodos/aristas usados: `AssistantWorkspace()`
+(`web/src/components/pages/AssistantWorkspace.tsx:64`, comunidad `AssistantWorkspace.tsx`),
+`GroupedThreadList()` (`:707`), `SearchInput()` (`web/src/components/primitives/SearchInput.tsx:13`),
+`pathForRoute()` (`web/src/components/domain/panelRoutes.ts:61`), `useAsyncData()`
+(`web/src/hooks/useAsyncData.ts:17`), `listProjects()`/`createProject()`/`listChatThreads()`
+(`web/src/api.ts:372/373/199`), `projectStatusLabel()` y `groupThreadsByDate()`
+(`web/src/components/pages/threadDateGroups.ts:8`). Aristas verificadas: `AgentChat.tsx` → `AssistantWorkspace`,
+`AssistantWorkspace` → `Menu`/`Dialog`/`Button`/`SearchInput`, `navigateToProject()` → `pathForRoute()`,
+`ProjectHistory`/`GroupedThreadList` → `groupThreadsByDate()`.
+
+L4 — alcance real verificado en el código (no supuesto): el search de proyectos era un `SearchInput`
+permanente (`AssistantWorkspace.tsx:504` antes del cambio), el search de hilos también
+(`GroupedThreadList`), «Contexto y archivos» era hijo del árbol (`:545`) y «Mover contexto y archivos»
+era el primer ítem del menú del proyecto (`:540`, con `moveProjectFiles`). El `Menu` es Radix no
+controlado: la permanencia de las acciones mientras el menú está abierto se resolvió con
+`[data-state="open"]` + `:has()`, sin agregar props al primitivo (S26).
+
+L5 — evidencia de verificación. RED observado: con `web/src/components/pages/AssistantWorkspace.{tsx,css}`
+restaurados desde `HEAD` y los tests nuevos, `npx vitest run src/components/pages/AssistantWorkspace.test.tsx`
+dio `10 failed | 43 passed` (incluye los 4 tests nuevos de aceptación). GREEN: 53/53. Gate de frontend en
+`web/`: `npm ci` (ok), `npm run build` (`tsc -b` + vite, ok, built in 4.72s), `npm test`
+(122 archivos, 1456 tests, todo verde, 171s). Verificación renderizada en Chrome real (Playwright, API
+stubeada): 4/4 — acciones a `opacity: 0` en reposo, `1` en hover, en foco de teclado y con el menú abierto
+(`data-state="open"`), fila sin expandir tras cerrar el menú; búsqueda compacta con foco real, filtrado,
+`Escape` que limpia y luego colapsa devolviendo foco; disclosure con `aria-expanded` y hilos visibles,
+estado «No encontramos hilos»; sin overflow horizontal con nombre largo; con emulación táctil
+(`hasTouch`, `(pointer: coarse)`, sin hover) las dos acciones de fila siguen visibles. Spec durable:
+`web/playwright/assistant-sidebar.spec.ts`.
+
+L6 — tamaño del corte: 650 líneas autoradas en 3 commits sobre `odd/sidebar-navegacion`, por encima del
+slice de ~400. Se deja como un corte único (comportamiento, tests, doc y spec renderizada inseparables);
+la forma de entrega (PR única o encadenada) se decide al publicar, que requiere autorización explícita.
