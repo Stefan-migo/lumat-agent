@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { BookOpen, BrainCircuit, Check, ChevronDown, ChevronRight, Download, ExternalLink, FileText, Folder, History, Info, Lock, Menu as MenuIcon, MessageSquarePlus, MessageSquareText, Paperclip, PanelLeft, PanelRight, Pencil, Plus, Share2, SlidersHorizontal, Trash2, Users, Wrench, X } from "lucide-react";
-import { ApiError, createProject, deleteProject, deleteChatThread, downloadAssistantArtifact, downloadAssistantConversation, getAssistantCapabilities, listActiveRuns, listChatThreads, listProjects, moveProjectFiles, renameChatThread, threadAttachmentContentUrl, assistantArtifactContentUrl } from "../../api";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { BookOpen, BrainCircuit, Check, ChevronDown, ChevronRight, Download, ExternalLink, FileText, Folder, History, Info, Lock, Menu as MenuIcon, MessageSquarePlus, MessageSquareText, Paperclip, PanelLeft, PanelRight, Pencil, Plus, Search, Share2, SlidersHorizontal, Trash2, Users, Wrench, X } from "lucide-react";
+import { ApiError, createProject, deleteProject, deleteChatThread, downloadAssistantArtifact, downloadAssistantConversation, getAssistantCapabilities, listActiveRuns, listChatThreads, listProjects, renameChatThread, threadAttachmentContentUrl, assistantArtifactContentUrl } from "../../api";
 import type { ActiveRun, AssistantArtifact, AssistantAttachment, AssistantCapabilities, InternalChatThreadSummary, Project, Role } from "../../types";
 import { useAsyncData } from "../../hooks/useAsyncData";
 import { Button } from "../primitives/Button";
@@ -43,6 +43,51 @@ function routeWorkspaceTabs(): WorkspaceTab[] {
   return [];
 }
 
+/** Compact search trigger: the search field is hidden until the owner asks for
+ * it, so a navigation pane is not a permanent toolbar (S7, S9). */
+function SearchTrigger({ id, label, expanded, controls, onClick }: { id: string; label: string; expanded: boolean; controls: string; onClick: () => void }) {
+  return <button
+    id={id}
+    type="button"
+    className="assistant-workspace__search-trigger"
+    aria-label={label}
+    aria-expanded={expanded}
+    aria-controls={controls}
+    title={label}
+    onClick={onClick}
+  ><Icon icon={Search} size="sm" /></button>;
+}
+
+/** The revealed search field. Escape clears an active query first and only then
+ * folds the field away, returning focus to its trigger (S8). */
+function SearchField({ id, label, clearLabel, placeholder, value, onChange, onDismiss, returnFocusId }: { id: string; label: string; clearLabel: string; placeholder: string; value: string; onChange: (value: string) => void; onDismiss: () => void; returnFocusId: string }) {
+  const input = useRef<HTMLInputElement | null>(null);
+  useEffect(() => { input.current?.focus(); }, []);
+  const dismiss = () => {
+    onDismiss();
+    document.getElementById(returnFocusId)?.focus();
+  };
+  return <div id={id} className="assistant-workspace__search-field" role="search">
+    <Icon icon={Search} size="sm" />
+    <input
+      ref={input}
+      type="search"
+      aria-label={label}
+      placeholder={placeholder}
+      value={value}
+      onChange={(event) => onChange(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (value) onChange("");
+        else dismiss();
+      }}
+    />
+    <button type="button" className="assistant-workspace__search-clear" aria-label={clearLabel} onClick={() => { onChange(""); input.current?.focus(); }}><Icon icon={X} size="sm" /></button>
+  </div>;
+}
+
 function useDesktopWorkspace() {
   const [desktop, setDesktop] = useState(() => window.matchMedia?.("(min-width: 64rem)").matches ?? window.innerWidth > 1024);
 
@@ -70,9 +115,14 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     setContextVisible(desktopWorkspace);
   }, [desktopWorkspace]);
   const [search, setSearch] = useState("");
+  const [projectSearchOpen, setProjectSearchOpen] = useState(false);
   const [expandedProjectSlug, setExpandedProjectSlug] = useState<string | null>(() => new URLSearchParams(window.location.search).get("proyecto"));
   const [projectThreads, setProjectThreads] = useState<Record<string, { state: "loading" | "ready" | "empty" | "error" | "denied"; threads: InternalChatThreadSummary[] }>>({});
+  // Search and disclosure state are keyed per project: expanding or searching one
+  // project must never open or filter another one's history (S24).
+  const [historyOpen, setHistoryOpen] = useState<Record<string, boolean>>({});
   const [historySearch, setHistorySearch] = useState<Record<string, string>>({});
+  const [historySearchOpen, setHistorySearchOpen] = useState<Record<string, boolean>>({});
   const [defaultHistoryOpen, setDefaultHistoryOpen] = useState(false);
   const [agentsExpanded, setAgentsExpanded] = useState(true);
   const [defaultThreads, setDefaultThreads] = useState<{ state: "idle" | "loading" | "ready" | "empty" | "error" | "denied"; threads: InternalChatThreadSummary[] }>({ state: "idle", threads: [] });
@@ -97,8 +147,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
   const [renameTarget, setRenameTarget] = useState<{ id: number; title: string | null } | null>(null);
   const [renameTitle, setRenameTitle] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<{ id: number; title: string | null } | null>(null);
-  const [projectAction, setProjectAction] = useState<{ kind: "move" | "delete"; project: Project } | null>(null);
-  const [projectActionTarget, setProjectActionTarget] = useState("");
+  const [projectAction, setProjectAction] = useState<{ kind: "delete"; project: Project } | null>(null);
   const [projectActionError, setProjectActionError] = useState<string | null>(null);
   const [projectActionBusy, setProjectActionBusy] = useState(false);
   const [threadActionError, setThreadActionError] = useState<string | null>(null);
@@ -500,8 +549,13 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
           </> : null}
           </section>
         <section className="assistant-workspace__project-section" aria-label="Proyectos" hidden={!projectsVisible}>
-          <header className="assistant-workspace__section-header"><h2>Proyectos</h2><Menu label="Acciones de proyectos" trigger="icon" items={[{ value: "create", label: "Nuevo proyecto", icon: Plus }, { value: "manage", label: "Administrar proyectos", icon: SlidersHorizontal }]} onSelect={(value) => { if (value === "create") { setProjectCreateError(null); setCreateProjectOpen(true); } else { window.history.pushState({}, "", pathForRoute({ view: "projects" })); window.dispatchEvent(new PopStateEvent("popstate")); } }} /></header>
-        <SearchInput aria-label="Buscar proyecto" placeholder="Buscar proyecto" onSearch={setSearch} />
+          <header className="assistant-workspace__section-header"><h2>Proyectos</h2>
+            <div className="assistant-workspace__section-actions">
+              <SearchTrigger id="assistant-project-search-trigger" label="Buscar proyectos" expanded={projectSearchOpen} controls="assistant-project-search" onClick={() => setProjectSearchOpen(true)} />
+              <Menu label="Acciones de proyectos" trigger="icon" items={[{ value: "create", label: "Nuevo proyecto", icon: Plus }, { value: "manage", label: "Administrar proyectos", icon: SlidersHorizontal }]} onSelect={(value) => { if (value === "create") { setProjectCreateError(null); setCreateProjectOpen(true); } else { window.history.pushState({}, "", pathForRoute({ view: "projects" })); window.dispatchEvent(new PopStateEvent("popstate")); } }} />
+            </div>
+          </header>
+        {projectSearchOpen ? <SearchField id="assistant-project-search" label="Buscar proyectos" clearLabel="Limpiar búsqueda de proyectos" placeholder="Buscar proyecto" value={search} onChange={setSearch} onDismiss={() => setProjectSearchOpen(false)} returnFocusId="assistant-project-search-trigger" /> : null}
         <div className="assistant-workspace__projects-list">
           {projectsData.state === "loading" ? (
             <StateMessage tone="info" role="status" spinner title="Cargando proyectos" />
@@ -522,6 +576,10 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
           ) : (
             visibleProjects.map((project) => {
               const expanded = expandedProjectSlug === project.slug;
+              const threadsOpen = historyOpen[project.slug] ?? false;
+              const threadsPanelId = `assistant-project-history-${project.slug}`;
+              const threadSearchFieldId = `assistant-thread-search-${project.slug}`;
+              const threadSearchTriggerId = `assistant-thread-search-trigger-${project.slug}`;
               return (
                   <div className="assistant-workspace__project-card" key={project.slug}>
                   <div className={`assistant-workspace__project-row${expanded ? " is-selected" : ""}`}>
@@ -536,22 +594,39 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
                       <Icon icon={Folder} size="sm" />
                       <span>{project.name}</span>
                     </button>
-                    <button type="button" className="assistant-workspace__project-chat" aria-label={`Iniciar chat en ${project.name}`} title={`Iniciar chat en ${project.name}`} onClick={() => navigateToProject(project, "threads")}><Icon icon={MessageSquarePlus} size="sm" /></button>
-                    <Menu label={`Acciones de ${project.name}`} trigger="icon" items={[{ value: "move", label: "Mover contexto y archivos", icon: Folder }, ...(project.slug === "default" ? [] : [{ value: "delete", label: "Eliminar proyecto", icon: Trash2, tone: "danger" as const }])]} onSelect={(value) => { setProjectActionError(null); setProjectActionTarget(""); setProjectAction({ kind: value as "move" | "delete", project }); }} />
+                    <div className="assistant-workspace__project-actions">
+                      <button type="button" className="assistant-workspace__project-chat" aria-label={`Iniciar chat en ${project.name}`} title={`Iniciar chat en ${project.name}`} onClick={() => navigateToProject(project, "threads")}><Icon icon={MessageSquarePlus} size="sm" /></button>
+                      <Menu label={`Acciones de ${project.name}`} trigger="icon" align="end" items={[{ value: "context", label: "Contexto y archivos", icon: FileText }, ...(project.slug === "default" ? [] : [{ value: "delete", label: "Eliminar proyecto", icon: Trash2, tone: "danger" as const }])]} onSelect={(value) => { if (value === "context") { navigateToProject(project, "context"); return; } setProjectActionError(null); setProjectAction({ kind: "delete", project }); }} />
+                    </div>
                   </div>
                   {expanded ? (
                     <div className="assistant-workspace__project-details">
                       <nav aria-label={`Navegación de ${project.name}`}>
-                      <button type="button" className="assistant-workspace__history-trigger" onClick={() => navigateToProject(project, "context")}><Icon icon={FileText} size="sm" />Contexto y archivos</button>
-                          <button type="button" className="assistant-workspace__history-trigger" aria-expanded={projectThreads[project.slug] !== undefined} onClick={() => { if (projectThreads[project.slug]) setProjectThreads((current) => { const next = { ...current }; delete next[project.slug]; return next; }); else void loadProjectThreads(project.slug); }}><Icon icon={History} size="sm" />Historial de hilos</button>
-                          {projectThreads[project.slug] ? <div className="assistant-workspace__project-history">
+                        <div className="assistant-workspace__history-row">
+                          <button
+                            type="button"
+                            className="assistant-workspace__history-trigger"
+                            aria-expanded={threadsOpen}
+                            aria-controls={threadsPanelId}
+                            onClick={() => {
+                              const next = !threadsOpen;
+                              setHistoryOpen((current) => ({ ...current, [project.slug]: next }));
+                              if (next && !projectThreads[project.slug]) void loadProjectThreads(project.slug);
+                            }}
+                          ><Icon icon={threadsOpen ? ChevronDown : ChevronRight} size="sm" /><Icon icon={History} size="sm" /><span>Historial de hilos</span></button>
+                          <SearchTrigger id={threadSearchTriggerId} label={`Buscar hilos de ${project.name}`} expanded={historySearchOpen[project.slug] ?? false} controls={threadSearchFieldId} onClick={() => setHistorySearchOpen((current) => ({ ...current, [project.slug]: true }))} />
+                        </div>
+                        <div id={threadsPanelId} className="assistant-workspace__project-history" hidden={!threadsOpen}>
+                          {threadsOpen && historySearchOpen[project.slug] ? <SearchField id={threadSearchFieldId} label={`Buscar hilos de ${project.name}`} clearLabel={`Limpiar búsqueda de hilos de ${project.name}`} placeholder="Buscar hilo" value={historySearch[project.slug] || ""} onChange={(value) => setHistorySearch((current) => ({ ...current, [project.slug]: value }))} onDismiss={() => setHistorySearchOpen((current) => ({ ...current, [project.slug]: false }))} returnFocusId={threadSearchTriggerId} /> : null}
+                          {threadsOpen && projectThreads[project.slug] ? <>
                             {projectThreads[project.slug].state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando hilos" /> : null}
                             {projectThreads[project.slug].state === "error" || projectThreads[project.slug].state === "denied" ? <StateMessage tone="danger" role="alert" title={projectThreads[project.slug].state === "denied" ? "No tienes permiso para ver estos hilos." : "No pudimos cargar los hilos."} /> : null}
                             {projectThreads[project.slug].state === "empty" ? <p className="assistant-workspace__inline-empty">No hay hilos. Este proyecto aún no tiene hilos.</p> : null}
-                            {projectThreads[project.slug].state === "ready" ? <GroupedThreadList projectName={project.name} threads={projectThreads[project.slug].threads} search={historySearch[project.slug] || ""} onSearch={(value) => setHistorySearch((current) => ({ ...current, [project.slug]: value }))} onOpen={(thread) => navigateToThread(thread.id, project.slug)} onThreadAction={(thread, action) => { setThreadActionError(null); if (action === "rename") { setRenameTarget({ id: thread.id, title: thread.title }); setRenameTitle(thread.title ?? ""); } else setDeleteTarget({ id: thread.id, title: thread.title }); }} /> : null}
+                            {projectThreads[project.slug].state === "ready" ? <GroupedThreadList projectName={project.name} threads={projectThreads[project.slug].threads} search={historySearch[project.slug] || ""} onSearch={(value) => setHistorySearch((current) => ({ ...current, [project.slug]: value }))} showSearchTrigger={false} showSearchField={false} onOpen={(thread) => navigateToThread(thread.id, project.slug)} onThreadAction={(thread, action) => { setThreadActionError(null); if (action === "rename") { setRenameTarget({ id: thread.id, title: thread.title }); setRenameTitle(thread.title ?? ""); } else setDeleteTarget({ id: thread.id, title: thread.title }); }} /> : null}
                             {projectThreads[project.slug].state === "error" ? <Button variant="secondary" onClick={() => void loadProjectThreads(project.slug)}>Reintentar</Button> : null}
                             <a className="assistant-workspace__view-all-history" href={pathForRoute({ view: "chat", historyProjectSlug: project.slug })} onClick={(event) => { event.preventDefault(); navigateToHistory(project.slug); }}>Ver todos los hilos →</a>
-                          </div> : null}
+                          </> : null}
+                        </div>
                       </nav>
                     </div>
                   ) : null}
@@ -578,12 +653,8 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
         </section>
       </aside>
 
-      <Dialog open={projectAction !== null} onClose={() => { setProjectAction(null); setProjectActionTarget(""); setProjectActionError(null); }} title={projectAction?.kind === "move" ? "Mover contexto y archivos" : "Eliminar proyecto"} variant="sheet">
-        {projectAction ? projectAction.kind === "delete" ? <ProjectDeletionConfirmation project={projectAction.project} busy={projectActionBusy} error={projectActionError} onConfirm={() => void (async () => { setProjectActionBusy(true); setProjectActionError(null); try { await deleteProject(projectAction.project.slug); setProjectAction(null); await projectsData.retry(); } catch (error: unknown) { setProjectActionError(error instanceof ApiError ? error.detail : "No pudimos completar la acción."); } finally { setProjectActionBusy(false); } })()} /> : <div className="assistant-workspace__thread-dialog">
-          <p>Elige un proyecto activo para recibir los archivos y carpetas de {projectAction.project.name}. Los hilos no se moverán.</p><label htmlFor="project-move-target">Proyecto destino</label><select id="project-move-target" value={projectActionTarget} onChange={(event) => setProjectActionTarget(event.target.value)}><option value="">Selecciona un proyecto</option>{activeProjects.filter((candidate) => candidate.slug !== projectAction.project.slug).map((candidate) => <option key={candidate.slug} value={candidate.slug}>{candidate.name}</option>)}</select>
-          {projectActionError ? <p role="alert">{projectActionError}</p> : null}
-          <Button variant="primary" disabled={projectActionBusy || !projectActionTarget} onClick={() => void (async () => { setProjectActionBusy(true); setProjectActionError(null); try { await moveProjectFiles(projectAction.project.slug, projectActionTarget); setProjectAction(null); setProjectActionTarget(""); await projectsData.retry(); } catch (error: unknown) { setProjectActionError(error instanceof ApiError ? error.detail : "No pudimos completar la acción."); } finally { setProjectActionBusy(false); } })()}>{projectActionBusy ? "Procesando…" : "Mover archivos"}</Button>
-        </div> : null}
+      <Dialog open={projectAction !== null} onClose={() => { setProjectAction(null); setProjectActionError(null); }} title="Eliminar proyecto" variant="sheet">
+        {projectAction ? <ProjectDeletionConfirmation project={projectAction.project} busy={projectActionBusy} error={projectActionError} onConfirm={() => void (async () => { setProjectActionBusy(true); setProjectActionError(null); try { await deleteProject(projectAction.project.slug); setProjectAction(null); await projectsData.retry(); } catch (error: unknown) { setProjectActionError(error instanceof ApiError ? error.detail : "No pudimos completar la acción."); } finally { setProjectActionBusy(false); } })()} /> : null}
       </Dialog>
       <Dialog open={createProjectOpen} onClose={() => { setCreateProjectOpen(false); resetProjectForm(); }} title="Crear proyecto" variant="sheet">
         <div className="assistant-workspace__thread-dialog">
@@ -692,21 +763,23 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
 }
 
 function ProjectHistory({ projectSlug, projectName, history, search, onSearch, onOpen, onThreadAction, onRetry }: { projectSlug: string; projectName: string; history?: { state: "loading" | "ready" | "empty" | "error" | "denied"; threads: InternalChatThreadSummary[] }; search: string; onSearch: (value: string) => void; onOpen: (thread: InternalChatThreadSummary) => void; onThreadAction: (thread: InternalChatThreadSummary, action: "rename" | "delete") => void; onRetry: () => void }) {
+  const [searchOpen, setSearchOpen] = useState(false);
   return <section className="assistant-workspace__full-history" aria-label={`Historial de ${projectName}`} data-project={projectSlug}>
     <PageFrame title={`Historial · ${projectName}`}>
       <Card title="Hilos" className="assistant-workspace__history-card">
     {!history || history.state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando hilos" /> : null}
     {history?.state === "error" || history?.state === "denied" ? <><StateMessage tone="danger" role="alert" title={history.state === "denied" ? "No tienes permiso para ver estos hilos." : "No pudimos cargar los hilos."} /><Button variant="secondary" onClick={onRetry}>Reintentar</Button></> : null}
     {history?.state === "empty" ? <EmptyState title="No hay hilos" description="Este proyecto aún no tiene hilos." /> : null}
-    {history?.state === "ready" ? <GroupedThreadList projectName={projectName} projectSlug={projectSlug} threads={history.threads} search={search} onSearch={onSearch} onOpen={onOpen} onThreadAction={onThreadAction} paginate /> : null}
+    {history?.state === "ready" ? <GroupedThreadList projectName={projectName} projectSlug={projectSlug} threads={history.threads} search={search} onSearch={onSearch} onOpen={onOpen} onThreadAction={onThreadAction} paginate searchOpen={searchOpen} onOpenSearch={() => setSearchOpen(true)} onDismissSearch={() => setSearchOpen(false)} searchTriggerId={`assistant-history-search-trigger-${projectSlug}`} searchFieldId={`assistant-history-search-${projectSlug}`} /> : null}
       </Card>
     </PageFrame>
   </section>;
 }
 
-function GroupedThreadList({ projectName, projectSlug, threads, search, onSearch, onOpen, onThreadAction, paginate = false }: { projectName: string; projectSlug?: string; threads: InternalChatThreadSummary[]; search: string; onSearch: (value: string) => void; onOpen: (thread: InternalChatThreadSummary) => void; onThreadAction: (thread: InternalChatThreadSummary, action: "rename" | "delete") => void; paginate?: boolean }) {
+function GroupedThreadList({ projectName, projectSlug, threads, search, onSearch, onOpen, onThreadAction, paginate = false, searchOpen = false, onOpenSearch, onDismissSearch, searchTriggerId = "assistant-thread-search-trigger", searchFieldId = "assistant-thread-search", showSearchTrigger = true, showSearchField = true }: { projectName: string; projectSlug?: string; threads: InternalChatThreadSummary[]; search: string; onSearch: (value: string) => void; onOpen: (thread: InternalChatThreadSummary) => void; onThreadAction: (thread: InternalChatThreadSummary, action: "rename" | "delete") => void; paginate?: boolean; searchOpen?: boolean; onOpenSearch?: () => void; onDismissSearch?: () => void; searchTriggerId?: string; searchFieldId?: string; showSearchTrigger?: boolean; showSearchField?: boolean }) {
   const [page, setPage] = useState(1);
   useEffect(() => setPage(1), [projectSlug, search]);
+  const label = `Buscar hilos de ${projectName}`;
   const filtered = threads
     .filter((thread) => (thread.title || "Sin título").toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()))
     .sort((a, b) => activityTime(b) - activityTime(a));
@@ -715,7 +788,8 @@ function GroupedThreadList({ projectName, projectSlug, threads, search, onSearch
   const pageThreads = paginate ? filtered.slice((page - 1) * pageSize, page * pageSize) : filtered;
   const groups = groupThreadsByDate(pageThreads);
   return <>
-    <SearchInput aria-label={`Buscar hilos de ${projectName}`} placeholder="Buscar hilo" onSearch={onSearch} />
+    {showSearchTrigger ? <div className="assistant-workspace__thread-search-row"><SearchTrigger id={searchTriggerId} label={label} expanded={searchOpen} controls={searchFieldId} onClick={() => onOpenSearch?.()} /></div> : null}
+    {showSearchField && searchOpen ? <SearchField id={searchFieldId} label={label} clearLabel={`Limpiar búsqueda de hilos de ${projectName}`} placeholder="Buscar hilo" value={search} onChange={onSearch} onDismiss={() => onDismissSearch?.()} returnFocusId={searchTriggerId} /> : null}
       {groups.length ? <div className="assistant-workspace__thread-date-groups">{groups.map((group) => <section key={group.label} aria-label={group.label}>
       <h4>{group.label}</h4>
       <ul>{group.threads.map((thread) => <li key={thread.id} className="assistant-workspace__thread-row"><button type="button" className="assistant-workspace__thread-row-open" onClick={() => onOpen(thread)}><Icon icon={MessageSquareText} size="sm" /><span>{thread.title || "Sin título"}</span></button><Menu label={`Acciones de ${thread.title || "hilo"}`} trigger="icon" items={[{ value: "rename", label: "Renombrar", icon: Pencil }, { value: "delete", label: "Eliminar hilo", icon: Trash2, tone: "danger" }]} onSelect={(value) => onThreadAction(thread, value as "rename" | "delete")} /></li>)}</ul>

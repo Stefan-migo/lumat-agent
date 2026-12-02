@@ -108,6 +108,70 @@
 .assistant-workspace__section-header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin-top: var(--space-3); }
 .assistant-workspace__section-header h2 { margin: 0; font-size: var(--text-md); }
 .assistant-workspace__section-header button { flex: 0 0 auto; }
+.assistant-workspace__section-actions { display: flex; flex: 0 0 auto; align-items: center; gap: var(--space-1); }
+
+/* Compact search: the trigger is always visible, the field only while the owner
+   asked for it (DESIGN_SYSTEM.md "Asistente Lumat — chat"). */
+.assistant-workspace__search-trigger {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  background: transparent;
+  cursor: pointer;
+}
+
+.assistant-workspace__search-trigger:hover { color: var(--corp-text); background: var(--surface); }
+.assistant-workspace__search-trigger:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.assistant-workspace__search-trigger[aria-expanded="true"] { color: var(--corp-accent); }
+
+.assistant-workspace__search-field {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--corp-border);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  background: var(--corp-surface);
+}
+
+.assistant-workspace__search-field:focus-within { border-color: var(--corp-accent); box-shadow: 0 0 0 2px var(--focus-ring); }
+
+.assistant-workspace__search-field input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  color: var(--corp-text);
+  background: transparent;
+  font: inherit;
+}
+
+.assistant-workspace__search-field input:focus { outline: none; }
+
+.assistant-workspace__search-clear {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+
+.assistant-workspace__search-clear:hover,
+.assistant-workspace__search-clear:focus-visible { color: var(--corp-text); background: var(--brand-bg); }
+.assistant-workspace__search-clear:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .assistant-workspace__section-header .menu__trigger--icon,
 .assistant-workspace__section-header .menu__trigger--icon[data-state="open"] { border: 0; background: transparent; }
 
@@ -128,6 +192,13 @@
   font: inherit;
   cursor: pointer;
 }
+
+/* Disclosure row: the chevron, the label and the compact search trigger share
+   one line, so the history node reads as navigation, not as a toolbar. */
+.assistant-workspace__history-row { display: flex; align-items: center; gap: var(--space-1); }
+.assistant-workspace__history-row .assistant-workspace__history-trigger { flex: 1; min-width: 0; }
+.assistant-workspace__history-trigger > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.assistant-workspace__thread-search-row { display: flex; justify-content: flex-end; margin-bottom: var(--space-1); }
 
 .assistant-workspace__history-trigger:hover,
 .assistant-workspace__history-trigger:focus-visible,
@@ -248,6 +319,25 @@
   color: inherit;
   background: transparent;
   cursor: pointer;
+}
+
+/* Both trailing actions live in one wrapper that always occupies its space, so
+   revealing them moves nothing. With a fine pointer they stay out of sight at
+   rest and appear on row hover, on keyboard focus anywhere in the row, and while
+   that project's own menu is open. Coarse pointers keep them visible. */
+.assistant-workspace__project-actions { display: flex; flex: 0 0 auto; align-items: center; gap: var(--space-1); }
+
+@media (hover: hover) and (pointer: fine) {
+  .assistant-workspace__project-actions {
+    opacity: 0;
+    transition: opacity 120ms ease-in-out;
+  }
+
+  .assistant-workspace__project-row:hover .assistant-workspace__project-actions,
+  .assistant-workspace__project-row:focus-within .assistant-workspace__project-actions,
+  .assistant-workspace__project-row:has(.assistant-workspace__project-actions [data-state="open"]) .assistant-workspace__project-actions {
+    opacity: 1;
+  }
 }
 
 .assistant-workspace__project-chat:hover { background: var(--surface); }
