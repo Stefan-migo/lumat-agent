@@ -393,6 +393,72 @@ def test_a_place_question_does_not_receive_the_schedule(monkeypatch):
     )
 
 
+def test_a_statement_about_how_long_the_failure_lasts_is_not_an_hours_question(
+    monkeypatch,
+):
+    """S1 (hours-reply-gate): the measured production turn, conversation 52.
+
+    Inbound 820 «Dejo de encender hace un par de días» was answered with outbound
+    821 «Las visitas se agendan según la disponibilidad de los técnicos.», because
+    `_HOURS_TERMS` holds the bare `dias` and `hours_reply` never asked whether the
+    turn was a question. The customer is reporting the failure, not asking about
+    the business week.
+    """
+    _schedule(monkeypatch, WEEK)
+
+    assert (
+        configured_answers.hours_reply(
+            SESSION, _state("Dejo de encender hace un par de días")
+        )
+        is None
+    )
+
+
+def test_a_statement_about_hours_of_failure_is_not_an_hours_question(monkeypatch):
+    """S5: `horas` is in `_HOURS_TERMS` for «¿hasta qué horas atienden?»; the
+    duration of a failure in a statement is not that question."""
+    _schedule(monkeypatch, WEEK)
+
+    assert (
+        configured_answers.hours_reply(
+            SESSION, _state("hace dos horas que no calienta")
+        )
+        is None
+    )
+
+
+def test_the_measured_statement_reaches_no_configuration_answer(monkeypatch):
+    """S1, through the chain that owns the turn, not only `hours_reply`."""
+    _schedule(monkeypatch, WEEK)
+    _coverage(monkeypatch, DEFAULT_COVERAGE_COMMUNES)
+
+    assert (
+        configured_answers.configuration_reply(
+            SESSION, _state("Dejo de encender hace un par de días")
+        )
+        is None
+    )
+
+
+def test_a_question_that_names_a_day_keeps_the_configured_week(monkeypatch):
+    """S2: the gate must not take the week away from the question it answers."""
+    _schedule(monkeypatch, WEEK)
+
+    assert configured_answers.hours_reply(
+        SESSION, _state("hasta que hora abren el sabado?")
+    ) == "Las visitas se agendan de lunes a sábado, de 09:00 a 18:00."
+
+
+def test_a_statement_with_a_business_hours_word_still_answers(monkeypatch):
+    """S3: «necesito saber el horario» carries no question mark and is still a
+    question about the configured week."""
+    _schedule(monkeypatch, WEEK)
+
+    assert configured_answers.hours_reply(
+        SESSION, _state("necesito saber el horario")
+    ) == "Las visitas se agendan de lunes a sábado, de 09:00 a 18:00."
+
+
 def test_an_hours_question_is_reached_when_no_commune_is_named(monkeypatch):
     _coverage(monkeypatch, DEFAULT_COVERAGE_COMMUNES)
     _schedule(monkeypatch, WEEK)

@@ -123,6 +123,12 @@ _AVAILABILITY_TERMS = frozenset(
     }
 )
 
+# The verbs of a question asked without a question mark ("dime altiro si atienden
+# sabado"). Shared with `hours_reply`, which needs the same read of the turn: a
+# statement about the failure and a question about the week are told apart by
+# exactly these words and the marks below.
+_ASK_WORDS = frozenset({"pueden", "puede", "atienden", "tienen", "hay", "dan", "dar"})
+
 _HOURS_TERMS = frozenset(
     {
         "horario",
@@ -195,6 +201,11 @@ def _current_text(state: ConversationState) -> str:
 
 def _asks_price(text: str) -> bool:
     return bool(_words(text) & _PRICE_TERMS)
+
+
+def _asks(text: str, words: set[str]) -> bool:
+    """True when the turn is a question, with or without a question mark."""
+    return "?" in text or "¿" in text or bool(words & _ASK_WORDS)
 
 
 @lru_cache(maxsize=1)
@@ -390,9 +401,23 @@ def hours_reply(session, state: ConversationState) -> str | None:
 
     Returns ``None`` when the turn does not ask about hours, or when no window is
     configured: the KB keeps the policy and no opening time is ever invented.
+
+    ``odd/tasks/hours-reply-gate.md``: naming a day or an hour is not asking about
+    the week. Measured in production, conversation 52 — «Dejo de encender hace un
+    par de días» was answered with the policy sentence because `_HOURS_TERMS`
+    holds the bare `dias`. The turn now has to be a question (mark or asking verb)
+    or to carry a business-hours word (`_HOURS_VOCABULARY`); a duration inside a
+    statement falls through to capture, which is where it belongs.
     """
     text = _current_text(state)
-    if not text or _asks_price(text) or not (_words(text) & _HOURS_TERMS):
+    if not text or _asks_price(text):
+        return None
+    words = _words(text)
+    if not (words & _HOURS_TERMS):
+        return None
+    if not (words & _HOURS_VOCABULARY or _asks(text, words)):
+        # "Trabajan el domingo" states the hours word and keeps this answer;
+        # "no enciende desde hace un par de días" only names a duration.
         return None
     schedule = get_hours_schedule(session)
     if any(_covers_every_hour(entry) for entry in schedule):
@@ -518,11 +543,7 @@ def availability_reply(session, state: ConversationState) -> str | None:
         # "¿Hasta qué hora abren el sábado?" names a day and asks about the week:
         # answering it with slot times turns a closing-time question into a menu.
         return None
-    asks = (
-        "?" in text
-        or "¿" in text
-        or bool(words & {"pueden", "puede", "atienden", "tienen", "hay", "dan", "dar"})
-    )
+    asks = _asks(text, words)
     if not has_term and not (names_a_window and asks):
         return None
 
