@@ -8,6 +8,12 @@ and this project uses CalVer in the `YYYY.MM.N` format.
 
 ### Corregido
 
+- El **resumen guardado** de la conversación y del caso nombra la visita que la agenda tiene. En producción
+  (conversación 52) el resumen decía «Siguiente paso: confirmar la coordinación de la visita con el cliente (aún no
+  agendada)» mientras la visita estaba reservada para el sábado 05/12 a las 10:00: el resumen se regeneraba al
+  confirmar, pero su contexto no incluía la cita, así que el modelo la deducía de la preferencia capturada. Ahora el
+  contexto lee la agenda (`booked`, futura, del cliente) y la nombra con fecha, hora local y técnico —«por asignar»
+  cuando nadie está asignado— reusando el mismo formateo que la respuesta de visita agendada.
 - Una **frase que sólo cuenta cuánto lleva la falla** deja de recibir la política de horarios. «Dejo de encender
   hace un par de días» se respondía con `Las visitas se agendan según la disponibilidad de los técnicos.` porque la
   respuesta de horarios miraba la palabra «días» sin preguntar si el turno era una pregunta. Ahora la respuesta exige

@@ -11,17 +11,31 @@ transition + deriva bundle (HH-2). This node only serves capture completion.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from sqlalchemy import select
 
+from app.chat.nodes.replies import render_reply
+from app.chat.slot_window import when_label
 from app.chat.state import ConversationState
 from app.db import session_scope
-from app.models import Case, Conversation, Customer
+from app.models import Appointment, AppointmentStatus, Case, Conversation, Customer
 from app.services import prompts
 from app.services.costs import record_llm_cost
 from app.services.llm import CHAT_MODEL, openai_client
+from app.services.settings import get_reply_texts
+from app.services.users import technician_display_name
+
+# What the summary prompt states when the agenda holds no visit. Deliberately not a
+# `reply.texts` value: those are written in the customer's second person
+# ("No tienes visitas agendadas por ahora"), and this line is read by the model
+# that writes the operator's summary.
+_NO_BOOKED_VISIT = "ninguna"
 
 
-def compose_fallback_summary(state: ConversationState) -> str:
+def compose_fallback_summary(
+    state: ConversationState, booked_visit: str | None = None
+) -> str:
     """Compose a summary from captured fields without reading conversation text."""
     fields = (
         ("Servicio", (state.case or {}).get("service")),
@@ -31,15 +45,59 @@ def compose_fallback_summary(state: ConversationState) -> str:
         ("Disponibilidad", (state.captured or {}).get("availability")),
     )
     sentences = [f"{label}: {value}." for label, value in fields if value not in (None, "", "unknown", "_pending")]
+    if booked_visit:
+        sentences.append(f"Visita en la agenda: {booked_visit}.")
     return " ".join(sentences) or "Solicitud registrada sin detalle del problema."
 
 
-def _summary_context(state: ConversationState, customer: Customer) -> dict:
+def _booked_visit(session, state: ConversationState) -> str | None:
+    """The earliest upcoming booked visit, rendered for a reader, or None.
+
+    Read from the agenda the booking wrote, never from `captured["availability"]`:
+    that is the preference the customer named, and a preference is not a booking.
+    Measured in production, conversation 52 — the stored summary said «aún no
+    agendada» while the appointment was `booked`.
+    """
+    customer_id = getattr(state, "customer_id", None)
+    if not customer_id:
+        return None
+    appointment = session.scalar(
+        select(Appointment)
+        .where(
+            Appointment.customer_id == customer_id,
+            Appointment.status == AppointmentStatus.BOOKED,
+            Appointment.starts_at > datetime.now(timezone.utc),
+        )
+        .order_by(Appointment.starts_at)
+        .limit(1)
+    )
+    if appointment is None:
+        return None
+    texts = get_reply_texts(session)
+    technician = technician_display_name(
+        session, appointment.technician_id
+    ) or render_reply(texts, "appointment_technician_unassigned")
+    return render_reply(
+        texts,
+        "appointment_line",
+        fecha=when_label(appointment.local_start),
+        servicio=appointment.service,
+        tecnico=technician,
+    )
+
+
+def _summary_context(
+    state: ConversationState,
+    customer: Customer,
+    booked_visit: str = _NO_BOOKED_VISIT,
+) -> dict:
     """Return the prompt-template slot values for a summary render (task 3.3).
 
     The customer name falls back to the phone when absent, matching the
     pre-change f-string. ``generate_summary`` renders these into
-    ``prompts/summary.md``.
+    ``prompts/summary.md``. `booked_visit` is the agenda fact of S1, read by the
+    caller so this function stays pure and the prompt never has to infer a visit
+    from the captured preference.
     """
     name = customer.name if customer else None
     return {
@@ -50,6 +108,7 @@ def _summary_context(state: ConversationState, customer: Customer) -> dict:
         "intent": state.intent,
         "case": state.case or {},
         "captured": state.captured or {},
+        "booked_visit": booked_visit,
         "escalate": state.escalate,
         "escalate_reason": state.escalate_reason or "-",
     }
@@ -61,7 +120,9 @@ def generate_summary(state: ConversationState, customer: Customer | None) -> str
     Shared by the summary node (completion) and the handoff node (escalation,
     T4.4). Records the LLM cost on the current message (D6).
     """
-    context = _summary_context(state, customer)
+    with session_scope() as session:
+        booked_visit = _booked_visit(session, state)
+    context = _summary_context(state, customer, booked_visit or _NO_BOOKED_VISIT)
 
     client = openai_client()
     response = client.chat.completions.create(
@@ -74,7 +135,10 @@ def generate_summary(state: ConversationState, customer: Customer | None) -> str
     )
     summary_text = (response.choices[0].message.content or "").strip()
     if not summary_text:
-        summary_text = compose_fallback_summary(state)
+        # Only a real visit is a fact worth stating here; «ninguna» is the prompt's
+        # empty form, and a fallback that says nothing but that is worse than the
+        # generic sentence below.
+        summary_text = compose_fallback_summary(state, booked_visit)
 
     with session_scope() as session:
         conv = session.get(Conversation, state.conversation_id)

@@ -656,6 +656,8 @@ def test_summary_context_roundtrips_through_template():
         "Intencion: calefont\n"
         "Clasificacion del caso: {'id': 9, 'service': 'calefont'}\n"
         "Datos capturados: {'marca': 'Splendid'}\n"
+        # summary-booked-visit S2: the agenda fact the prompt never had.
+        "Visita en la agenda: ninguna\n"
         "Escalada: True (kb_miss)"
     )
     assert prompts.render("prompts/summary.md", **ctx) == expected
@@ -720,8 +722,11 @@ def summary_client():
         yield client
 
 
-def test_summary_generate_summary_persona_and_template(summary_client):
+def test_summary_generate_summary_persona_and_template(summary_client, monkeypatch):
     # AC-3 wire: system == summary persona via loader; user == rendered context.
+    # summary-booked-visit S2: the agenda read belongs to `_booked_visit`, stubbed
+    # here because this test is about the prompt wire, not about the appointment.
+    monkeypatch.setattr(_sm, "_booked_visit", lambda *_args: None)
     state = _dummy_state()
     text = _sm.generate_summary(state, SimpleNamespace(name="Juan Perez"))
     call = summary_client.captured[-1]
@@ -737,6 +742,7 @@ def test_generate_summary_empty_model_content_uses_fallback(monkeypatch):
     monkeypatch.setattr(_sm, "openai_client", lambda: empty_client)
     monkeypatch.setattr(_sm, "session_scope", _noop_session_scope)
     monkeypatch.setattr(_sm, "record_llm_cost", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(_sm, "_booked_visit", lambda *_args: None)
 
     state = _dummy_state(case={"service": "calefont"}, captured={"failure": "no enciende"})
 
