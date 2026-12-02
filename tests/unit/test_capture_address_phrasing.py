@@ -24,6 +24,19 @@ def test_address_validation_reason_maps_to_neutral_motive(reason, expected):
 
 
 @pytest.mark.parametrize(
+    ("street_name", "expected"),
+    [
+        ("Av Las Condes", "el número 01 no aparece en Av Las Condes"),
+        (None, "ese número no aparece en esa calle"),
+    ],
+)
+def test_number_outside_ranges_names_the_known_street_or_keeps_generic(street_name, expected):
+    assert capture_node._address_reason_motive(
+        "number_outside_ranges", street_name=street_name, number="01"
+    ) == expected
+
+
+@pytest.mark.parametrize(
     ("offer_pin", "expected"),
     [
         (

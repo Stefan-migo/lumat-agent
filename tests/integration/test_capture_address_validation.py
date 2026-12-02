@@ -110,7 +110,7 @@ def test_wrong_number_reasks_and_keeps_previous_address_outcome_untouched():
     assert result["captured"]["_asked"]["address"] == 2
     reply = result["replies"][0]
     assert "No pude validar esa dirección" in reply
-    assert "ese número no aparece en esa calle" in reply
+    assert "el número 65 no aparece en AVENIDA IRARRAZAVAL" in reply
     assert "¿Cuál es tu dirección?" not in reply
     assert "pin de WhatsApp" in reply
     assert after == before

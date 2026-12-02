@@ -64,7 +64,7 @@ from langgraph.graph import END, START, StateGraph
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
-from app.chat.nodes.capture import capture, keep_extracted_and_batch
+from app.chat.nodes.capture import capture
 from app.chat.nodes.booking import booking
 from app.chat.nodes.classify_intent import classify_intent
 from app.chat.nodes.cost_gate import cost_gate
@@ -274,9 +274,27 @@ def _after_research_triage(state: ConversationState) -> str:
     if not state.capture_paused or state.escalate:
         return END
     if state.replies and state.replies[-1].rstrip().endswith("?"):
-        keep_extracted_and_batch(state)
         return END
     return "capture"
+
+
+def _route_after_research_triage(state: ConversationState) -> str:
+    """Preserve the legacy END decision while running silent capture in-graph."""
+    route = _after_research_triage(state)
+    if (
+        route == END
+        and state.capture_paused
+        and not state.escalate
+        and state.replies
+        and state.replies[-1].rstrip().endswith("?")
+    ):
+        return "capture_silent"
+    return route
+
+
+def _capture_silent_node(state: ConversationState) -> dict:
+    """Run capture after an answer without emitting an unsent capture question."""
+    return capture(replace(state, capture_silent=True))
 
 
 def _triage_node(subgraph):
@@ -325,6 +343,7 @@ def build_graph():
     builder.add_node("classify_intent", classify_intent)
     builder.add_node("orchestrate", orchestrate)
     builder.add_node("capture", capture)
+    builder.add_node("capture_silent", _capture_silent_node)
     builder.add_node("booking", booking)
     builder.add_node("manage", manage)
     builder.add_node("respond", respond)
@@ -377,13 +396,14 @@ def build_graph():
         },
     )
     builder.add_conditional_edges("capture", _after_capture, {"booking": "booking", "summary": "summary", "handoff": "handoff", END: END})
+    builder.add_conditional_edges("capture_silent", _after_capture, {"booking": "booking", "summary": "summary", "handoff": "handoff", END: END})
     builder.add_conditional_edges("booking", _after_booking, {"summary": "summary", "handoff": "handoff", END: END})
     builder.add_conditional_edges("manage", _after_manage, {"summary": "summary", "handoff": "handoff", END: END})
     builder.add_conditional_edges("respond", _after_respond, {"handoff": "handoff", END: END})
     builder.add_conditional_edges(
         "research_triage",
-        _after_research_triage,
-        {"capture": "capture", END: END},
+        _route_after_research_triage,
+        {"capture": "capture", "capture_silent": "capture_silent", END: END},
     )
     builder.add_edge("handoff", END)
     builder.add_edge("emergency", END)
