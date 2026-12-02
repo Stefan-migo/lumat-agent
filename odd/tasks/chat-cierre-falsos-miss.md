@@ -61,3 +61,11 @@ L6 (2026-12-02, RED→GREEN): the three rules are written and the two database-f
 - T3 GREEN: the out-of-scope appliances moved to `## Artefactos que no reparamos`; `test_kb_fidelity.py` 40 passed and both pinned sentences are still verbatim in the file.
 - `bash scripts/test.sh gate` clean; `bash scripts/test.sh shape` reports no shape surface touched.
 - Boundary: the Pi guardrail blocks this session from reading or copying `infra/.env`, so the test-database tiers (`quick`, `focused` on `tests/integration`, `full`) cannot run in this worktree until the owner copies the file. The owner chose to copy it.
+
+L7 (2026-12-02, commits): three work units on the branch.
+- `cad92ccec` — T1, `fix(chat): close when a refusal answers the closing question`.
+- `0b4fd8f73` — T2, `fix(chat): keep symptom answers out of the kb-miss path`.
+- `138618a04` — T3, `docs(kb): give the out-of-scope appliances their own section`.
+- RED verified against the pre-fix code: with `closure_gate.py` reverted the new integration test failed on the greeting reply (`Hola, soy Max…` instead of the farewell), and passed again with the patch restored — the test is not tautological.
+- `bash scripts/test.sh quick` green (gate + unit). `bash scripts/test.sh db tests/unit/test_routing_table.py` green: the widened symptom vocabulary changes no pinned route. `bash scripts/test.sh focused tests/integration/test_out_of_hours_and_farewell.py` green (23 passed).
+- The integration test writes the closing question as the previous outbound instead of driving the classifier: the deterministic double answers `unknown` for "Perfecto muchas gracias", while production classified the same turn as `smalltalk` (events 419/434). The rule under test depends on the previous outbound and on the refusal, so the gate is exercised for real; the classification is not what it asserts.
