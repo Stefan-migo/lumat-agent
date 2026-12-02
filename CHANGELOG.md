@@ -6,7 +6,13 @@ and this project uses CalVer in the `YYYY.MM.N` format.
 
 ## [Unreleased]
 
-_(sin otros cambios después de este release)_
+### Corregido
+
+- La **pregunta de cierre se hace una vez**. En producción (conversación 53) el cliente respondió «No» a «¿Te puedo
+  ayudar en algo más?» y volvió a leer la misma pregunta, porque la compuerta de cierre exigía dos rechazos
+  consecutivos con otro pregunta del bot entre medio. Ahora un rechazo que responde la pregunta de cierre cierra la
+  conversación y despide; la pregunta se reconoce por los textos configurados (`messages.smalltalk`,
+  `messages.smalltalk_decline`), que producción ya tiene sobreescritos, y no por un default.
 
 ## [2026.12.1] - 2026-12-02
 

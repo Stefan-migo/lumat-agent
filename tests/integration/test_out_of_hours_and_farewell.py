@@ -331,3 +331,74 @@ def test_a_farewell_during_capture_closes_instead_of_asking_again(mock_openai_ch
     assert replies == [FAREWELL]
     with SessionLocal() as session:
         assert session.get(Conversation, conversation_id).state == ConvState.CLOSED
+
+
+def test_a_refusal_answering_the_closing_question_closes(mock_openai_chat):
+    """Owner report (conversación #53): the closing question was asked twice.
+
+    Production sequence: "Perfecto muchas gracias" was answered with the closing
+    question, the customer replied "No", and read "¿Te puedo ayudar en algo más?"
+    again. The classifier is a double here, so the previous outbound is written
+    directly with the configured reply: what the gate must decide depends on that
+    text and on the refusal, not on which intent the model picked.
+    """
+    from app.chat.state import ConvState
+    from app.models import Conversation
+
+    conversation_id = _start_conversation()
+    with SessionLocal() as session:
+        closing_question = settings.get_message(session, "smalltalk_decline")
+        session.add(
+            Message(
+                conversation_id=conversation_id,
+                direction=MessageDirection.OUTBOUND,
+                msg_type=MessageType.TEXT,
+                text=closing_question,
+                status=MessageStatus.PROCESSED,
+            )
+        )
+        session.commit()
+
+    replies = _turn(conversation_id, "No", "wamid.close.once.1")
+
+    assert replies == [FAREWELL]
+    with SessionLocal() as session:
+        conversation = session.get(Conversation, conversation_id)
+        assert conversation.state == ConvState.CLOSED
+        event = session.scalar(
+            select(ConversationEvent).where(
+                ConversationEvent.conversation_id == conversation_id,
+                ConversationEvent.event == "state_change",
+            )
+        )
+        assert event is not None
+        assert event.cause == "bot->closed: farewell"
+
+
+def test_a_refusal_after_a_capture_question_keeps_the_capture(mock_openai_chat):
+    """The closing rule is about the closing question only.
+
+    A refusal that answers a field question is not a goodbye, and the same turn
+    shape must not close the conversation.
+    """
+    from app.chat.state import ConvState
+    from app.models import Conversation
+
+    conversation_id = _start_conversation()
+    with SessionLocal() as session:
+        session.add(
+            Message(
+                conversation_id=conversation_id,
+                direction=MessageDirection.OUTBOUND,
+                msg_type=MessageType.TEXT,
+                text="¿Cuál es tu correo electrónico?",
+                status=MessageStatus.PROCESSED,
+            )
+        )
+        session.commit()
+
+    replies = _turn(conversation_id, "No", "wamid.close.field.1")
+
+    assert FAREWELL not in replies
+    with SessionLocal() as session:
+        assert session.get(Conversation, conversation_id).state != ConvState.CLOSED

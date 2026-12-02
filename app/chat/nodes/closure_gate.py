@@ -121,6 +121,29 @@ def _is_refusal(text: str) -> bool:
     return all(token in _COURTESY_TOKENS for token in tokens[1:])
 
 
+def _answered_closing_question(
+    window: list[dict], current_index: int, closing_texts: set[str]
+) -> bool:
+    """Whether the bot's previous message was its closing question.
+
+    Measured (conversación #53): the customer answered the closing question with
+    "No" and read the same question again, because the pair rule below needs a
+    second refusal. A refusal that answers the closing question is the answer to
+    that question, so it closes on the first one. The configured text is matched
+    instead of a default because production overrides `messages.smalltalk`; a
+    containment check covers the first turn, whose reply is fused with the
+    greeting.
+    """
+    for entry in reversed(window[:current_index]):
+        if entry.get("direction") != "outbound":
+            continue
+        folded = _fold(entry.get("text") or "")
+        if not folded:
+            return False
+        return any(text and text in folded for text in closing_texts)
+    return False
+
+
 def closure_gate(state: ConversationState) -> dict:
     """Reply to farewells or closed-hours messages before normal flow."""
     message = state.window[-1] if state.window else {}
@@ -136,8 +159,14 @@ def closure_gate(state: ConversationState) -> dict:
 
     with session_scope() as session:
         should_close_after_refusals = False
+        answered_closing_question = False
         if message.get("direction") == "inbound" and _is_refusal(text):
             current_index = len(state.window) - 1
+            closing_texts = {_fold(get_message(session, key, MESSAGE_DEFAULTS[key])) for key in ("smalltalk", "smalltalk_decline")}
+            closing_texts.discard("")
+            answered_closing_question = _answered_closing_question(
+                state.window, current_index, closing_texts
+            )
             previous_inbound_index = next(
                 (
                     index
@@ -158,7 +187,7 @@ def closure_gate(state: ConversationState) -> dict:
                     )
                 )
 
-        if is_farewell(text) or should_close_after_refusals:
+        if is_farewell(text) or should_close_after_refusals or answered_closing_question:
             # Owner decision (conversación #53): a clear goodbye closes the
             # conversation, not only the turn. The state stayed `bot` and the owner
             # saw a thread that never finished; closing also stops the bot from

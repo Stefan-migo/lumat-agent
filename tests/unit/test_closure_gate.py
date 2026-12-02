@@ -195,3 +195,53 @@ def test_a_refusal_does_not_cancel_an_explicit_closing(phrase):
 def test_a_refusal_alone_or_with_content_is_not_a_farewell(phrase):
     """The explicit closing phrase is still required: a bare "no" never ends the chat."""
     assert not is_farewell(phrase)
+
+
+def test_a_refusal_that_answers_the_closing_question_closes():
+    """Owner report (conversación #53): «no» answered the closing question.
+
+    Production: "Perfecto muchas gracias" was answered with the closing question,
+    the customer replied "No", and the bot asked "¿Te puedo ayudar en algo más?"
+    again instead of saying goodbye.
+    """
+    from app.chat.nodes.closure_gate import _answered_closing_question
+
+    window = [
+        {"direction": "inbound", "text": "Perfecto muchas gracias"},
+        {"direction": "outbound", "text": "Con gusto. ¿Te puedo ayudar en algo más?"},
+        {"direction": "inbound", "text": "No"},
+    ]
+    closing = {"con gusto. ¿te puedo ayudar en algo mas?"}
+
+    assert _answered_closing_question(window, 2, closing)
+
+
+def test_the_greeting_prefix_does_not_hide_the_closing_question():
+    """The first reply fuses the greeting with the turn's text."""
+    from app.chat.nodes.closure_gate import _answered_closing_question
+
+    window = [
+        {"direction": "outbound", "text": "Hola, soy Max, de Lumat. ¿Con quién tengo el gusto?\n\nCon gusto. ¿Te puedo ayudar en algo más?"},
+        {"direction": "inbound", "text": "No"},
+    ]
+
+    assert _answered_closing_question(window, 1, {"con gusto. ¿te puedo ayudar en algo mas?"})
+
+
+def test_a_capture_question_is_not_a_closing_question():
+    from app.chat.nodes.closure_gate import _answered_closing_question
+
+    window = [
+        {"direction": "outbound", "text": "¿Cuál es tu correo electrónico?"},
+        {"direction": "inbound", "text": "No"},
+    ]
+
+    assert not _answered_closing_question(window, 1, {"¿te puedo ayudar en algo mas?"})
+
+
+def test_without_a_previous_reply_there_is_no_closing_question():
+    from app.chat.nodes.closure_gate import _answered_closing_question
+
+    window = [{"direction": "inbound", "text": "No"}]
+
+    assert not _answered_closing_question(window, 0, {"¿te puedo ayudar en algo mas?"})
