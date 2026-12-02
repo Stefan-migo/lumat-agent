@@ -206,6 +206,90 @@ describe('production conversations list', () => {
     }
   });
 
+  it('keeps Cerradas selectable with a zero count and reports an empty archive', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify(queue([])), { status: 200 }));
+    const user = userEvent.setup();
+    render(<ConversationsList />);
+
+    const closedTab = await screen.findByRole('tab', { name: /cerradas.*0/i });
+    await user.click(closedTab);
+
+    await waitFor(() => expect(fetchMock).toHaveBeenLastCalledWith('/panel/api/conversations?state=closed&limit=10&offset=0', expect.anything()));
+    expect(screen.getByText(/no encontramos conversaciones con estos filtros/i)).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('combines search and assignee filters with the closed collection', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify(queue([])), { status: 200 }));
+    const user = userEvent.setup();
+    render(<ConversationsList currentUserId={7} />);
+    await user.click(await screen.findByRole('tab', { name: /cerradas/i }));
+    await user.type(screen.getByRole('searchbox'), 'termo');
+    await waitFor(() => expect(fetchMock).toHaveBeenLastCalledWith('/panel/api/conversations?state=closed&q=termo&limit=10&offset=0', expect.anything()));
+    await user.click(screen.getByRole('button', { name: /filtrar por responsable/i }));
+    await user.click(await screen.findByRole('menuitemradio', { name: 'Asignadas a mí' }));
+
+    await waitFor(() => expect(fetchMock).toHaveBeenLastCalledWith('/panel/api/conversations?state=closed&responsible_id=7&q=termo&limit=10&offset=0', expect.anything()));
+    expect(fetchMock.mock.calls.map(([url]) => String(url)).filter((url) => url.includes('state=closed')).every((url) => !url.includes('exclude_closed'))).toBe(true);
+  });
+
+  it('paginates to an older closed conversation', async () => {
+    const olderClosedRow = row(20, 'closed', null, { summary: 'Older closed record' });
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      return new Response(JSON.stringify({ ...queue(url.includes('offset=10') ? [olderClosedRow] : []), total: 12, offset: url.includes('offset=10') ? 10 : 0 }), { status: 200 });
+    });
+    const user = userEvent.setup();
+    render(<ConversationsList />);
+    await user.click(await screen.findByRole('tab', { name: /cerradas/i }));
+    await user.click(await screen.findByRole('button', { name: /página siguiente/i }));
+
+    await waitFor(() => expect(fetchMock).toHaveBeenLastCalledWith('/panel/api/conversations?state=closed&limit=10&offset=10', expect.anything()));
+    expect(await screen.findAllByText('Older closed record')).toHaveLength(2);
+  });
+
+  it('resets pagination to offset zero when the tab or search changes', async () => {
+    const response = { ...queue(Array.from({ length: 10 }, (_, index) => row(index + 1, 'bot', null))), total: 20, offset: 10 };
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(response), { status: 200 }));
+    const user = userEvent.setup();
+    const { unmount } = render(<ConversationsList initialQueueContext={{ tab: 'all', query: '', assignee: 'all', page: 2 }} />);
+    await user.click(await screen.findByRole('tab', { name: /cerradas/i }));
+    await waitFor(() => expect(fetchMock).toHaveBeenLastCalledWith('/panel/api/conversations?state=closed&limit=10&offset=0', expect.anything()));
+    unmount();
+
+    fetchMock.mockClear();
+    render(<ConversationsList initialQueueContext={{ tab: 'closed', query: '', assignee: 'all', page: 2 }} />);
+    await user.type(screen.getByRole('searchbox'), 'heater');
+    await waitFor(() => expect(fetchMock).toHaveBeenLastCalledWith('/panel/api/conversations?state=closed&q=heater&limit=10&offset=0', expect.anything()));
+  });
+
+  it('opens a closed record without issuing a mutation request', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(queue([])), { status: 200 }));
+    const onOpenThread = vi.fn();
+    const user = userEvent.setup();
+    render(<ConversationsList data={queue([row(20, 'closed', null)])} onOpenThread={onOpenThread} />);
+
+    await user.click(within(document.querySelector('.table-card__desktop') as HTMLElement).getByTestId('conversation-row-20'));
+    expect(onOpenThread).toHaveBeenCalledExactlyOnceWith(20);
+    expect(fetchMock.mock.calls.filter(([, options]) => ['POST', 'PUT', 'PATCH'].includes(String(options?.method ?? 'GET').toUpperCase()))).toHaveLength(0);
+  });
+
+  it('keeps load errors and permission denial distinct from an empty archive', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ detail: 'problem' }), { status: 500 }));
+    const user = userEvent.setup();
+    const { unmount } = render(<ConversationsList />);
+    await user.click(await screen.findByRole('tab', { name: /cerradas/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/no pudimos cargar las conversaciones/i);
+    expect(screen.getByRole('button', { name: /reintentar/i })).toBeInTheDocument();
+    expect(screen.queryByText(/no hay conversaciones|no encontramos conversaciones/i)).not.toBeInTheDocument();
+
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ detail: 'forbidden' }), { status: 403 }));
+    unmount();
+    render(<ConversationsList />);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/no tienes permiso/i);
+    expect(screen.queryByText(/no hay conversaciones|no encontramos conversaciones/i)).not.toBeInTheDocument();
+  });
+
   it('posts emergency acknowledgement to the case acknowledgement route', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
     const emergency = row(8, 'bot', null, { emergency: true, case_id: 44, acknowledged_at: null });
