@@ -111,13 +111,19 @@ export function AgendaPage({ data: controlledData, state: controlledState, onRet
     const response = await listOverdueAppointments();
     setUpdatedOverdue(response.appointments);
   };
+  /** A closure the server already recorded stays recorded when the follow-up refetch fails:
+   *  the failure belongs to the list, and reporting it as a failed closure would invite the
+   *  operator to close the same visit twice. */
+  const refreshOverdueAfterClose = async () => {
+    try { await refreshOverdue(); } catch { toast.show("El cierre se guardó, pero no pudimos actualizar la lista de visitas. Vuelve a cargar la agenda para verla al día.", "danger"); }
+  };
   const closeOverdue = async (id: number, outcome: AppointmentClosureOutcome) => {
     await closeAppointment(id, outcome);
-    await refreshOverdue();
+    await refreshOverdueAfterClose();
   };
   const bulkCloseOverdue = async (ids: number[], outcome: AppointmentClosureOutcome) => {
     const response = await bulkCloseAppointments(ids, outcome);
-    try { await refreshOverdue(); } catch { /* Preserve and show each submitted row's result. */ }
+    await refreshOverdueAfterClose();
     return response;
   };
   const cancel = async () => {

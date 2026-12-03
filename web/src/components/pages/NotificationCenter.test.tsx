@@ -44,6 +44,21 @@ describe('NotificationCenter', () => {
     expect(props.onOpenNotification).toHaveBeenCalledWith(notifications[0]);
   });
 
+  it('resolves the initial unread filter once when the unread count is known', () => {
+    const onUnreadOnlyChange = vi.fn();
+    const { rerender } = renderCenter({ onUnreadOnlyChange, unreadOnly: false, state: { status: 'ready', unread: 4 } });
+    expect(onUnreadOnlyChange).toHaveBeenCalledExactlyOnceWith(true);
+
+    rerender(<NotificationCenter notifications={notifications} state={{ status: 'ready', unread: 0 }} unreadOnly={false} onUnreadOnlyChange={onUnreadOnlyChange} onMarkRead={vi.fn()} pendingReadIds={[]} readErrors={{}} onOpenNotification={vi.fn()} />);
+    expect(onUnreadOnlyChange).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it('resolves the initial filter to all when the loaded unread count is zero', () => {
+    const onUnreadOnlyChange = vi.fn();
+    renderCenter({ onUnreadOnlyChange, unreadOnly: true, state: { status: 'ready', unread: 0 } });
+    expect(onUnreadOnlyChange).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
   it('uses the shared unread filter and exposes marking pending/error states', () => {
     const onUnreadOnlyChange = vi.fn();
     renderCenter({ onUnreadOnlyChange, pendingReadIds: [1], readErrors: { 1: 'No pudimos marcar la notificación como leída.' } });

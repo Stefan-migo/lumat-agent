@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import type { PanelNotification } from '../../types';
 import type { NotificationState } from '../domain/PanelShell';
 import { notificationDestination } from '../domain/panelRoutes';
@@ -30,6 +30,13 @@ function formatNotificationTime(createdAt: string | null): string {
 }
 
 export function NotificationCenter({ notifications, state, unreadOnly, onUnreadOnlyChange, onMarkRead, pendingReadIds, readErrors, onOpenNotification }: NotificationCenterProps) {
+  const initialFilterResolved = useRef(false);
+  useEffect(() => {
+    if (state.status !== 'ready' || initialFilterResolved.current) return;
+    initialFilterResolved.current = true;
+    onUnreadOnlyChange(state.unread > 0);
+  }, [onUnreadOnlyChange, state]);
+
   const rows = useMemo(() => unreadOnly ? notifications.filter((row) => row.read_at === null) : notifications, [notifications, unreadOnly]);
   const error = state.status === 'error'
     ? <StateMessage tone="danger" role="alert" title="No pudimos cargar las notificaciones" />

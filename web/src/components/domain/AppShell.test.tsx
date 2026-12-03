@@ -795,6 +795,9 @@ describe('AppShell — notification destinations and shared state', () => {
     });
     render(<AppShell user={admin} />);
     await act(async () => { window.dispatchEvent(new Event('focus')); await Promise.resolve(); await Promise.resolve(); });
+    // The page opens on "Solo no leídas", where a read row leaves the list. Switch to every
+    // notification so the confirmed read stays visible for the race this test pins.
+    await userEvent.setup().click(screen.getByLabelText('Solo no leídas'));
     await userEvent.setup().click(await screen.findByRole('button', { name: 'Marcar como leída' }));
     expect(await screen.findByText('Leída')).toBeInTheDocument();
     await act(async () => { resolveOld(new Response(JSON.stringify({ notifications: [{ id: 55, user_id: 1, operation_id: 2, title: 'Emergencia', content: 'Revisar.', source: 'emergencia', source_entity: null, source_id: null, channel: 'panel', status: 'sent', read_at: null, created_at: null }] }), { status: 200 })); await Promise.resolve(); });
@@ -922,9 +925,29 @@ describe('AppShell — agent shell grammar', () => {
     const { container } = render(<AppShell user={admin} />);
 
     expect(await headerActions(container).findByRole('button', { name: 'Notificaciones (1 sin leer)' })).toBeInTheDocument();
+    // Same as above: observe the badge under the "Todas" filter, which the page offers on demand.
+    await userEvent.setup().click(screen.getByLabelText('Solo no leídas'));
     await userEvent.setup().click(await screen.findByRole('button', { name: 'Marcar como leída' }));
     expect(await headerActions(container).findByRole('button', { name: 'Notificaciones' })).toBeInTheDocument();
     expect(screen.getByText('Leída')).toBeInTheDocument();
+  });
+
+  it('opens the full notification page on the unread filter when something is unread', async () => {
+    window.history.replaceState({}, '', '/panel/app/notifications');
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const path = new URL(String(input), 'http://localhost').pathname;
+      if (path === '/panel/api/notifications') return new Response(JSON.stringify({ notifications: [
+        { id: 1, user_id: 1, operation_id: 1, title: 'Aviso urgente', content: 'Caso nuevo', source: 'case', channel: 'panel', status: 'sent', read_at: null, created_at: null },
+        { id: 2, user_id: 1, operation_id: 2, title: 'Aviso ya resuelto', content: 'Caso viejo', source: 'case', channel: 'panel', status: 'sent', read_at: '2026-09-01T10:00:00Z', created_at: null },
+      ] }), { status: 200 });
+      return new Response('{}', { status: 200 });
+    });
+    render(<AppShell user={admin} />);
+
+    const filter = await screen.findByLabelText('Solo no leídas');
+    await waitFor(() => expect(filter).toBeChecked());
+    expect(await screen.findByText('Aviso urgente')).toBeInTheDocument();
+    expect(screen.queryByText('Aviso ya resuelto')).not.toBeInTheDocument();
   });
 
   it('keeps mark-all working from the notification popover', async () => {

@@ -443,9 +443,12 @@ outcome. It is work waiting for a decision, not a period, so it never becomes an
   date, never "hace N días"), and one primary row action that names the customer it closes. The row
   action opens the shared closure dialog; a visit is never closed by a bare click.
 - Selection reveals exactly one bulk action, and its label carries the count. The confirmation lists the
-  affected customers before submitting, and the panel keeps each submitted row's result in place: a
-  recorded closure is a `status`, a failure is an `alert` with the server detail beside the row that
-  caused it.
+  affected customers before submitting. A recorded closure leaves the band: the agenda already refetches,
+  so a retained `Cierre registrado` row would hold space for work that no longer exists, and success is
+  announced transiently outside the band instead. A failure stays in place as an `alert` with the server
+  detail beside the row that caused it, because it is still work waiting for the operator. When the
+  refetch fails after a recorded closure, the message names the list and never the closure.
+- The band is absent when no visit is left, including when the only thing it held was a successful result.
 - Closure records an outcome (`Completada` / `No completada`). The confirmation names the outcome it
   will record and never claims the closure can be undone from the agenda.
 - The band carries a warning-toned leading indication together with text; never colour alone. Rows use

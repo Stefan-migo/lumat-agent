@@ -192,6 +192,12 @@ export function ConversationThread({ conversationId, data: controlledData, state
     return () => { unsubscribe(); unsubscribeStatus(); unregisterRecovery(); };
   }, [controlledData, conversationId, refresh]);
   const windowOpen = conversation?.reply_window_open === true;
+  /** The locked composer names its real cause. The 24-hour customer window belongs to a
+   *  taken-over conversation, so quoting it for a closed or bot-owned thread would send the
+   *  operator looking for a window that is not what blocks the reply. */
+  const lockedComposerReason = conversation?.state === "closed"
+    ? "Conversación cerrada · el envío no está disponible."
+    : "Toma la conversación para responder.";
   const releaseStream = () => { streamRef.current?.getTracks().forEach((track) => track.stop()); streamRef.current = null; };
   useEffect(() => () => { cancelRecordingRef.current = true; recorderRef.current?.stop(); releaseStream(); }, []);
   // Formats Meta accepts come first so a browser that can produce one is left untouched by the
@@ -321,9 +327,8 @@ export function ConversationThread({ conversationId, data: controlledData, state
              </div>
              {selectedFile ? <div className="conversation-thread__selected-file"><span>{selectedFile.name} · {(selectedFile.size / 1024).toFixed(1)} KB</span><Textarea label="Texto del archivo (opcional)" rows={2} value={caption} disabled={busy} onChange={(event) => setCaption(event.target.value)} /><Button disabled={!windowOpen || busy} onClick={() => sendSelectedFile(selectedFile, caption)}>Enviar archivo</Button></div> : null}
                         </form> : <div className="ai-agent-grammar__composer ai-agent-grammar__composer--locked">
-             <p className="conversation-thread__window-note" role="status" aria-label="Fuera de la ventana de 24 horas"><Icon icon={Clock} aria-hidden="true" /> Fuera de la ventana de 24 horas · el envío no está disponible.</p>
+             <p className="conversation-thread__window-note" role="status" aria-label={lockedComposerReason}><Icon icon={Lock} aria-hidden="true" /> {lockedComposerReason}</p>
              <div className="ai-agent-grammar__composer-row"><div className="ai-agent-grammar__composer-field"><Icon icon={Lock} aria-hidden="true" className="ai-agent-grammar__composer-lock" /><Textarea label="Respuesta" rows={1} placeholder="Respuesta no disponible" value="" disabled onChange={() => {}} /></div><Button aria-label="Enviar respuesta" disabled><SendHorizonal aria-hidden="true" /></Button></div>
-             <p className="ai-agent-grammar__closed-note">{conversation?.state === "closed" ? "Conversación cerrada" : "Toma la conversación para responder."}</p>
            </div>}
            {mutationError && <p role="alert">La entrega falló: {mutationError}</p>}
          </div> : null}

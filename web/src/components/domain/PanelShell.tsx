@@ -396,6 +396,16 @@ export function PanelShell({
   }, [collapseRail, collapsed]);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [notificationTab, setNotificationTab] = useState("all");
+  const openNotifications = () => {
+    setAccountOpen(false);
+    setNotificationTab(notificationState.status === "ready" && notificationState.unread > 0 ? "unread" : "all");
+    setNotificationsOpen(true);
+  };
+  // Resolve the notification tab once per explicit opening; count updates never move the reader.
+  const toggleNotifications = () => {
+    if (notificationsOpen) closeNotifications();
+    else openNotifications();
+  };
   const notificationsRef = useRef<HTMLDivElement>(null);
   const bellRef = useRef<HTMLButtonElement>(null);
   const notificationCloseRef = useRef<HTMLButtonElement>(null);
@@ -614,7 +624,7 @@ export function PanelShell({
              </nav>
               <div className="panel-shell__header-actions">
                 <div ref={notificationsRef} className="panel-shell__notifications">
-                <button ref={bellRef} type="button" className="panel-shell__header-action" aria-expanded={notificationsOpen} aria-haspopup="dialog" aria-label={bellLabel} title="Notificaciones" onClick={() => { setAccountOpen(false); setNotificationsOpen((open) => !open); }}>
+                <button ref={bellRef} type="button" className="panel-shell__header-action" aria-expanded={notificationsOpen} aria-haspopup="dialog" aria-label={bellLabel} title="Notificaciones" onClick={toggleNotifications}>
                  <Icon icon={Bell} />
                  {notificationState.status === "ready" && notificationState.unread > 0 ? <span aria-hidden="true">{notificationState.unread}</span> : null}
                </button>
