@@ -563,6 +563,11 @@ def availability_reply(session, state: ConversationState) -> str | None:
         # A returning customer already told us where they live.
         customer = session.get(Customer, state.customer_id)
         comuna = customer.comuna if customer is not None else None
+    if isinstance(comuna, str) and comuna.strip().casefold() == "unknown":
+        # `"unknown"` is capture's sentinel for a skipped answer, not a commune
+        # (capture.py recognises it the same way). Reading it as one made the bot
+        # answer "no tenemos cobertura habitual en unknown".
+        comuna = None
     if isinstance(comuna, str) and comuna.strip():
         # `comuna_cubierta` is the single comparison for "does coverage include
         # this commune"; an empty configuration means no restriction, exactly as
@@ -581,11 +586,17 @@ def availability_reply(session, state: ConversationState) -> str | None:
                 # A closed day belongs to `hours_reply`: neither affirm it nor ask
                 # for a commune as though the business worked that day.
                 return None
-            return render_reply(
-                get_reply_texts(session),
-                "availability_ask_commune_day",
-                dia=window_label(window),
-            )
+            if window.franja is None and window.desde is None:
+                # Affirm only what the day alone proves. A franja or an hour floor
+                # is a time-of-day claim the configured week cannot confirm from
+                # the day, so those turns ask for the commune without affirming
+                # anything ("Sí, atendemos la tarde" was both ungrammatical and
+                # false for a morning-only schedule).
+                return render_reply(
+                    get_reply_texts(session),
+                    "availability_ask_commune_day",
+                    dia=window_label(window),
+                )
         return render_reply(get_reply_texts(session), "availability_ask_commune")
 
     slots = open_slots_for_assignment(

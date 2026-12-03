@@ -139,3 +139,64 @@ def test_known_covered_schedule_turn_still_gets_hours_answer(monkeypatch):
         )
     assert reply == "Las visitas se agendan de lunes a sábado, de 09:00 a 18:00."
     assert calls == []
+
+
+def test_capture_skip_sentinel_asks_for_the_commune(monkeypatch):
+    """S2: "unknown" is capture's sentinel for a skipped answer, not a commune."""
+    calls = _mock_preview(monkeypatch)
+    with SessionLocal() as session:
+        _known_customer(session, None)
+        set_setting(session, "coverage.communes", ["Ñuñoa"])
+        set_setting(
+            session,
+            "hours.schedule",
+            [{"days": [1, 2, 3, 4, 5, 6], "open": "09:00", "close": "18:00"}],
+        )
+        session.flush()
+        reply = configured_answers.configuration_reply(
+            session,
+            _state("¿Tienen disponibilidad para reservar?", captured={"comuna": "unknown"}),
+        )
+
+    assert reply == REPLY_TEXT_DEFAULTS["availability_ask_commune"]
+    assert "unknown" not in reply
+    assert calls == []
+
+
+def test_franja_only_turn_never_affirms_an_unserved_time_of_day(monkeypatch):
+    """S2: a franja is a time-of-day claim the day alone cannot confirm."""
+    calls = _mock_preview(monkeypatch)
+    with SessionLocal() as session:
+        _known_customer(session, None)
+        set_setting(session, "coverage.communes", ["Ñuñoa"])
+        set_setting(
+            session,
+            "hours.schedule",
+            [{"days": [1, 2, 3, 4, 5, 6], "open": "09:00", "close": "12:00"}],
+        )
+        session.flush()
+        reply = configured_answers.configuration_reply(
+            session, _state("¿Tienen disponibilidad en la tarde?")
+        )
+
+    assert "atendemos la tarde" not in reply
+    assert calls == []
+
+
+def test_hours_beyond_the_configured_week_are_not_affirmed(monkeypatch):
+    """S2: the affirmation covers only what the schedule serves."""
+    _mock_preview(monkeypatch)
+    with SessionLocal() as session:
+        _known_customer(session, None)
+        set_setting(session, "coverage.communes", ["Ñuñoa"])
+        set_setting(
+            session,
+            "hours.schedule",
+            [{"days": [1, 2, 3, 4, 5, 6], "open": "09:00", "close": "12:00"}],
+        )
+        session.flush()
+        reply = configured_answers.configuration_reply(
+            session, _state("¿Tienen disponibilidad el sábado a partir de las 17:00?")
+        )
+
+    assert "a partir de las 17:00" not in reply
