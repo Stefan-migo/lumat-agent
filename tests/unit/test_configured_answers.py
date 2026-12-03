@@ -469,7 +469,7 @@ def test_an_hours_question_is_reached_when_no_commune_is_named(monkeypatch):
 
 
 def test_availability_question_renders_real_slots_without_persisting_an_offer(monkeypatch):
-    monkeypatch.setattr(configured_answers, "get_coverage_communes", lambda _session: [])
+    monkeypatch.setattr(configured_answers, "get_coverage_communes", lambda _session: ["Ñuñoa"])
     monkeypatch.setattr(configured_answers, "get_booking_lead_minutes", lambda _session: 120)
     monkeypatch.setattr(
         configured_answers, "get_hours_timezone", lambda _session: "America/Santiago"
@@ -486,7 +486,7 @@ def test_availability_question_renders_real_slots_without_persisting_an_offer(mo
         "availability_preview_day": "El {{dia}} tengo estas horas libres: {{horas}}."
     })
     state = _state("¿Tienen disponibilidad para agendar?")
-    state.captured = {"_booking_offer": {"keep": "untouched"}}
+    state.captured = {"comuna": "Ñuñoa", "_booking_offer": {"keep": "untouched"}}
 
     reply = configured_answers.configuration_reply(SESSION, state)
 
@@ -505,7 +505,7 @@ def test_availability_question_renders_real_slots_without_persisting_an_offer(mo
 
 
 def test_availability_question_uses_three_slot_spanish_list(monkeypatch):
-    monkeypatch.setattr(configured_answers, "get_coverage_communes", lambda _session: [])
+    monkeypatch.setattr(configured_answers, "get_coverage_communes", lambda _session: ["Ñuñoa"])
     monkeypatch.setattr(configured_answers, "get_booking_lead_minutes", lambda _session: 0)
     monkeypatch.setattr(
         configured_answers, "get_hours_timezone", lambda _session: "America/Santiago"
@@ -523,7 +523,9 @@ def test_availability_question_uses_three_slot_spanish_list(monkeypatch):
         "availability_preview": "Días: {{dias}}."
     })
 
-    assert configured_answers.configuration_reply(SESSION, _state("¿Hay cupos disponibles?")) == (
+    state = _state("¿Hay cupos disponibles?")
+    state.captured = {"comuna": "Ñuñoa"}
+    assert configured_answers.configuration_reply(SESSION, state) == (
         "Días: jueves 26, viernes 27 y sábado 28."
     )
 
@@ -547,16 +549,18 @@ def test_window_questions_still_use_the_existing_hours_answer(question, monkeypa
 
 
 def test_availability_question_without_slots_falls_back_to_policy_sentence(monkeypatch):
-    _coverage(monkeypatch, [])
+    _coverage(monkeypatch, ["Ñuñoa"])
     _schedule(monkeypatch, [{"days": [1, 2, 3, 4, 5, 6, 7], "open": "00:00", "close": "23:59"}])
     monkeypatch.setattr(configured_answers, "get_booking_lead_minutes", lambda _session: 120)
     monkeypatch.setattr(
         configured_answers, "get_hours_timezone", lambda _session: "America/Santiago"
     )
     monkeypatch.setattr(configured_answers, "open_slots_for_assignment", lambda *_args, **_kwargs: [])
+    state = _state("¿Tienen hora disponible para reservar?")
+    state.captured = {"comuna": "Ñuñoa"}
 
     assert configured_answers.configuration_reply(
-        SESSION, _state("¿Tienen hora disponible para reservar?")
+        SESSION, state
     ) == "Las visitas se agendan según la disponibilidad de los técnicos."
 
 

@@ -118,6 +118,16 @@ REPLY_TEXT_DEFAULTS: dict[str, str] = {
     "availability_preview_day_none": (
         "Para {{dia}} no me quedan horarios. ¿Te sirve otro día?"
     ),
+    # `{{dia}}` arrives as window_label renders it ("el sábado 05/12"), so the
+    # sentence must not add its own article.
+    "availability_ask_commune_day": (
+        "Sí, atendemos {{dia}}. Para confirmarte que llegamos hasta allá, "
+        "¿en qué comuna estás?"
+    ),
+    "availability_ask_commune": (
+        "Para confirmarte la disponibilidad necesito saber tu comuna. "
+        "¿En qué comuna estás?"
+    ),
     "booking_offer": (
         "Tengo estos horarios disponibles para la visita técnica:\n"
         "{{opciones}}\n"
@@ -305,6 +315,8 @@ REPLY_TEXT_SLOTS: dict[str, frozenset[str]] = {
     "availability_preview": frozenset({"dias"}),
     "availability_preview_day": frozenset({"dia", "horas"}),
     "availability_preview_day_none": frozenset({"dia"}),
+    "availability_ask_commune_day": frozenset({"dia"}),
+    "availability_ask_commune": frozenset(),
     "booking_offer": frozenset({"opciones"}),
     "booking_unclear": frozenset(),
     "booking_no_more_today": frozenset({"opciones"}),

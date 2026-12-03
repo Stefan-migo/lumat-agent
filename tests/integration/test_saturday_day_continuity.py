@@ -82,7 +82,7 @@ def _freeze(monkeypatch):
     monkeypatch.setattr(orchestrate, "date", _FrozenDate, raising=False)
 
 
-def _seed(monkeypatch, *, saturday_open=True, window=None):
+def _seed(monkeypatch, *, saturday_open=True, window=None, comuna=None):
     _freeze(monkeypatch)
     with SessionLocal() as session:
         set_setting(session, "hours.timezone", "America/Santiago")
@@ -113,6 +113,8 @@ def _seed(monkeypatch, *, saturday_open=True, window=None):
             session.flush()
             technician_schedule.materialize(session, technician.id, MOMENT)
         customer = get_or_create_customer(session, "+56912345678")
+        if comuna is not None:
+            customer.comuna = comuna
         conversation = get_or_create_conversation(session, customer, customer.phone_e164)
         conversation.turn_count = 1
         session.add(
@@ -196,7 +198,7 @@ def _accept_saturday(conversation_id):
 
 
 def test_reported_acceptance_is_captured_without_booking(mock_openai_chat, monkeypatch):
-    conversation_id = _seed(monkeypatch)
+    conversation_id = _seed(monkeypatch, comuna="Ñuñoa")
     _extract_day_selection(monkeypatch)
 
     preview = _reported_preview(conversation_id)
@@ -215,7 +217,7 @@ def test_reported_acceptance_is_captured_without_booking(mock_openai_chat, monke
 
 
 def test_direct_saturday_question_uses_actual_availability(mock_openai_chat, monkeypatch):
-    conversation_id = _seed(monkeypatch)
+    conversation_id = _seed(monkeypatch, comuna="Ñuñoa")
 
     replies = _turn(conversation_id, "¿Pueden el sábado?", "wamid.continuity.direct")
 
@@ -256,7 +258,7 @@ def test_selection_survives_capture_until_numbered_offer(mock_openai_chat, monke
 
 
 def test_unavailable_saturday_is_truthful_and_offers_continuation(mock_openai_chat, monkeypatch):
-    conversation_id = _seed(monkeypatch, saturday_open=False)
+    conversation_id = _seed(monkeypatch, saturday_open=False, comuna="Ñuñoa")
 
     replies = _turn(conversation_id, "¿Pueden el sábado?", "wamid.continuity.no-saturday")
 
@@ -324,7 +326,7 @@ def test_a_slot_question_phrased_with_hora_uses_the_agenda(
     vocabulary that included "hora" swallowed all five phrasings and answered the
     generic policy sentence, which is the sentence this fix exists to remove.
     """
-    conversation_id = _seed(monkeypatch)
+    conversation_id = _seed(monkeypatch, comuna="Ñuñoa")
     replies = _turn(
         conversation_id, question, f"wamid.continuity.hora.{abs(hash(question))}"
     )
@@ -363,6 +365,7 @@ def test_a_visit_question_on_a_closed_day_keeps_the_truthful_continuation(
         monkeypatch,
         saturday_open=False,
         window=[{"days": [1, 2, 3, 4, 5], "open": "09:00", "close": "18:00"}],
+        comuna="Ñuñoa",
     )
     replies = _turn(
         conversation_id, question, f"wamid.continuity.closed.{abs(hash(question))}"
