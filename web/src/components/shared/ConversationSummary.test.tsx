@@ -110,4 +110,26 @@ describe("ConversationSummary captured fields", () => {
     expect(within(summary).getByText("Nombre", { selector: "dt" })).toBeInTheDocument();
     expect(within(summary).getByText("Av. Italia 10, Ñuñoa", { selector: "dd" })).toBeInTheDocument();
   });
+
+  it("renders the captured rows once when the summary already has the block", () => {
+    const { container } = render(<ConversationSummary summary="Motivo: No enciende. Datos capturados: texto viejo. Siguiente paso: coordinar." captured={{ name: "Ana", email: "ana@example.com" }} />);
+
+    const outer = container.querySelector(".conversation-summary__segments") as HTMLElement;
+    expect(within(outer).getAllByText("Datos capturados", { selector: "dt" })).toHaveLength(1);
+    expect(within(outer).getAllByText("Nombre", { selector: "dt" })).toHaveLength(1);
+    expect(within(outer).getAllByText("Ana", { selector: "dd" })).toHaveLength(1);
+    expect(within(outer).queryByText("texto viejo")).not.toBeInTheDocument();
+  });
+
+  it.each([{}, null, { unknown: "No mostrar", name: "   " }])("leaves the previous markup untouched when the map is %s", (captured) => {
+    const { container } = render(<ConversationSummary summary="Motivo: No enciende. Siguiente paso: coordinar." captured={captured as never} />);
+
+    const outer = container.querySelector(".conversation-summary__segments") as HTMLElement;
+    // No extra block, no empty title, no empty paragraph: the old markup survives verbatim.
+    expect(outer.querySelectorAll(":scope > .conversation-summary__segment")).toHaveLength(2);
+    expect(within(outer).queryByText("Datos capturados", { selector: "dt" })).not.toBeInTheDocument();
+    expect(container.querySelector(".conversation-summary__fallback")).toBeNull();
+    expect(container).toHaveTextContent("No enciende");
+    expect(container).toHaveTextContent("coordinar");
+  });
 });

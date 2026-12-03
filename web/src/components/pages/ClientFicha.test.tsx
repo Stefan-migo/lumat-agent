@@ -257,6 +257,23 @@ describe("ClientFicha page grammar", () => {
     expect(screen.queryByRole('option', { name: /\*\*/ })).not.toBeInTheDocument();
   });
 
+  it('shows the captured rows without a placeholder dash when the case has no summary', () => {
+    const withoutSummary = {
+      ...ficha,
+      history: {
+        ...ficha.history,
+        cases: ficha.history.cases.map((row) => row.id === 2 ? { ...row, summary: null, captured: { name: 'Ana' } } : row),
+      },
+    };
+    render(<ClientFicha data={withoutSummary} memories={memories} />);
+
+    const summary = document.querySelector('.client-ficha__case-summary') as HTMLElement;
+    expect(within(summary).getByText('Datos capturados', { selector: 'dt' })).toBeInTheDocument();
+    expect(within(summary).getByText('Ana', { selector: 'dd' })).toBeInTheDocument();
+    // The dash is the placeholder for "nothing to show"; beside real fields it would be noise.
+    expect(summary.textContent).not.toContain('—');
+  });
+
   it("segments known fields in an active case summary", () => {
     const structured = {
       ...ficha,
