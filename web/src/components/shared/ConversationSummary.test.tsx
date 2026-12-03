@@ -78,20 +78,36 @@ describe("ConversationSummary captured fields", () => {
     expect(Array.from(capturedSegment.querySelectorAll("dd dd")).find((value) => value.textContent === "No enfría\n desde ayer")).toBeInTheDocument();
   });
 
-  it("keeps legacy leading prose on the unchanged fallback path", () => {
+  it("keeps legacy leading prose and still shows the captured rows", () => {
     const fallback = <p className="conversation-summary__fallback">Nota libre. Datos capturados: original.</p>;
     const { container } = render(<ConversationSummary summary="Nota libre. Datos capturados: original." captured={{ name: "Ana" }} fallback={fallback} />);
 
-    expect(container.querySelector(".conversation-summary__segments")).toBeNull();
-    expect(container.firstChild).toHaveClass("conversation-summary__fallback");
+    // The prose is never dropped...
     expect(container).toHaveTextContent("Nota libre. Datos capturados: original.");
+    // ...and the fields we do have still render instead of being ignored.
+    const summary = container.querySelector(".conversation-summary__segments") as HTMLElement;
+    expect(within(summary).getByText("Datos capturados", { selector: "dt" })).toBeInTheDocument();
+    expect(within(summary).getByText("Ana", { selector: "dd" })).toBeInTheDocument();
   });
 
-  it("does not invent a captured segment when the summary has none", () => {
-    const { container } = render(<ConversationSummary summary="Motivo: No enciende." captured={{ name: "Ana" }} />);
+  it("adds the captured block after Motivo when the summary omits it", () => {
+    const { container } = render(<ConversationSummary summary="Motivo: No enciende. Siguiente paso: coordinar." captured={{ name: "Ana", telefono: "+56911111111" }} />);
 
-    expect(container.querySelectorAll(".conversation-summary__segment")).toHaveLength(1);
-    expect(screen.queryByText("Nombre", { selector: "dt" })).not.toBeInTheDocument();
-    expect(container).toHaveTextContent("MotivoNo enciende");
+    const outer = container.querySelector(".conversation-summary__segments") as HTMLElement;
+    const labels = Array.from(outer.querySelectorAll(":scope > .conversation-summary__segment > .conversation-summary__label")).map((node) => node.textContent);
+    // The summary contract places captured data right after the motive.
+    expect(labels).toEqual(["Motivo", "Datos capturados", "Siguiente paso"]);
+    expect(container).toHaveTextContent("No enciende");
+    expect(container).toHaveTextContent("coordinar");
+    expect(screen.getByText("Ana", { selector: "dd" })).toBeInTheDocument();
+  });
+
+  it("shows the captured rows when the summary is empty without leaving an empty paragraph", () => {
+    const { container } = render(<ConversationSummary summary="" captured={{ name: "Ana", address: "Av. Italia 10, Ñuñoa" }} />);
+
+    expect(container.querySelector(".conversation-summary__fallback")).toBeNull();
+    const summary = container.querySelector(".conversation-summary__segments") as HTMLElement;
+    expect(within(summary).getByText("Nombre", { selector: "dt" })).toBeInTheDocument();
+    expect(within(summary).getByText("Av. Italia 10, Ñuñoa", { selector: "dd" })).toBeInTheDocument();
   });
 });
