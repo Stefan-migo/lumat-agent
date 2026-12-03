@@ -4,6 +4,7 @@ import { Button } from "../primitives/Button";
 import { Dialog } from "../primitives/Dialog";
 import { AppointmentClosureDialog, type AppointmentClosureOutcome } from "./AppointmentClosureDialog";
 import { StateMessage } from "./StateMessage";
+import { useToast } from "../primitives/Toast";
 import { agendaPeriodLabel, formatAgendaSlot } from "./agendaTime";
 import type { AgendaAppointment, BulkAppointmentCloseResponse } from "../../types";
 
@@ -13,7 +14,10 @@ export interface OverdueVisitsPanelProps {
   onBulkClose: (ids: number[], outcome: AppointmentClosureOutcome) => Promise<BulkAppointmentCloseResponse>;
 }
 
-type DisplayedResult = { id: number; customerName: string; ok: boolean; error: string | null };
+/** A row the operator still has to act on. Successful closures leave the band entirely:
+ *  the agenda already refetches, so a retained "Cierre registrado" row would hold space
+ *  for work that no longer exists. */
+type DisplayedResult = { id: number; customerName: string; error: string };
 
 function customerName(appointment: AgendaAppointment) {
   return appointment.customer_name ?? `Cliente ${appointment.customer_id}`;
@@ -30,6 +34,7 @@ export function OverdueVisitsPanel({ appointments, onCloseAppointment, onBulkClo
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkError, setBulkError] = useState<string | null>(null);
   const [displayedResults, setDisplayedResults] = useState<DisplayedResult[]>([]);
+  const toast = useToast();
 
   const selectedAppointments = appointments.filter((appointment) => selectedIds.includes(appointment.id));
   const selectedCustomers = selectedAppointments.map(customerName);
@@ -43,6 +48,7 @@ export function OverdueVisitsPanel({ appointments, onCloseAppointment, onBulkClo
     try {
       await onCloseAppointment(closeTarget.id, outcome);
       setCloseTarget(null);
+      toast.show("Cierre registrado", "success");
     } catch (error) {
       setSingleError(error instanceof Error ? error.message : "No se pudo registrar el resultado");
     } finally {
@@ -61,14 +67,16 @@ export function OverdueVisitsPanel({ appointments, onCloseAppointment, onBulkClo
     try {
       const response = await onBulkClose(ids, bulkOutcome);
       const namesById = new Map(selectedAppointments.map((appointment) => [appointment.id, customerName(appointment)]));
-      setDisplayedResults(response.results.map((result) => ({
+      const failures = response.results.filter((result) => !result.ok);
+      setDisplayedResults(failures.map((result) => ({
         id: result.id,
         customerName: namesById.get(result.id) ?? `Visita ${result.id}`,
-        ok: result.ok,
-        error: result.error,
+        error: result.error ?? "No se pudo cerrar la visita",
       })));
       setSelectedIds([]);
       setBulkOpen(false);
+      const closed = response.results.length - failures.length;
+      if (closed > 0) toast.show(`${closed} ${closed === 1 ? "cierre registrado" : "cierres registrados"}`, "success");
     } catch (error) {
       setBulkError(error instanceof Error ? error.message : "No se pudo cerrar el grupo de visitas");
     } finally {
@@ -126,11 +134,11 @@ export function OverdueVisitsPanel({ appointments, onCloseAppointment, onBulkClo
         })}
       </ul>
       {displayedResults.length > 0 ? (
-        <ul className="overdue-visits__results" aria-label="Resultados del cierre">
+        <ul className="overdue-visits__results" aria-label="Cierres que no se registraron">
           {displayedResults.map((result) => (
-            <li className={`overdue-visits__result${result.ok ? " overdue-visits__result--success" : " overdue-visits__result--error"}`} key={result.id} role={result.ok ? "status" : "alert"}>
+            <li className="overdue-visits__result overdue-visits__result--error" key={result.id} role="alert">
               <span>{result.customerName}</span>
-              <span>{result.ok ? "Cierre registrado" : result.error}</span>
+              <span>{result.error}</span>
             </li>
           ))}
         </ul>

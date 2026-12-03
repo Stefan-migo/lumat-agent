@@ -381,6 +381,23 @@ describe('AgendaPage', () => {
     expect(closeAppointment).toHaveBeenCalledWith(1, 'no_show');
   });
 
+  it('reports a failed refetch as a list problem instead of a failed closure', async () => {
+    const user = userEvent.setup();
+    vi.mocked(closeAppointment).mockResolvedValue({ ok: true, appointment: {} });
+    vi.mocked(listOverdueAppointments).mockRejectedValue(new Error('Red no disponible'));
+    renderAgenda(<AgendaPage data={[]} state="ready" overdueAppointments={[appointment()]} />);
+
+    await user.click(screen.getByRole('button', { name: 'Cerrar visita de Camila Soto' }));
+    const dialog = screen.getByRole('dialog', { name: 'Cerrar visita' });
+    await user.click(within(dialog).getByRole('button', { name: 'Confirmar cierre' }));
+
+    // The server recorded the closure: only the follow-up refresh failed, and saying otherwise
+    // would invite the operator to close the same visit twice.
+    expect(await screen.findByText(/El cierre se guardó, pero no pudimos actualizar la lista de visitas/)).toBeInTheDocument();
+    expect(screen.queryByText(/No se pudo registrar el resultado/)).not.toBeInTheDocument();
+    expect(closeAppointment).toHaveBeenCalledWith(1, 'completed');
+  });
+
   it('does not show close actions for terminal visits', async () => {
     const user = userEvent.setup();
     renderAgenda(<AgendaPage data={[appointment({ status: 'completed' })]} state="ready" />);
