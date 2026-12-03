@@ -357,7 +357,7 @@ def manage(state: ConversationState) -> dict:
                 _persist_offer(session, state, None)
                 return {"next_step": "end", "replies": [render_reply(texts, "manage_kept")]}
             slots = offer.get("slots") or []
-            selected = _resolve(text, slots)
+            selected = _resolve(text, slots, today=local_today(session, now))
             if selected is None:
                 appointment = session.get(Appointment, offer.get("appointment_id"))
                 if (

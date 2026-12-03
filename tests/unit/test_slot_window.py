@@ -6,6 +6,7 @@ import pytest
 
 from app.chat.slot_window import (
     SlotWindow,
+    choice_clock,
     ordinal_position,
     resolve_window,
     slot_label,
@@ -429,3 +430,55 @@ def test_an_ordinal_names_a_position_in_the_offer(text, expected):
 @pytest.mark.parametrize("text", ["la 2", "2", "9:30", "el sábado", ""])
 def test_a_digit_is_not_an_ordinal_word(text):
     assert ordinal_position(text) is None
+
+
+# --- Promoted from the independent verification of block C (2026-12-03). The
+# verifier reproduced both blockers with its own probes; these are the same cases
+# as committed tests.
+
+
+@pytest.mark.parametrize("text", ["9 y 65", "9 y 90", "13.75", "9 menos 75"])
+def test_a_spoken_clock_never_rolls_the_minute_into_the_hour(text):
+    """"9 y 65" used to read 10:05 and "13.75" 14:15: a minute is 0-59 or nothing."""
+    assert spoken_clock(text) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"), [("primera opción", 1), ("segunda opcion", 2), ("la segunda opción", 2)]
+)
+def test_an_ordinal_accepts_the_noun_after_it(text, expected):
+    assert ordinal_position(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "no puedo, tengo turno a las 9 y 30",
+        "¿cuánto sale a las 9:30?",
+        "Calle 9 y 30",
+        "el calefont hace un ruido raro a las 9:30",
+        "no me sirve, vivo en calle 9 y 30",
+    ],
+)
+def test_a_sentence_that_mentions_an_hour_is_not_a_choice(text):
+    """The blocker the verifier found: each of these booked 09:30 on the candidate.
+
+    Booking is what a customer cannot take back, so a message chooses only when
+    everything in it is a choice, a day, a franja or politeness.
+    """
+    assert choice_clock(text) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("9:30", time(9, 30)),
+        ("sí, a las 9:30", time(9, 30)),
+        ("la de las 9:30", time(9, 30)),
+        ("9 y media", time(9, 30)),
+        ("el sábado a las 9 y media", time(9, 30)),
+        ("ok, a las 9", time(9, 0)),
+    ],
+)
+def test_a_message_that_only_chooses_is_a_choice(text, expected):
+    assert choice_clock(text) == expected

@@ -11,10 +11,10 @@ from sqlalchemy import select
 from app.chat.nodes.replies import render_reply
 from app.chat.slot_window import (
     SlotWindow,
+    choice_clock,
     ordinal_position,
     resolve_window,
     slot_label,
-    spoken_clock,
     when_label,
     window_label,
 )
@@ -93,9 +93,19 @@ def _persist_offer(session, state: ConversationState, offer: dict | None) -> Non
 # renders "Sábado 05/12 a las 09:30"), never from a second name table.
 
 
-def _moment_label(window: SlotWindow | None) -> str:
-    """The moment a pick prompt names; window_label already carries the article."""
-    return window_label(window) if window is not None else "ese día"
+def _moment_label(window: SlotWindow | None, slots: list[dict]) -> str:
+    """The moment a pick prompt names; window_label already carries the article.
+
+    The previewed-offer path reaches this with no window (the offer is built from
+    capture's own availability), so the day the page starts on is what the customer
+    recognises: "para el sábado 05/12", not "para ese día".
+    """
+    if window is not None:
+        return window_label(window)
+    if slots:
+        label = slot_label(date.fromisoformat(slots[0]["date"]), time.fromisoformat(slots[0]["time"]))
+        return f"el {label.rsplit(' a las ', 1)[0].lower()}"
+    return "ese día"
 
 
 def _page_key(slots: list[dict]) -> list[list[str]]:
@@ -307,7 +317,7 @@ def _new_offer(
         _clear_preview(session, state)
         _persist_offer(session, state, offer)
         return {"next_step": "end", "replies": [
-            render_reply(texts, "booking_pick_offered", momento=_moment_label(window))
+            render_reply(texts, "booking_pick_offered", momento=_moment_label(window, slots))
         ]}
     # S10: a preference the parser cannot read rebuilds the offer for the day it did
     # read, which can be the very page already on screen. Printing it again is the
@@ -372,14 +382,14 @@ def is_offer_answer(text: str, slots: list[dict], *, today: date) -> bool:
     here and a complaint in the gate, and the gate ran first.
     """
 
-    if _resolve(text, slots) is not None:
+    if _resolve(text, slots, today=today) is not None:
         return True
     if resolve_window(text, today=today) is not None:
         return True
     return _requests_more_slots(text)
 
 
-def _resolve(text: str, slots: list[dict]) -> int | None:
+def _resolve(text: str, slots: list[dict], *, today: date) -> int | None:
     """The one slot the customer chose, or None when the message names none.
 
     S1/S2 (chat-seleccion-horario): the number is a shortcut, not the obligation.
@@ -389,6 +399,9 @@ def _resolve(text: str, slots: list[dict]) -> int | None:
     through to `resolve_window`, rebuilt the window and, when the rebuild landed on
     the same page, was reported as a misunderstanding that spent the single
     clarification.
+
+    `choice_clock` decides whether the hour in a sentence is the choice; a day the
+    message names must also be the day of the slot, never the day of the page.
     """
     normalized = _fold(text)
     match = re.fullmatch(r"\s*(?:(?:la|el|opcion|horario|numero|nro\.?)\s*)?(\d+)\s*", normalized)
@@ -404,28 +417,25 @@ def _resolve(text: str, slots: list[dict]) -> int | None:
     ]
     if matches:
         return matches[0] if len(matches) == 1 else None
-    clock = spoken_clock(normalized)
+    clock = choice_clock(normalized)
     if clock is None:
         return None
-    # An hour the page does not hold is not a selection: the caller keeps its
-    # window path, so "11:45" can never be read as the nearest slot.
     candidates = [
         index for index, slot in enumerate(slots)
         if time.fromisoformat(slot["time"]) == clock
     ]
-    if len(candidates) > 1:
-        candidates = [
-            index for index in candidates if _names_the_slot_day(normalized, slots[index])
-        ]
+    # Independent verification (2026-12-03): "el lunes a las 9:30" booked the
+    # Saturday slot on screen, because the day only filtered when two slots shared
+    # the clock. A day that no slot matches names another day, not this page.
+    requested = resolve_window(normalized, today=today)
+    if requested is not None and requested.day is not None:
+        candidates = [index for index in candidates if _matches_day(slots[index], requested.day)]
     return candidates[0] if len(candidates) == 1 else None
 
 
-def _names_the_slot_day(normalized: str, slot: dict) -> bool:
-    """Whether the message also names the day of this slot ("el sábado a las 9")."""
-    day = date.fromisoformat(slot["date"])
-    clock = time.fromisoformat(slot["time"])
-    weekday = _fold(slot_label(day, clock)).split()[0]
-    return _fold(f"{day:%d/%m}") in normalized or weekday in normalized
+def _matches_day(slot: dict, day: date) -> bool:
+    """Whether this slot falls on the day the customer named."""
+    return date.fromisoformat(slot["date"]) == day
 
 
 def _accepted_slot_spellings(slot: dict) -> set[str]:
@@ -516,7 +526,7 @@ def booking(state: ConversationState) -> dict:
 
         slots = offer.get("slots") or []
         attempts = int(offer.get("attempts", 0))
-        selected = _resolve(text, slots)
+        selected = _resolve(text, slots, today=local_today(session, now))
         if selected is None:
             # S1/S4: naming a day — or asking whether one has room — is a request
             # this node can serve, so it rebuilds the offer for that day instead of

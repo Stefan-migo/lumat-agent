@@ -375,6 +375,23 @@ _CLOCK_FLOOR = re.compile(
 _CLOCK_FRACTIONS = {"media": 30, "cuarto": 15}
 _PART_OFFSET = {"manana": 0, "tarde": 12, "noche": 12}
 
+# A message chooses an hour only when choosing is all it does. These are the words
+# that may surround a choice without making it something else: politeness, the act
+# of choosing, the day or franja it names and the clock's own vocabulary.
+_CHOICE_WORDS = frozenset({
+    "si", "ok", "oka", "dale", "bueno", "buenisimo", "perfecto", "joya", "genial",
+    "gracias", "por", "favor", "quiero", "prefiero", "elijo", "reservame", "reserva",
+    "reservar", "reservo", "agendame", "agenda", "agendar", "agendo", "me", "quedo",
+    "queda", "quedaria", "con", "esa", "ese", "opcion", "opciones", "horario",
+    "horarios", "numero", "nro", "la", "el", "los", "las", "de", "del", "a", "al",
+    "para", "en", "hora", "horas", "dia", "dias", "fecha", "esta", "este", "es",
+    "son", "seria", "ahi", "manana", "tarde", "noche", "madrugada", "temprano",
+    "mediodia", "am", "pm", "m", "p", "hs", "hrs", "y", "media", "cuarto", "menos",
+})
+_WEEKDAY_WORDS = frozenset(_fold(name) for name in _WEEKDAY_LABELS)
+_DIGITS = re.compile(r"\b\d{1,2}\b")
+_WORDS = re.compile(r"[a-z\u00f1]+")
+
 _ORDINALS = {
     "primera": 1, "primero": 1, "segunda": 2, "segundo": 2,
     "tercera": 3, "tercero": 3, "cuarta": 4, "cuarto": 4,
@@ -382,6 +399,7 @@ _ORDINALS = {
     "septima": 7, "septimo": 7, "octava": 8, "octavo": 8,
 }
 _ORDINAL_LEAD = re.compile(r"^(?:\s*(?:opcion|numero|nro\.?|n°|la|el)\b)*\s*")
+_ORDINAL_TAIL = re.compile(r"\s*(?:opcion|horario|numero|nro\.?)?\s*$")
 
 
 def spoken_clock(value: str) -> time | None:
@@ -406,9 +424,34 @@ def spoken_clock(value: str) -> time | None:
         if meridiem:
             hour = _with_meridiem(hour, meridiem.group(1))
     total = hour * 60 + minute
-    if not 0 <= total < 24 * 60:
+    # A minute that is not a minute is not a clock: "9 y 65" used to roll into
+    # 10:05 and "13.75" into 14:15 (independent verification, 2026-12-03).
+    if not 0 <= total < 24 * 60 or not -59 <= minute <= 59:
         return None
     return time(total // 60, total % 60)
+
+
+def choice_clock(value: str) -> time | None:
+    """The hour this message chooses, or None when the message does more than choose.
+
+    Independent verification (2026-12-03) reproduced a blocker: with an offer open,
+    "no puedo, tengo turno a las 9 y 30", "¿cuánto sale a las 9:30?" and "Calle 9 y
+    30" all booked 09:30, because a clock anywhere in the sentence counted as the
+    choice. Booking is what the customer cannot take back, so the safer answer is
+    the offer left open: a message chooses only when everything in it is a choice,
+    a day, a franja or politeness, and never when it asks something.
+    """
+    if "?" in value or "¿" in value:
+        return None
+    normalized = _fold(value)
+    clock = spoken_clock(normalized)
+    if clock is None:
+        return None
+    residue = _DIGITS.sub(" ", normalized)
+    for word in _WORDS.findall(residue):
+        if word not in _CHOICE_WORDS and word not in _WEEKDAY_WORDS:
+            return None
+    return clock
 
 
 def ordinal_position(value: str) -> int | None:
@@ -418,7 +461,7 @@ def ordinal_position(value: str) -> int | None:
     becomes option 4.
     """
     normalized = _ORDINAL_LEAD.sub("", _fold(value)).strip(" .,!¿?¡")
-    return _ORDINALS.get(normalized)
+    return _ORDINALS.get(_ORDINAL_TAIL.sub("", normalized))
 
 
 def _clock_digits(normalized: str) -> tuple[int | None, int, int]:

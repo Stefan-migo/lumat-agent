@@ -158,3 +158,28 @@ guidance. The boundary is deliberate and stated for the reviewer: 50e06e361 is o
 two halves cannot be reviewed apart, because the preview note is only reachable through the parser and
 the parser's end-to-end proof is preview → refinement → hour. Test lines are ~230 of the 616; the
 production change is ~300 lines across four modules.
+
+L11 (independent verification, 2026-12-03 — two blockers introduced by this branch, both fixed):
+- **Any sentence with a clock booked.** With an offer open, `no puedo, tengo turno a las 9 y 30`,
+  `¿cuánto sale a las 9:30?`, `Calle 9 y 30`, `el calefont hace un ruido raro a las 9:30` and
+  `no me sirve, vivo en calle 9 y 30` all booked 09:30 on the candidate build; on `05b0ba7f2` none of
+  them did. The last one also defeated S3 (agenda-preferencia): the phrase the offer owns became a
+  booking. Fix: `choice_clock` — a message chooses an hour only when choosing is all it does, with a
+  closed vocabulary for what may surround a choice (politeness, the act of choosing, day/franja, the
+  clock's own words) and a question mark vetoing it. Booking is what the customer cannot take back, so
+  the safer default is the offer left open.
+- **A clock for another day booked the day on screen.** With a Saturday-only page, `el lunes a las
+  9:30` booked Saturday, because the day filter ran only when two slots shared the clock. Fix: a day
+  the message names must match the slot's date, and a day no slot matches selects nothing.
+- Verified edges now pinned: `9 y 65` / `9 y 90` / `13.75` used to roll into the next hour; a spoken
+  minute is 0-59 or nothing. `primera opción` / `segunda opcion` now parse (the noun after the ordinal).
+- Verifier probes promoted to committed tests: the five non-choosing sentences, the other-day clock,
+  the mid-capture preview that must not book, the four unusable-note shapes, the note consumed once,
+  the clock-minute and ordinal-noun unit tests.
+- The verifier also confirmed what S3 promised: the preview note never creates `_booking_offer`, a
+  stale or malformed note changes nothing, the note is consumed exactly once, and pagination plus the
+  single clarification are unchanged.
+- Boundary kept, not fixed: mid-capture (`_pending` set) `capture` rewrites `captured_data` from its own
+  dict and the preview note is lost, so that branch falls back to the old re-listing. Baseline had the
+  duplication there too; this is not a regression, and closing it would mean changing who owns the
+  conversation's `captured_data`.
