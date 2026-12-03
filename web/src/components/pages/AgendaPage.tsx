@@ -26,6 +26,7 @@ import { appointmentStatusLabel, appointmentStatusTone, appointmentSyncLabel, ap
 import { QUICK_ACTION_LABELS, fieldStateAge } from "../shared/visitState";
 import { pathForRoute } from "../domain/panelRoutes";
 import { useToast } from "../primitives/Toast";
+import { mapsUrl } from "../../lib/maps";
 
 export type AgendaPageState = AsyncDataState | "stale";
 
@@ -289,7 +290,7 @@ export function AgendaPage({ data: controlledData, state: controlledState, onRet
              ...(row.sync.status === "pending" || row.sync.status === "failed" ? [{ value: "retry", label: "Reintentar calendario", icon: RefreshCw }] : []),
              ]} onSelect={(action) => { if (action === "reschedule") openReschedule(row); if (action === "cancel") { setCancelTarget(row); setCancelFeedback(null); } if (action === "close") { setCloseTarget(row); setCloseOutcome("completed"); setCloseFeedback(null); } if (action === "retry") void retrySync(row.id); }} />
         </div>
-         <dl className="agenda-page__visit-details"><div><dt>Cliente</dt><dd>{row.customer_name ?? "—"}</dd></div><div><dt>Técnico</dt><dd>{row.technician_name ?? "—"}</dd></div><div><dt>Dirección</dt><dd>{row.customer_address ? <a className="address-link" href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([row.customer_address, row.customer_comuna].filter(Boolean).join(", "))}`}><Icon icon={ExternalLink} size="sm" />{[row.customer_address, row.customer_comuna].filter(Boolean).join(", ")}</a> : "—"}</dd></div></dl>
+         <dl className="agenda-page__visit-details"><div><dt>Cliente</dt><dd>{row.customer_name ?? "—"}</dd></div><div><dt>Técnico</dt><dd>{row.technician_name ?? "—"}</dd></div><div><dt>Dirección</dt><dd>{row.customer_address ? <a className="address-link" href={mapsUrl([row.customer_address, row.customer_comuna].filter(Boolean).join(", "))}><Icon icon={ExternalLink} size="sm" />{[row.customer_address, row.customer_comuna].filter(Boolean).join(", ")}</a> : "—"}</dd></div></dl>
         <div className="agenda-page__sync"><Badge tone={appointmentSyncTone(row.sync.status)}>{appointmentSyncLabel(row.sync.status)}</Badge>{row.sync.error ? <small>{row.sync.error}</small> : null}</div>
       </Card>)}</div>
     </section>

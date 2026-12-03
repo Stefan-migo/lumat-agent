@@ -207,6 +207,26 @@ describe('conversation message media', () => {
     expect(screen.queryByRole('link')).not.toBeInTheDocument();
   });
 
+  it('renders valid location pins as map links and omits links for invalid coordinates', () => {
+    const pinMessage = (location: Message['location']): Message => ({
+      ...thread.messages[0],
+      msg_type: 'location',
+      text: null,
+      media_url: null,
+      location,
+    });
+    const valid = pinMessage({ latitude: -33.4489, longitude: -70.6693, name: 'Plaza de Armas', address: 'Santiago' });
+    const invalid = pinMessage({ latitude: undefined, longitude: -70.6693, name: 'Pin inválido' } as unknown as NonNullable<Message['location']>);
+    const { rerender } = render(<ConversationThread data={{ ...thread, messages: [valid] }} state="ready" />);
+    const link = screen.getByRole('link', { name: 'Plaza de Armas' });
+    expect(link).toHaveAttribute('href', 'https://www.google.com/maps/search/?api=1&query=-33.4489%2C-70.6693');
+    expect(link).toHaveClass('address-link');
+
+    rerender(<ConversationThread data={{ ...thread, messages: [invalid] }} state="ready" />);
+    expect(screen.queryByRole('link')).not.toBeInTheDocument();
+    expect(screen.queryByText('undefined')).not.toBeInTheDocument();
+  });
+
   it('keeps text messages exactly as before', () => {
     render(<ConversationThread data={{ ...thread, messages: [{ ...thread.messages[0], text: 'Hola', media_url: null }] }} state="ready" />);
     const bubble = screen.getByText('Hola').closest('.ai-agent-grammar__bubble');

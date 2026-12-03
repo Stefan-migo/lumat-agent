@@ -43,6 +43,52 @@ def _seed_media_message():
         return conversation.id, message.id
 
 
+def test_location_messages_expose_valid_pin_payload_only(client, migrated_db):
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56977776666")
+        session.add(customer)
+        session.flush()
+        conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
+        session.add(conversation)
+        session.flush()
+        valid = Message(
+            wamid="wamid.location.valid",
+            conversation_id=conversation.id,
+            direction=MessageDirection.INBOUND,
+            msg_type=MessageType.LOCATION,
+            payload={"type": "location", "location": {
+                "latitude": -33.4489, "longitude": -70.6693,
+                "name": "Plaza de Armas", "address": "Santiago", "url": "https://maps.example/pin",
+            }},
+            status=MessageStatus.RECEIVED,
+        )
+        invalid = Message(
+            wamid="wamid.location.invalid",
+            conversation_id=conversation.id,
+            direction=MessageDirection.INBOUND,
+            msg_type=MessageType.LOCATION,
+            payload={"type": "location", "location": {"latitude": -33.4489}},
+            status=MessageStatus.RECEIVED,
+        )
+        session.add_all([valid, invalid])
+        session.commit()
+        conversation_id = conversation.id
+        valid_id, invalid_id = valid.id, invalid.id
+
+    _login(client)
+    response = client.get(f"/panel/api/conversations/{conversation_id}")
+    assert response.status_code == 200
+    messages = {item["id"]: item for item in response.json()["messages"]}
+    assert messages[valid_id]["location"] == {
+        "latitude": -33.4489,
+        "longitude": -70.6693,
+        "name": "Plaza de Armas",
+        "address": "Santiago",
+        "url": "https://maps.example/pin",
+    }
+    assert "location" not in messages[invalid_id]
+
+
 def test_downloaded_media_is_stored_and_served_inline(
     client, monkeypatch, tmp_path, migrated_db, mock_openai_chat, mock_meta_send
 ):

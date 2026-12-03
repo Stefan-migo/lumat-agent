@@ -23,6 +23,7 @@ from app.models import (
     KbDocument,
     Memory,
     Message,
+    MessageType,
     User,
     Appointment,
     AppointmentCalendarSync,
@@ -38,6 +39,7 @@ from app.models import (
     MemoryRelation,
 )
 from app.services.customers import CUSTOMER_STATE_TRANSITIONS
+from app.services.location import read_pin
 from app.services.project_config import ProjectConfig
 from app.services.automation_installations import installation_snapshot
 
@@ -96,7 +98,7 @@ def to_equipment_dict(equipment: CustomerEquipment) -> dict:
 
 def to_message_dict(message: Message) -> dict:
     """Message row -> snake_case service dict (thread media link, PDW-TST-3)."""
-    return {
+    result = {
         "id": message.id,
         "conversation_id": message.conversation_id,
         "author_id": message.author_id,
@@ -120,6 +122,10 @@ def to_message_dict(message: Message) -> dict:
         "delivered_at": _iso(message.delivered_at),
         "created_at": _iso(message.created_at),
     }
+    location = read_pin(message.payload) if message.msg_type == MessageType.LOCATION else None
+    if location is not None and {"latitude", "longitude"} <= location.keys():
+        result["location"] = location
+    return result
 
 
 def to_conversation_dict(
