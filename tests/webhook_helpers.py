@@ -38,6 +38,25 @@ def message(wamid: str, text: str, sender: str = SENDER) -> dict:
     }
 
 
+def location_message(
+    wamid: str, latitude, longitude, *, address: str | None = None,
+    name: str | None = None, sender: str = SENDER,
+) -> dict:
+    """One Meta WhatsApp location message, with optional label fields."""
+    location = {"latitude": latitude, "longitude": longitude}
+    if name is not None:
+        location["name"] = name
+    if address is not None:
+        location["address"] = address
+    return {
+        "from": sender,
+        "id": wamid,
+        "timestamp": "1723000000",
+        "type": "location",
+        "location": location,
+    }
+
+
 def payload(messages_list: list[dict], sender: str = SENDER) -> dict:
     """A Meta webhook POST payload carrying the given messages."""
     value = {

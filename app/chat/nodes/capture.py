@@ -43,6 +43,7 @@ from app.chat.service_catalogue import (
 from app.db import session_scope
 from app.models import Conversation, Customer
 from app.services.address_validation import validate_address
+from app.services.location import read_pin
 from app.services.cases import is_emergency_case
 from app.services.customers import (
     promote_captured_equipment,
@@ -252,6 +253,26 @@ def _current_text(state: ConversationState) -> str:
     return (state.window[-1].get("text") or "") if state.window else ""
 
 
+def _location_pin(state: ConversationState) -> tuple[str, float | None, float | None] | None:
+    """Build a human-readable address from the shared validated pin reader."""
+    message = state.window[-1] if state.window else {}
+    if message.get("msg_type") != "location":
+        return None
+    pin = read_pin(message.get("payload"))
+    if pin is None:
+        return None
+    address = next(
+        (value.strip() for value in (pin.get("address"), pin.get("name"))
+         if isinstance(value, str) and value.strip()),
+        None,
+    )
+    if address is None and "latitude" in pin and "longitude" in pin:
+        address = f"Latitud {pin['latitude']:g}, longitud {pin['longitude']:g}"
+    if address is None:
+        return None
+    return address, pin.get("latitude"), pin.get("longitude")
+
+
 def _persist_captured(session, state: ConversationState, captured: dict) -> None:
     conv = session.get(Conversation, state.conversation_id)
     if conv is not None:
@@ -289,6 +310,8 @@ def _sync_customer_fields(session, state: ConversationState, captured: dict) -> 
             }
             else None
         ),
+        direccion_lat=clean.get("direccion_lat"),
+        direccion_lon=clean.get("direccion_lon"),
     )
     if clean.get("direccion_estado"):
         changed_outcome = (
@@ -765,6 +788,26 @@ def capture(state: ConversationState) -> dict:
         # character asked for fields called "n" and re-asked forever (the ingest
         # ack test caught it as an unmocked LLM call).
         pending = [pending]
+
+    if isinstance(pending, list) and "address" in pending and state.window:
+        current = state.window[-1]
+        if current.get("msg_type") == "location":
+            pin = _location_pin(state)
+            with session_scope() as session:
+                texts = get_reply_texts(session)
+                acknowledgement = render_reply(texts, "capture_location_ack")
+            if pin is None:
+                return _reask_pending(captured, pending, state, advance=charge_attempt)
+            address, latitude, longitude = pin
+            captured["address"] = address
+            captured["direccion_estado"] = "cliente"
+            captured["direccion_fuente"] = "cliente"
+            if latitude is not None and longitude is not None:
+                captured["direccion_lat"] = latitude
+                captured["direccion_lon"] = longitude
+            captured.pop("_pending", None)
+            result = _ask_next(captured, state)
+            return {**result, "replies": [acknowledgement, *result.get("replies", [])]}
 
     # Validate classifier-extracted candidates now. Terse pending-field answers
     # are merged below and pass through the same gate there.

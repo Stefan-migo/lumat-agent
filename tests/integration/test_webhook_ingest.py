@@ -188,6 +188,94 @@ def test_normalize_message_media_url():
     assert nm.text is None
 
 
+def test_location_webhook_pin_reaches_pending_address_capture(
+    client, mock_openai_chat, mock_meta_send,
+):
+    from webhook_helpers import location_message
+
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56912345678")
+        session.add(customer)
+        session.flush()
+        conversation = Conversation(
+            customer_id=customer.id,
+            wa_phone=customer.phone_e164,
+            captured_data={
+                "failure": "no enciende", "equipment": "unknown", "comuna": "Ñuñoa",
+                "availability": "mañana", "name": "Ana", "email": "ana@example.cl",
+                "consent": "sí", "_pending": ["address"], "_asked": {"address": 1},
+            },
+        )
+        session.add(conversation)
+        session.commit()
+        customer_id = customer.id
+
+    response = _post(client, _payload([
+        location_message(
+            "wamid.webhook-location", -33.45, -70.66,
+            address="Avenida Siempre Viva 742",
+        )
+    ]))
+
+    assert response.status_code == 200
+    with SessionLocal() as session:
+        customer = session.get(Customer, customer_id)
+        assert customer.address == "Avenida Siempre Viva 742"
+        assert customer.direccion_lat == -33.45
+        assert customer.direccion_lon == -70.66
+        conversation = session.scalar(
+            select(Conversation).where(Conversation.customer_id == customer_id)
+        )
+        assert conversation.captured_data["address"] == "Avenida Siempre Viva 742"
+        assert conversation.captured_data.get("_pending") is None
+        inbound = session.scalar(
+            select(Message).where(Message.wamid == "wamid.webhook-location")
+        )
+        assert inbound.status == MessageStatus.PROCESSED
+        assert inbound.payload["location"]["address"] == "Avenida Siempre Viva 742"
+        replies = session.scalars(
+            select(Message.text).where(
+                Message.conversation_id == conversation.id,
+                Message.direction == MessageDirection.OUTBOUND,
+            )
+        ).all()
+        assert any("Recibí tu ubicación." in reply for reply in replies)
+
+
+def test_location_message_opens_a_turn_and_text_still_opens_a_turn(migrated_db, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ingest, "run_conversation", lambda session, message: calls.append(message.msg_type))
+    monkeypatch.setattr(ingest, "deliver_outbound", lambda *args: None)
+
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56912345678")
+        session.add(customer)
+        session.flush()
+        conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
+        session.add(conversation)
+        session.flush()
+        location = Message(
+            wamid="wamid.pin-turn", conversation_id=conversation.id,
+            direction=MessageDirection.INBOUND, msg_type=MessageType.LOCATION,
+            payload={"type": "location", "location": {"latitude": -33.4, "longitude": -70.6}},
+            status=MessageStatus.RECEIVED,
+        )
+        text = Message(
+            wamid="wamid.text-turn", conversation_id=conversation.id,
+            direction=MessageDirection.INBOUND, msg_type=MessageType.TEXT,
+            text="Hola", status=MessageStatus.RECEIVED,
+        )
+        session.add_all([location, text])
+        session.flush()
+
+        ingest.process_turn(session, [location])
+        ingest.process_turn(session, [text])
+
+        assert calls == [MessageType.LOCATION, MessageType.TEXT]
+        assert location.status == MessageStatus.PROCESSED
+        assert text.status == MessageStatus.PROCESSED
+
+
 def test_normalize_message_unknown_type_maps_to_other():
     raw = _message("wamid.3", msg={"type": "vcard", "vcard": "BEGIN:VCARD"})
     nm = ingest.normalize_message(raw, {"contacts": [{"wa_id": SENDER}]})

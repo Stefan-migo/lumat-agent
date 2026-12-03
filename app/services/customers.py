@@ -847,6 +847,8 @@ def update_captured_data(
     email: str | None = None,
     comuna: str | None = None,
     address: str | None = None,
+    direccion_lat: float | None = None,
+    direccion_lon: float | None = None,
 ) -> Customer:
     """Persist conversation-captured personal/contact data (CR-6, CM-2)."""
     if name is not None:
@@ -857,6 +859,9 @@ def update_captured_data(
         customer.comuna = comuna
     if address is not None:
         customer.address = address
+    if direccion_lat is not None and direccion_lon is not None:
+        customer.direccion_lat = direccion_lat
+        customer.direccion_lon = direccion_lon
     return customer
 
 

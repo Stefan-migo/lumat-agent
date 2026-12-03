@@ -300,6 +300,7 @@ REPLY_TEXT_DEFAULTS: dict[str, str] = {
     "capture_consent_unclear": "Necesito que me confirmes si autorizas guardar tus datos. Responde sí o no.",
     "capture_address_unverified": "No pude validar esa dirección: {{motivo}}. ¿Me la repites?",
     "capture_address_pin_offer": "O si te es más fácil, puedes enviarme tu ubicación con el pin de WhatsApp.",
+    "capture_location_ack": "Recibí tu ubicación.",
     # S1 (chatbot-realismo-conversacional): thanks for a data point, not for
     # showing up, and never with the name glued on — the greeting already used it.
     "capture_ack": "Entiendo. ",
@@ -366,6 +367,7 @@ REPLY_TEXT_SLOTS: dict[str, frozenset[str]] = {
     "capture_consent_unclear": frozenset(),
     "capture_address_unverified": frozenset({"motivo"}),
     "capture_address_pin_offer": frozenset(),
+    "capture_location_ack": frozenset(),
     "capture_ack": frozenset({"nombre", "comuna", "equipo", "problema", "disponibilidad"}),
 }
 

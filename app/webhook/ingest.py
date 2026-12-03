@@ -710,7 +710,11 @@ def process_turn(session, messages: list[Message]) -> None:
         message
         for message in participants
         if message.msg_type is not MessageType.OTHER
-        and (message.text or message.msg_type in MEDIA_EVIDENCE_TYPES)
+        and (
+            message.text
+            or message.msg_type in MEDIA_EVIDENCE_TYPES
+            or message.msg_type is MessageType.LOCATION
+        )
     ]
     if runnable:
         run_conversation(session, runnable[-1])
