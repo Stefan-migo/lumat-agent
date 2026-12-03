@@ -12,6 +12,7 @@ import { PageFrame } from '../shared/PageFrame';
 import { AppointmentClosureDialog, type AppointmentClosureOutcome } from '../shared/AppointmentClosureDialog';
 import { AppointmentRescheduleDialog, type AppointmentRescheduleForm } from '../shared/AppointmentRescheduleDialog';
 import { ConversationSummary } from '../shared/ConversationSummary';
+import { capturedFieldRows } from '../shared/capturedFields';
 import { StateMessage } from '../shared/StateMessage';
 import { appointmentStatusLabel, appointmentStatusTone } from '../shared/toneMaps';
 import { useToast } from '../primitives/Toast';
@@ -286,7 +287,7 @@ export function AppointmentDetail({ appointmentId, role, data: controlledData, s
           </div> : <p className="appointment-detail__field-note">Podrás avisar al cliente desde 60 minutos antes de la visita.</p>}
         </Card>
       </div> : null) : <div className="detail-region__main">
-        {summary ? <Card title="Resumen de la conversación"><ConversationSummary summary={summary} captured={detail.conversation_captured} /></Card> : null}
+        {summary || capturedFieldRows(detail.conversation_captured).length ? <Card title="Resumen de la conversación"><ConversationSummary summary={summary ?? ""} captured={detail.conversation_captured} /></Card> : null}
         <Card title="Historial de la visita" icon={FileText} className="appointment-detail__history">
           {appointment.history.length ? <ol aria-label="Historial de la visita">
             {appointment.history.map((entry) => <li key={entry.id}>

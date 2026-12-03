@@ -74,6 +74,37 @@ export const CapturedData: Story = {
 export const ConversationWithoutSummary: Story = {
   args: { appointmentId: 41, data: detail(88, null), state: "ready", width: 960 },
 };
+export const CapturedWithoutSummary: Story = {
+  args: {
+    appointmentId: 41,
+    data: {
+      ...detail(88, null),
+      conversation_captured: {
+        name: "Marcela Fuentes",
+        comuna: "Providencia",
+        address: "Av. Los Robles 123, Depto 4B, Providencia",
+        equipment: "Calefón Splendid",
+      },
+    },
+    state: "ready",
+    width: 960,
+  },
+};
+export const CapturedWithLegacyProse: Story = {
+  args: {
+    appointmentId: 41,
+    data: {
+      ...detail(88, "Nota libre sin formato: la clienta pide revisar el calefón antes del invierno."),
+      conversation_captured: {
+        name: "Marcela Fuentes",
+        comuna: "Providencia",
+        failure: "No enciende desde hace dos días.\nPide revisión antes del invierno.",
+      },
+    },
+    state: "ready",
+    width: 960,
+  },
+};
 export const ManualCase: Story = {
   args: { appointmentId: 41, data: detail(null, null), state: "ready", width: 960 },
 };

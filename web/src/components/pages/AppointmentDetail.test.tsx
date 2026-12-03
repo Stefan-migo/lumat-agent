@@ -53,6 +53,21 @@ describe('AppointmentDetail', () => {
     expect(screen.getByText('Programación')).toBeInTheDocument();
   });
 
+  it('shows the captured rows when the conversation has no summary', () => {
+    render(<ToastProvider><AppointmentDetail data={{ ...detail, conversation_summary: null, conversation_captured: { name: 'Ana', address: 'Av. Italia 10, Ñuñoa' } }} /></ToastProvider>);
+
+    // The card used to depend on a summary existing, which hid fields we already had.
+    expect(screen.getByText('Resumen de la conversación')).toBeInTheDocument();
+    expect(screen.getByText('Nombre')).toBeInTheDocument();
+    expect(screen.getByText('Av. Italia 10, Ñuñoa')).toBeInTheDocument();
+  });
+
+  it('keeps the summary card absent when there is neither a summary nor captured data', () => {
+    render(<ToastProvider><AppointmentDetail data={{ ...detail, conversation_summary: null, conversation_captured: {} }} /></ToastProvider>);
+
+    expect(screen.queryByText('Resumen de la conversación')).not.toBeInTheDocument();
+  });
+
   it('offers confirmed outcomes for booked appointments and reports success', async () => {
     const user = userEvent.setup();
     vi.mocked(closeAppointment).mockResolvedValue({ ok: true, appointment: {} });
@@ -115,7 +130,9 @@ describe('AppointmentDetail', () => {
     expect(peopleCard?.querySelector('.appointment-detail__summary h3')).toHaveTextContent('Resumen');
     expect(peopleCard?.querySelectorAll('.avatar')).toHaveLength(2);
     expect(screen.getAllByText('Reservada')).toHaveLength(2);
-    expect(screen.queryByText('Resumen de la conversación')).not.toBeInTheDocument();
+    // No prose, but the fixture carries captured fields: the card exists for those rows.
+    expect(screen.getByText('Resumen de la conversación')).toBeInTheDocument();
+    expect(screen.getByText('Av. Los Pinos 55')).toBeInTheDocument();
     const history = screen.getByRole('list', { name: 'Historial de la visita' });
     expect(history).toHaveTextContent('Visita reservada');
     expect(history).toHaveTextContent('Registro inicial');

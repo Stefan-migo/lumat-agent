@@ -29,6 +29,8 @@ S10. «F06 puede resolverse independientemente.» — y, sobre la memoria: «Sig
 
 S11. «Incluir pruebas de ambas rutas y validación visual desktop/mobile.»
 
+S12. (reemplaza la decisión anterior; ver L7) Cuando el mapa capturado tiene campos válidos y el resumen es vacío o no incluye el bloque «Datos capturados», igual deben verse esos campos, sin perder la prosa original: si hay otros bloques, el bloque de captura se inserta después de «Motivo» (o primero si no hay motivo); si la prosa no parsea, se muestra la prosa original y las filas debajo; si el resumen es vacío, solo las filas, sin párrafo vacío.
+
 ## Contrato de campos (único, aplicado en backend y frontend)
 
 Orden de las filas = orden de esta tabla. La etiqueta es la que se muestra; la clave canónica es la que sale del backend.
@@ -91,4 +93,16 @@ L6. (2026-12-03) Evidencia de cierre.
 - Validación visual: stories `CapturedData` en `AppointmentDetail` y `ClientFicha`; capturas a 320, 390 y 1280 px con Playwright/Chromium, más capturas por elemento. Filas en el orden del contrato en ambos consumidores y **cero desbordamiento medido** (`scrollWidth == clientWidth` en documento y en cada bloque).
 - Hallazgo del propio proceso: la primera captura `fullPage` hizo parecer rota la tarjeta de memoria; la captura por elemento y la sonda de desbordamiento probaron que era la barra inferior fija superponiéndose, no un defecto de layout. No se "arregló" nada sano.
 - Corte de slice: 466 líneas autoradas en 4 commits.
-- Decisiones tomadas dentro de lo autorizado: si el resumen no tiene un bloque `Datos capturados`, no se inventa uno; la reserva al texto cubre el caso de mapa vacío y el de prosa legacy; el memo deja de ir en negrita porque el propio documento lo nombra como parte del problema de legibilidad.
+- Decisiones tomadas dentro de lo autorizado: la reserva al texto cubre el caso de mapa vacío y el de prosa legacy; el memo deja de ir en negrita porque el propio documento lo nombra como parte del problema de legibilidad. La decisión de no mostrar los campos cuando el resumen no trae el bloque quedó corregida en L7.
+
+L7. (2026-12-03) Corrección pedida por el owner, verbatim: «Confirmá con una prueba qué ocurre cuando captured contiene campos válidos, pero summary está vacío o no incluye “Datos capturados”. Deben poder verse esos campos sin perder la prosa original. Si actualmente se ignoran, queda pendiente corregir ese caso.»
+- Diagnóstico confirmado: se ignoraban en los tres escenarios, por construcción. Los rows solo se usaban dentro de un segmento ya parseado, y la rama sin segmentos retornaba antes de calcularlos.
+- Fix (S12): los rows se calculan siempre. Si falta el bloque se inserta después de «Motivo» (o al inicio si no hay motivo); en la rama de prosa no parseada se muestra la prosa original más las filas; con resumen vacío, solo filas.
+- Pruebas: las dos que fijaban la decisión anterior (`keeps legacy leading prose on the unchanged fallback path` y `does not invent a captured segment when the summary has none`) se reemplazaron por tres expectativas nuevas. RED observado en los tres casos antes del fix.
+
+L8. (2026-12-03) Derivaciones pedidas por el owner antes de cerrar, todas verificadas:
+1. **Tarjetas consumidoras.** `AppointmentDetail.tsx:289` montaba la tarjeta sólo con `summary` presente, así que el fix del componente no alcanzaba al resumen vacío: ahora monta cuando hay `summary` **o** filas utilizables, y el mapa vacío sigue sin montar tarjeta. `ClientFicha.tsx:515` pasaba `"—"` como resumen, que quedaba como guion suelto junto a las filas: ahora con captura presente va cadena vacía (solo filas) y el guion sobrevive únicamente cuando no hay nada.
+2. **Mapa vacío o inválido.** Comportamiento anterior intacto: sin bloque nuevo, sin título vacío y sin párrafo vacío. Cubierto con `it.each` sobre `{}`, `null` y un mapa con solo claves desconocidas y valores en blanco.
+3. **Sin duplicados.** Con el bloque ya presente, se afirma exactamente un `Datos capturados` y exactamente una fila por campo, y que el valor viejo del bloque ya no aparece.
+4. **Validación visual de los casos nuevos.** Stories `CapturedWithoutSummary` y `CapturedWithLegacyProse` en `AppointmentDetail`, capturadas a 320, 390 y 1280 px: en resumen vacío el volcado da `prose=null` (sin párrafo hueco) y en prosa legacy la prosa se conserva literal junto a las filas. `scrollWidth == clientWidth` en documento y bloques: cero desbordamiento.
+- Pruebas existentes ajustadas porque fijaban la expectativa vieja: en `AppointmentDetail` el fixture base ya trae campos capturados, así que la tarjeta ahora debe existir (antes se afirmaba su ausencia).
