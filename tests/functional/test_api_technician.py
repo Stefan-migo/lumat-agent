@@ -293,7 +293,7 @@ def test_operator_detail_payload_carries_the_technician_field_state(client, make
 
     body = client.get(f"/panel/api/appointments/{appointment_id}").json()
 
-    assert set(body) == {"appointment", "customer", "case", "conversation_summary"}
+    assert set(body) == {"appointment", "customer", "case", "conversation_summary", "conversation_captured"}
     assert body["appointment"]["technician_state"] is None
     assert body["appointment"]["technician_state_at"] is None
     assert set(body["customer"]) == {"id", "name", "address", "comuna"}

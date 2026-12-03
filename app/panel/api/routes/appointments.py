@@ -189,6 +189,7 @@ def get_appointment(appointment_id: int, session: Session = Depends(get_db), cur
         customer=customer,
         case=case,
         conversation_summary=conversation.summary if conversation is not None else None,
+        conversation_captured=conversation.captured_data if conversation is not None else None,
     )
 
 

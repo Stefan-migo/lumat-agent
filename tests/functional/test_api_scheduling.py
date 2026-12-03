@@ -269,7 +269,8 @@ def _appointment_detail_rows(session, *, with_conversation=True, summary="Conver
     conversation = None
     if with_conversation:
         conversation = Conversation(
-            customer_id=customer.id, wa_phone=customer.phone_e164, summary=summary
+            customer_id=customer.id, wa_phone=customer.phone_e164, summary=summary,
+            captured_data={"nombre": "  Ana  ", "direccion": "Calle Uno", "urgencia": "alta"},
         )
         session.add(conversation)
         session.flush()
@@ -311,6 +312,7 @@ def test_appointment_detail_embeds_conversation_summary_and_related_records(clie
     payload = response.json()
     customer_id, customer_name, case_id, conversation_id = expected
     assert payload["conversation_summary"] == "Conversation summary"
+    assert payload["conversation_captured"] == {"name": "Ana", "address": "Calle Uno"}
     assert payload["customer"] == {"id": customer_id, "name": customer_name, "address": "Pasaje Dos 45", "comuna": "Ñuñoa"}
     assert payload["case"] == {"id": case_id, "conversation_id": conversation_id}
     assert conversation_id is not None
@@ -330,6 +332,7 @@ def test_appointment_detail_manual_case_has_no_conversation_summary(client, make
     assert response.status_code == 200
     payload = response.json()
     assert payload["conversation_summary"] is None
+    assert payload["conversation_captured"] is None
     assert payload["case"]["conversation_id"] is None
     assert payload["customer"]["id"] == expected[0]
 
