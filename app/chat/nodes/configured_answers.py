@@ -640,6 +640,13 @@ def availability_reply(session, state: ConversationState) -> str | None:
     # A named day was asked for, so its hours are the answer.
     first: date = chosen[0][1]
     hours = _join_es([f"{slot_time:%H:%M}" for _, _, slot_time in chosen])
+    # S3 (chat-seleccion-horario): record what this preview printed so the booking
+    # offer built for those very hours does not print them again. Imported here, not
+    # at module level, so the reply texts stay a leaf that does not depend on the
+    # offer node at import time.
+    from app.chat.nodes.booking import record_previewed_slots
+
+    record_previewed_slots(session, state, chosen, now)
     return render_reply(
         texts,
         "availability_preview_day",

@@ -349,3 +349,151 @@ def resolve_window(text: str, *, today: date) -> SlotWindow | None:
     if day is None and franja is None and desde is None:
         return None
     return SlotWindow(day=day, franja=franja, desde=desde)
+
+
+# --- S1/S2 (chat-seleccion-horario): the hour a customer speaks, and the
+# position of the option they mean.
+#
+# The number stays the shortcut: a bare digit is option 9, never 09:00, so the
+# clock patterns below all require a shape that cannot be a menu index.
+
+_CLOCK_SEPARATED = re.compile(r"\b(\d{1,2})\s*[:.]\s*(\d{2})(?!\d)")
+_CLOCK_WITH_HALF = re.compile(r"\b(\d{1,2})\s+y\s+(media|cuarto|\d{1,2})\b")
+_CLOCK_LESS = re.compile(r"\b(\d{1,2})\s+menos\s+(cuarto|\d{1,2})\b")
+_CLOCK_LED_IN = re.compile(r"\b(?:(?:a|para)\s+las?|las)\s+(\d{1,2})(?:\s*[:.]\s*(\d{2}))?\b")
+_CLOCK_UNITS = re.compile(r"\b(\d{1,2})\s*(?:hrs?|horas?|hs)\b")
+_CLOCK_MERIDIEM = re.compile(r"\b(\d{1,2})\s*([ap])\.?\s?m\.?\b")
+_CLOCK_TAIL_PART = re.compile(r"\s*de\s+la\s+(manana|tarde|noche)\b")
+_CLOCK_TAIL_MERIDIEM = re.compile(r"\s*([ap])\.?\s?m\.?\b")
+# A floor or an approximation is not the one hour the customer chose: "después de
+# las 17 hrs" asks for the window from 17:00, and `resolve_window` already owns
+# that answer. Reading it as 17:00 booked a slot the customer asked to widen from.
+_CLOCK_FLOOR = re.compile(
+    r"\b(?:despues\s+de|desde|a\s+partir\s+de|cerca\s+de|alrededor\s+de|tipo|mas\s+tarde|mas\s+temprano)\b"
+)
+
+_CLOCK_FRACTIONS = {"media": 30, "cuarto": 15}
+_PART_OFFSET = {"manana": 0, "tarde": 12, "noche": 12}
+
+# A message chooses an hour only when choosing is all it does. These are the words
+# that may surround a choice without making it something else: politeness, the act
+# of choosing, the day or franja it names and the clock's own vocabulary.
+_CHOICE_WORDS = frozenset({
+    "si", "ok", "oka", "dale", "bueno", "buenisimo", "perfecto", "joya", "genial",
+    "gracias", "por", "favor", "quiero", "prefiero", "elijo", "reservame", "reserva",
+    "reservar", "reservo", "agendame", "agenda", "agendar", "agendo", "me", "quedo",
+    "queda", "quedaria", "con", "esa", "ese", "opcion", "opciones", "horario",
+    "horarios", "numero", "nro", "la", "el", "los", "las", "de", "del", "a", "al",
+    "para", "en", "hora", "horas", "dia", "dias", "fecha", "esta", "este", "es",
+    "son", "seria", "ahi", "manana", "tarde", "noche", "madrugada", "temprano",
+    "mediodia", "am", "pm", "m", "p", "hs", "hrs", "y", "media", "cuarto", "menos",
+})
+_WEEKDAY_WORDS = frozenset(_fold(name) for name in _WEEKDAY_LABELS)
+_DIGITS = re.compile(r"\b\d{1,2}\b")
+_WORDS = re.compile(r"[a-z\u00f1]+")
+
+_ORDINALS = {
+    "primera": 1, "primero": 1, "segunda": 2, "segundo": 2,
+    "tercera": 3, "tercero": 3, "cuarta": 4, "cuarto": 4,
+    "quinta": 5, "quinto": 5, "sexta": 6, "sexto": 6,
+    "septima": 7, "septimo": 7, "octava": 8, "octavo": 8,
+}
+_ORDINAL_LEAD = re.compile(r"^(?:\s*(?:opcion|numero|nro\.?|n°|la|el)\b)*\s*")
+_ORDINAL_TAIL = re.compile(r"\s*(?:opcion|horario|numero|nro\.?)?\s*$")
+
+
+def spoken_clock(value: str) -> time | None:
+    """The exact clock time a customer spoke, or None when they spoke none.
+
+    "9:30", "9.30", "9 y media", "a las 9", "10 am" and "3 pm" are all the same
+    choice, which is what the owner asked for. It stays safe because a clock is
+    never a menu index: "9" alone keeps meaning option 9.
+    """
+    normalized = _fold(value)
+    if _CLOCK_FLOOR.search(normalized):
+        return None
+    hour, minute, end = _clock_digits(normalized)
+    if hour is None:
+        return None
+    tail = normalized[end:]
+    part = _CLOCK_TAIL_PART.match(tail)
+    if part:
+        hour += _PART_OFFSET[part.group(1)]
+    else:
+        meridiem = _CLOCK_TAIL_MERIDIEM.match(tail)
+        if meridiem:
+            hour = _with_meridiem(hour, meridiem.group(1))
+    total = hour * 60 + minute
+    # A minute that is not a minute is not a clock: "9 y 65" used to roll into
+    # 10:05 and "13.75" into 14:15 (independent verification, 2026-12-03).
+    if not 0 <= total < 24 * 60 or not -59 <= minute <= 59:
+        return None
+    return time(total // 60, total % 60)
+
+
+def choice_clock(value: str) -> time | None:
+    """The hour this message chooses, or None when the message does more than choose.
+
+    Independent verification (2026-12-03) reproduced a blocker: with an offer open,
+    "no puedo, tengo turno a las 9 y 30", "¿cuánto sale a las 9:30?" and "Calle 9 y
+    30" all booked 09:30, because a clock anywhere in the sentence counted as the
+    choice. Booking is what the customer cannot take back, so the safer answer is
+    the offer left open: a message chooses only when everything in it is a choice,
+    a day, a franja or politeness, and never when it asks something.
+    """
+    if "?" in value or "¿" in value:
+        return None
+    normalized = _fold(value)
+    clock = spoken_clock(normalized)
+    if clock is None:
+        return None
+    residue = _DIGITS.sub(" ", normalized)
+    for word in _WORDS.findall(residue):
+        if word not in _CHOICE_WORDS and word not in _WEEKDAY_WORDS:
+            return None
+    return clock
+
+
+def ordinal_position(value: str) -> int | None:
+    """The position "la segunda" names, 1-based, or None when it names no ordinal.
+
+    Only a whole word is accepted, so "9 y cuarto" stays a clock and never
+    becomes option 4.
+    """
+    normalized = _ORDINAL_LEAD.sub("", _fold(value)).strip(" .,!¿?¡")
+    return _ORDINALS.get(_ORDINAL_TAIL.sub("", normalized))
+
+
+def _clock_digits(normalized: str) -> tuple[int | None, int, int]:
+    """The first clock shape in the text, as (hour, signed minute, end offset)."""
+    for pattern in (_CLOCK_SEPARATED, _CLOCK_WITH_HALF, _CLOCK_LESS, _CLOCK_LED_IN, _CLOCK_UNITS):
+        match = pattern.search(normalized)
+        if match is None:
+            continue
+        hour = int(match.group(1))
+        minute = _clock_minute(pattern, match)
+        return hour, minute, match.end()
+    match = _CLOCK_MERIDIEM.search(normalized)
+    if match is not None:
+        return _with_meridiem(int(match.group(1)), match.group(2)), 0, match.end()
+    return None, 0, 0
+
+
+def _clock_minute(pattern: re.Pattern[str], match: re.Match[str]) -> int:
+    if pattern is _CLOCK_SEPARATED:
+        return int(match.group(2))
+    if pattern is _CLOCK_WITH_HALF:
+        return _fraction(match.group(2))
+    if pattern is _CLOCK_LESS:
+        return -_fraction(match.group(2))
+    if pattern is _CLOCK_LED_IN:
+        return int(match.group(2) or 0)
+    return 0
+
+
+def _fraction(word: str) -> int:
+    return _CLOCK_FRACTIONS[word] if word in _CLOCK_FRACTIONS else int(word)
+
+
+def _with_meridiem(hour: int, letter: str) -> int:
+    return hour + 12 if letter == "p" and hour < 12 else (0 if letter == "a" and hour == 12 else hour)
