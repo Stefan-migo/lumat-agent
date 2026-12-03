@@ -131,3 +131,30 @@ missing coordinates renders no link either in the API response or in the compone
 L8 (gates): backend `bash scripts/test.sh focused` on webhook ingest, chat capture, address validation
 and the conversation API → 109 passed; `bash scripts/test.sh quick` → exit 0. Panel `npm test` → 123
 files / 1.478 tests passed; `npm run build` (which runs `tsc -b`) → exit 0.
+
+L9 (independent verification, 2026-12-03 — no blockers, two advisories):
+- Holds, with probes: `read_pin` never returns a partial or non-finite pair (bool, `91`, `181`, `"nan"`,
+  `"inf"`, `location` that is not a dict), and a pin with a usable label and broken coordinates writes
+  the address with the pair NULL; `MEDIA_EVIDENCE_TYPES`, `handoff_gate` and `booking` are untouched
+  (`git diff` empty), a pin is not media evidence and does not trip the complaint gate; a pin in a
+  human-owned conversation is silent and consumed; the sweep processes a location row once; and the
+  bubble HTML for text, image, sticker and audio is byte-identical to `05b0ba7f2`.
+- Advisory 1, deliberate and now pinned: a pin arriving while consent is being re-asked charges the
+  consent budget, so two pins escalate to `consent_unclear` → a human. That state is new (before this
+  block a pin did nothing), and it is parity with stickers, so it stays and a test says it is on
+  purpose.
+- Advisory 2, already the L2 boundary: a pin consumed when the address is not the pending field is
+  marked `PROCESSED` and its address is not reused later.
+- Duplicated rule removed: `ConversationThread` re-implemented the finiteness and range check beside
+  `read_pin`; it is now `hasValidCoordinates` in `web/src/lib/maps.ts`, the client's single predicate,
+  used once.
+- The verifier reported three local `test_api_conduct_settings` failures that do not reproduce on a
+  clean test database: its probes had truncated tables in this worktree's DB. `test-db.sh down && up`
+  then the file alone → 13 passed. Environment, not the change; CI on `7297760d0` was green.
+
+L10 (promoted probes): nine verifier probes are committed tests — `test_location_pin.py` (pair
+validation matrix), `test_capture_address_validation.py` (unusable coordinates write no pair; a later
+extracted address cannot drift from the stored pair; re-ask without writing when another field is
+pending; the deliberate consent escalation), `test_webhook_ingest.py` (silent pin in a human-owned
+conversation; one-time sweep), `test_api_conversations_media.py` (invalid coordinates never exposed),
+and the panel's "a pin the API could not validate" rendering case.

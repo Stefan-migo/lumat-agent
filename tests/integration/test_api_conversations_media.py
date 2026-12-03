@@ -89,6 +89,38 @@ def test_location_messages_expose_valid_pin_payload_only(client, migrated_db):
     assert "location" not in messages[invalid_id]
 
 
+def test_invalid_pin_coordinates_are_never_exposed(client, migrated_db):
+    invalid_locations = [
+        {"latitude": True, "longitude": -70.66},
+        {"latitude": 91, "longitude": -70.66},
+        {"latitude": -33.45, "longitude": 181},
+        {"latitude": "nan", "longitude": -70.66},
+        {"latitude": -33.45},
+    ]
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56977776666")
+        session.add(customer)
+        session.flush()
+        conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
+        session.add(conversation)
+        session.flush()
+        for index, location in enumerate(invalid_locations):
+            session.add(Message(
+                wamid=f"wamid.location.invalid.{index}", conversation_id=conversation.id,
+                direction=MessageDirection.INBOUND, msg_type=MessageType.LOCATION,
+                payload={"type": "location", "location": location},
+                status=MessageStatus.RECEIVED,
+            ))
+        session.commit()
+        conversation_id = conversation.id
+
+    _login(client)
+    response = client.get(f"/panel/api/conversations/{conversation_id}")
+    assert response.status_code == 200
+    assert len(response.json()["messages"]) == len(invalid_locations)
+    assert all("location" not in item for item in response.json()["messages"])
+
+
 def test_downloaded_media_is_stored_and_served_inline(
     client, monkeypatch, tmp_path, migrated_db, mock_openai_chat, mock_meta_send
 ):

@@ -227,6 +227,24 @@ describe('conversation message media', () => {
     expect(screen.queryByText('undefined')).not.toBeInTheDocument();
   });
 
+  it('renders no map link for a pin the API could not validate', () => {
+    const invalidPins: Message[] = [
+      { ...thread.messages[0], msg_type: 'location', location: { latitude: '33.45', longitude: '-70.66' } as unknown as NonNullable<Message['location']> },
+      { ...thread.messages[0], msg_type: 'location', location: null as unknown as NonNullable<Message['location']> },
+      { ...thread.messages[0], msg_type: 'location', location: { latitude: 91, longitude: -70.66 } },
+      { ...thread.messages[0], msg_type: 'location', location: { latitude: -33.45, longitude: 181 } },
+      { ...thread.messages[0], msg_type: 'location', location: { latitude: Number.NaN, longitude: -70.66 } },
+      { ...thread.messages[0], msg_type: 'location', location: { latitude: Number.POSITIVE_INFINITY, longitude: -70.66 } },
+      { ...thread.messages[0], msg_type: 'text', location: { latitude: -33.45, longitude: -70.66 } },
+    ];
+
+    const { rerender } = render(<ConversationThread data={{ ...thread, messages: [invalidPins[0]!] }} state="ready" />);
+    for (const pin of invalidPins) {
+      rerender(<ConversationThread data={{ ...thread, messages: [pin] }} state="ready" />);
+      expect(document.querySelector('.address-link')).toBeNull();
+    }
+  });
+
   it('keeps text messages exactly as before', () => {
     render(<ConversationThread data={{ ...thread, messages: [{ ...thread.messages[0], text: 'Hola', media_url: null }] }} state="ready" />);
     const bubble = screen.getByText('Hola').closest('.ai-agent-grammar__bubble');

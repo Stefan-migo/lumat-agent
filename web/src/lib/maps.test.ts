@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mapsUrl } from './maps';
+import { hasValidCoordinates, mapsUrl } from './maps';
 
 describe('mapsUrl', () => {
   it('encodes text searches exactly as the operator pages do', () => {
@@ -18,5 +18,20 @@ describe('mapsUrl', () => {
     expect(mapsUrl({ latitude: -33.4489, longitude: -70.6693 })).toBe(
       'https://www.google.com/maps/search/?api=1&query=-33.4489%2C-70.6693',
     );
+  });
+});
+
+describe('hasValidCoordinates', () => {
+  it.each([
+    ['complete finite pair', { latitude: -33.45, longitude: -70.66 }, true],
+    ['missing latitude', { longitude: -70.66 }, false],
+    ['null', null, false],
+    ['string coordinates', { latitude: '33.45', longitude: '-70.66' }, false],
+    ['latitude 91', { latitude: 91, longitude: -70.66 }, false],
+    ['longitude 181', { latitude: -33.45, longitude: 181 }, false],
+    ['NaN', { latitude: Number.NaN, longitude: -70.66 }, false],
+    ['Infinity', { latitude: Number.POSITIVE_INFINITY, longitude: -70.66 }, false],
+  ])('%s', (_label, location, expected) => {
+    expect(hasValidCoordinates(location)).toBe(expected);
   });
 });

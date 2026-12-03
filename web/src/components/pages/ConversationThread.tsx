@@ -21,7 +21,7 @@ import { CollapsibleMessages } from "../shared/CollapsibleMessages";
 import { caseStatusLabel, caseStatusTone, conversationLabel } from "../shared/toneMaps";
 import { pathForRoute } from "../domain/panelRoutes";
 import { realtimeClient, type ConnectionStatus } from "../../realtime";
-import { mapsUrl } from "../../lib/maps";
+import { hasValidCoordinates, mapsUrl } from "../../lib/maps";
 import "./ConversationThread.css";
 
 export interface ConversationThreadProps { conversationId?: number; data?: ThreadData | null; state?: AsyncDataState | "stale"; customerName?: (id: number) => string; refreshKey?: number; onMutate?: () => void; onBack?: () => void; interactive?: boolean; }
@@ -42,9 +42,7 @@ function MessageBubble({ message, customerId, customerName }: { message: Message
   const mediaLabel = message.caption || message.filename || "Archivo adjunto";
   const unavailable = hasMedia && message.media_available === false;
   const location = message.location;
-  const validLocation = message.msg_type === "location"
-    && typeof location?.latitude === "number" && Number.isFinite(location.latitude) && location.latitude >= -90 && location.latitude <= 90
-    && typeof location.longitude === "number" && Number.isFinite(location.longitude) && location.longitude >= -180 && location.longitude <= 180;
+  const validLocation = message.msg_type === "location" && hasValidCoordinates(location);
   const locationLabel = location?.name || location?.address || "Ubicación compartida";
   const mediaContent = !hasMedia ? null : unavailable ? <p className="conversation-thread__media-unavailable" role="status">Este archivo no está disponible.</p> : mediaUrl ? (() => {
     switch (message.msg_type) {

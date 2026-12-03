@@ -242,6 +242,71 @@ def test_location_webhook_pin_reaches_pending_address_capture(
         assert any("Recibí tu ubicación." in reply for reply in replies)
 
 
+def test_pin_in_human_owned_conversation_is_silent_and_consumed(client, monkeypatch):
+    from webhook_helpers import location_message
+
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56912345678")
+        session.add(customer)
+        session.flush()
+        conversation = Conversation(
+            customer_id=customer.id, wa_phone=customer.phone_e164,
+            state=ConversationState.HUMAN,
+        )
+        session.add(conversation)
+        session.commit()
+        conversation_id = conversation.id
+
+    monkeypatch.setattr(
+        ingest, "deliver_outbound",
+        lambda *args: pytest.fail("human-owned conversations must not send outbound messages"),
+    )
+    response = _post(client, _payload([
+        location_message("wamid.human-pin", -33.45, -70.66, address="Calle 1")
+    ]))
+
+    assert response.status_code == 200
+    with SessionLocal() as session:
+        inbound = session.scalar(select(Message).where(Message.wamid == "wamid.human-pin"))
+        outbound = list(session.scalars(select(Message).where(
+            Message.conversation_id == conversation_id,
+            Message.direction == MessageDirection.OUTBOUND,
+        )))
+        assert inbound.status == MessageStatus.PROCESSED
+        assert outbound == []
+
+
+def test_location_row_is_swept_once_and_marked_processed(migrated_db, monkeypatch):
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56912345678")
+        session.add(customer)
+        session.flush()
+        conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
+        session.add(conversation)
+        session.flush()
+        message = Message(
+            wamid="wamid.location-sweep-once", conversation_id=conversation.id,
+            direction=MessageDirection.INBOUND, msg_type=MessageType.LOCATION,
+            payload={"type": "location", "location": {"latitude": -33.45, "longitude": -70.66}},
+            status=MessageStatus.PROCESSED,
+        )
+        session.add(message)
+        session.commit()
+        message_id = message.id
+        message.status = MessageStatus.RECEIVED
+        session.commit()
+
+    turn_calls = []
+    monkeypatch.setattr(ingest, "run_conversation", lambda session, message: turn_calls.append(message.id))
+    monkeypatch.setattr(ingest, "deliver_outbound", lambda *args: None)
+    assert ingest.sweep_received() == 1
+    assert ingest.sweep_received() == 0
+    assert ingest.sweep_received() == 0
+    with SessionLocal() as session:
+        assert session.get(Message, message_id).status == MessageStatus.PROCESSED
+    assert turn_calls == [message_id]
+
+
 def test_location_message_opens_a_turn_and_text_still_opens_a_turn(migrated_db, monkeypatch):
     calls = []
     monkeypatch.setattr(ingest, "run_conversation", lambda session, message: calls.append(message.msg_type))

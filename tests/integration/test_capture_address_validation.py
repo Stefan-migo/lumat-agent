@@ -182,6 +182,125 @@ def test_location_pin_with_unclear_coordinates_does_not_capture_address_or_write
     assert stored["direccion_lon"] is None
 
 
+@pytest.mark.parametrize("latitude", [True, 91, 181, None, "nan", "unreadable"])
+def test_pin_with_unusable_coordinates_writes_the_address_but_no_pair(latitude):
+    customer_id, conversation_id = _start_capture()
+    with SessionLocal() as session:
+        session.add(Message(
+            wamid=f"wamid.pin-unusable-{latitude}", conversation_id=conversation_id,
+            direction=MessageDirection.INBOUND, msg_type=MessageType.LOCATION,
+            status=MessageStatus.PROCESSING,
+            payload={"type": "location", "location": {
+                "latitude": latitude, "longitude": -70.66,
+                "address": "Calle El Roble 10",
+            }},
+        ))
+        session.commit()
+        state = ConversationState.from_db(session, conversation_id)
+        state.captured = {
+            "failure": "no enciende", "equipment": "unknown", "comuna": "Ñuñoa",
+            "availability": "mañana", "name": "Ana", "email": "ana@example.cl",
+            "consent": "sí", "_pending": ["address"], "_asked": {"address": 1},
+        }
+
+    result = capture_node.capture(state)
+    stored = _read_customer(customer_id)
+
+    assert result["captured"]["address"] == "Calle El Roble 10"
+    assert stored["address"] == "Calle El Roble 10"
+    assert stored["direccion_lat"] is None
+    assert stored["direccion_lon"] is None
+
+
+def test_a_later_extracted_address_cannot_drift_from_the_stored_pin_pair():
+    customer_id, conversation_id = _start_capture()
+    with SessionLocal() as session:
+        session.add(Message(
+            wamid="wamid.pin-no-drift", conversation_id=conversation_id,
+            direction=MessageDirection.INBOUND, msg_type=MessageType.LOCATION,
+            status=MessageStatus.PROCESSING,
+            payload={"type": "location", "location": {
+                "latitude": -33.45, "longitude": -70.66,
+                "address": "Avenida Siempre Viva 742",
+            }},
+        ))
+        session.commit()
+        state = ConversationState.from_db(session, conversation_id)
+        state.captured = {
+            "failure": "no enciende", "equipment": "unknown", "comuna": "Ñuñoa",
+            "availability": "mañana", "name": "Ana", "email": "ana@example.cl",
+            "consent": "sí", "_pending": ["address"], "_asked": {"address": 1},
+        }
+
+    capture_node.capture(state)
+    before = _read_customer(customer_id)
+    later = _pending_address_state(
+        customer_id, conversation_id, "Avenida Irarrázaval 40",
+        captured={"address": "Avenida Siempre Viva 742", "direccion_lat": -33.45,
+                  "direccion_lon": -70.66, "direccion_estado": "cliente",
+                  "direccion_fuente": "cliente"},
+    )
+    capture_node.capture(later)
+
+    assert _read_customer(customer_id) == before
+    assert before["address"] == "Avenida Siempre Viva 742"
+    assert before["direccion_lat"] == -33.45
+    assert before["direccion_lon"] == -70.66
+
+
+@pytest.mark.parametrize(
+    ("pending", "expected_reply"),
+    [
+        (["name"], "Entiendo. ¿Cuál es tu nombre?"),
+        ("consent", "Necesito que me confirmes si autorizas guardar tus datos. Responde sí o no."),
+    ],
+)
+def test_pin_when_address_is_not_pending_reasks_and_writes_nothing(pending, expected_reply):
+    customer_id, conversation_id = _start_capture()
+    before = _read_customer(customer_id)
+    with SessionLocal() as session:
+        session.add(Message(
+            wamid=f"wamid.pin-not-address-{pending}", conversation_id=conversation_id,
+            direction=MessageDirection.INBOUND, msg_type=MessageType.LOCATION,
+            status=MessageStatus.PROCESSING,
+            payload={"type": "location", "location": {
+                "latitude": -33.45, "longitude": -70.66,
+                "address": "Avenida Siempre Viva 742",
+            }},
+        ))
+        session.commit()
+        state = ConversationState.from_db(session, conversation_id)
+        state.captured = {"_pending": pending, "_asked": {"consent": 1} if pending == "consent" else {}}
+
+    result = capture_node.capture(state)
+
+    assert result["replies"] == [expected_reply]
+    assert _read_customer(customer_id) == before
+
+
+def test_two_pins_during_consent_deliberately_charge_the_consent_budget_to_handoff():
+    customer_id, conversation_id = _start_capture()
+    captured = {"_pending": "consent", "_asked": {"consent": 1}}
+    replies = []
+    for _ in range(2):
+        state = ConversationState(
+            customer_id=customer_id, conversation_id=conversation_id,
+            phone="+56912345678", captured=captured, extracted={},
+            window=[{"msg_type": "location", "payload": {"type": "location", "location": {
+                "latitude": -33.45, "longitude": -70.66,
+                "address": "Avenida Siempre Viva 742",
+            }}}],
+        )
+        result = capture_node.capture(state)
+        captured = result["captured"]
+        replies.extend(result["replies"])
+
+    assert result["next_step"] == "handoff"
+    assert result["escalate_reason"] == "consent_unclear"
+    assert len(replies) == 2
+    assert _read_customer(customer_id)["address"] is None
+
+
 def test_pin_with_unreadable_coordinates_uses_its_address_but_writes_no_coordinates():
     customer_id, conversation_id = _start_capture()
     with SessionLocal() as session:
