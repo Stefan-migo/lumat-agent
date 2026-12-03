@@ -34,6 +34,7 @@ EXPECTED_KEYS = {
     "booking_no_more_today",
     "booking_window_unavailable",
     "booking_unclear",
+    "booking_pick_offered",
     "booking_confirmed",
     "manage_no_visits",
     "manage_confirm_cancel",

@@ -4,7 +4,15 @@ from datetime import date, datetime, time, timezone
 
 import pytest
 
-from app.chat.slot_window import SlotWindow, resolve_window, slot_label, when_label, window_label
+from app.chat.slot_window import (
+    SlotWindow,
+    ordinal_position,
+    resolve_window,
+    slot_label,
+    spoken_clock,
+    when_label,
+    window_label,
+)
 
 # 2026-10-27 is a Tuesday: every expectation below is anchored to the day the
 # production conversation and the three harness conversations actually happened.
@@ -353,3 +361,71 @@ def test_a_meridiem_decides_the_half_of_the_day(text, expected):
 
     assert window is not None
     assert window.desde == expected
+
+
+# --- S1/S2 (chat-seleccion-horario): the hour a customer speaks, and the
+# position of the option they pick. The number stays the shortcut, so a bare
+# digit is still an index and never a clock.
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("9:30", time(9, 30)),
+        ("09:30", time(9, 30)),
+        ("9.30", time(9, 30)),
+        ("9 y media", time(9, 30)),
+        ("9 y 30", time(9, 30)),
+        ("9 y cuarto", time(9, 15)),
+        ("a las 9:30", time(9, 30)),
+        ("sí, a las 9:30", time(9, 30)),
+        ("el sábado a las 9 y media", time(9, 30)),
+        ("a las 9", time(9, 0)),
+        ("9 hs", time(9, 0)),
+        ("10 am", time(10, 0)),
+        ("3 pm", time(15, 0)),
+    ],
+)
+def test_a_spoken_hour_is_read_as_a_clock(text, expected):
+    assert spoken_clock(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text", ["después de las 17 hrs", "desde las 9", "cerca de las 9", "a partir de las 09:30"]
+)
+def test_a_floor_or_an_approximation_is_not_the_chosen_hour(text):
+    """The window path owns these: "después de las 17 hrs" widens, it does not book.
+
+    Reading it as 17:00 booked a slot the customer had just asked to widen from
+    (`test_hour_request_includes_exact_floor_and_excludes_earlier_slots`).
+    """
+    assert spoken_clock(text) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["9", "2", "la segunda", "el sábado", "más horarios", "no me sirve", ""],
+)
+def test_a_bare_digit_or_a_plain_day_is_not_a_clock(text):
+    """The number is the shortcut: "9" is option 9, never 09:00."""
+    assert spoken_clock(text) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("la segunda", 2),
+        ("segunda", 2),
+        ("el segundo", 2),
+        ("la primera", 1),
+        ("la tercera", 3),
+        ("opción la segunda", 2),
+    ],
+)
+def test_an_ordinal_names_a_position_in_the_offer(text, expected):
+    assert ordinal_position(text) == expected
+
+
+@pytest.mark.parametrize("text", ["la 2", "2", "9:30", "el sábado", ""])
+def test_a_digit_is_not_an_ordinal_word(text):
+    assert ordinal_position(text) is None

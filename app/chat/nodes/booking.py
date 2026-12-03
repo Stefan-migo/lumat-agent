@@ -11,8 +11,10 @@ from sqlalchemy import select
 from app.chat.nodes.replies import render_reply
 from app.chat.slot_window import (
     SlotWindow,
+    ordinal_position,
     resolve_window,
     slot_label,
+    spoken_clock,
     when_label,
     window_label,
 )
@@ -85,6 +87,67 @@ def _persist_offer(session, state: ConversationState, offer: dict | None) -> Non
     else:
         captured["_booking_offer"] = offer
     conversation.captured_data = captured
+
+
+# The weekday a slot falls on is read from the offer's own wording (`slot_label`
+# renders "Sábado 05/12 a las 09:30"), never from a second name table.
+
+
+def _moment_label(window: SlotWindow | None) -> str:
+    """The moment a pick prompt names; window_label already carries the article."""
+    return window_label(window) if window is not None else "ese día"
+
+
+def _page_key(slots: list[dict]) -> list[list[str]]:
+    """A page as the pair that identifies it: date and time."""
+    return [[slot["date"], slot["time"]] for slot in slots]
+
+
+def record_previewed_slots(
+    session, state: ConversationState, assignments: list[tuple[int, date, time]], now: datetime
+) -> None:
+    """Remember the hours a preview just printed, so the offer never repeats them.
+
+    S3 (chat-seleccion-horario): this is a note, not an offer. It creates no
+    `_booking_offer`, so it cannot route a later turn into `booking` and cannot
+    book anything before capture is complete; it only lets `_new_offer` recognise
+    the page it must not print a second time.
+    """
+    conversation = session.get(Conversation, state.conversation_id)
+    if conversation is None:
+        return
+    captured = dict(conversation.captured_data or {})
+    captured["_booking_preview"] = {
+        "slots": [[day.isoformat(), clock.isoformat()] for _technician, day, clock in assignments],
+        "created_at": now.isoformat(),
+    }
+    conversation.captured_data = captured
+
+
+def _previewed_page(session, state: ConversationState, now: datetime) -> list[list[str]] | None:
+    """The page a fresh preview listed, or None when there is nothing to compare."""
+    conversation = session.get(Conversation, state.conversation_id)
+    preview = ((conversation.captured_data if conversation is not None else None) or {}).get(
+        "_booking_preview"
+    )
+    if not preview:
+        return None
+    try:
+        created_at = datetime.fromisoformat(preview["created_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if created_at.tzinfo is None or now - created_at > OFFER_TTL:
+        return None
+    return preview.get("slots") or None
+
+
+def _clear_preview(session, state: ConversationState) -> None:
+    conversation = session.get(Conversation, state.conversation_id)
+    if conversation is None:
+        return
+    captured = dict(conversation.captured_data or {})
+    if captured.pop("_booking_preview", None) is not None:
+        conversation.captured_data = captured
 
 
 def _options(slots: list[dict]) -> str:
@@ -231,15 +294,26 @@ def _new_offer(
         return {"next_step": "handoff", "escalate": True, "escalate_reason": "booking_unavailable"}
     universe = _slot_entries(assignments)
     slots = universe[:PAGE_SIZE]
+    offer = {
+        "slots": slots, "universe": universe, "shown": len(slots),
+        "created_at": now.isoformat(), "attempts": attempts,
+    }
+    # S3 (chat-seleccion-horario): the preview and this offer are two formatters of
+    # the same three hours, so a customer who refined the preview used to read them
+    # twice in a row, first unnumbered and then numbered. The marker makes the
+    # duplicate impossible without turning the preview into a booking offer: it
+    # grants no authority, it only names the page that must not be printed again.
+    if _previewed_page(session, state, now) == _page_key(slots):
+        _clear_preview(session, state)
+        _persist_offer(session, state, offer)
+        return {"next_step": "end", "replies": [
+            render_reply(texts, "booking_pick_offered", momento=_moment_label(window))
+        ]}
     # S10: a preference the parser cannot read rebuilds the offer for the day it did
     # read, which can be the very page already on screen. Printing it again is the
     # loop production #23 sat in for four turns, so the caller is told instead.
     if unchanged_against is not None and slots == (unchanged_against.get("slots") or []):
         return {"next_step": "end", "_unchanged_offer": True}
-    offer = {
-        "slots": slots, "universe": universe, "shown": len(slots),
-        "created_at": now.isoformat(), "attempts": attempts,
-    }
     _persist_offer(session, state, offer)
     if widened:
         return {"next_step": "end", "replies": [
@@ -306,16 +380,52 @@ def is_offer_answer(text: str, slots: list[dict], *, today: date) -> bool:
 
 
 def _resolve(text: str, slots: list[dict]) -> int | None:
-    match = re.fullmatch(r"\s*(?:(?:opcion|horario)\s*)?(\d+)\s*", _fold(text))
+    """The one slot the customer chose, or None when the message names none.
+
+    S1/S2 (chat-seleccion-horario): the number is a shortcut, not the obligation.
+    The owner's decision was to accept the natural shapes —"sí, a las 9:30", "la
+    segunda", "el sábado a las 9 y media"— resolved against the page on screen.
+    Before this, only the number and the exact label selected, so a spoken hour fell
+    through to `resolve_window`, rebuilt the window and, when the rebuild landed on
+    the same page, was reported as a misunderstanding that spent the single
+    clarification.
+    """
+    normalized = _fold(text)
+    match = re.fullmatch(r"\s*(?:(?:la|el|opcion|horario|numero|nro\.?)\s*)?(\d+)\s*", normalized)
     if match:
         index = int(match.group(1)) - 1
         return index if 0 <= index < len(slots) else None
-    normalized = _fold(text)
+    position = ordinal_position(normalized)
+    if position is not None:
+        return position - 1 if 0 <= position - 1 < len(slots) else None
     matches = [
         index for index, slot in enumerate(slots)
         if normalized in _accepted_slot_spellings(slot)
     ]
-    return matches[0] if len(matches) == 1 else None
+    if matches:
+        return matches[0] if len(matches) == 1 else None
+    clock = spoken_clock(normalized)
+    if clock is None:
+        return None
+    # An hour the page does not hold is not a selection: the caller keeps its
+    # window path, so "11:45" can never be read as the nearest slot.
+    candidates = [
+        index for index, slot in enumerate(slots)
+        if time.fromisoformat(slot["time"]) == clock
+    ]
+    if len(candidates) > 1:
+        candidates = [
+            index for index in candidates if _names_the_slot_day(normalized, slots[index])
+        ]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _names_the_slot_day(normalized: str, slot: dict) -> bool:
+    """Whether the message also names the day of this slot ("el sábado a las 9")."""
+    day = date.fromisoformat(slot["date"])
+    clock = time.fromisoformat(slot["time"])
+    weekday = _fold(slot_label(day, clock)).split()[0]
+    return _fold(f"{day:%d/%m}") in normalized or weekday in normalized
 
 
 def _accepted_slot_spellings(slot: dict) -> set[str]:
