@@ -257,7 +257,6 @@ export function AppointmentDetail({ appointmentId, role, data: controlledData, s
             <div className="appointment-detail__date-copy"><strong>{DATE_LONG_FORMAT.format(localStart)}</strong><span>{localStart.getFullYear()}</span></div>
             <div className="appointment-detail__time"><Icon icon={Clock3} /><strong>{TIME_FORMAT.format(localStart)}</strong><span>Hora de inicio</span></div>
           </div>
-          <div className="appointment-detail__sync"><Icon icon={CalendarCheck} /><span>Estado del calendario no disponible</span></div>
           <div className="appointment-detail__address"><strong>Dirección</strong>{customer.address ? <a className="address-link" href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([customer.address, customer.comuna].filter(Boolean).join(', '))}`}><Icon icon={ExternalLink} size="sm" />{[customer.address, customer.comuna].filter(Boolean).join(', ')}</a> : <span>Dirección no registrada</span>}</div>
         </Card>
         <Card title="Cliente" icon={UserRound} className="appointment-detail__people">
@@ -287,7 +286,7 @@ export function AppointmentDetail({ appointmentId, role, data: controlledData, s
           </div> : <p className="appointment-detail__field-note">Podrás avisar al cliente desde 60 minutos antes de la visita.</p>}
         </Card>
       </div> : null) : <div className="detail-region__main">
-        {summary ? <Card title="Resumen de la conversación"><ConversationSummary summary={summary} /></Card> : null}
+        {summary ? <Card title="Resumen de la conversación"><ConversationSummary summary={summary} captured={detail.conversation_captured} /></Card> : null}
         <Card title="Historial de la visita" icon={FileText} className="appointment-detail__history">
           {appointment.history.length ? <ol aria-label="Historial de la visita">
             {appointment.history.map((entry) => <li key={entry.id}>

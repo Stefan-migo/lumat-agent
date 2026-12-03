@@ -52,12 +52,46 @@ describe("PanelShell rail contract (2C-1)", () => {
     const dialog = screen.getByRole("dialog", { name: "Notificaciones" });
     expect(within(dialog).getByText("2 nuevas")).toBeInTheDocument();
     expect(within(dialog).getByRole("tab", { name: "No leídas 2" })).toBeInTheDocument();
-    expect(within(dialog).getAllByRole("listitem")).toHaveLength(3);
-    await user.click(within(dialog).getByRole("tab", { name: "No leídas 2" }));
     expect(within(dialog).getAllByRole("listitem")).toHaveLength(2);
     expect(within(dialog).queryByText("Documento procesado")).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("tab", { name: "Todas" }));
+    expect(within(dialog).getAllByRole("listitem")).toHaveLength(3);
+    expect(within(dialog).getByText("Documento procesado")).toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Marcar todas como leídas" }));
     expect(onMarkAllNotificationsRead).toHaveBeenCalledOnce();
+  });
+
+  it("opens on all notifications when there are no unread notifications", async () => {
+    const user = userEvent.setup();
+    const allRead = notifications.map((notification) => ({ ...notification, read_at: "2026-10-01T13:00:00Z" }));
+    render(<PanelShell user={admin} notifications={allRead} notificationState={{ status: "ready", unread: 0 }}><p>Contenido</p></PanelShell>);
+    await user.click(within(document.querySelector(".panel-shell__header-actions") as HTMLElement).getByRole("button", { name: "Notificaciones" }));
+    const dialog = screen.getByRole("dialog", { name: "Notificaciones" });
+    expect(within(dialog).getByRole("tab", { name: "Todas" })).toHaveAttribute("aria-selected", "true");
+    expect(within(dialog).getAllByRole("listitem")).toHaveLength(3);
+  });
+
+  it("resolves the notification tab again after closing and reopening", async () => {
+    const user = userEvent.setup();
+    const { container } = render(<PanelShell user={admin} notifications={notifications} notificationState={{ status: "ready", unread: 2 }}><p>Contenido</p></PanelShell>);
+    const header = within(container.querySelector(".panel-shell__header-actions") as HTMLElement);
+    await user.click(header.getByRole("button", { name: "Notificaciones (2 sin leer)" }));
+    const dialog = screen.getByRole("dialog", { name: "Notificaciones" });
+    await user.click(within(dialog).getByRole("tab", { name: "Todas" }));
+    await user.click(within(dialog).getByRole("button", { name: "Cerrar notificaciones" }));
+    await user.click(header.getByRole("button", { name: "Notificaciones (2 sin leer)" }));
+    expect(within(screen.getByRole("dialog", { name: "Notificaciones" })).getByRole("tab", { name: "No leídas 2" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("does not change the selected tab when the unread count changes while open", async () => {
+    const user = userEvent.setup();
+    const { container, rerender } = render(<PanelShell user={admin} notifications={notifications} notificationState={{ status: "ready", unread: 2 }}><p>Contenido</p></PanelShell>);
+    const header = within(container.querySelector(".panel-shell__header-actions") as HTMLElement);
+    await user.click(header.getByRole("button", { name: "Notificaciones (2 sin leer)" }));
+    rerender(<PanelShell user={admin} notifications={notifications.map((notification) => ({ ...notification, read_at: notification.read_at ?? "2026-10-01T13:00:00Z" }))} notificationState={{ status: "ready", unread: 0 }}><p>Contenido</p></PanelShell>);
+    const dialog = screen.getByRole("dialog", { name: "Notificaciones" });
+    expect(within(dialog).getByText("No hay notificaciones no leídas")).toBeInTheDocument();
+    expect(within(dialog).getByRole("tab", { name: "No leídas 0" })).toHaveAttribute("aria-selected", "true");
   });
 
   it("renders the designed empty state", async () => {

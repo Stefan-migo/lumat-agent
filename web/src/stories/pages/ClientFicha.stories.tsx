@@ -45,6 +45,34 @@ export function ClientFichaView() {
   return <ClientFicha data={ficha} memories={memories} />;
 }
 
+/** Captured rows replace the prose value inside the existing `Datos capturados` block. */
+export function CapturedData() {
+  return (
+    <ClientFicha
+      data={{
+        ...ficha,
+        history: {
+          ...ficha.history,
+          cases: [{
+            ...ficha.history.cases[0],
+            summary: "Motivo: calefón no enciende. Datos capturados: revisar antes del invierno. Siguiente paso: coordinar visita.",
+            captured: {
+              name: "Marcela Fuentes",
+              email: "marcela@example.com",
+              phone: "+56 9 1111 2222",
+              comuna: "Providencia",
+              address: "Av. Los Robles 123, Depto 4B, Providencia",
+              equipment: "Calefón Splendid",
+              failure: "No enciende desde hace dos días.\nPide revisión antes del invierno.",
+            },
+          }],
+        },
+      }}
+      memories={memories}
+    />
+  );
+}
+
 export function NoMemo() {
   return <ClientFicha data={ficha} memories={memories.filter((memory) => memory.topic_key !== "customer_memo")} />;
 }

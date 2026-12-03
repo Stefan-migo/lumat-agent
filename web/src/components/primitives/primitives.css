@@ -842,8 +842,8 @@
 .client-ficha__equipment-row > p { margin:0; color:var(--text-muted); font-size:var(--text-sm); }
 .client-ficha__memory-card .client-memories__memo { grid-template-columns:minmax(0,1fr) auto; align-items:center; border-color:var(--border); border-left:var(--space-1) solid var(--success); background:var(--surface); }
 .client-ficha__memories-dialog .client-memories__memo { border-color:var(--border); border-left:var(--space-1) solid var(--success); background:var(--surface); }
-.client-ficha__memory-card .client-memories__memo > small { grid-column:1 / -1; color:var(--text-muted); }
-.client-ficha__memory-card .client-memories__memo > strong { grid-column:1; color:var(--corp-text); }
+.client-ficha__memory-card .client-memories__memo > .client-memories__memo-text { grid-column:1; color:var(--corp-text); }
+.client-memories__memo-text { margin:0; white-space:pre-line; }
 .client-ficha__memory-card .client-memories__memo > div:not(.table__actions) { grid-column:2; grid-row:2; justify-self:end; }
 .client-ficha__memory-card .client-memories__memo > .table__actions { display:none; }
 @media (max-width: 40rem) {

@@ -48,7 +48,8 @@ def _seed_customer(
         session.add(customer)
         session.flush()
         conversation = Conversation(
-            customer_id=customer.id, wa_phone=phone, state=ConversationState.BOT
+            customer_id=customer.id, wa_phone=phone, state=ConversationState.BOT,
+            captured_data={"nombre": "  Ana Martínez ", "telefono": 9123, "urgencia": "alta"},
         )
         session.add(conversation)
         session.flush()
@@ -500,10 +501,11 @@ def test_client_ficha_returns_full_payload(client, make_user):
     assert len(history["cases"]) == 1
     case = history["cases"][0]
     assert case["service"] == "calefont"
+    assert case["captured"] == {"name": "Ana Martínez", "phone": "9123"}
     assert set(case) == {
         "id", "conversation_id", "customer_id", "created_at", "service",
         "amount", "priority", "status", "summary", "emergency", "responsible_id",
-        "escalated_at", "closed_at", "acknowledged_at", "ack_by", "archived_at", "is_open",
+        "escalated_at", "closed_at", "acknowledged_at", "ack_by", "archived_at", "is_open", "captured",
     }
     assert case["is_open"] is True
     assert [m["text"] for m in history["messages"]] == ["message 0", "message 1"]

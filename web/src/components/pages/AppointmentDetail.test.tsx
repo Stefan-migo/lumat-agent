@@ -35,12 +35,22 @@ const detail: AppointmentDetailData = {
   customer: { id: 2, name: 'Ana', address: 'Av. Los Pinos 55', comuna: 'Providencia' },
   case: { id: 3, conversation_id: null },
   conversation_summary: null,
+  conversation_captured: { name: "Ana", direccion: "Av. Los Pinos 55" },
 };
 
 describe('AppointmentDetail', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(fetchTechnicians).mockResolvedValue({ technicians: [] });
+  });
+
+  it('does not warn about a calendar state the payload cannot confirm', () => {
+    render(<ToastProvider><AppointmentDetail data={detail} /></ToastProvider>);
+
+    // The provider writes an ICS file; no sync status reaches this page, so any warning here would
+    // read as a provider outage the panel cannot observe.
+    expect(screen.queryByText(/estado del calendario/i)).not.toBeInTheDocument();
+    expect(screen.getByText('Programación')).toBeInTheDocument();
   });
 
   it('offers confirmed outcomes for booked appointments and reports success', async () => {
@@ -227,6 +237,16 @@ describe('AppointmentDetail', () => {
   it('shows a conversation summary only when present', () => {
     render(<AppointmentDetail data={{ ...detail, case: { id: 3, conversation_id: 44 }, conversation_summary: 'El cliente pide una reparación.' }} />);
     expect(screen.getByText('El cliente pide una reparación.')).toBeInTheDocument();
+  });
+
+  it('renders captured fields alongside the appointment conversation summary', () => {
+    render(<AppointmentDetail data={{ ...detail, case: { id: 3, conversation_id: 44 }, conversation_summary: 'Datos capturados: texto previo.' }} />);
+
+    const summary = screen.getByRole('heading', { name: 'Resumen de la conversación' }).closest('.card') as HTMLElement;
+    expect(within(summary).getByText('Nombre', { selector: 'dt' })).toBeInTheDocument();
+    expect(within(summary).getByText('Ana', { selector: 'dd' })).toBeInTheDocument();
+    expect(within(summary).getByText('Dirección', { selector: 'dt' })).toBeInTheDocument();
+    expect(within(summary).getByText('Av. Los Pinos 55', { selector: 'dd' })).toBeInTheDocument();
   });
 
   it('offers rescheduling only for booked appointments', () => {

@@ -52,6 +52,25 @@ type Story = StoryObj<typeof meta>;
 export const ConversationSummary: Story = {
   args: { appointmentId: 41, data: detail(88, "La clienta solicita revisar el calefón antes del invierno."), state: "ready", width: 960 },
 };
+export const CapturedData: Story = {
+  args: {
+    appointmentId: 41,
+    data: {
+      ...detail(88, "Motivo: calefón no enciende. Datos capturados: revisar antes del invierno. Siguiente paso: coordinar visita."),
+      conversation_captured: {
+        name: "Marcela Fuentes",
+        email: "marcela@example.com",
+        phone: "+56 9 1111 2222",
+        comuna: "Providencia",
+        address: "Av. Los Robles 123, Depto 4B, Providencia",
+        equipment: "Calefón Splendid",
+        failure: "No enciende desde hace dos días.\nPide revisión antes del invierno.",
+      },
+    },
+    state: "ready",
+    width: 960,
+  },
+};
 export const ConversationWithoutSummary: Story = {
   args: { appointmentId: 41, data: detail(88, null), state: "ready", width: 960 },
 };

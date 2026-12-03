@@ -246,6 +246,24 @@ it('shows truthful handoff and closed-window reply reason', () => {
   expect(screen.getByRole('textbox', { name: /respuesta/i })).toBeDisabled();
 });
 
+it('names the closed conversation as the reason instead of the customer window', () => {
+  render(<ConversationThread data={{ ...thread, conversation: { ...thread.conversation, state: 'closed' } }} state="ready" interactive />);
+
+  expect(screen.getByRole('status', { name: /conversación cerrada/i })).toBeInTheDocument();
+  // A closed thread is not a lapsed window: the operator must not go looking for the wrong cause.
+  expect(screen.queryByText(/24 horas/i)).not.toBeInTheDocument();
+  expect(screen.getByRole('textbox', { name: /respuesta/i })).toBeDisabled();
+});
+
+it('asks to take the conversation when the bot owns it, never blaming the window', () => {
+  render(<ConversationThread data={{ ...thread, conversation: { ...thread.conversation, state: 'bot' } }} state="ready" interactive />);
+
+  expect(screen.getByRole('status', { name: /toma la conversación/i })).toBeInTheDocument();
+  expect(screen.queryByText(/24 horas/i)).not.toBeInTheDocument();
+  expect(screen.getByRole('textbox', { name: /respuesta/i })).toBeDisabled();
+  expect(screen.getByRole('button', { name: /enviar respuesta/i })).toBeDisabled();
+});
+
 it('shows delivery failure content beside the retry action', () => {
   render(<ConversationThread data={{ ...thread, messages: [{ ...thread.messages[0], delivery_status: 'failed' as const, delivery_error: 'Canal no disponible' }] }} state="ready" interactive />);
 

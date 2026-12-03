@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { OverdueVisitsPanel } from './OverdueVisitsPanel';
+import { ToastProvider } from '../primitives/Toast';
 import type { AgendaAppointment } from '../../types';
 
 const visit = (id: number, customer_name: string): AgendaAppointment => ({
@@ -80,7 +81,7 @@ describe('OverdueVisitsPanel', () => {
     expect(within(dialog).getByRole('button', { name: 'Confirmar cierre' })).toBeEnabled();
   });
 
-  it('reports successful and failed rows separately with the backend error', async () => {
+  it('keeps only the failed rows of a partial bulk close and names the backend error', async () => {
     const user = userEvent.setup();
     const onBulkClose = vi.fn().mockResolvedValue({
       closed: 1,
@@ -99,10 +100,53 @@ describe('OverdueVisitsPanel', () => {
     await user.click(within(dialog).getByRole('radio', { name: /Completada/ }));
     await user.click(within(dialog).getByRole('button', { name: 'Confirmar cierre' }));
 
-    expect(await screen.findByText('Cierre registrado')).toBeInTheDocument();
-    expect(screen.getByText('only booked appointments can be closed')).toBeInTheDocument();
+    expect(await screen.findByText('only booked appointments can be closed')).toBeInTheDocument();
+    // A recorded closure is not retained: only the row the operator still has to act on stays.
+    expect(screen.queryByText('Cierre registrado')).not.toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent('Diego Rojas');
+    expect(screen.getByRole('alert')).not.toHaveTextContent('Camila Soto');
     expect(onBulkClose).toHaveBeenCalledWith([1, 2], 'completed');
+  });
+
+  it('drops successful rows and hides the band once the agenda reports no overdue visits', async () => {
+    const user = userEvent.setup();
+    const onBulkClose = vi.fn().mockResolvedValue({
+      closed: 2,
+      failed: 0,
+      results: [
+        { id: 1, ok: true, outcome: 'completed', error: null },
+        { id: 2, ok: true, outcome: 'completed', error: null },
+      ],
+    });
+    const { rerender, container } = renderPanel([visit(1, 'Camila Soto'), visit(2, 'Diego Rojas')], vi.fn(), onBulkClose);
+
+    await user.click(screen.getByRole('checkbox', { name: 'Seleccionar visita de Camila Soto' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Seleccionar visita de Diego Rojas' }));
+    await user.click(screen.getByRole('button', { name: /cerrar\s+\d+\s+visitas?\s+seleccionadas/i }));
+    const dialog = screen.getByRole('dialog', { name: 'Cerrar 2 visitas' });
+    await user.click(within(dialog).getByRole('radio', { name: /Completada/ }));
+    await user.click(within(dialog).getByRole('button', { name: 'Confirmar cierre' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Cerrar 2 visitas' })).not.toBeInTheDocument());
+
+    // The agenda refetches and reports nothing overdue left: no band, no retained result.
+    rerender(<OverdueVisitsPanel appointments={[]} onCloseAppointment={vi.fn()} onBulkClose={onBulkClose} />);
+
+    expect(container).toBeEmptyDOMElement();
+    expect(screen.queryByText('Cierre registrado')).not.toBeInTheDocument();
+  });
+
+  it('announces recorded closures transiently when the band can disappear', async () => {
+    const user = userEvent.setup();
+    const onBulkClose = vi.fn().mockResolvedValue({ closed: 1, failed: 0, results: [{ id: 1, ok: true, outcome: 'completed', error: null }] });
+    render(<ToastProvider><OverdueVisitsPanel appointments={[visit(1, 'Camila Soto')]} onCloseAppointment={vi.fn()} onBulkClose={onBulkClose} /></ToastProvider>);
+
+    await user.click(screen.getByRole('checkbox', { name: 'Seleccionar visita de Camila Soto' }));
+    await user.click(screen.getByRole('button', { name: /cerrar\s+\d+\s+visitas?\s+seleccionadas/i }));
+    const dialog = screen.getByRole('dialog', { name: 'Cerrar 1 visita' });
+    await user.click(within(dialog).getByRole('radio', { name: /Completada/ }));
+    await user.click(within(dialog).getByRole('button', { name: 'Confirmar cierre' }));
+
+    expect(await screen.findByText('1 cierre registrado')).toBeInTheDocument();
   });
 
   it('does not allow selecting more than 100 visits', async () => {
