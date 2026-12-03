@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ConversationsList } from "../../components/pages/ConversationsList";
-import { ConversationsListEmpty, ConversationsListView } from "./ConversationsList.stories";
+import { ConversationsListClosed, ConversationsListEmpty, ConversationsListView } from "./ConversationsList.stories";
 import { conversations } from "./_shared/mockData/conversations";
 
 describe("ConversationsList", () => {
@@ -33,6 +33,12 @@ describe("ConversationsList", () => {
   it("renders the story empty state", () => {
     render(<ConversationsListEmpty />);
     expect(screen.getByText("No hay registros")).toBeInTheDocument();
+  });
+
+  it("shows closed records in the selected Closed story", () => {
+    render(<ConversationsListClosed />);
+    expect(screen.getByRole("tab", { name: /cerradas/i })).toHaveAttribute("data-state", "active");
+    expect(screen.getAllByText("Cotizacion instalacion de termo")).toHaveLength(2);
   });
 
   it("preserves the story view export", () => {
