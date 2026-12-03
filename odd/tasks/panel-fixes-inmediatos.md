@@ -56,3 +56,11 @@ L4. (2026-12-03) Decisiones de diseño tomadas por el agente dentro de lo autori
 - F12 resuelve la pestaña al abrir (popover) y una vez por montaje (página), nunca en respuesta a cambios del contador.
 
 L5. (2026-12-03) Memoria: decisiones previas de la auditoría conservadas en Engram (`Deliver 14-finding frontend handoff document`, `Audit Agenda, customer domain, automations and notifications at c32b9e2e8`).
+
+L6. (2026-12-03) Evidencia de cierre y corte de slice.
+- Comandos ejecutados: `npm ci` (458 paquetes), `npm run build` (`tsc -b`) y `npm test` desde `web/`, en el worktree `../lumat-agent-odd-panel-fixes-inmediatos`.
+- RED observado por unidad, revirtiendo solo el fuente con `git stash`: F01 3 pruebas (retención del éxito, banda vacía, anuncio transitorio); F02 1 (aviso presente en el detalle); F11 2 (motivo real para cerrada y para bot); F12 5 (PanelShell y NotificationCenter) más 2 pruebas de `AppShell` que dependían del contrato anterior de pestaña inicial.
+- GREEN: 1467 pruebas en el gate de U1; 1474 en el gate de cierre (122 archivos).
+- Inspección renderizada desktop/mobile: NO ejecutada. En este entorno no hay servidor de panel levantado ni sesión autenticada, y `web/playwright/` no contiene specs; no se declara evidencia visual.
+- Corte de slice: 609 líneas autoradas en 5 commits, casi todas la transcripción íntegra del traspaso en `-source.md`, que no es código de producción. Los slices revisables de código son F01 (5 archivos), F02 (2), F11 (2) y F12 (5).
+- Decisiones del traspaso que siguen abiertas y no se tomaron aquí: estado ICS en el detalle (F02), pestañas frente a checkbox en notificaciones (F13, exige enmendar `DESIGN_SYSTEM.md:477`), reglas de dominio de F04 y F05, entrega de operaciones encoladas de F10 y granularidad de F14.
