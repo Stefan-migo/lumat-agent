@@ -136,6 +136,12 @@ REPLY_TEXT_DEFAULTS: dict[str, str] = {
     "booking_unclear": (
         "No pude identificar un único horario. Responde con el número de una opción."
     ),
+    # S3 (chat-seleccion-horario): the page on screen is the page the preview just
+    # printed, so naming it again would repeat the same hours. `momento` arrives as
+    # window_label renders it, with its article.
+    "booking_pick_offered": (
+        "Esos son los horarios que tengo para {{momento}}. ¿Cuál te acomoda?"
+    ),
     # S1 (chatbot-experiencia): the approved copy for a day the offer exhausted.
     "booking_no_more_today": (
         "Para ese día no me quedan más horarios. Te propongo estos otros días:\n"
@@ -320,6 +326,7 @@ REPLY_TEXT_SLOTS: dict[str, frozenset[str]] = {
     "availability_ask_commune": frozenset(),
     "booking_offer": frozenset({"opciones"}),
     "booking_unclear": frozenset(),
+    "booking_pick_offered": frozenset({"momento"}),
     "booking_no_more_today": frozenset({"opciones"}),
     "booking_window_unavailable": frozenset({"momento", "opciones"}),
     "booking_confirmed": frozenset({"fecha", "tecnico"}),

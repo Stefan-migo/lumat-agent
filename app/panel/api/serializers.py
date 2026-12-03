@@ -39,6 +39,7 @@ from app.models import (
     MemoryRelation,
 )
 from app.services.customers import CUSTOMER_STATE_TRANSITIONS
+from app.services.captured_fields import normalize_captured
 from app.services.location import read_pin
 from app.services.project_config import ProjectConfig
 from app.services.automation_installations import installation_snapshot
@@ -269,13 +270,15 @@ def to_appointment_dict(appointment: Appointment) -> dict:
 
 
 def to_appointment_detail_dict(
-    appointment: Appointment, *, customer: Customer, case: Case, conversation_summary
+    appointment: Appointment, *, customer: Customer, case: Case, conversation_summary,
+    conversation_captured=None,
 ) -> dict:
     return {
         "appointment": to_appointment_dict(appointment),
         "customer": {"id": customer.id, "name": customer.name, "address": customer.address, "comuna": customer.comuna},
         "case": {"id": case.id, "conversation_id": case.conversation_id},
         "conversation_summary": conversation_summary,
+        "conversation_captured": normalize_captured(conversation_captured),
     }
 
 

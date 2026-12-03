@@ -36,6 +36,7 @@ from app.models import (
     MemoryRelation,
 )
 from app.services.audit import record_audit
+from app.services.captured_fields import normalize_captured
 
 # CR-3 lifecycle. Every customer moves through these states; a transition not
 # listed is invalid and is REJECTED (spec scenario: nuevo -> postventa).
@@ -742,6 +743,7 @@ def customer_history(
     if not include_archived_cases:
         cases_query = cases_query.where(Case.archived_at.is_(None))
     cases = session.scalars(cases_query.order_by(Case.id)).all()
+    conversations_by_id = {conversation.id: conversation for conversation in conversations}
     messages_total = session.scalar(
         select(func.count(Message.id))
         .join(Conversation, Message.conversation_id == Conversation.id)
@@ -799,6 +801,9 @@ def customer_history(
                 "acknowledged_at": ca.acknowledged_at,
                 "ack_by": ca.ack_by,
                 "is_open": case_is_open(ca),
+                "captured": normalize_captured(
+                    conversations_by_id[ca.conversation_id].captured_data
+                ) if ca.conversation_id in conversations_by_id else None,
             }
             for ca in cases
         ],

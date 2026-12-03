@@ -35,6 +35,7 @@ const detail: AppointmentDetailData = {
   customer: { id: 2, name: 'Ana', address: 'Av. Los Pinos 55', comuna: 'Providencia' },
   case: { id: 3, conversation_id: null },
   conversation_summary: null,
+  conversation_captured: { name: "Ana", direccion: "Av. Los Pinos 55" },
 };
 
 describe('AppointmentDetail', () => {
@@ -50,6 +51,21 @@ describe('AppointmentDetail', () => {
     // read as a provider outage the panel cannot observe.
     expect(screen.queryByText(/estado del calendario/i)).not.toBeInTheDocument();
     expect(screen.getByText('Programación')).toBeInTheDocument();
+  });
+
+  it('shows the captured rows when the conversation has no summary', () => {
+    render(<ToastProvider><AppointmentDetail data={{ ...detail, conversation_summary: null, conversation_captured: { name: 'Ana', address: 'Av. Italia 10, Ñuñoa' } }} /></ToastProvider>);
+
+    // The card used to depend on a summary existing, which hid fields we already had.
+    expect(screen.getByText('Resumen de la conversación')).toBeInTheDocument();
+    expect(screen.getByText('Nombre')).toBeInTheDocument();
+    expect(screen.getByText('Av. Italia 10, Ñuñoa')).toBeInTheDocument();
+  });
+
+  it('keeps the summary card absent when there is neither a summary nor captured data', () => {
+    render(<ToastProvider><AppointmentDetail data={{ ...detail, conversation_summary: null, conversation_captured: {} }} /></ToastProvider>);
+
+    expect(screen.queryByText('Resumen de la conversación')).not.toBeInTheDocument();
   });
 
   it('offers confirmed outcomes for booked appointments and reports success', async () => {
@@ -114,7 +130,9 @@ describe('AppointmentDetail', () => {
     expect(peopleCard?.querySelector('.appointment-detail__summary h3')).toHaveTextContent('Resumen');
     expect(peopleCard?.querySelectorAll('.avatar')).toHaveLength(2);
     expect(screen.getAllByText('Reservada')).toHaveLength(2);
-    expect(screen.queryByText('Resumen de la conversación')).not.toBeInTheDocument();
+    // No prose, but the fixture carries captured fields: the card exists for those rows.
+    expect(screen.getByText('Resumen de la conversación')).toBeInTheDocument();
+    expect(screen.getByText('Av. Los Pinos 55')).toBeInTheDocument();
     const history = screen.getByRole('list', { name: 'Historial de la visita' });
     expect(history).toHaveTextContent('Visita reservada');
     expect(history).toHaveTextContent('Registro inicial');
@@ -236,6 +254,16 @@ describe('AppointmentDetail', () => {
   it('shows a conversation summary only when present', () => {
     render(<AppointmentDetail data={{ ...detail, case: { id: 3, conversation_id: 44 }, conversation_summary: 'El cliente pide una reparación.' }} />);
     expect(screen.getByText('El cliente pide una reparación.')).toBeInTheDocument();
+  });
+
+  it('renders captured fields alongside the appointment conversation summary', () => {
+    render(<AppointmentDetail data={{ ...detail, case: { id: 3, conversation_id: 44 }, conversation_summary: 'Datos capturados: texto previo.' }} />);
+
+    const summary = screen.getByRole('heading', { name: 'Resumen de la conversación' }).closest('.card') as HTMLElement;
+    expect(within(summary).getByText('Nombre', { selector: 'dt' })).toBeInTheDocument();
+    expect(within(summary).getByText('Ana', { selector: 'dd' })).toBeInTheDocument();
+    expect(within(summary).getByText('Dirección', { selector: 'dt' })).toBeInTheDocument();
+    expect(within(summary).getByText('Av. Los Pinos 55', { selector: 'dd' })).toBeInTheDocument();
   });
 
   it('offers rescheduling only for booked appointments', () => {

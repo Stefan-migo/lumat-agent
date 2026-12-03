@@ -930,3 +930,286 @@ def test_customer_conflict_in_another_closed_thread_never_repeats_invalid_offer(
         assert previous.case_id == previous_case_id and previous.technician_id == other_tech_id
         assert len(previous.history) == 1
         assert "_booking_offer" not in session.get(Conversation, conv_id).captured_data
+
+
+# --- S1/S2 (chat-seleccion-horario): the number is a shortcut, not the
+# obligation. A spoken hour or a position resolves against the page on screen.
+
+
+@pytest.mark.parametrize(
+    "answer", ["la 2", "la segunda", "9:30", "9 y media", "a las 9:30", "sí, a las 9:30"]
+)
+def test_an_offered_slot_answers_to_a_position_or_a_spoken_hour(mock_openai_chat, answer):
+    """S1/S2: every natural shape of the same choice books that slot.
+
+    Measured before the fix: only "2"/"opcion 2"/"horario 2" and the exact label
+    selected, so "la segunda" and "a las 9:30" rebuilt the window instead — and a
+    rebuild that landed on the same page was reported to the customer as a
+    misunderstanding (`_unchanged_offer`), spending the single clarification.
+    """
+    conv_id, customer_id, _, tech_id, _ = _seed_conversation()
+    with SessionLocal() as session:
+        _available_slot(session, tech_id, datetime.now(timezone.utc))
+        session.commit()
+
+    first = _invoke(conv_id, _add_message(conv_id, "si", "wamid.atajo.ask"))
+    assert any("2." in reply for reply in first)
+    with SessionLocal() as session:
+        wanted = session.get(Conversation, conv_id).captured_data["_booking_offer"]["slots"][1]
+
+    picked = _invoke(conv_id, _add_message(conv_id, answer, "wamid.atajo.pick"))
+
+    assert any("confirm" in reply.lower() for reply in picked), picked
+    with SessionLocal() as session:
+        appointment = session.scalar(select(Appointment).where(Appointment.customer_id == customer_id))
+        assert appointment is not None and appointment.status.value == "booked"
+        assert appointment.local_start.date().isoformat() == wanted["date"]
+        assert appointment.local_start.strftime("%H:%M") == wanted["time"][:5]
+
+
+def test_a_spoken_hour_no_slot_holds_is_not_a_selection(mock_openai_chat):
+    """S5: an hour the page does not offer still leaves the decision open.
+
+    The point of the new parser is to select, not to guess: "11:45" must not book
+    the nearest slot.
+    """
+    conv_id, customer_id, _, tech_id, _ = _seed_conversation()
+    with SessionLocal() as session:
+        _available_slot(session, tech_id, datetime.now(timezone.utc))
+        session.commit()
+
+    _invoke(conv_id, _add_message(conv_id, "si", "wamid.atajo.miss.ask"))
+    missed = _invoke(conv_id, _add_message(conv_id, "11:45", "wamid.atajo.miss.pick"))
+
+    assert not any("confirm" in reply.lower() for reply in missed), missed
+    with SessionLocal() as session:
+        assert session.query(Appointment).count() == 0
+
+
+def _complete_capture():
+    """A conversation whose capture has nothing left to ask (block C, L3)."""
+    return {
+        "name": "Ana", "comuna": "Ñuñoa", "address": "Calle 1",
+        "equipment": "Calefont", "failure": "No enciende", "evidence": "unknown",
+        "availability": "flexible", "consent": "si", "email": "ana@example.com",
+    }
+
+
+def test_the_hours_a_preview_listed_are_not_listed_again(mock_openai_chat):
+    """S3: one list per decision, not the same three hours twice in a row.
+
+    Measured (production message 871): the preview answers "Para el sábado 5 tengo
+    a las 09:00, 09:30 y 10:00. ¿Cuál te acomoda?", the customer refines with "el
+    sábado en la mañana", and the next reply listed the very same three hours
+    again, now numbered.
+    """
+    conv_id, _, _, tech_id, _ = _seed_conversation(captured=_complete_capture())
+    with SessionLocal() as session:
+        _available_slot(session, tech_id, datetime.now(timezone.utc))
+        session.commit()
+
+    preview = _invoke(conv_id, _add_message(conv_id, "¿Tienen hora el sábado?", "wamid.preview.ask"))
+    assert preview == ["Para el sábado 5 tengo a las 09:00, 09:30 y 10:00. ¿Cuál te acomoda?"]
+
+    refined = _invoke(
+        conv_id, _add_message(conv_id, "el sábado en la mañana", "wamid.preview.refine")
+    )
+
+    assert len(refined) == 1
+    assert "1." not in refined[0]
+    assert "09:00" not in refined[0]
+    assert "¿Cuál te acomoda?" in refined[0]
+    with SessionLocal() as session:
+        assert session.get(Conversation, conv_id).captured_data["_booking_offer"]["slots"]
+        assert session.query(Appointment).count() == 0
+
+
+def test_the_previewed_hours_can_be_picked_right_after_the_refresh(mock_openai_chat):
+    """S2+S3 end to end: preview, refinement, then the hour books the visit."""
+    conv_id, customer_id, _, tech_id, _ = _seed_conversation(captured=_complete_capture())
+    with SessionLocal() as session:
+        _available_slot(session, tech_id, datetime.now(timezone.utc))
+        session.commit()
+
+    _invoke(conv_id, _add_message(conv_id, "¿Tienen hora el sábado?", "wamid.preview.e2e.ask"))
+    _invoke(conv_id, _add_message(conv_id, "el sábado en la mañana", "wamid.preview.e2e.refine"))
+    picked = _invoke(conv_id, _add_message(conv_id, "9:30", "wamid.preview.e2e.pick"))
+
+    assert any("confirm" in reply.lower() for reply in picked), picked
+    with SessionLocal() as session:
+        appointment = session.scalar(select(Appointment).where(Appointment.customer_id == customer_id))
+        assert appointment is not None and appointment.status.value == "booked"
+        assert appointment.local_start.strftime("%H:%M") == "09:30"
+
+
+def test_a_spoken_hour_on_a_named_day_picks_that_days_slot(mock_openai_chat):
+    """S1: "el sábado a las 9 y media" chooses the Saturday slot, not the Monday one.
+
+    Two days offering the same hour make the clock alone ambiguous, and the owner
+    named this shape explicitly: the day in the sentence is what separates them.
+    """
+    conv_id, customer_id, _, tech_id, _ = _seed_conversation()
+    with SessionLocal() as session:
+        saturday = _local_today() + timedelta(days=2)
+        monday = saturday + timedelta(days=2)
+        for day in (saturday, monday):
+            starts = datetime.combine(day, time(9, 30), tzinfo=timezone.utc)
+            scheduling.add_availability(
+                session, technician_id=tech_id, starts_at=starts,
+                ends_at=starts + timedelta(hours=1),
+            )
+        session.commit()
+
+    _invoke(conv_id, _add_message(conv_id, "si", "wamid.named.ask"))
+    picked = _invoke(
+        conv_id, _add_message(conv_id, "el sábado a las 9 y media", "wamid.named.pick")
+    )
+
+    assert any("confirm" in reply.lower() for reply in picked), picked
+    with SessionLocal() as session:
+        appointment = session.scalar(select(Appointment).where(Appointment.customer_id == customer_id))
+        assert appointment is not None
+        assert appointment.local_start.date() == saturday
+        assert appointment.local_start.strftime("%H:%M") == "09:30"
+
+
+# --- Promoted from the independent verification of block C (2026-12-03). The
+# verifier reproduced two blockers with its own probes: any sentence carrying a
+# clock booked, and a clock quoted for another day booked the day on screen.
+
+_WEEKDAYS_ES = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "no puedo, tengo turno a las 9 y 30",
+        "¿cuánto sale a las 9:30?",
+        "Calle 9 y 30",
+        "el calefont hace un ruido raro a las 9:30",
+        "no me sirve, vivo en calle 9 y 30",
+    ],
+)
+def test_a_message_naming_an_offered_hour_without_choosing_it_does_not_book(
+    mock_openai_chat, answer
+):
+    """S1/S5: mentioning a time is not choosing it.
+
+    Each of these booked the 09:30 slot on the candidate build, including a price
+    question and a street address.
+    """
+    conv_id, customer_id, _, tech_id, _ = _seed_conversation()
+    with SessionLocal() as session:
+        _available_slot(session, tech_id, datetime.now(timezone.utc))
+        session.commit()
+
+    _invoke(conv_id, _add_message(conv_id, "si", "wamid.notchoice.ask"))
+    replies = _invoke(conv_id, _add_message(conv_id, answer, "wamid.notchoice.pick"))
+
+    assert not any("confirmada" in reply.lower() for reply in replies), replies
+    with SessionLocal() as session:
+        assert session.query(Appointment).count() == 0
+
+
+def test_a_clock_quoted_for_another_day_does_not_book_the_offered_day(mock_openai_chat):
+    """S2: "el lunes a las 9:30" is a Monday, not the Saturday on screen."""
+    conv_id, customer_id, _, tech_id, _ = _seed_conversation()
+    with SessionLocal() as session:
+        _available_slot(session, tech_id, datetime.now(timezone.utc))
+        session.commit()
+
+    _invoke(conv_id, _add_message(conv_id, "si", "wamid.otherday.ask"))
+    with SessionLocal() as session:
+        shown = date.fromisoformat(
+            session.get(Conversation, conv_id).captured_data["_booking_offer"]["slots"][0]["date"]
+        )
+    other = _WEEKDAYS_ES[((shown.isoweekday() - 1) + 2) % 7]
+
+    replies = _invoke(
+        conv_id, _add_message(conv_id, f"el {other} a las 9:30", "wamid.otherday.pick")
+    )
+
+    assert not any("confirmada" in reply.lower() for reply in replies), replies
+    with SessionLocal() as session:
+        assert session.query(Appointment).count() == 0
+
+
+def _mid_capture():
+    """A conversation capture is still running: the address is pending."""
+    return {
+        "name": "Ana", "comuna": "Ñuñoa", "equipment": "Calefont",
+        "failure": "No enciende", "evidence": "unknown", "_pending": "address",
+    }
+
+
+def test_a_preview_mid_capture_cannot_book_before_the_address(mock_openai_chat):
+    """S3 (chat-seleccion-horario): the note the preview leaves is not an offer.
+
+    It must never let a customer book while capture still owes fields — that is why
+    the preview records a note instead of `_booking_offer`.
+    """
+    conv_id, _, _, tech_id, _ = _seed_conversation(captured=_mid_capture())
+    with SessionLocal() as session:
+        _available_slot(session, tech_id, datetime.now(timezone.utc))
+        session.commit()
+
+    _invoke(conv_id, _add_message(conv_id, "¿Tienen hora el sábado?", "wamid.mid.ask"))
+    replies = _invoke(conv_id, _add_message(conv_id, "9:30", "wamid.mid.pick"))
+
+    assert not any("confirmada" in reply.lower() for reply in replies), replies
+    with SessionLocal() as session:
+        assert session.query(Appointment).count() == 0
+        assert not (session.get(Conversation, conv_id).captured_data or {}).get("_booking_offer")
+
+
+@pytest.mark.parametrize("corruption", ["stale", "malformed", "absent", "garbage"])
+def test_a_stale_or_malformed_preview_note_changes_nothing(mock_openai_chat, corruption):
+    """S3: an unusable note is ignored, never a reason to reprint or to book."""
+    conv_id, _, _, tech_id, _ = _seed_conversation(captured=_complete_capture())
+    with SessionLocal() as session:
+        _available_slot(session, tech_id, datetime.now(timezone.utc))
+        session.commit()
+
+    preview = _invoke(conv_id, _add_message(conv_id, "¿Tienen hora el sábado?", "wamid.note.ask"))
+    assert preview == ["Para el sábado 5 tengo a las 09:00, 09:30 y 10:00. ¿Cuál te acomoda?"]
+    with SessionLocal() as session:
+        conversation = session.get(Conversation, conv_id)
+        captured = dict(conversation.captured_data or {})
+        if corruption == "garbage":
+            captured["_booking_preview"] = "garbage"
+        else:
+            # A new dict, never an in-place edit: SQLAlchemy does not see a nested
+            # mutation as a change, and the corruption would silently not persist.
+            note = dict(captured["_booking_preview"])
+            if corruption == "stale":
+                note["created_at"] = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+            elif corruption == "malformed":
+                note["created_at"] = "not-a-date"
+            else:
+                note.pop("created_at", None)
+            captured["_booking_preview"] = note
+        conversation.captured_data = captured
+        session.commit()
+
+    refined = _invoke(conv_id, _add_message(conv_id, "el sábado en la mañana", "wamid.note.refine"))
+
+    assert any("1." in reply for reply in refined), refined
+    with SessionLocal() as session:
+        assert session.query(Appointment).count() == 0
+
+
+def test_the_preview_note_is_consumed_once(mock_openai_chat):
+    """S3: the pick prompt happens once per preview, then the clarification is back."""
+    conv_id, _, _, tech_id, _ = _seed_conversation(captured=_complete_capture())
+    with SessionLocal() as session:
+        _available_slot(session, tech_id, datetime.now(timezone.utc))
+        session.commit()
+
+    _invoke(conv_id, _add_message(conv_id, "¿Tienen hora el sábado?", "wamid.once.ask"))
+    first = _invoke(conv_id, _add_message(conv_id, "el sábado en la mañana", "wamid.once.1"))
+    second = _invoke(conv_id, _add_message(conv_id, "el sábado en la mañana", "wamid.once.2"))
+
+    assert first == ["Esos son los horarios que tengo para el sábado 05/12. ¿Cuál te acomoda?"]
+    assert second == [REPLY_TEXT_DEFAULTS["booking_unclear"]]
+    with SessionLocal() as session:
+        assert session.query(Appointment).count() == 0

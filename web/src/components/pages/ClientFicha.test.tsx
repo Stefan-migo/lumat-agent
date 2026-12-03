@@ -84,7 +84,7 @@ const ficha: ClientFichaResponse = {
   history: {
     conversations: [{ id: 1, state: "human", summary: "Coordinar visita", created_at: "2026-07-15T12:00:00Z", closed_at: null }],
     cases: [
-      { id: 2, conversation_id: 1, customer_id: 7, created_at: "2026-07-15T12:00:00Z", service: "Reparación", amount: null, priority: "alta", status: "open", summary: "Calefón", emergency: true, responsible_id: 9, escalated_at: null, closed_at: null, acknowledged_at: null, ack_by: null, is_open: true },
+      { id: 2, conversation_id: 1, customer_id: 7, created_at: "2026-07-15T12:00:00Z", service: "Reparación", amount: null, priority: "alta", status: "open", summary: "Calefón", captured: { email: "marcela@example.com", tipo_equipo: "Calefón" }, emergency: true, responsible_id: 9, escalated_at: null, closed_at: null, acknowledged_at: null, ack_by: null, is_open: true },
       { id: 1, conversation_id: 1, customer_id: 7, created_at: "2026-07-14T12:00:00Z", service: "Gasfitería", amount: null, priority: "normal", status: "cerrado", summary: "Llave", emergency: false, responsible_id: null, escalated_at: null, closed_at: "2026-07-14T14:00:00Z", acknowledged_at: null, ack_by: null, is_open: false },
     ],
     messages: [{ id: 3, conversation_id: 1, direction: "inbound", msg_type: "text", text: "Necesito ayuda", media_url: null, created_at: "2026-07-15T12:00:00Z" }],
@@ -247,11 +247,31 @@ describe("ClientFicha page grammar", () => {
     render(<ClientFicha data={withMarkdown} memories={memories} />);
 
     const summary = document.querySelector('.client-ficha__case-summary') as HTMLElement;
-    expect(within(summary).getByText('Calefón')).toHaveProperty('tagName', 'STRONG');
+    // The prose keeps its markdown rendering; the captured block may repeat a value, so target the
+    // emphasized text instead of relying on a document-wide unique match.
+    expect(summary.querySelector('strong')).toHaveTextContent('Calefón');
     expect(summary.textContent).not.toContain('**');
+    expect(within(summary).getByText('Datos capturados', { selector: 'dt' })).toBeInTheDocument();
     await user.click(screen.getByRole('tab', { name: 'Conversaciones' }));
     expect(screen.getByRole('option', { name: '#3 · Atención humana · Coordinar visita' })).toBeInTheDocument();
     expect(screen.queryByRole('option', { name: /\*\*/ })).not.toBeInTheDocument();
+  });
+
+  it('shows the captured rows without a placeholder dash when the case has no summary', () => {
+    const withoutSummary = {
+      ...ficha,
+      history: {
+        ...ficha.history,
+        cases: ficha.history.cases.map((row) => row.id === 2 ? { ...row, summary: null, captured: { name: 'Ana' } } : row),
+      },
+    };
+    render(<ClientFicha data={withoutSummary} memories={memories} />);
+
+    const summary = document.querySelector('.client-ficha__case-summary') as HTMLElement;
+    expect(within(summary).getByText('Datos capturados', { selector: 'dt' })).toBeInTheDocument();
+    expect(within(summary).getByText('Ana', { selector: 'dd' })).toBeInTheDocument();
+    // The dash is the placeholder for "nothing to show"; beside real fields it would be noise.
+    expect(summary.textContent).not.toContain('—');
   });
 
   it("segments known fields in an active case summary", () => {
@@ -270,6 +290,23 @@ describe("ClientFicha page grammar", () => {
     expect(within(summary).getByText("Calefón no enciende")).toBeInTheDocument();
     expect(within(summary).getByText("Clasificación", { selector: "dt" })).toBeInTheDocument();
     expect(within(summary).getByText("coordinar visita")).toBeInTheDocument();
+  });
+
+  it("renders captured fields from the active case", () => {
+    const withCaptured = {
+      ...ficha,
+      history: {
+        ...ficha.history,
+        cases: ficha.history.cases.map((row) => row.id === 2 ? { ...row, summary: "Datos capturados: texto previo." } : row),
+      },
+    };
+    render(<ClientFicha data={withCaptured} memories={memories} />);
+
+    const summary = document.querySelector(".client-ficha__case-summary") as HTMLElement;
+    expect(within(summary).getByText("Correo", { selector: "dt" })).toBeInTheDocument();
+    expect(within(summary).getByText("marcela@example.com", { selector: "dd" })).toBeInTheDocument();
+    expect(within(summary).getByText("Equipo", { selector: "dt" })).toBeInTheDocument();
+    expect(within(summary).getByText("Calefón", { selector: "dd" })).toBeInTheDocument();
   });
 
   it("keeps the full summary text when it does not start with a known marker", () => {

@@ -641,6 +641,7 @@ export interface ClientFichaResponse {
       emergency: boolean;
       responsible_id: number | null;
       summary: string | null;
+      captured?: CapturedFields | null;
       escalated_at: string | null;
       closed_at: string | null;
       archived_at?: string | null;
@@ -705,11 +706,14 @@ export interface AppointmentHistoryEntry {
   created_at: string;
 }
 
+export type CapturedFields = Record<string, string>;
+
 export interface AppointmentDetail {
   appointment: Appointment & { history: AppointmentHistoryEntry[] };
   customer: { id: number; name: string | null; address: string | null; comuna: string | null };
   case: { id: number; conversation_id: number | null };
   conversation_summary: string | null;
+  conversation_captured?: CapturedFields | null;
   /** Technician quick-action cooldowns (S7); present only on the technician detail. */
   quick_actions?: Record<TechnicianVisitState, TechnicianQuickActionAvailability>;
 }
