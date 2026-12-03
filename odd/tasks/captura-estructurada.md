@@ -83,3 +83,12 @@ L5. (2026-12-03) Hechos verificados que fijan el diseño:
 - Tres aserciones de conjunto exacto de claves se rompen con una clave aditiva: `tests/functional/test_api_technician.py:296`, `tests/functional/test_api_clients.py:502-507`, `tests/integration/test_customers.py:298-304`.
 - Superficie de validación visual: stories de `ClientFicha`, `AppointmentDetail` y `ClientMemories` en `web/src/stories/pages/`, con fixtures inline.
 - Precedencia elegida: la clave canónica gana sobre el alias; `address` sobre `direccion`, porque `app/chat/nodes/capture.py:99-107` es el vocabulario canónico del backend.
+
+L6. (2026-12-03) Evidencia de cierre.
+- Backend: `bash scripts/test.sh db` sobre `test_api_technician.py`, `test_api_scheduling.py`, `test_api_clients.py` y `test_customers.py` → 146 pruebas en verde. RED observado revirtiendo solo los tres archivos de fuente con `git stash` (falla `assert case["captured"] == …`). `tests/unit/test_captured_fields.py` 5/5.
+- Frontend: `npx vitest run` de la suite completa → 124 archivos, 1488 pruebas; `npm run build` (`tsc -b`) en verde.
+- El gate `quick` local arrastra 12 fallos preexistentes (`test_routing_table`, `test_panel_memory_routes`) idénticos en `main` limpio: no son de esta rama.
+- Validación visual: stories `CapturedData` en `AppointmentDetail` y `ClientFicha`; capturas a 320, 390 y 1280 px con Playwright/Chromium, más capturas por elemento. Filas en el orden del contrato en ambos consumidores y **cero desbordamiento medido** (`scrollWidth == clientWidth` en documento y en cada bloque).
+- Hallazgo del propio proceso: la primera captura `fullPage` hizo parecer rota la tarjeta de memoria; la captura por elemento y la sonda de desbordamiento probaron que era la barra inferior fija superponiéndose, no un defecto de layout. No se "arregló" nada sano.
+- Corte de slice: 466 líneas autoradas en 4 commits.
+- Decisiones tomadas dentro de lo autorizado: si el resumen no tiene un bloque `Datos capturados`, no se inventa uno; la reserva al texto cubre el caso de mapa vacío y el de prosa legacy; el memo deja de ir en negrita porque el propio documento lo nombra como parte del problema de legibilidad.
