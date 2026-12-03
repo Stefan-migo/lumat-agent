@@ -623,6 +623,11 @@ def _validate_address_candidate(
         outcome.state == "sin_referencia"
         and (captured.get("_asked") or {}).get("address", 0) < MAX_ASKS_PER_FIELD
     ):
+        captured["_address_validation_reason"] = outcome.reason
+        captured["_address_validation_street_name"] = outcome.street_name
+        match = re.search(r"(\d+[A-Za-z]?)\s*$", candidate)
+        if match:
+            captured["_address_validation_number"] = match.group(1)
         # The master cannot speak for this commune. Persist that uncertainty
         # without treating the typed address as trusted or replacing an older
         # address; the customer still gets the normal reformulation.
@@ -653,6 +658,11 @@ def _validate_address_candidate(
     captured.pop("address", None)
     captured.pop("direccion_estado", None)
     captured.pop("direccion_fuente", None)
+    captured["_address_validation_reason"] = outcome.reason
+    captured["_address_validation_street_name"] = outcome.street_name
+    match = re.search(r"(\d+[A-Za-z]?)\s*$", candidate)
+    if match:
+        captured["_address_validation_number"] = match.group(1)
     captured["_pending"] = ["address"]
     return _reask_pending(captured, ["address"], state, advance=advance)
 
@@ -885,14 +895,41 @@ def capture(state: ConversationState) -> dict:
     return _ask_next(captured, state)
 
 
-def _address_reask_question(question: str, *, offer_pin: bool) -> str:
-    """Reuse the configured address ask, adding the WhatsApp pin offer on retry."""
-    if not offer_pin:
-        return question
-    return (
-        question.rstrip().removesuffix("?")
-        + " o, si te es más fácil, puedes enviarme tu ubicación con el pin de WhatsApp?"
-    )
+def _address_reason_motive(
+    reason: str | None, *, street_name: str | None = None, number: str | None = None
+) -> str:
+    """Map a validator reason to a neutral, customer-facing Spanish fragment."""
+    if reason == "number_outside_ranges" and street_name:
+        number_text = f"el número {number} no aparece" if number else "ese número no aparece"
+        return f"{number_text} en {street_name}"
+    motives = {
+        "unparseable": "no se pudo leer la dirección",
+        "street_not_found": "no encontré esa calle en esa comuna",
+        "street_fuzzy_match": "no encontré exactamente esa calle en esa comuna",
+        "street_has_no_numbering": "esa calle no tiene numeración registrada",
+        "number_outside_ranges": "ese número no aparece en esa calle",
+        "commune_not_covered": "no tengo el mapa de calles de esa comuna",
+    }
+    return motives.get(reason or "", "no pude comprobarla")
+
+
+def _address_reask_question(
+    question: str, *, reason: str | None, texts: dict[str, str], offer_pin: bool,
+    street_name: str | None = None, number: str | None = None,
+) -> str:
+    """Explain rejected addresses and append the independently editable pin offer."""
+    if reason:
+        question = render_reply(
+            texts,
+            "capture_address_unverified",
+            motivo=_address_reason_motive(
+                reason, street_name=street_name, number=number
+            ),
+        )
+    if offer_pin:
+        pin_offer = render_reply(texts, "capture_address_pin_offer")
+        question = f"{question.rstrip()} {pin_offer.strip()}"
+    return question
 
 
 def _should_derive_pending(captured: dict, pending: list[str], text: str) -> bool:
@@ -931,7 +968,7 @@ def _reask_pending(
         captured.pop("_pending", None)
         return _derive(captured, "campo_sin_respuesta")
 
-    if advance:
+    if advance and not state.capture_silent:
         for field in pending:
             asked[field] = asked.get(field, 0) + 1
         captured["_asked"] = asked
@@ -942,10 +979,20 @@ def _reask_pending(
             current_text=_current_text(state),
         )
         if pending == ["address"]:
+            reason = captured.pop("_address_validation_reason", None)
+            street_name = captured.pop("_address_validation_street_name", None)
+            number = captured.pop("_address_validation_number", None)
             ask = _address_reask_question(
-                ask, offer_pin=asked.get("address", 0) >= MAX_ASKS_PER_FIELD
+                ask,
+                reason=reason,
+                texts=get_reply_texts(session),
+                offer_pin=asked.get("address", 0) >= MAX_ASKS_PER_FIELD,
+                street_name=street_name,
+                number=number,
             )
         _persist_captured(session, state, captured)
+    if state.capture_silent:
+        return {"captured": captured, "replies": []}
     return {"captured": captured, "replies": [ask]}
 
 
@@ -1290,12 +1337,13 @@ def _ask_next(captured: dict, state: ConversationState, *, clear_paused: bool = 
                 _persist_captured(session, state, captured)
                 return {"captured": captured, "next_step": "booking"}
             captured["_pending"] = "consent"
-            asked = dict(captured.get("_asked") or {})
-            asked["consent"] = asked.get("consent", 0) + 1
-            captured["_asked"] = asked
+            if not state.capture_silent:
+                asked = dict(captured.get("_asked") or {})
+                asked["consent"] = asked.get("consent", 0) + 1
+                captured["_asked"] = asked
             _persist_captured(session, state, captured)
             consent = _phrase_reply(session, get_reply_texts(session), "capture_consent", captured, pending=["consent"])
-            return {"captured": captured, "replies": [consent]}
+            return {"captured": captured, "replies": [] if state.capture_silent else [consent]}
 
         batch = _ask_batch(missing, conduct["max_preguntas_por_mensaje"])
         if _exhausted(captured, batch):
@@ -1308,16 +1356,20 @@ def _ask_next(captured: dict, state: ConversationState, *, clear_paused: bool = 
 
         captured["_pending"] = batch
         asked = dict(captured.get("_asked") or {})
-        for field in batch:
-            asked[field] = asked.get(field, 0) + 1
-        captured["_asked"] = asked
+        if not state.capture_silent:
+            for field in batch:
+                asked[field] = asked.get(field, 0) + 1
+            captured["_asked"] = asked
         texts = get_reply_texts(session)
         ask = _render_capture_question(
             session, captured, batch, state.extracted,
             current_text=_current_text(state),
         )
         _persist_captured(session, state, captured)
-    updates: dict = {"captured": captured, "replies": [ask]}
+    updates: dict = {
+        "captured": captured,
+        "replies": [] if state.capture_silent else [ask],
+    }
     if clear_paused:
         updates["capture_paused"] = False
     return updates

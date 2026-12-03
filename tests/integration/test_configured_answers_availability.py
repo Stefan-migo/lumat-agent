@@ -107,7 +107,7 @@ def test_reply_names_only_slots_returned_inside_a_technicians_availability(monke
     ]
     expected = (
         f"Tengo disponibilidad el {configured_answers._join_es(names)}. "
-        "Si quieres, te tomo los datos y te reservo."
+        "¿Te sirve alguno de esos días?"
     )
     assert rendered == expected
 

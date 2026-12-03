@@ -251,6 +251,9 @@ class ConversationState:
     # CI-2: set by orchestrate when a mid-capture deviation was dispatched to a
     # sub-graph; the sub-graph's answer is followed by resuming the pending field.
     capture_paused: bool = False
+    # A prior graph node already answered this turn; capture still stores data and
+    # routes derivations, but does not send or charge an unsent field question.
+    capture_silent: bool = False
     # H2 orchestrator (design.md line 47): which sub-agent the orchestrator
     # dispatched to for this turn (None when no sub-graph runs).
     active_sub_agent: str | None = None

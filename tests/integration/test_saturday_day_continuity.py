@@ -263,7 +263,7 @@ def test_unavailable_saturday_is_truthful_and_offers_continuation(mock_openai_ch
     assert len(replies) == 1
     assert "sábado" in replies[0].lower()
     assert "no me quedan horarios" in replies[0].lower()
-    assert "Si te sirve otro día" in replies[0]
+    assert "¿Te sirve otro día?" in replies[0]
     assert not any(clock in replies[0] for clock in ("09:00", "09:30", "10:00"))
 
 
@@ -339,13 +339,11 @@ def test_a_slot_question_phrased_with_hora_uses_the_agenda(
     [
         (
             "¿Pueden el sábado?",
-            "Para el sábado 28/11 no me quedan horarios. Si te sirve otro día, dime "
-            "cuál y te tomo los datos para reservarlo.",
+            "Para el sábado 28/11 no me quedan horarios. ¿Te sirve otro día?",
         ),
         (
             "¿Hay disponibilidad el sábado?",
-            "Para el sábado 28/11 no me quedan horarios. Si te sirve otro día, dime "
-            "cuál y te tomo los datos para reservarlo.",
+            "Para el sábado 28/11 no me quedan horarios. ¿Te sirve otro día?",
         ),
         ("¿trabajan el sábado?", "Las visitas se agendan de lunes a viernes, de 09:00 a 18:00."),
         ("¿abren el sábado?", "Las visitas se agendan de lunes a viernes, de 09:00 a 18:00."),
