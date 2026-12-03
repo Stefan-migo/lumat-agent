@@ -1,0 +1,97 @@
+import { render, screen, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { ConversationSummary } from "./ConversationSummary";
+
+describe("ConversationSummary captured fields", () => {
+  it("renders only allowed rows in contract order and omits absent fields", () => {
+    render(<ConversationSummary
+      summary="Cliente: Ana. Datos capturados: datos antiguos. Motivo: No enciende. Clasificación: urgente. Siguiente paso: coordinar."
+      captured={{ failure: " No enciende ", phone: "+56912345678", address: "Av. Italia 10", name: "Ana", equipment: "Calefón", email: "ana@example.com", comuna: "Ñuñoa" }}
+    />);
+
+    const summary = document.querySelector(".conversation-summary__segments") as HTMLElement;
+    const capturedSegment = within(summary).getByText("Datos capturados", { selector: "dt" }).parentElement as HTMLElement;
+    expect(Array.from(capturedSegment.querySelectorAll("dd dt")).map((label) => label.textContent)).toEqual([
+      "Nombre", "Correo", "Teléfono", "Comuna", "Dirección", "Equipo", "Problema",
+    ]);
+    expect(within(capturedSegment).getByText("Av. Italia 10", { selector: "dd" })).toBeInTheDocument();
+    const motiveSegment = within(summary).getByText("Motivo", { selector: "dt" }).parentElement as HTMLElement;
+    expect(within(motiveSegment).getByText("No enciende", { selector: "dd" })).toBeInTheDocument();
+    const classificationSegment = within(summary).getByText("Clasificación", { selector: "dt" }).parentElement as HTMLElement;
+    expect(within(classificationSegment).getByText("urgente", { selector: "dd" })).toBeInTheDocument();
+    const nextStepSegment = within(summary).getByText("Siguiente paso", { selector: "dt" }).parentElement as HTMLElement;
+    expect(within(nextStepSegment).getByText("coordinar", { selector: "dd" })).toBeInTheDocument();
+  });
+
+  it("normalizes aliases once, preferring canonical keys and declared alias order", () => {
+    render(<ConversationSummary
+      summary="Datos capturados: texto original."
+      captured={{ name: " Ana ", nombre: "Alias", correo: "ana@example.com", telefono: " +56911111111 ", phone_e164: "+56922222222", address: "Av. Uno, 123", direccion: "Av. Dos", tipo_equipo: "Calefón" }}
+    />);
+
+    const summary = document.querySelector(".conversation-summary__segments") as HTMLElement;
+    const capturedSegment = within(summary).getByText("Datos capturados", { selector: "dt" }).parentElement as HTMLElement;
+    expect(within(capturedSegment).getAllByText("Nombre", { selector: "dt" })).toHaveLength(1);
+    expect(within(capturedSegment).getByText("Ana", { selector: "dd" })).toBeInTheDocument();
+    expect(within(capturedSegment).getByText("ana@example.com", { selector: "dd" })).toBeInTheDocument();
+    expect(within(capturedSegment).getByText("+56911111111", { selector: "dd" })).toBeInTheDocument();
+    expect(within(capturedSegment).getByText("Av. Uno, 123", { selector: "dd" })).toBeInTheDocument();
+    expect(within(capturedSegment).getByText("Calefón", { selector: "dd" })).toBeInTheDocument();
+    expect(within(capturedSegment).queryByText("Alias")).not.toBeInTheDocument();
+    expect(within(capturedSegment).queryByText("+56922222222")).not.toBeInTheDocument();
+    expect(within(capturedSegment).queryByText("Av. Dos")).not.toBeInTheDocument();
+  });
+
+  it("ignores unknown keys and non-scalar, null, and blank values", () => {
+    render(<ConversationSummary
+      summary="Datos capturados: texto heredado."
+      captured={{ unknown: "No mostrar", name: "  ", email: null, phone: { value: "x" }, comuna: ["Ñuñoa"], address: "  ", equipment: 0, failure: false } as unknown as Record<string, string>}
+    />);
+
+    const summary = document.querySelector(".conversation-summary__segments") as HTMLElement;
+    const capturedSegment = within(summary).getByText("Datos capturados", { selector: "dt" }).parentElement as HTMLElement;
+    expect(within(capturedSegment).getByText("Equipo", { selector: "dt" })).toBeInTheDocument();
+    expect(within(capturedSegment).getByText("0", { selector: "dd" })).toBeInTheDocument();
+    expect(within(capturedSegment).getByText("Problema", { selector: "dt" })).toBeInTheDocument();
+    expect(within(capturedSegment).getByText("false", { selector: "dd" })).toBeInTheDocument();
+    expect(within(capturedSegment).queryByText("No mostrar")).not.toBeInTheDocument();
+    expect(within(capturedSegment).queryByText("Nombre", { selector: "dt" })).not.toBeInTheDocument();
+    expect(within(capturedSegment).queryByText("Correo", { selector: "dt" })).not.toBeInTheDocument();
+    expect(within(capturedSegment).queryByText("Dirección", { selector: "dt" })).not.toBeInTheDocument();
+  });
+
+  it.each([undefined, null, {}])("preserves the original markup and text when captured is %s", (captured) => {
+    const { container } = render(<ConversationSummary summary="Datos capturados: texto original, intacto." captured={captured as never} />);
+
+    const value = container.querySelector(".conversation-summary__segment:last-child .conversation-summary__value");
+    expect(value).toHaveTextContent("texto original, intacto");
+    expect(container.querySelectorAll(".conversation-summary__segment")).toHaveLength(1);
+    expect(container.querySelector(".conversation-summary__value")).toHaveTextContent("texto original, intacto");
+  });
+
+  it("preserves commas and line breaks in values", () => {
+    render(<ConversationSummary summary="Datos capturados: antiguo." captured={{ address: "Av. Libertador 123, depto 4", failure: "No enfría\n desde ayer" }} />);
+
+    const summary = document.querySelector(".conversation-summary__segments") as HTMLElement;
+    const capturedSegment = within(summary).getByText("Datos capturados", { selector: "dt" }).parentElement as HTMLElement;
+    expect(within(capturedSegment).getByText("Av. Libertador 123, depto 4", { selector: "dd" })).toBeInTheDocument();
+    expect(Array.from(capturedSegment.querySelectorAll("dd dd")).find((value) => value.textContent === "No enfría\n desde ayer")).toBeInTheDocument();
+  });
+
+  it("keeps legacy leading prose on the unchanged fallback path", () => {
+    const fallback = <p className="conversation-summary__fallback">Nota libre. Datos capturados: original.</p>;
+    const { container } = render(<ConversationSummary summary="Nota libre. Datos capturados: original." captured={{ name: "Ana" }} fallback={fallback} />);
+
+    expect(container.querySelector(".conversation-summary__segments")).toBeNull();
+    expect(container.firstChild).toHaveClass("conversation-summary__fallback");
+    expect(container).toHaveTextContent("Nota libre. Datos capturados: original.");
+  });
+
+  it("does not invent a captured segment when the summary has none", () => {
+    const { container } = render(<ConversationSummary summary="Motivo: No enciende." captured={{ name: "Ana" }} />);
+
+    expect(container.querySelectorAll(".conversation-summary__segment")).toHaveLength(1);
+    expect(screen.queryByText("Nombre", { selector: "dt" })).not.toBeInTheDocument();
+    expect(container).toHaveTextContent("MotivoNo enciende");
+  });
+});

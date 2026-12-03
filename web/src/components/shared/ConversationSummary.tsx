@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { capturedFieldRows } from "./capturedFields";
 
 interface SummarySegment {
   label: string;
@@ -29,14 +30,15 @@ function parseSummary(summary: string): SummarySegment[] {
   });
 }
 
-export function ConversationSummary({ summary, fallback }: { summary: string; fallback?: ReactNode }) {
+export function ConversationSummary({ summary, fallback, captured }: { summary: string; fallback?: ReactNode; captured?: Record<string, unknown> | null }) {
   const segments = parseSummary(summary);
+  const capturedRows = capturedFieldRows(captured);
   if (!segments.length) return fallback ?? <p className="conversation-summary__fallback">{summary}</p>;
 
   return <dl className="conversation-summary__segments">{segments.map((segment, index) => (
     <div className="conversation-summary__segment" key={`${segment.label}-${index}`}>
       <dt className="conversation-summary__label">{segment.label}</dt>
-      <dd className="conversation-summary__value">{segment.value}</dd>
+      <dd className="conversation-summary__value">{segment.label === "Datos capturados" && capturedRows.length ? <dl className="conversation-summary__segments">{capturedRows.map((row) => <div className="conversation-summary__segment" key={row.label}><dt className="conversation-summary__label">{row.label}</dt><dd className="conversation-summary__value">{row.value}</dd></div>)}</dl> : segment.value}</dd>
     </div>
   ))}</dl>;
 }
