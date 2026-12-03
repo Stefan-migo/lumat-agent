@@ -30,7 +30,7 @@ def _state(text: str) -> ConversationState:
         turn=2,
         intent="consulta",
         window=[{"id": 1, "text": text}],
-        captured={},
+        captured={"comuna": "Ñuñoa"},
     )
 
 

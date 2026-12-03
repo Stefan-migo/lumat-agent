@@ -27,11 +27,12 @@ from app.chat.nodes.replies import render_reply
 from app.chat.slot_window import when_label
 from app.chat.state import ConversationState
 from app.chat.visit_questions import asks_about_booked_visit
-from app.models import Appointment, AppointmentStatus, KbChunk, KbDocument, KbVisibility
+from app.models import Appointment, AppointmentStatus, Customer, KbChunk, KbDocument, KbVisibility
 from app.services.users import technician_display_name
 from app.services.prompts import render_text
 from app.services.scheduling import open_slots_for_assignment
 from app.services.settings import (
+    comuna_cubierta,
     get_booking_lead_minutes,
     get_coverage_communes,
     get_reply_texts,
@@ -553,6 +554,51 @@ def availability_reply(session, state: ConversationState) -> str | None:
     )
     if window is None and not has_term:
         return None
+
+    # Coverage is a prerequisite to previewing a real offer. Prefer the
+    # conversation's captured commune, then the customer's stored contact data.
+    captured = state.captured or {}
+    comuna = captured.get("comuna")
+    if not comuna and state.customer_id:
+        # A returning customer already told us where they live.
+        customer = session.get(Customer, state.customer_id)
+        comuna = customer.comuna if customer is not None else None
+    if isinstance(comuna, str) and comuna.strip().casefold() == "unknown":
+        # `"unknown"` is capture's sentinel for a skipped answer, not a commune
+        # (capture.py recognises it the same way). Reading it as one made the bot
+        # answer "no tenemos cobertura habitual en unknown".
+        comuna = None
+    if isinstance(comuna, str) and comuna.strip():
+        # `comuna_cubierta` is the single comparison for "does coverage include
+        # this commune"; an empty configuration means no restriction, exactly as
+        # `coverage_reply` treats it.
+        coverage = get_coverage_communes(session)
+        if coverage and not comuna_cubierta(coverage, comuna):
+            reply_text = get_reply_texts(session)["coverage_out_of_area"]
+            return (
+                render_text(reply_text, comuna=comuna)
+                if "{{comuna}}" in reply_text
+                else reply_text
+            )
+    else:
+        if window is not None:
+            if _schedule_closes_day(session, window):
+                # A closed day belongs to `hours_reply`: neither affirm it nor ask
+                # for a commune as though the business worked that day.
+                return None
+            if window.franja is None and window.desde is None:
+                # Affirm only what the day alone proves. A franja or an hour floor
+                # is a time-of-day claim the configured week cannot confirm from
+                # the day, so those turns ask for the commune without affirming
+                # anything ("Sí, atendemos la tarde" was both ungrammatical and
+                # false for a morning-only schedule).
+                return render_reply(
+                    get_reply_texts(session),
+                    "availability_ask_commune_day",
+                    dia=window_label(window),
+                )
+        return render_reply(get_reply_texts(session), "availability_ask_commune")
+
     slots = open_slots_for_assignment(
         session,
         now=now,

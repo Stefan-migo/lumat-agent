@@ -66,10 +66,12 @@ def clean_db(migrated_db):
     yield
 
 
-def _start_conversation() -> int:
+def _start_conversation(*, comuna: str | None = None) -> int:
     """Create a customer + open conversation (no messages yet)."""
     with SessionLocal() as session:
         customer = get_or_create_customer(session, "+56912345678")
+        if comuna is not None:
+            customer.comuna = comuna
         conv = get_or_create_conversation(session, customer, "+56912345678")
         session.commit()
         return conv.id
@@ -1069,7 +1071,7 @@ def test_s4_availability_question_is_answered_and_kept_as_a_preference(
         }
 
     monkeypatch.setattr(classify_intent, "_llm_classify", classify)
-    conv_id = _start_conversation()
+    conv_id = _start_conversation(comuna="Ñuñoa")
     _turn(conv_id, "quiero una visita", "wamid.s4.question.start")
 
     replies = _turn(

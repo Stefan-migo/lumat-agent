@@ -29,6 +29,8 @@ EXPECTED_KEYS = {
     "availability_preview",
     "availability_preview_day",
     "availability_preview_day_none",
+    "availability_ask_commune_day",
+    "availability_ask_commune",
     "booking_no_more_today",
     "booking_window_unavailable",
     "booking_unclear",
@@ -117,6 +119,19 @@ def test_availability_preview_defaults_follow_the_owner_chosen_question_shape():
     assert REPLY_TEXT_SLOTS["availability_preview"] == frozenset({"dias"})
     assert REPLY_TEXT_SLOTS["availability_preview_day"] == frozenset({"dia", "horas"})
     assert REPLY_TEXT_SLOTS["availability_preview_day_none"] == frozenset({"dia"})
+
+
+def test_availability_commune_prompts_have_closed_placeholders():
+    assert REPLY_TEXT_DEFAULTS["availability_ask_commune_day"] == (
+        "Sí, atendemos {{dia}}. Para confirmarte que llegamos hasta allá, "
+        "¿en qué comuna estás?"
+    )
+    assert REPLY_TEXT_DEFAULTS["availability_ask_commune"] == (
+        "Para confirmarte la disponibilidad necesito saber tu comuna. "
+        "¿En qué comuna estás?"
+    )
+    assert REPLY_TEXT_SLOTS["availability_ask_commune_day"] == frozenset({"dia"})
+    assert REPLY_TEXT_SLOTS["availability_ask_commune"] == frozenset()
 
 
 def test_the_defaults_keep_the_current_wording():
