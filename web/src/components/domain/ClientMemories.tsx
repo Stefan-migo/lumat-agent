@@ -23,7 +23,6 @@ export interface ClientMemoriesProps {
   onResolveRelation?: (relationId: number, relation: MemoryRelationKind) => Promise<void> | void;
   compact?: boolean;
   onViewAll?: () => void;
-  conversationId?: number;
   bare?: boolean;
 }
 
@@ -40,7 +39,6 @@ export function ClientMemories({
   onResolveRelation,
   compact = false,
   onViewAll,
-  conversationId,
   bare = false,
 }: ClientMemoriesProps) {
   const [draft, setDraft] = useState("");
@@ -84,8 +82,7 @@ export function ClientMemories({
       {compact ? <header className="client-ficha__card-heading"><div className="client-ficha__memory-title"><h2>Memoria del cliente</h2><Badge>{memories.length}</Badge></div><Button className="client-ficha__text-action" onClick={onViewAll}>Ver todo →</Button></header> : null}
       {featuredMemo ? (
         <div className="client-memories__memo">
-          {compact ? <small>CONVERSACIÓN #{conversationId ?? "—"}</small> : null}
-          <strong>{featuredMemo.contenido}</strong>
+          <p className="client-memories__memo-text">{featuredMemo.contenido}</p>
           <div>{!compact ? <Badge tone={memoryTypeTone(featuredMemo.tipo)}>{memoryTypeLabel(featuredMemo.tipo)}</Badge> : null}<Badge tone={memoryStatusTone(featuredMemo.status)}>{memoryStatusLabel(featuredMemo.status)}</Badge></div>
           {renderActions(featuredMemo)}
         </div>
