@@ -143,3 +143,18 @@ L8 (closure checks): `bash scripts/test.sh focused tests/unit/test_slot_window.p
 → green; `tests/integration/test_chat_booking.py`, `test_chat_cobertura_preview.py`,
 `test_saturday_day_continuity.py`, `test_chat_capture.py` plus `tests/unit` → green; `scripts/test.sh shape`
 → no shape surface touched (the full run is still taken at closure on its own merits).
+
+L9 (closure evidence, 2026-12-03): `bash scripts/test.sh full` → exit 0, `[100%]`, no `FAILED` / `ERROR`
+(13m on this machine, one suite at a time in this worktree). Work unit committed as `50e06e361`
+`feat(chat): read the hour the customer speaks and stop re-listing the offer`, which holds T1-T4:
+`app/chat/slot_window.py`, `app/chat/nodes/booking.py`, `app/chat/nodes/configured_answers.py`,
+`app/services/settings.py` and the tests of both layers.
+Risk: none — the parser only answers where an offer is already open, the preview note grants no
+booking authority, and no shape surface, migration or stored contract changes.
+
+L10 (slice size, 2026-12-03): the published branch carries 616 authored changed lines, past the ~400
+guidance. The boundary is deliberate and stated for the reviewer: 50e06e361 is one behaviour —
+"the hour the customer speaks selects, and the hours already listed are not listed again" — and the
+two halves cannot be reviewed apart, because the preview note is only reachable through the parser and
+the parser's end-to-end proof is preview → refinement → hour. Test lines are ~230 of the 616; the
+production change is ~300 lines across four modules.
