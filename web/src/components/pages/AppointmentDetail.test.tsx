@@ -43,6 +43,15 @@ describe('AppointmentDetail', () => {
     vi.mocked(fetchTechnicians).mockResolvedValue({ technicians: [] });
   });
 
+  it('does not warn about a calendar state the payload cannot confirm', () => {
+    render(<ToastProvider><AppointmentDetail data={detail} /></ToastProvider>);
+
+    // The provider writes an ICS file; no sync status reaches this page, so any warning here would
+    // read as a provider outage the panel cannot observe.
+    expect(screen.queryByText(/estado del calendario/i)).not.toBeInTheDocument();
+    expect(screen.getByText('Programación')).toBeInTheDocument();
+  });
+
   it('offers confirmed outcomes for booked appointments and reports success', async () => {
     const user = userEvent.setup();
     vi.mocked(closeAppointment).mockResolvedValue({ ok: true, appointment: {} });
