@@ -72,3 +72,5 @@ L7. (2026-12-04) Evidencia de cierre.
 - GREEN backend: `bash scripts/test.sh db tests/functional/test_api_clients.py tests/integration/test_migrations.py` → 90 pruebas verdes, incluidas las de migración (filas heredadas en `unverified`, columna sin default), validación del vínculo (mismo cliente, autorreferencia, ciclo) e historial de menciones.
 - GREEN frontend: `npx vitest run src/components/pages/ClientFicha.test.tsx` → 69 verdes; `npm run build` verde; `npm test` → 1523 pruebas en 125 archivos, verde.
 - La suite backend completa (`bash scripts/test.sh full`) se corre a continuación por el cambio en `app/models.py`, que es superficie de forma.
+
+L8. (2026-12-04) Corte de slice: 663 líneas autoradas en 2 commits sobre `origin/main` — `5fc455994` backend, migraciones y pruebas (489 líneas) y `dde718499` ficha (174). Cada unidad quedó en su commit. La forma de entrega (un PR de 663 líneas o dos encadenados: backend primero) se decide con el owner al publicar. Nada se pusheó.

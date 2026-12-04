@@ -1,4 +1,9 @@
 .client-ficha-dialog { display: grid; gap: var(--space-4); }
+.client-ficha__equipment-eyebrow,.client-ficha__equipment-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.client-ficha__equipment-history { display: grid; gap: var(--space-2); margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--border); }
+.client-ficha__equipment-history-row { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); }
+.client-ficha__equipment-history-row p { margin: 0; }
+.client-ficha__equipment-history-row small { color: var(--text-muted); }
 .client-ficha-dialog__context { display: flex; align-items: center; gap: var(--space-3); padding-bottom: var(--space-3); border-bottom: 1px solid var(--border); }
 .client-ficha-dialog__context > div:nth-child(2) { display: grid; flex: 1; }
 .client-ficha-dialog__context-phone { display: flex; align-items: center; gap: var(--space-2); padding-left: var(--space-3); border-left: 1px solid var(--border); white-space: nowrap; }

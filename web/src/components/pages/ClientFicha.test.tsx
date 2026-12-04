@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { ApiError, apiFetch, addClientNote, archiveCase, cancelAppointment, changeClientState, closeAppointment, deleteClientNote, postJson, resolveMemoryRelation, unarchiveCase, updateCaseAmount, updateCustomerProfile, updateCustomerConsent, archiveCustomer, unarchiveCustomer, createClientEquipment, updateClientEquipment, updateClientNote, listClientEquipment, fetchClients, getConversation, previewClientMerge, mergeClient } from "../../api";
+import { ApiError, apiFetch, addClientNote, archiveCase, cancelAppointment, changeClientState, closeAppointment, deleteClientNote, postJson, resolveMemoryRelation, unarchiveCase, updateCaseAmount, updateCustomerProfile, updateCustomerConsent, archiveCustomer, unarchiveCustomer, createClientEquipment, updateClientEquipment, updateClientNote, listClientEquipment, confirmClientEquipment, linkClientEquipment, listLinkedEquipmentMentions, fetchClients, getConversation, previewClientMerge, mergeClient } from "../../api";
 import { ClientFicha } from "./ClientFicha";
 import { ToastProvider } from "../primitives/Toast";
 import type { ClientFichaResponse, ConversationThread, Memory } from "../../types";
 
 vi.mock("../../api", async () => {
   const actual = await vi.importActual<typeof import("../../api")>("../../api");
-  return { ...actual, apiFetch: vi.fn(), addClientNote: vi.fn(), archiveCase: vi.fn(), cancelAppointment: vi.fn(), changeClientState: vi.fn(), closeAppointment: vi.fn(), deleteClientNote: vi.fn(), postJson: vi.fn(), resolveMemoryRelation: vi.fn(), unarchiveCase: vi.fn(), updateCaseAmount: vi.fn(), updateCustomerProfile: vi.fn(), updateCustomerConsent: vi.fn(), archiveCustomer: vi.fn(), unarchiveCustomer: vi.fn(), createClientEquipment: vi.fn(), updateClientEquipment: vi.fn(), updateClientNote: vi.fn(), listClientEquipment: vi.fn(), fetchClients: vi.fn(), getConversation: vi.fn(), previewClientMerge: vi.fn(), mergeClient: vi.fn() };
+  return { ...actual, apiFetch: vi.fn(), addClientNote: vi.fn(), archiveCase: vi.fn(), cancelAppointment: vi.fn(), changeClientState: vi.fn(), closeAppointment: vi.fn(), deleteClientNote: vi.fn(), postJson: vi.fn(), resolveMemoryRelation: vi.fn(), unarchiveCase: vi.fn(), updateCaseAmount: vi.fn(), updateCustomerProfile: vi.fn(), updateCustomerConsent: vi.fn(), archiveCustomer: vi.fn(), unarchiveCustomer: vi.fn(), createClientEquipment: vi.fn(), updateClientEquipment: vi.fn(), updateClientNote: vi.fn(), listClientEquipment: vi.fn(), confirmClientEquipment: vi.fn(), linkClientEquipment: vi.fn(), listLinkedEquipmentMentions: vi.fn(), fetchClients: vi.fn(), getConversation: vi.fn(), previewClientMerge: vi.fn(), mergeClient: vi.fn() };
 });
 
 // The Mensajes card loads the selected conversation thread through `getConversation`.
@@ -20,8 +20,8 @@ describe("ClientFicha equipment", () => {
   beforeEach(() => { vi.clearAllMocks(); vi.mocked(listClientEquipment).mockResolvedValue({ equipment: [] }); });
 
   const equipment = [
-    { id: 11, customer_id: 7, equipment_type: "calefont", brand: "Bosch", model: "Therm 5600", age: "5 años", details: "Calefont Bosch, instalado hace cinco años", source_conversation_id: 4, created_at: null, updated_at: null },
-    { id: 12, customer_id: 7, equipment_type: null, brand: null, model: null, age: null, details: "Tiene una caldera antigua", source_conversation_id: 5, created_at: null, updated_at: null },
+    { id: 11, customer_id: 7, equipment_type: "calefont", brand: "Bosch", model: "Therm 5600", age: "5 años", details: "Calefont Bosch, instalado hace cinco años", source_conversation_id: 4, identification_status: "confirmed" as const, merged_into_id: null, merged_by: null, created_at: null, updated_at: null },
+    { id: 12, customer_id: 7, equipment_type: null, brand: null, model: null, age: null, details: "Tiene una caldera antigua", source_conversation_id: 5, identification_status: "unverified" as const, merged_into_id: null, merged_by: null, created_at: null, updated_at: null },
   ];
 
   it("renders equipment fields and a details-only row gracefully", async () => {
@@ -64,6 +64,61 @@ describe("ClientFicha equipment", () => {
     await user.click(within(dialog).getByRole("button", { name: "Guardar equipo" }));
 
     expect(updateClientEquipment).toHaveBeenCalledWith(7, 11, { equipment_type: "calefont", brand: "Bosch renovado", model: "Therm 5600", age: "5 años", details: "Calefont Bosch, instalado hace cinco años" });
+  });
+
+  it("bounds equipment to five rows and reveals every item on request", async () => {
+    const user = userEvent.setup();
+    const many = Array.from({ length: 22 }, (_, index) => ({
+      ...equipment[0], id: index + 1, equipment_type: `equipo-${index + 1}`,
+      identification_status: "confirmed" as const, merged_into_id: null, merged_by: null,
+    }));
+    vi.mocked(listClientEquipment).mockResolvedValue({ equipment: many });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const section = await screen.findByRole("region", { name: "Equipos" });
+    expect(section.querySelectorAll(".client-ficha__equipment-row")).toHaveLength(5);
+    expect(within(section).getByRole("button", { name: "Ver todos (22)" })).toBeInTheDocument();
+    await user.click(within(section).getByRole("button", { name: "Ver todos (22)" }));
+    expect(section.querySelectorAll(".client-ficha__equipment-row")).toHaveLength(22);
+  });
+
+  it("confirms a mention and links it only to a same-customer confirmed equipment", async () => {
+    const user = userEvent.setup();
+    const rows = [
+      { ...equipment[0], identification_status: "confirmed" as const, merged_into_id: null, merged_by: null },
+      { ...equipment[1], identification_status: "pending" as const, merged_into_id: null, merged_by: null },
+      { ...equipment[1], id: 13, identification_status: "unverified" as const, merged_into_id: null, merged_by: null },
+    ];
+    vi.mocked(listClientEquipment).mockResolvedValue({ equipment: rows });
+    vi.mocked(confirmClientEquipment).mockResolvedValue({ equipment: { ...rows[2], identification_status: "confirmed" as const } });
+    vi.mocked(linkClientEquipment).mockResolvedValue({ equipment: { ...rows[1], merged_into_id: 11, merged_by: "oper" } });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const section = await screen.findByRole("region", { name: "Equipos" });
+    expect(within(section).getByText("Pendiente de identificación")).toBeInTheDocument();
+    expect(within(section).getByText("Sin verificar")).toBeInTheDocument();
+    await user.click(within(section).getAllByRole("button", { name: "Confirmar identificación" })[0]);
+    expect(confirmClientEquipment).toHaveBeenCalledWith(7, 12);
+    await user.click(within(section).getAllByRole("button", { name: "Vincular mención" })[0]);
+    const dialog = screen.getByRole("dialog", { name: "Vincular mención" });
+    expect(within(dialog).getByRole("option", { name: /Bosch/ })).toBeInTheDocument();
+    expect(within(dialog).queryByRole("option", { name: /Tiene una caldera/ })).not.toBeInTheDocument();
+    await user.selectOptions(within(dialog).getByLabelText("Equipo identificado"), "11");
+    await user.click(within(dialog).getByRole("button", { name: "Vincular equipo" }));
+    expect(linkClientEquipment).toHaveBeenCalledWith(7, 12, 11);
+  });
+
+  it("shows linked mention history with its source provenance", async () => {
+    const linked = { ...equipment[1], id: 20, identification_status: "pending" as const, merged_into_id: 11, merged_by: "oper", created_at: "2026-11-01T12:00:00Z" };
+    vi.mocked(listClientEquipment).mockResolvedValue({ equipment: [{ ...equipment[0], identification_status: "confirmed" as const, merged_into_id: null, merged_by: null }] });
+    vi.mocked(listLinkedEquipmentMentions).mockResolvedValue({ mentions: [linked] });
+    const user = userEvent.setup();
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const section = await screen.findByRole("region", { name: "Equipos" });
+    await user.click(within(section).getByRole("button", { name: "Ver menciones vinculadas" }));
+    expect(await within(section).findByText(/Conversación #5.*Vinculada por oper/)).toBeInTheDocument();
+    expect(within(section).getByText("Tiene una caldera antigua")).toBeInTheDocument();
   });
 });
 
