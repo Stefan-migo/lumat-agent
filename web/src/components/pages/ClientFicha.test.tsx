@@ -35,6 +35,25 @@ describe("ClientFicha equipment", () => {
     expect(within(section).getByText("Tiene una caldera antigua")).toBeInTheDocument();
   });
 
+  it("labels legacy equipment types by their canonical spelling", async () => {
+    // Legacy rows and old captures store the accented or recased word instead of the
+    // allowlist value, so the badge must normalize first and never render the raw string.
+    const legacy = [
+      { ...equipment[0], id: 21, equipment_type: "calefón", details: null },
+      { ...equipment[0], id: 22, equipment_type: "Calefacción", details: null },
+      { ...equipment[0], id: 23, equipment_type: "  Caldera ", details: null },
+    ];
+    vi.mocked(listClientEquipment).mockResolvedValue({ equipment: legacy });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const section = await screen.findByRole("region", { name: "Equipos" });
+    expect(within(section).getByText("Calefont")).toBeInTheDocument();
+    expect(within(section).getByText("Sistema de calefacción")).toBeInTheDocument();
+    expect(within(section).getByText("Caldera")).toBeInTheDocument();
+    expect(within(section).queryByText("calefón")).toBeNull();
+    expect(within(section).queryByText("Calefacción")).toBeNull();
+  });
+
   it("adds equipment from the dialog", async () => {
     const user = userEvent.setup();
     vi.mocked(createClientEquipment).mockResolvedValue({ equipment: equipment[0] });

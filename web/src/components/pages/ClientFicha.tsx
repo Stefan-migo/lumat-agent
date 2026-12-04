@@ -56,7 +56,17 @@ const parseCaseAmount = (raw: string): number | null | undefined => {
   if (!Number.isFinite(parsed) || parsed < 0) return undefined;
   return parsed;
 };
+// Stored allowlist values, spelled as the capture intent writes them. Legacy rows and old captures
+// arrive accented or recased, so the label lookup normalizes before matching instead of rendering
+// the raw string.
 const EQUIPMENT_TYPE_LABELS: Record<string, string> = { calefont: "Calefont", caldera: "Caldera", calefaccion: "Sistema de calefacción" };
+/** Spellings whose normalized form is not an allowlist key; the operator word keeps the accent. */
+const EQUIPMENT_TYPE_ALIASES: Record<string, string> = { calefon: "calefont" };
+const normalizeEquipmentType = (value: string) => value.trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+const equipmentTypeLabel = (value: string) => {
+  const normalized = normalizeEquipmentType(value);
+  return EQUIPMENT_TYPE_LABELS[EQUIPMENT_TYPE_ALIASES[normalized] ?? normalized] ?? value;
+};
 const MERGE_COUNT_LABELS: Record<keyof ClientMergePreview["moved"], string> = { conversations: "conversaciones", cases: "casos", customer_notes: "notas", customer_equipment: "equipos", appointments: "visitas" };
 const FICHA_TABS = [{ id: "summary", label: "Resumen" }, { id: "cases", label: "Casos" }, { id: "visits", label: "Visitas" }, { id: "conversations", label: "Conversaciones" }];
 
@@ -837,7 +847,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
                 <ul className="client-ficha__equipment-list">
                   {(equipmentExpanded ? equipmentRows : equipmentRows.slice(0, EQUIPMENT_PREVIEW_LIMIT)).map((entry) => <li className="client-ficha__equipment-row" key={entry.id}>
                     <div className="client-ficha__equipment-eyebrow">
-                      {entry.equipment_type ? <Badge>{EQUIPMENT_TYPE_LABELS[entry.equipment_type] ?? entry.equipment_type}</Badge> : <span>Sin especificar</span>}
+                      {entry.equipment_type ? <Badge>{equipmentTypeLabel(entry.equipment_type)}</Badge> : <span>Sin especificar</span>}
                       {entry.identification_status === "pending" ? <Badge tone="warning">Pendiente de identificación</Badge> : entry.identification_status === "unverified" ? <Badge tone="neutral">Sin verificar</Badge> : <Badge tone="success">Confirmado</Badge>}
                     </div>
                     <strong>{[entry.brand, entry.model, entry.age].filter(Boolean).join(" · ") || "Sin datos estructurados"}</strong>
@@ -852,7 +862,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
                     </div>
                     {equipmentHistoryTarget === entry.id ? <div className="client-ficha__equipment-history" aria-label="Historial de menciones vinculadas">
                       {equipmentMentionHistory.length ? equipmentMentionHistory.map((mention) => <article className="client-ficha__equipment-history-row" key={mention.id}>
-                        <strong>{mention.equipment_type ? EQUIPMENT_TYPE_LABELS[mention.equipment_type] ?? mention.equipment_type : "Mención de conversación"}</strong>
+                        <strong>{mention.equipment_type ? equipmentTypeLabel(mention.equipment_type) : "Mención de conversación"}</strong>
                         {mention.details ? <p>{mention.details}</p> : null}
                         <small>Conversación #{mention.source_conversation_id ?? "—"} · {formatIdentityDate(mention.created_at)} · Vinculada por {mention.merged_by ?? "—"}</small>
                       </article>) : <p>No hay menciones vinculadas.</p>}
