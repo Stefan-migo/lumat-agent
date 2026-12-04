@@ -35,6 +35,7 @@ from app.models import (  # noqa: E402
     MemoryRelation,
     MemoryType,
     CustomerState,
+    DeliveryStatus,
     Message,
     MessageDirection,
     MessageStatus,
@@ -300,7 +301,8 @@ def test_cr5_history_lists_conversations_cases_messages():
         assert set(case) == {
             "id", "conversation_id", "customer_id", "created_at", "service",
             "amount", "priority", "status", "summary", "emergency", "responsible_id",
-            "escalated_at", "closed_at", "acknowledged_at", "ack_by", "archived_at", "is_open", "captured",
+            "escalated_at", "closed_at", "acknowledged_at", "ack_by", "archived_at", "is_open",
+            "evaluation_started_at", "evaluation_started_by", "captured",
         }
         assert case["customer_id"] == customer.id
         assert case["is_open"] is True
@@ -680,3 +682,177 @@ def test_merge_customers_deduplicates_equivalent_memories_and_records_content_co
             "topic_key": "different", "titulo": "Loser title", "contenido": "Loser body"
         }]
         assert audit.after["moved"]["customer_equipment"] == 0
+
+
+def test_state_derivation_keeps_empty_customer_new_and_audits_only_real_change():
+    with SessionLocal() as session:
+        customer = customers.get_or_create_customer(session, f"569{uuid4().int % 10**8:08d}")
+        session.flush()
+        before_audits = session.scalar(select(func.count(AuditLog.id)))
+
+        result = customers.recalculate_customer_state(session, customer)
+        session.flush()
+
+        assert result.state is CustomerState.NUEVO
+        assert customer.state is CustomerState.NUEVO
+        assert session.scalar(select(func.count(AuditLog.id))) == before_audits
+        assert session.scalar(select(func.count(Case.id)).where(Case.customer_id == customer.id)) == 0
+        assert session.scalar(select(func.count(Appointment.id)).where(Appointment.customer_id == customer.id)) == 0
+
+
+def test_closing_last_of_two_cases_finalizes_and_audits_proving_case():
+    from app.services.cases import update_case
+
+    with SessionLocal() as session:
+        customer = customers.get_or_create_customer(session, f"569{uuid4().int % 10**8:08d}")
+        conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
+        session.add(conversation)
+        session.flush()
+        first = Case(customer_id=customer.id, conversation_id=conversation.id, service="first", status="abierto")
+        second = Case(customer_id=customer.id, conversation_id=conversation.id, service="second", status="abierto")
+        session.add_all([first, second])
+        session.flush()
+        customer.state = CustomerState.PENDIENTE
+
+        update_case(session, first, status="cerrado", actor="operador")
+        assert customer.state is CustomerState.PENDIENTE
+        assert session.scalar(select(func.count(AuditLog.id)).where(
+            AuditLog.action == "customer.state_derived", AuditLog.entity_id == str(customer.id)
+        )) == 0
+
+        update_case(session, second, status="cerrado", actor="operador")
+        session.flush()
+        assert customer.state is CustomerState.FINALIZADO
+        audit = session.scalar(select(AuditLog).where(
+            AuditLog.action == "customer.state_derived", AuditLog.entity_id == str(customer.id)
+        ).order_by(AuditLog.id.desc()))
+        assert audit is not None
+        assert audit.before == {"state": "pendiente"}
+        assert audit.after["state"] == "finalizado"
+        assert audit.after["closing_case_id"] == second.id
+        assert audit.after["facts"]["cierre_de_ciclo"] is True
+        assert first.status == second.status == "cerrado"
+
+
+def test_only_accepted_outbound_reply_derives_contactado_and_repeats_are_idempotent():
+    with SessionLocal() as session:
+        customer = customers.get_or_create_customer(session, f"569{uuid4().int % 10**8:08d}")
+        conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
+        session.add(conversation)
+        session.flush()
+        failed = Message(
+            conversation_id=conversation.id, direction=MessageDirection.OUTBOUND,
+            msg_type=MessageType.TEXT, text="falló", delivered_at=None,
+        )
+        non_reply = Message(
+            conversation_id=conversation.id, direction=MessageDirection.OUTBOUND,
+            msg_type=MessageType.IMAGE, text="media", delivered_at=datetime.now(timezone.utc),
+        )
+        unknown = Message(
+            conversation_id=conversation.id, direction=MessageDirection.OUTBOUND,
+            msg_type=MessageType.TEXT, text="sin certeza", delivery_status=DeliveryStatus.UNKNOWN,
+            delivered_at=None,
+        )
+        session.add_all([failed, non_reply, unknown])
+        session.flush()
+
+        customers.recalculate_customer_state(session, customer)
+        session.flush()
+        assert customer.state is CustomerState.NUEVO
+        assert session.scalar(select(func.count(AuditLog.id)).where(
+            AuditLog.action == "customer.state_derived", AuditLog.entity_id == str(customer.id)
+        )) == 0
+
+        accepted = Message(
+            conversation_id=conversation.id, direction=MessageDirection.OUTBOUND,
+            msg_type=MessageType.TEXT, text="aceptada", delivered_at=datetime.now(timezone.utc),
+        )
+        session.add(accepted)
+        session.flush()
+        customers.recalculate_customer_state(session, customer)
+        session.flush()
+        assert customer.state is CustomerState.CONTACTADO
+        state_audits = session.scalar(select(func.count(AuditLog.id)).where(
+            AuditLog.action == "customer.state_derived", AuditLog.entity_id == str(customer.id)
+        ))
+        customers.recalculate_customer_state(session, customer)
+        session.flush()
+        assert customer.state is CustomerState.CONTACTADO
+        assert session.scalar(select(func.count(AuditLog.id)).where(
+            AuditLog.action == "customer.state_derived", AuditLog.entity_id == str(customer.id)
+        )) == state_audits == 1
+        assert session.scalar(select(func.count(Message.id)).where(Message.conversation_id == conversation.id)) == 4
+
+
+def test_old_closed_case_does_not_prove_cycle_closure_when_newer_case_exists():
+    with SessionLocal() as session:
+        customer = customers.get_or_create_customer(session, f"569{uuid4().int % 10**8:08d}")
+        older = Case(customer_id=customer.id, service="old", status="cerrado", closed_at=datetime.now(timezone.utc))
+        newer = Case(customer_id=customer.id, service="new", status="abierto")
+        session.add_all([older, newer])
+        session.flush()
+
+        result = customers.recalculate_customer_state(session, customer)
+        session.flush()
+
+        assert result.state is CustomerState.PENDIENTE
+        assert result.closing_case_id is None
+        assert result.facts["cierre_de_ciclo"] is False
+        assert customer.state is CustomerState.PENDIENTE
+        audit = session.scalar(select(AuditLog).where(
+            AuditLog.action == "customer.state_derived", AuditLog.entity_id == str(customer.id)
+        ))
+        assert audit.after["closing_case_id"] is None
+        assert audit.after["facts"]["caso_abierto"] is True
+        assert older.status == "cerrado" and older.closed_at is not None
+        assert newer.status == "abierto" and newer.closed_at is None
+
+
+def test_manual_open_state_is_rederived_by_next_fact_but_closed_state_is_sticky():
+    with SessionLocal() as session:
+        customer = customers.get_or_create_customer(session, f"569{uuid4().int % 10**8:08d}")
+        conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
+        session.add(conversation)
+        session.flush()
+        case = Case(customer_id=customer.id, conversation_id=conversation.id, service="repair", status="abierto")
+        session.add(case)
+        session.flush()
+        customers.set_customer_state(session, customer, CustomerState.CONTACTADO, actor="operador", reason="manual")
+        result = customers.recalculate_customer_state(session, customer)
+        assert result.state is CustomerState.PENDIENTE
+        assert customer.state is CustomerState.PENDIENTE
+        session.flush()
+        audit = session.scalar(select(AuditLog).where(
+            AuditLog.action == "customer.state_derived", AuditLog.entity_id == str(customer.id)
+        ).order_by(AuditLog.id.desc()))
+        assert audit.after["state"] == "pendiente"
+        manual_audit = session.scalar(select(AuditLog).where(
+            AuditLog.action == "customer.state_change", AuditLog.entity_id == str(customer.id)
+        ))
+        assert manual_audit.actor == "operador"
+        assert manual_audit.before == {"state": "nuevo"}
+        assert manual_audit.after == {"state": "contactado", "reason": "manual"}
+
+        case.status = "cerrado"
+        case.closed_at = datetime.now(timezone.utc)
+        session.flush()
+        customers.set_customer_state(session, customer, CustomerState.FINALIZADO, actor="operador")
+        new_case = Case(customer_id=customer.id, conversation_id=conversation.id, service="new", status="abierto")
+        session.add(new_case)
+        session.flush()
+        customers.recalculate_customer_state(session, customer)
+        assert customer.state is CustomerState.FINALIZADO
+
+        guarded = customers.get_or_create_customer(session, f"569{uuid4().int % 10**8:08d}")
+        guarded_case = Case(customer_id=guarded.id, service="active", status="abierto")
+        session.add(guarded_case)
+        session.flush()
+        before = session.scalar(select(func.count(AuditLog.id)).where(
+            AuditLog.action == "customer.state_change", AuditLog.entity_id == str(guarded.id)
+        ))
+        with pytest.raises(customers.InvalidStateTransition, match="No se puede cerrar"):
+            customers.set_customer_state(session, guarded, CustomerState.FINALIZADO, actor="operador")
+        assert guarded.state is CustomerState.NUEVO
+        assert session.scalar(select(func.count(AuditLog.id)).where(
+            AuditLog.action == "customer.state_change", AuditLog.entity_id == str(guarded.id)
+        )) == before

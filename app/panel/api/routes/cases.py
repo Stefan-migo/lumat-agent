@@ -140,6 +140,22 @@ def case_unarchive(
     return {"ok": True, "case": to_case_dict(case)}
 
 
+@router.post("/cases/{case_id}/evaluation")
+def case_start_evaluation(
+    case_id: int,
+    session: Session = Depends(get_db),
+    current: User = Depends(require_operator_json),
+) -> dict:
+    """Start case evaluation once, recording its operator and timestamp."""
+    case = _case_or_404(session, case_id)
+    try:
+        cases_service.start_case_evaluation(session, case, actor=current.username)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    session.commit()
+    return {"ok": True, "case": to_case_dict(case)}
+
+
 @router.post("/cases/{case_id}/ack")
 def case_ack(
     case_id: int,

@@ -81,7 +81,7 @@ def test_cm1_first_contact_sends_only_open_greeting(
     with SessionLocal() as session:
         replies = _outbound_texts(session)
         customer = session.scalars(select(Customer)).one()
-        assert customer.state.value == "nuevo"  # auto-ficha (CR-1)
+        assert customer.state.value == "contactado"  # F04 S3: greeting accepted by provider counts as contactado.
         conversation = _conversation(session, customer)
         assert conversation.state == ConversationState.BOT
         unknowns = session.scalar(

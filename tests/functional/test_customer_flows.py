@@ -37,7 +37,7 @@ def test_cr1_auto_ficha_on_first_contact(client, mock_openai_chat, mock_meta_sen
     customers = _customer_rows()
     assert len(customers) == 1
     assert customers[0].phone_e164 == "+56998765432"
-    assert customers[0].state.value == "nuevo"  # CR-3 initial state
+    assert customers[0].state.value == "contactado"  # F04 S3: greeting accepted by provider counts as contactado.
 
     # the auto-creation is audited (SH-5: who/what/when)
     with SessionLocal() as session:

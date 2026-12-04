@@ -436,6 +436,8 @@ def book(session: Session, *, service: str, customer_id: int, case_id: int, tech
     origin = "assistant" if actor == "assistant" else "panel"
     publish_event(session, event_type="appointment.booked", entity_type="appointment", entity_id=appointment.id, payload={"customer_id": customer_id, "case_id": case_id, "recipient": customer.phone_e164, "service": service, "origin": origin}, dedupe_key=dedupe_key)
     notify_admins(session, title="Nueva visita agendada", content=f"Se agendó una visita de {service}.", source="appointment", event="visits.booked", source_id=appointment.id, dedupe_key=dedupe_key, recipient_user_ids=[appointment.technician_id], destination_entity="appointment", destination_id=appointment.id)
+    from app.services.customers import recalculate_customer_state
+    recalculate_customer_state(session, customer, actor=actor)
     return appointment
 
 
@@ -452,6 +454,9 @@ def cancel(session: Session, appointment: Appointment, *, actor: str, reason: st
     dedupe_key = f"appointment:{appointment.id}:cancelled"
     publish_event(session, event_type="appointment.cancelled", entity_type="appointment", entity_id=appointment.id, payload={"customer_id": appointment.customer_id, "case_id": appointment.case_id, "recipient": customer.phone_e164 if customer else None, "reason": reason}, dedupe_key=dedupe_key)
     notify_admins(session, title="Visita cancelada", content=f"Se canceló la visita de {appointment.service}.", source="appointment", event="visits.cancelled", source_id=appointment.id, dedupe_key=dedupe_key, recipient_user_ids=[appointment.technician_id], destination_entity="appointment", destination_id=appointment.id)
+    if customer is not None:
+        from app.services.customers import recalculate_customer_state
+        recalculate_customer_state(session, customer, actor=actor)
     return appointment
 
 
@@ -478,6 +483,9 @@ def close(session: Session, appointment: Appointment, *, outcome: AppointmentSta
     )
     if outcome is AppointmentStatus.NO_SHOW:
         notify_admins(session, title="Visita no realizada", content=f"La visita de {appointment.service} quedó marcada como no asistida.", source="appointment", event="visits.no_show", source_id=appointment.id, dedupe_key=dedupe_key, recipient_user_ids=[appointment.technician_id], destination_entity="appointment", destination_id=appointment.id)
+    if customer is not None:
+        from app.services.customers import recalculate_customer_state
+        recalculate_customer_state(session, customer, actor=actor)
     return appointment
 
 

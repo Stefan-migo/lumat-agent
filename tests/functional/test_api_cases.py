@@ -632,3 +632,42 @@ def test_client_ficha_hides_archived_cases_unless_requested(client, make_user):
     ).json()["history"]["cases"]
     assert all(row["id"] != case_id for row in hidden)
     assert any(row["id"] == case_id and row["archived_at"] for row in included)
+
+
+def test_start_evaluation_is_operator_only_idempotent_audited_and_recalculates_customer(client, make_user):
+    case_id = _seed_case(status="escalado")
+    with SessionLocal() as session:
+        case = session.get(Case, case_id)
+        customer_id = case.customer_id
+    assert client.post(f"/panel/api/cases/{case_id}/evaluation").status_code == 401
+    make_user("tech", "tech-pass", role="tecnico")
+    _login(client, "tech", "tech-pass")
+    forbidden = client.post(f"/panel/api/cases/{case_id}/evaluation")
+    assert forbidden.status_code == 403
+    client.post("/panel/api/logout")
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    first = client.post(f"/panel/api/cases/{case_id}/evaluation")
+    assert first.status_code == 200
+    first_case = first.json()["case"]
+    assert first_case["evaluation_started_by"] == "oper"
+    assert first_case["evaluation_started_at"]
+    second = client.post(f"/panel/api/cases/{case_id}/evaluation")
+    assert second.status_code == 200
+    assert second.json()["case"]["evaluation_started_at"] == first_case["evaluation_started_at"]
+    assert second.json()["case"]["evaluation_started_by"] == "oper"
+
+    with SessionLocal() as session:
+        customer = session.get(Customer, customer_id)
+        assert customer.state == CustomerState.EN_EVALUACION
+        assert session.scalar(select(AuditLog).where(
+            AuditLog.action == "case.evaluation_started", AuditLog.entity_id == str(case_id)
+        )) is not None
+        assert session.scalar(select(AuditLog).where(
+            AuditLog.action == "customer.state_derived", AuditLog.entity_id == str(customer_id)
+        )) is not None
+        assert session.query(AuditLog).filter_by(
+            action="case.evaluation_started", entity_id=str(case_id)
+        ).count() == 1
+        assert session.query(Case).filter_by(id=case_id).one().closed_at is None
