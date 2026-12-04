@@ -965,7 +965,10 @@ def _seed_history_appointments(customer_id: int, starts: list[datetime], *, stat
                 service=f"Visita {index}", customer_id=customer_id, case_id=case.id,
                 technician_id=technician_id, local_start=starts_at.replace(tzinfo=None),
                 timezone="UTC", starts_at=starts_at,
-                ends_at=starts_at.replace(hour=(starts_at.hour + 1) % 24),
+                # End by duration, not by wrapping the hour: at 23:xx `(hour + 1) % 24` kept the
+                # date and produced an end 23 hours before the start, which `appointments_check`
+                # rejects. A 60-minute visit that crosses midnight ends on the next day.
+                ends_at=starts_at + timedelta(minutes=60),
                 duration_minutes=60, status=(statuses or [AppointmentStatus.CANCELLED] * len(starts))[index],
             )
             session.add(appointment)
