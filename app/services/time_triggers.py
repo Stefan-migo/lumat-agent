@@ -156,7 +156,7 @@ def evaluate_time_triggers(session: Session, now: datetime) -> int:
     """Publish due offset occurrences; publish_event owns deduplication by key."""
     count = 0
     installations = session.scalars(
-        select(AutomationInstallation).where(AutomationInstallation.enabled.is_(True))
+        select(AutomationInstallation).where(AutomationInstallation.enabled.is_(True), AutomationInstallation.removed_at.is_(None)).with_for_update()
     )
     for installation in installations:
         try:

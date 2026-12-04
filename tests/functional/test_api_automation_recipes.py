@@ -1,5 +1,5 @@
 from app.db import SessionLocal
-from app.models import AuditLog, AutomationRule
+from app.models import AuditLog, AutomationInstallation, AutomationRule
 
 
 def _login(client, make_user, username, password, role):
@@ -86,12 +86,13 @@ def test_admin_can_uninstall_installation_and_reinstall_recipe(client, make_user
 
     response = client.delete(path)
     assert response.status_code == 200, response.text
-    assert response.json() == {"ok": True}
+    assert response.json() == {"ok": True, "cancelled": 0, "in_flight": 0}
     assert client.get(url).json()["installations"] == []
     with SessionLocal() as session:
-        assert session.query(AutomationRule).filter_by(installation_id=installation_id).count() == 0
+        assert session.query(AutomationRule).filter_by(installation_id=installation_id).count() == 1
+        assert session.query(AutomationInstallation).filter_by(id=installation_id).one().removed_at is not None
         audit = session.query(AuditLog).filter_by(entity="automation_installation").order_by(AuditLog.id).all()
-        assert audit[-1].action == "automation.installation.delete"
+        assert audit[-1].action == "automation.installation.remove"
     # The recipe slot is freed: reinstalling the same recipe succeeds.
     assert client.post(url, json=body).status_code == 201
     assert client.delete(path).status_code == 404

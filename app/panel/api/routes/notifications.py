@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import NotificationOperation, NotificationPreference, PanelNotification, PushSubscription, User
+from app.models import AutomationExecution, AutomationInstallation, AutomationRule, NotificationOperation, NotificationPreference, PanelNotification, PushSubscription, User
 from app.panel.api.deps import require_admin_json, require_user_json
 from app.panel.api.serializers import to_notification_dict, to_notification_preference_dict, to_panel_notification_dict
 from app.panel.deps import get_db
@@ -128,10 +128,16 @@ def delete_push_subscription(endpoint: str, session: Session = Depends(get_db), 
 def retry_notification_operation(
     operation_id: int, session: Session = Depends(get_db), current: User = Depends(require_admin_json)
 ) -> dict:
-    operation = session.get(NotificationOperation, operation_id)
+    installation_id = session.scalar(
+        select(AutomationInstallation.id).join(AutomationRule, AutomationRule.installation_id == AutomationInstallation.id)
+        .join(AutomationExecution, AutomationExecution.rule_id == AutomationRule.id)
+        .where(AutomationExecution.operation_id == operation_id).order_by(AutomationExecution.id).limit(1)
+    )
+    installation = session.scalar(select(AutomationInstallation).where(AutomationInstallation.id == installation_id).with_for_update()) if installation_id else None
+    operation = session.scalar(select(NotificationOperation).where(NotificationOperation.id == operation_id).with_for_update())
     if operation is None:
         raise HTTPException(status_code=404, detail="notification operation not found")
-    if operation.status not in {"retryable", "failed"}:
+    if operation.status not in {"retryable", "failed"} or (installation is not None and (installation.removed_at is not None or not installation.enabled)):
         raise HTTPException(status_code=409, detail={"code": "notification_not_retryable", "message": "notification is not retryable"})
     operation.status = "pending"
     operation.next_attempt_at = datetime.now(timezone.utc)

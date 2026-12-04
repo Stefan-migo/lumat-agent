@@ -2,9 +2,10 @@ import pytest
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import AuditLog, AutomationExecution, AutomationInstallation, AutomationRule, DomainEvent
+from app.models import AuditLog, AutomationExecution, AutomationInstallation, AutomationRule, DomainEvent, NotificationOperation
 from app.services import recipes
 from app.services.automation_installations import (
+    cancellation_counts,
     get_installation,
     install,
     list_installations,
@@ -13,6 +14,7 @@ from app.services.automation_installations import (
     update_parameters,
 )
 from app.services.events import publish_event
+from app.services import notifications
 
 
 SYNTHETIC = recipes.RecipeDefinition(
@@ -187,7 +189,7 @@ def test_assistant_install_requires_executor_origin(migrated_db, synthetic_recip
         assert install(session, SYNTHETIC.recipe_id, {"channel": "email"}, actor="assistant", executor_origin=True)
 
 
-def test_uninstall_removes_installation_rule_and_executions(migrated_db, synthetic_recipe):
+def test_uninstall_preserves_installation_rule_and_execution_history(migrated_db, synthetic_recipe):
     with SessionLocal() as session:
         installation = install(session, SYNTHETIC.recipe_id, {"channel": "email"}, actor="admin")
         rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id))
@@ -195,21 +197,90 @@ def test_uninstall_removes_installation_rule_and_executions(migrated_db, synthet
             session, event_type="case.created", entity_type="case", entity_id="1",
             payload={}, dedupe_key="uninstall:event",
         )
-        session.add(AutomationExecution(rule_id=rule.id, event_id=event.id, execution_key="uninstall:exec", outcome="enqueued"))
+        operation = NotificationOperation(recipient="customer", channel="email", content="History", source_entity="case", source_id="1", idempotency_key="uninstall:operation")
+        session.add(operation)
+        session.flush()
+        execution = AutomationExecution(rule_id=rule.id, event_id=event.id, execution_key="uninstall:exec", outcome="enqueued", operation_id=operation.id)
+        session.add(execution)
         session.flush()
         installation_id, rule_id = installation.id, rule.id
 
         uninstall(session, installation, actor="admin")
         session.flush()
 
-        assert get_installation(session, installation_id) is None
-        assert session.scalar(select(AutomationRule).where(AutomationRule.id == rule_id)) is None
-        assert session.scalar(select(AutomationExecution).where(AutomationExecution.rule_id == rule_id)) is None
-        actions = session.scalars(select(AuditLog.action).where(AuditLog.action == "automation.installation.delete")).all()
-        assert actions == ["automation.installation.delete"]
-        # The recipe slot is freed, so the same recipe can be installed again.
+        assert get_installation(session, installation_id) is not None
+        assert session.get(AutomationInstallation, installation_id).removed_at is not None
+        assert session.get(AutomationInstallation, installation_id).removed_by == "admin"
+        assert session.scalar(select(AutomationRule).where(AutomationRule.id == rule_id)).removed_at is not None
+        preserved_execution = session.scalar(select(AutomationExecution).where(AutomationExecution.rule_id == rule_id))
+        assert preserved_execution.operation_id == operation.id
+        assert session.get(NotificationOperation, operation.id).idempotency_key == "uninstall:operation"
+        assert session.get(AutomationRule, rule_id).installation_id == installation_id
+        actions = session.scalars(select(AuditLog.action).where(AuditLog.action == "automation.installation.remove")).all()
+        assert actions == ["automation.installation.remove"]
+        # A live recipe slot is freed without deleting the historical installation.
         assert install(session, SYNTHETIC.recipe_id, {"channel": "email"}, actor="admin").id != installation_id
         session.commit()
+
+
+def test_disable_cancels_pending_and_retryable_but_preserves_in_flight(migrated_db, synthetic_recipe):
+    with SessionLocal() as session:
+        installation = install(session, SYNTHETIC.recipe_id, {"channel": "email"}, actor="admin", enabled=True)
+        rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id))
+        event = publish_event(session, event_type="case.created", entity_type="case", entity_id="cancel", payload={}, dedupe_key="cancel:event")
+        operations = [
+            NotificationOperation(recipient="customer", channel="email", content="Queued", source_entity="case", source_id="1", idempotency_key=f"cancel:{status}", status=status, attempts=attempts)
+            for status, attempts in (("pending", 0), ("retryable", 5), ("sending", 1))
+        ]
+        session.add_all(operations)
+        session.flush()
+        session.add_all([AutomationExecution(rule_id=rule.id, event_id=event.id, execution_key=f"cancel:{index}", outcome="enqueued", operation_id=operation.id) for index, operation in enumerate(operations)])
+        session.flush()
+        assert cancellation_counts(session, installation) == {"cancelled": 2, "in_flight": 1}
+        original_parameters = dict(installation.parameters)
+        set_enabled(session, installation, False, actor="admin")
+        session.commit()
+        for operation in operations:
+            session.refresh(operation)
+        assert [operation.status for operation in operations] == ["cancelled", "cancelled", "sending"]
+        assert [operation.attempts for operation in operations] == [0, 5, 1]
+        assert installation.enabled is False and installation.parameters == original_parameters
+        attempted = []
+        assert notifications.process_operation(session, operations[0].id, deliver=lambda *_: attempted.append(True)) is False
+        assert attempted == []
+
+
+def test_provider_failure_after_deactivation_does_not_schedule_retry(migrated_db, synthetic_recipe):
+    with SessionLocal() as session:
+        installation = install(session, SYNTHETIC.recipe_id, {"channel": "email"}, actor="admin", enabled=True)
+        rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id))
+        event = publish_event(session, event_type="case.created", entity_type="case", entity_id="retry-race", payload={}, dedupe_key="retry-race:event")
+        operation = NotificationOperation(recipient="customer", channel="email", content="Failure", source_entity="case", source_id="retry-race", idempotency_key="retry-race:operation")
+        session.add(operation)
+        session.flush()
+        session.add(AutomationExecution(rule_id=rule.id, event_id=event.id, execution_key="retry-race:execution", outcome="enqueued", operation_id=operation.id))
+        session.commit()
+        installation_id, operation_id = installation.id, operation.id
+
+    def deactivate_then_fail(*_):
+        with SessionLocal() as control:
+            installation = control.get(AutomationInstallation, installation_id)
+            assert cancellation_counts(control, installation) == {"cancelled": 0, "in_flight": 1}
+            set_enabled(control, installation, False, actor="admin")
+            control.commit()
+            assert control.get(NotificationOperation, operation_id).status == "sending"
+        raise RuntimeError("temporary provider failure")
+
+    with SessionLocal() as session:
+        # The delivery sweep is the production path: it yields its transaction before the provider call.
+        assert notifications.process_operation(
+            session, operation_id, deliver=deactivate_then_fail, yield_transaction=True
+        ) is False
+        session.commit()
+        operation = session.get(NotificationOperation, operation_id)
+        assert operation.status == "cancelled"
+        assert operation.error == "Automation deactivated before retry scheduling"
+        assert operation.attempts == 1
 
 
 def test_uninstall_without_compiled_rule_is_safe(migrated_db, synthetic_recipe):
@@ -221,5 +292,5 @@ def test_uninstall_without_compiled_rule_is_safe(migrated_db, synthetic_recipe):
         session.flush()
         uninstall(session, installation, actor="admin")
         session.flush()
-        assert get_installation(session, installation.id) is None
+        assert get_installation(session, installation.id).removed_at is not None
         session.commit()

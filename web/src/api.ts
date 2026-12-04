@@ -303,8 +303,9 @@ export const listAutomationInstallations = () => apiFetch<AutomationInstallation
 export const createAutomationInstallation = (recipe_id: string, parameters: Record<string, unknown>) => postJson<AutomationInstallationResponse>('/panel/api/automation-installations', { recipe_id, parameters });
 export const updateAutomationInstallation = (id: number, parameters: Record<string, unknown>) => patchJson<AutomationInstallationResponse>(`/panel/api/automation-installations/${id}`, { parameters });
 export const enableAutomationInstallation = (id: number) => postJson<{ ok: true; installation: AutomationInstallationResponse['installation'] }>(`/panel/api/automation-installations/${id}/enable`);
-export const disableAutomationInstallation = (id: number) => postJson<{ ok: true; installation: AutomationInstallationResponse['installation'] }>(`/panel/api/automation-installations/${id}/disable`);
-export const deleteAutomationInstallation = (id: number) => apiFetch<{ ok: true }>(`/panel/api/automation-installations/${id}`, { method: 'DELETE' });
+export const disableAutomationInstallation = (id: number) => postJson<{ ok: true; installation: AutomationInstallationResponse['installation']; cancelled: number; in_flight: number }>(`/panel/api/automation-installations/${id}/disable`);
+export const getAutomationInstallationImpact = (id: number) => apiFetch<import('./types').AutomationImpact>(`/panel/api/automation-installations/${id}/impact`);
+export const deleteAutomationInstallation = (id: number) => apiFetch<{ ok: true; cancelled: number; in_flight: number }>(`/panel/api/automation-installations/${id}`, { method: 'DELETE' });
 export function getAdvancedDashboard(): Promise<AdvancedDashboardData> {
   const end = new Date();
   const start = new Date(end.getTime() - 7 * 24 * 60 * 60 * 1000);
