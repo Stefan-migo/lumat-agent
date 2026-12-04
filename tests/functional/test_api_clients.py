@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.db import SessionLocal  # noqa: E402
 from app.models import (  # noqa: E402
@@ -577,7 +577,7 @@ def test_clients_list_includes_archived_only_when_requested(client, make_user):
     assert datetime.fromisoformat(archived["archived_at"])
     assert [row["id"] for row in only_archived.json()["clients"]] == [archived_id]
     assert set(archived["allowed_transitions"]) == {
-        "contactado", "pendiente", "agendado", "en_evaluacion", "cancelado"
+        "contactado", "pendiente", "agendado", "en_evaluacion", "finalizado", "cancelado"
     }
     assert "allowed_transitions" in next(
         row for row in default.json()["clients"] if row["id"] == active_id
@@ -669,7 +669,7 @@ def test_client_ficha_returns_full_payload(client, make_user):
     assert set(case) == {
         "id", "conversation_id", "customer_id", "created_at", "service",
         "amount", "priority", "status", "summary", "emergency", "responsible_id",
-        "escalated_at", "closed_at", "acknowledged_at", "ack_by", "archived_at", "is_open", "captured",
+        "escalated_at", "closed_at", "acknowledged_at", "ack_by", "archived_at", "is_open", "evaluation_started_at", "evaluation_started_by", "captured",
     }
     assert case["is_open"] is True
     assert [m["text"] for m in history["messages"]] == ["message 0", "message 1"]
@@ -1171,6 +1171,28 @@ def test_state_change_unknown_state_400_json(client, make_user):
     assert _customer_row(customer_id).state == CustomerState.NUEVO
 
 
+def test_manual_finalization_with_open_case_is_rejected_without_state_or_audit_change(client, make_user):
+    customer_id = _seed_customer(state=CustomerState.PENDIENTE)
+    with SessionLocal() as session:
+        customer = session.get(Customer, customer_id)
+        conversation = Conversation(customer_id=customer_id, wa_phone=customer.phone_e164)
+        session.add(conversation)
+        session.flush()
+        session.add(Case(customer_id=customer_id, conversation_id=conversation.id, service="active", status="abierto"))
+        session.commit()
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    response = client.post(f"/panel/api/clients/{customer_id}/state", json={"state": "finalizado"})
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "No se puede cerrar el cliente mientras existan casos abiertos o visitas reservadas sin resolver."}
+    assert _customer_row(customer_id).state is CustomerState.PENDIENTE
+    with SessionLocal() as session:
+        assert session.scalar(select(func.count(Case.id)).where(Case.customer_id == customer_id, Case.status == "abierto")) == 1
+        assert session.scalar(select(AuditLog).where(AuditLog.action == "customer.state_change", AuditLog.entity_id == str(customer_id))) is None
+
+
 def test_state_change_missing_customer_404_json(client, make_user):
     make_user("oper", "oper-pass", role="operador")
     _login(client)
@@ -1256,3 +1278,18 @@ def test_add_note_missing_customer_404_json(client, make_user):
 
     assert resp.status_code == 404
     assert resp.json() == {"detail": "customer not found"}
+
+
+def test_client_ficha_case_rows_carry_the_evaluation_start(client, make_user):
+    """The ficha's case rows must carry the evaluation start, or the panel re-offers the action."""
+    customer_id = _seed_customer()
+    with SessionLocal() as session:
+        case_id = session.scalar(select(Case.id).where(Case.customer_id == customer_id))
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    assert client.post(f"/panel/api/cases/{case_id}/evaluation").status_code == 200
+
+    case_row = client.get(f"/panel/api/clients/{customer_id}").json()["history"]["cases"][0]
+    assert case_row["evaluation_started_at"] is not None
+    assert case_row["evaluation_started_by"] == "oper"

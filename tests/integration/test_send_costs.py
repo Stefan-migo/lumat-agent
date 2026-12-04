@@ -79,10 +79,10 @@ def test_send_text_raises_on_meta_error(mock_meta_send):
 # ---------------------------------------------------------------------------
 
 
-def _seed_outbound_row(text: str = "respuesta del bot") -> tuple[int, int]:
+def _seed_outbound_row(text: str = "respuesta del bot", phone: str = "+56912345678") -> tuple[int, int]:
     with SessionLocal() as session:
-        customer = get_or_create_customer(session, "+56912345678")
-        conv = get_or_create_conversation(session, customer, "+56912345678")
+        customer = get_or_create_customer(session, phone)
+        conv = get_or_create_conversation(session, customer, phone)
         session.add(
             Message(
                 conversation_id=conv.id,
@@ -112,6 +112,46 @@ def test_deliver_outbound_sends_and_records_cost_meta(mock_meta_send):
     assert sent == 1
     assert rows[0].wamid == "wamid.out123"
     assert float(rows[0].cost_meta) == pytest.approx(send.DEFAULT_META_COST)
+
+
+def test_provider_accepted_reply_recalculates_customer_but_failed_send_does_not(mock_meta_send):
+    from app.models import AuditLog, Customer, CustomerState
+    from sqlalchemy import func
+
+    _conversation_id, customer_id = _seed_outbound_row()
+    with SessionLocal() as session:
+        customer = session.get(Customer, customer_id)
+        assert customer.state is CustomerState.NUEVO
+        assert send.deliver_outbound(session, _conversation_id) == 1
+        session.commit()
+
+    with SessionLocal() as session:
+        customer = session.get(Customer, customer_id)
+        delivered = session.scalar(select(Message).where(
+            Message.conversation_id == _conversation_id,
+            Message.direction == MessageDirection.OUTBOUND,
+        ))
+        assert delivered.delivered_at is not None
+        assert customer.state is CustomerState.CONTACTADO
+        assert session.scalar(select(func.count(AuditLog.id)).where(
+            AuditLog.action == "customer.state_derived", AuditLog.entity_id == str(customer_id)
+        )) == 1
+
+    failed_conversation_id, failed_customer_id = _seed_outbound_row(
+        text="fallará", phone="+56987654321"
+    )
+    mock_meta_send.routes[0].mock(
+        return_value=httpx.Response(400, json={"error": {"code": 100, "message": "rejected"}})
+    )
+    with SessionLocal() as session:
+        with pytest.raises(httpx.HTTPStatusError):
+            send.deliver_outbound(session, failed_conversation_id)
+        session.rollback()
+    with SessionLocal() as session:
+        assert session.get(Customer, failed_customer_id).state is CustomerState.NUEVO
+        assert session.scalar(select(func.count(AuditLog.id)).where(
+            AuditLog.action == "customer.state_derived", AuditLog.entity_id == str(failed_customer_id)
+        )) == 0
 
 
 def test_deliver_outbound_uses_settings_pricing(mock_meta_send):

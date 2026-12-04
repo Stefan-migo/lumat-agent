@@ -17,6 +17,7 @@ app/services/audit.py style).
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from sqlalchemy import func, or_, select, update
@@ -31,6 +32,7 @@ from app.models import (
     CustomerState,
     AppointmentStatus,
     Message,
+    MessageType,
     Appointment,
     Memory,
     MemoryObservation,
@@ -42,47 +44,58 @@ from app.services.captured_fields import normalize_captured
 # CR-3 lifecycle. Every customer moves through these states; a transition not
 # listed is invalid and is REJECTED (spec scenario: nuevo -> postventa).
 # postventa/cancelado are terminal; postventa is reachable only from finalizado.
+_OPEN_CUSTOMER_STATES = frozenset({
+    CustomerState.NUEVO,
+    CustomerState.CONTACTADO,
+    CustomerState.PENDIENTE,
+    CustomerState.AGENDADO,
+    CustomerState.EN_EVALUACION,
+})
 CUSTOMER_STATE_TRANSITIONS: dict[CustomerState, set[CustomerState]] = {
-    CustomerState.NUEVO: {
-        CustomerState.CONTACTADO,
-        CustomerState.PENDIENTE,
-        CustomerState.AGENDADO,
-        CustomerState.EN_EVALUACION,
-        CustomerState.CANCELADO,
-    },
-    CustomerState.CONTACTADO: {
-        CustomerState.PENDIENTE,
-        CustomerState.AGENDADO,
-        CustomerState.EN_EVALUACION,
-        CustomerState.FINALIZADO,
-        CustomerState.CANCELADO,
-    },
-    CustomerState.PENDIENTE: {
-        CustomerState.AGENDADO,
-        CustomerState.EN_EVALUACION,
-        CustomerState.FINALIZADO,
-        CustomerState.CANCELADO,
-    },
-    CustomerState.AGENDADO: {
-        CustomerState.EN_EVALUACION,
-        CustomerState.FINALIZADO,
-        CustomerState.CANCELADO,
-    },
-    CustomerState.EN_EVALUACION: {
-        CustomerState.AGENDADO,
-        CustomerState.FINALIZADO,
-        CustomerState.CANCELADO,
-    },
+    state: (set(_OPEN_CUSTOMER_STATES - {state}) | {CustomerState.FINALIZADO, CustomerState.CANCELADO})
+    for state in _OPEN_CUSTOMER_STATES
+}
+CUSTOMER_STATE_TRANSITIONS.update({
     CustomerState.FINALIZADO: {CustomerState.POSTVENTA, CustomerState.CANCELADO},
     CustomerState.CANCELADO: set(),
     CustomerState.POSTVENTA: set(),
-}
+})
 
 CLOSED_CUSTOMER_STATES = frozenset({
     CustomerState.FINALIZADO,
     CustomerState.POSTVENTA,
     CustomerState.CANCELADO,
 })
+
+
+@dataclass(frozen=True)
+class CustomerStateDerivation:
+    state: CustomerState
+    facts: dict[str, bool]
+    closing_case_id: int | None = None
+
+
+def derive_customer_state(
+    facts: dict[str, bool], *, closing_case_id: int | None = None
+) -> CustomerStateDerivation:
+    """Apply the authoritative ordered customer-state derivation to current facts."""
+    if facts.get("visita_futura", False):
+        state = CustomerState.AGENDADO
+    elif facts.get("evaluacion_iniciada", False):
+        state = CustomerState.EN_EVALUACION
+    elif facts.get("caso_abierto", False) or facts.get("visita_sin_resolver", False):
+        state = CustomerState.PENDIENTE
+    elif facts.get("cierre_de_ciclo", False):
+        state = CustomerState.FINALIZADO
+    elif facts.get("respuesta_aceptada", False):
+        state = CustomerState.CONTACTADO
+    else:
+        state = CustomerState.NUEVO
+    return CustomerStateDerivation(
+        state=state,
+        facts=dict(facts),
+        closing_case_id=closing_case_id if state is CustomerState.FINALIZADO else None,
+    )
 
 
 class InvalidStateTransition(ValueError):
@@ -233,6 +246,12 @@ def set_customer_state(
             f"invalid customer transition {customer.state.value} -> {new_state.value}"
             + (f" ({reason})" if reason else "")
         )
+    if new_state in CLOSED_CUSTOMER_STATES:
+        open_work = _customer_has_unresolved_work(session, customer.id)
+        if open_work:
+            raise InvalidStateTransition(
+                "No se puede cerrar el cliente mientras existan casos abiertos o visitas reservadas sin resolver."
+            )
     before = {"state": customer.state.value}
     customer.state = new_state
     record_audit(
@@ -242,30 +261,80 @@ def set_customer_state(
         entity="customer",
         entity_id=str(customer.id),
         before=before,
-        after={"state": new_state.value},
+        after={"state": new_state.value, **({"reason": reason} if reason else {})},
     )
     return customer
 
 
-def restart_cycle_if_closed(
-    session: Session, customer: Customer, *, actor: str = "system"
-) -> Customer:
-    """Restart a closed customer lifecycle on re-engagement; caller commits."""
-    if customer.state not in CLOSED_CUSTOMER_STATES:
-        return customer
+def _customer_has_unresolved_work(session: Session, customer_id: int) -> bool:
+    from app.services.cases import case_is_open_expr
 
-    before = {"state": customer.state.value}
-    customer.state = CustomerState.NUEVO
-    record_audit(
-        session,
-        actor=actor,
-        action="customer.cycle_restarted",
-        entity="customer",
-        entity_id=str(customer.id),
-        before=before,
-        after={"state": CustomerState.NUEVO.value},
+    has_open_case = session.scalar(
+        select(Case.id).where(Case.customer_id == customer_id, case_is_open_expr()).limit(1)
+    ) is not None
+    has_booked_visit = session.scalar(
+        select(Appointment.id).where(
+            Appointment.customer_id == customer_id,
+            Appointment.status == AppointmentStatus.BOOKED,
+        ).limit(1)
+    ) is not None
+    return has_open_case or has_booked_visit
+
+
+def recalculate_customer_state(
+    session: Session, customer: Customer, *, actor: str = "system",
+    confirmed_new_cycle: bool = False,
+) -> CustomerStateDerivation:
+    """Derive and audit state from current cases, visits, and accepted replies."""
+    from app.services.cases import case_is_open_expr
+
+    now = datetime.now(timezone.utc)
+    cases = list(session.scalars(
+        select(Case).where(Case.customer_id == customer.id)
+        .order_by(Case.created_at.desc(), Case.id.desc())
+    ))
+    latest_case = cases[0] if cases else None
+    open_case = any(case.status is None or case.status not in {"closed", "cerrado", "finalizado", "cancelado"} for case in cases)
+    booked_visits = list(session.scalars(select(Appointment).where(
+        Appointment.customer_id == customer.id,
+        Appointment.status == AppointmentStatus.BOOKED,
+    )))
+    accepted_reply = session.scalar(
+        select(Message.id).join(Conversation, Message.conversation_id == Conversation.id)
+        .where(Conversation.customer_id == customer.id,
+               Message.direction == "outbound", Message.msg_type == MessageType.TEXT,
+               Message.delivered_at.is_not(None))
+        .limit(1)
+    ) is not None
+    closure = bool(
+        latest_case is not None
+        and latest_case.status in {"closed", "cerrado", "finalizado", "cancelado"}
+        and not open_case and not booked_visits
     )
-    return customer
+    facts = {
+        "visita_futura": any(visit.starts_at > now for visit in booked_visits),
+        "evaluacion_iniciada": any(
+            case.status not in {"closed", "cerrado", "finalizado", "cancelado"}
+            and case.evaluation_started_at is not None for case in cases
+        ),
+        "caso_abierto": open_case,
+        "visita_sin_resolver": bool(booked_visits),
+        "cierre_de_ciclo": closure,
+        "respuesta_aceptada": accepted_reply,
+    }
+    result = derive_customer_state(facts, closing_case_id=latest_case.id if closure else None)
+    if customer.state in CLOSED_CUSTOMER_STATES and not confirmed_new_cycle:
+        return result
+    if customer.state != result.state:
+        before = {"state": customer.state.value}
+        customer.state = result.state
+        record_audit(
+            session, actor=actor, action="customer.state_derived", entity="customer",
+            entity_id=str(customer.id), before=before,
+            after={"state": result.state.value, "facts": result.facts,
+                   "closing_case_id": result.closing_case_id},
+        )
+    return result
 
 
 def _resolve_customer_merge(session: Session, first: Customer, second: Customer):
@@ -943,6 +1012,10 @@ def customer_history(
                 "acknowledged_at": ca.acknowledged_at,
                 "ack_by": ca.ack_by,
                 "is_open": case_is_open(ca),
+                # The panel decides whether to offer "Iniciar evaluación" from this row, so the
+                # start has to travel with it; without it the action is offered forever.
+                "evaluation_started_at": ca.evaluation_started_at,
+                "evaluation_started_by": ca.evaluation_started_by,
                 "captured": normalize_captured(
                     conversations_by_id[ca.conversation_id].captured_data
                 ) if ca.conversation_id in conversations_by_id else None,

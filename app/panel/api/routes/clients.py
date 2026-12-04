@@ -29,6 +29,8 @@ from sqlalchemy.orm import Session, aliased
 from app.models import (
     CustomerNote,
     CustomerEquipment,
+    ConversationEvent,
+    Conversation,
     CustomerState,
     Memory,
     MemoryRelation,
@@ -303,8 +305,14 @@ def client_ficha(
     memo = memory_service.get_by_key(
         session, scope="customer", entity_id=str(customer_id), topic_key="customer_memo"
     )
+    possible_new_cycle = session.scalar(
+        select(ConversationEvent.id)
+        .join(Conversation, Conversation.id == ConversationEvent.conversation_id)
+        .where(Conversation.customer_id == customer_id, ConversationEvent.event == "possible_new_cycle")
+        .limit(1)
+    ) is not None
     return {
-        "customer": to_customer_dict(customer),
+        "customer": {**to_customer_dict(customer), "possible_new_cycle": possible_new_cycle},
         "history": customers.customer_history(
             session, customer_id, messages_limit,
             include_archived_cases=include_archived_cases,

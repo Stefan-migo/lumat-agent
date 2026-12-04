@@ -22,6 +22,7 @@ import hmac
 import json
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -36,6 +37,7 @@ from sqlalchemy import func, select
 from app.db import SessionLocal  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.models import (  # noqa: E402
+    Case,
     Conversation,
     ConversationEvent,
     ConversationState,
@@ -412,7 +414,7 @@ def test_post_dedups_customer_and_conversation_by_phone(client, monkeypatch):
     "closed_state",
     [CustomerState.FINALIZADO, CustomerState.POSTVENTA, CustomerState.CANCELADO],
 )
-def test_inbound_restarts_closed_customer_cycle_once(client, monkeypatch, closed_state):
+def test_inbound_does_not_restart_closed_customer_cycle_before_classification(client, monkeypatch, closed_state):
     monkeypatch.setattr(router_module, "sweep_received", lambda limit=50: 0)
     with SessionLocal() as session:
         customer = Customer(phone_e164="+56912345678", state=closed_state)
@@ -428,20 +430,15 @@ def test_inbound_restarts_closed_customer_cycle_once(client, monkeypatch, closed
 
     with SessionLocal() as session:
         customer = session.get(Customer, customer_id)
-        assert customer.state == CustomerState.NUEVO
+        assert customer.state == closed_state
         assert session.scalar(select(func.count(Conversation.id))) == 1
         assert session.get(Conversation, conversation_id) is not None
-        audits = session.scalars(
-            select(AuditLog).where(
+        assert session.scalar(
+            select(func.count(AuditLog.id)).where(
                 AuditLog.action == "customer.cycle_restarted",
                 AuditLog.entity_id == str(customer_id),
             )
-        ).all()
-        assert len(audits) == 1
-        assert audits[0].entity == "customer"
-        assert audits[0].actor == "system"
-        assert audits[0].before == {"state": closed_state.value}
-        assert audits[0].after == {"state": "nuevo"}
+        ) == 0
 
 
 def test_inbound_does_not_reset_active_customer(client, monkeypatch):
@@ -1052,6 +1049,90 @@ def test_media_download_uses_bearer_token(
 # ---------------------------------------------------------------------------
 # Startup sweep (design Webhook Pipeline: crash recovery)
 # ---------------------------------------------------------------------------
+
+
+def _seed_closed_cycle_message(text: str, wamid: str):
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56912345678", state=CustomerState.FINALIZADO)
+        session.add(customer)
+        session.flush()
+        conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
+        session.add(conversation)
+        session.flush()
+        old_case = Case(
+            customer_id=customer.id, conversation_id=conversation.id, service="old cycle",
+            status="cerrado", closed_at=datetime.now(timezone.utc),
+        )
+        inbound = Message(
+            wamid=wamid, conversation_id=conversation.id, direction=MessageDirection.INBOUND,
+            msg_type=MessageType.TEXT, text=text, status=MessageStatus.RECEIVED,
+        )
+        session.add_all([old_case, inbound])
+        session.commit()
+        return customer.id, conversation.id, old_case.id
+
+
+def test_closed_cycle_courtesy_does_not_change_customer_or_create_case(mock_openai_chat, mock_meta_send):
+    customer_id, conversation_id, old_case_id = _seed_closed_cycle_message("gracias", "wamid.cycle.courtesy")
+
+    assert ingest.sweep_received() == 1
+
+    with SessionLocal() as session:
+        customer = session.get(Customer, customer_id)
+        assert customer.state is CustomerState.FINALIZADO
+        assert session.scalar(select(func.count(Case.id)).where(Case.customer_id == customer_id)) == 1
+        assert session.scalar(select(Case.id).where(Case.id == old_case_id, Case.status == "cerrado")) == old_case_id
+        assert session.scalar(select(func.count(ConversationEvent.id)).where(
+            ConversationEvent.conversation_id == conversation_id,
+            ConversationEvent.event == "possible_new_cycle",
+        )) == 0
+        assert session.scalar(select(func.count(AuditLog.id)).where(
+            AuditLog.action == "customer.state_derived", AuditLog.entity_id == str(customer_id)
+        )) == 0
+
+
+def test_closed_cycle_new_need_creates_case_without_reopening_old_case(mock_openai_chat, mock_meta_send):
+    customer_id, _conversation_id, old_case_id = _seed_closed_cycle_message(
+        "mi calefont no enciende", "wamid.cycle.new-need"
+    )
+
+    assert ingest.sweep_received() == 1
+
+    with SessionLocal() as session:
+        customer = session.get(Customer, customer_id)
+        cases = list(session.scalars(select(Case).where(Case.customer_id == customer_id).order_by(Case.id)))
+        assert customer.state is CustomerState.PENDIENTE
+        assert len(cases) == 2
+        assert cases[0].id == old_case_id and cases[0].status == "cerrado"
+        assert cases[0].closed_at is not None
+        assert cases[1].id != old_case_id and cases[1].status == "abierto"
+        assert session.scalar(select(func.count(AuditLog.id)).where(
+            AuditLog.action == "customer.state_derived", AuditLog.entity_id == str(customer_id)
+        )) == 1
+
+
+def test_closed_cycle_ambiguous_inbound_records_marker_without_state_change(mock_openai_chat, mock_meta_send):
+    customer_id, conversation_id, old_case_id = _seed_closed_cycle_message(
+        "texto incomprensible xyz", "wamid.cycle.ambiguous"
+    )
+
+    assert ingest.sweep_received() == 1
+
+    with SessionLocal() as session:
+        customer = session.get(Customer, customer_id)
+        marker = session.scalar(select(ConversationEvent).where(
+            ConversationEvent.conversation_id == conversation_id,
+            ConversationEvent.event == "possible_new_cycle",
+        ))
+        assert customer.state is CustomerState.FINALIZADO
+        assert marker is not None
+        assert marker.cause == "ambiguous_inbound_after_customer_closure"
+        assert marker.actor == "rule"
+        assert session.scalar(select(func.count(Case.id)).where(Case.customer_id == customer_id)) == 1
+        assert session.get(Case, old_case_id).status == "cerrado"
+        assert session.scalar(select(func.count(AuditLog.id)).where(
+            AuditLog.action == "customer.state_derived", AuditLog.entity_id == str(customer_id)
+        )) == 0
 
 
 def test_startup_sweep_reprocesses_received(migrated_db, mock_openai_chat, mock_meta_send):

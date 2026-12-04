@@ -152,4 +152,6 @@ def test_mark_rejects_an_unavailable_transition_and_leaves_state_unchanged(make_
         appointment = session.get(Appointment, appointment_id)
         assert appointment.technician_state is None
         assert appointment.technician_state_at is None
-        assert session.query(AuditLog).filter_by(entity_id=str(appointment_id)).count() == 1  # only appointment.booked
+        assert session.query(AuditLog).filter_by(
+            action="appointment.en_route", entity="appointment", entity_id=str(appointment_id)
+        ).count() == 0  # the rejected transition writes no visit-state audit

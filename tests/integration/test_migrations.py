@@ -830,6 +830,7 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("073_equipment_mention_uniqueness",),
         ("074_notification_preferences",),
         ("075_automation_logical_removal",),
+        ("076_customer_state_facts",),
     ]
 
 

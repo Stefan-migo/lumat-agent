@@ -24,6 +24,7 @@ from app.config import get_settings
 from app.db import session_scope
 from app.models import (
     Conversation,
+    Customer,
     DeliveryStatus,
     Message,
     MessageDirection,
@@ -104,6 +105,8 @@ def send_media(phone_e164: str, media_id: str, msg_type: str, caption: str | Non
 
 def deliver_message(message_id: int) -> Message:
     """Claim one operator message, call Meta, and durably finalize its outcome."""
+    customer_id = None
+    accepted_reply = False
     with session_scope() as session:
         message = session.scalar(select(Message).where(Message.id == message_id).with_for_update())
         if message is None:
@@ -155,6 +158,9 @@ def deliver_message(message_id: int) -> Message:
             row.delivery_error = None
             row.delivered_at = datetime.now(timezone.utc)
             row.cost_meta = meta_message_cost(session)
+            conversation = session.get(Conversation, row.conversation_id)
+            customer_id = conversation.customer_id if conversation is not None else None
+            accepted_reply = row.direction == MessageDirection.OUTBOUND and row.msg_type == MessageType.TEXT
             actor = session.scalar(select(User.username).where(User.id == row.author_id))
             record_audit(
                 session,
@@ -171,6 +177,15 @@ def deliver_message(message_id: int) -> Message:
                     "wamid": wamid,
                 },
             )
+    # Recalculate only after Meta acceptance and durable delivery recording. This is
+    # a separate short transaction after the network call; ingest never sends here.
+    if accepted_reply and customer_id is not None:
+        with session_scope() as session:
+            from app.models import Customer
+            from app.services.customers import recalculate_customer_state
+            customer = session.get(Customer, customer_id)
+            if customer is not None:
+                recalculate_customer_state(session, customer, actor="system")
     with session_scope() as session:
         return session.get(Message, message_id)
 
@@ -254,7 +269,14 @@ def deliver_outbound(session, conversation_id: int) -> int:
         wamid = send_text(conversation.wa_phone, row.text or "")
         row.wamid = wamid
         row.cost_meta = unit
+        row.delivered_at = datetime.now(timezone.utc)
         sent += 1
+    if sent:
+        session.flush()
+        customer = session.get(Customer, conversation.customer_id)
+        if customer is not None:
+            from app.services.customers import recalculate_customer_state
+            recalculate_customer_state(session, customer, actor="system")
     return sent
 
 

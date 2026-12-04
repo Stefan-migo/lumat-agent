@@ -5,7 +5,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from app.db import SessionLocal
-from app.models import Appointment, AppointmentHistory, AppointmentStatus, AuditLog, AutomationRule, Case, Conversation, Customer, DomainEvent, TechnicianAvailability, User
+from app.models import Appointment, AppointmentHistory, AppointmentStatus, AuditLog, AutomationRule, Case, Conversation, Customer, CustomerState, DomainEvent, TechnicianAvailability, User
 from app.chat import slot_window
 from app.chat.slot_window import SlotWindow
 from app.services import scheduling
@@ -25,6 +25,114 @@ def _linked_rows(session, technician_id=1):
     session.add(case)
     session.flush()
     return customer, case, technician
+
+
+def test_overdue_booked_visit_still_blocks_manual_finalization():
+    from app.services.customers import InvalidStateTransition, set_customer_state
+
+    with SessionLocal() as session:
+        customer, case, technician = _linked_rows(session)
+        customer.state = CustomerState.PENDIENTE
+        start = datetime.now(timezone.utc) - timedelta(days=7)
+        visit = Appointment(
+            customer_id=customer.id, case_id=case.id, service="calefont",
+            technician_id=technician.id, local_start=start.replace(tzinfo=None), timezone="UTC",
+            starts_at=start, ends_at=start + timedelta(hours=1), duration_minutes=60,
+            status=AppointmentStatus.BOOKED,
+        )
+        session.add(visit)
+        session.flush()
+        with pytest.raises(InvalidStateTransition, match="No se puede cerrar"):
+            set_customer_state(session, customer, CustomerState.FINALIZADO, actor="oper")
+        assert customer.state is CustomerState.PENDIENTE
+        assert visit.status is AppointmentStatus.BOOKED
+        assert session.query(AuditLog).filter_by(
+            action="customer.state_change", entity_id=str(customer.id)
+        ).count() == 0
+
+
+def test_future_visit_then_closed_case_finalizes_only_when_visit_is_resolved():
+    with SessionLocal() as session:
+        customer, case, technician = _linked_rows(session)
+        case.status = "abierto"
+        start = datetime.now(timezone.utc) + timedelta(days=3)
+        visit = scheduling.book(
+            session, service="calefont", customer_id=customer.id, case_id=case.id,
+            technician_id=technician.id, local_date=start.date(), local_time=start.time().replace(second=0, microsecond=0),
+            timezone_name="UTC", duration_minutes=60, actor="oper",
+        )
+        assert customer.state.value == "agendado"
+
+        from app.services.cases import update_case
+        update_case(session, case, status="cerrado", actor="oper")
+        assert customer.state.value == "agendado"
+        assert case.status == "cerrado"
+        assert visit.status is AppointmentStatus.BOOKED
+
+        scheduling.close(session, visit, outcome=AppointmentStatus.COMPLETED, actor="oper")
+        session.flush()
+        assert visit.status is AppointmentStatus.COMPLETED
+        assert case.status == "cerrado"
+        assert customer.state.value == "finalizado"
+        audit = session.query(AuditLog).filter_by(
+            action="customer.state_derived", entity_id=str(customer.id)
+        ).order_by(AuditLog.id.desc()).first()
+        assert audit.after["closing_case_id"] == case.id
+        assert audit.after["facts"]["cierre_de_ciclo"] is True
+
+
+def test_no_show_resolves_visit_without_cancelling_customer_or_open_case():
+    with SessionLocal() as session:
+        customer, case, technician = _linked_rows(session)
+        case.status = "abierto"
+        start = datetime.now(timezone.utc) + timedelta(days=5)
+        visit = scheduling.book(
+            session, service="calefont", customer_id=customer.id, case_id=case.id,
+            technician_id=technician.id, local_date=start.date(), local_time=start.time().replace(second=0, microsecond=0),
+            timezone_name="UTC", duration_minutes=60, actor="oper",
+        )
+        assert customer.state is CustomerState.AGENDADO
+
+        scheduling.close(session, visit, outcome=AppointmentStatus.NO_SHOW, actor="oper", reason="no asistió")
+        session.flush()
+
+        assert visit.status is AppointmentStatus.NO_SHOW
+        assert case.status == "abierto"
+        assert customer.state is CustomerState.PENDIENTE
+        assert customer.state is not CustomerState.CANCELADO
+        audits = session.query(AuditLog).filter_by(
+            action="customer.state_derived", entity_id=str(customer.id)
+        ).all()
+        assert len(audits) == 2
+        assert audits[-1].after["state"] == "pendiente"
+        assert audits[-1].after["facts"]["caso_abierto"] is True
+
+
+def test_cancelling_one_of_two_visits_keeps_agendado_and_last_cancel_recalculates_open_case():
+    with SessionLocal() as session:
+        customer, case, technician = _linked_rows(session)
+        case.status = "abierto"
+        base = datetime.now(timezone.utc) + timedelta(days=4)
+        visits = [
+            scheduling.book(
+                session, service="calefont", customer_id=customer.id, case_id=case.id,
+                technician_id=technician.id, local_date=(base + timedelta(hours=index * 2)).date(),
+                local_time=(base + timedelta(hours=index * 2)).time().replace(second=0, microsecond=0),
+                timezone_name="UTC", duration_minutes=60, actor="oper",
+            ) for index in range(2)
+        ]
+        assert customer.state.value == "agendado"
+        scheduling.cancel(session, visits[0], actor="oper", reason="reschedule")
+        assert visits[0].status is AppointmentStatus.CANCELLED
+        assert visits[1].status is AppointmentStatus.BOOKED
+        assert customer.state.value == "agendado"
+        scheduling.cancel(session, visits[1], actor="oper", reason="not needed")
+        session.flush()
+        assert customer.state.value == "pendiente"
+        assert case.status == "abierto"
+        assert session.query(AuditLog).filter_by(
+            action="customer.state_derived", entity_id=str(customer.id)
+        ).count() == 2
 
 
 def test_booking_history_cancel_and_rebook_free_the_slot():

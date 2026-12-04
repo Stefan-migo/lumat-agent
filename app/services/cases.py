@@ -110,9 +110,11 @@ def is_emergency_case(session: Session, conversation_id: int) -> bool:
     return bool(emergency)
 
 
-def get_or_create_case(session: Session, conversation_id: int, customer_id: int) -> Case:
+def get_or_create_case(
+    session: Session, conversation_id: int, customer_id: int, *, force_new: bool = False
+) -> Case:
     """Return the conversation's latest case, creating a bare one if needed."""
-    case = session.scalar(
+    case = None if force_new else session.scalar(
         select(Case)
         .where(Case.conversation_id == conversation_id)
         .order_by(Case.id.desc())
@@ -155,6 +157,13 @@ def create_manual_case(
     session.add(case)
     session.flush()
     customer = session.get(Customer, customer_id)
+    if customer is not None:
+        from app.services.customers import recalculate_customer_state
+        # Recalculation needs the persisted customer record, not the event recipient
+        # returned by session.get (which may be a lightweight phone-only proxy).
+        persisted_customer = session.scalar(select(Customer).where(Customer.id == customer_id))
+        if persisted_customer is not None:
+            recalculate_customer_state(session, persisted_customer, confirmed_new_cycle=True)
     publish_event(
         session, event_type="case.created", entity_type="case", entity_id=case.id,
         payload={
@@ -278,6 +287,27 @@ def list_cases_for_customer(session: Session, customer_id: int, limit: int) -> l
     )
 
 
+def start_case_evaluation(session: Session, case: Case, *, actor: str) -> Case:
+    """Record the explicit, audited start of evaluation for an open case."""
+    if not case_is_open(case):
+        raise ValueError("only open cases can start evaluation")
+    if case.evaluation_started_at is not None:
+        return case
+    now = datetime.now(timezone.utc)
+    case.evaluation_started_at = now
+    case.evaluation_started_by = actor
+    record_audit(
+        session, actor=actor, action="case.evaluation_started", entity="case",
+        entity_id=str(case.id), after={"evaluation_started_at": now.isoformat(),
+                                      "evaluation_started_by": actor},
+    )
+    customer = session.get(Customer, case.customer_id)
+    if customer is not None:
+        from app.services.customers import recalculate_customer_state
+        recalculate_customer_state(session, customer, actor=actor)
+    return case
+
+
 _UNSET = object()  # sentinel: distinguish "keep" from "explicitly clear"
 
 
@@ -323,6 +353,11 @@ def update_case(
     )
     session.flush()
     customer = session.get(Customer, case.customer_id)
+    if case.status == "cerrado" or case.status == "closed":
+        customer = session.get(Customer, case.customer_id)
+        if customer is not None:
+            from app.services.customers import recalculate_customer_state
+            recalculate_customer_state(session, customer)
     publish_event(
         session, event_type="case.updated", entity_type="case", entity_id=case.id,
         payload={

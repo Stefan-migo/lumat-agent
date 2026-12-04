@@ -28,10 +28,11 @@ from app.chat.state import ConversationState, conversation_transcript, unknown_s
 from app.chat.nodes.capture import EXTRACTABLE_FIELDS
 from app.chat.nodes.receive import is_acknowledgement_only
 from app.db import session_scope
-from app.models import ConversationEvent
+from app.models import ConversationEvent, Customer
 from app.services import prompts
 from app.services.audit import record_audit
 from app.services.cases import set_case_status, get_or_create_case
+from app.services.customers import CLOSED_CUSTOMER_STATES, recalculate_customer_state
 from app.services.costs import record_llm_cost
 from app.services.llm import CHAT_MODEL, openai_client
 from app.services.settings import get_message_templates, get_scope_mode
@@ -220,11 +221,27 @@ def _extracted(result: dict) -> dict:
     }
 
 
-def _store_classification(session, state: ConversationState, result: dict) -> dict:
-    case = get_or_create_case(session, state.conversation_id, state.customer_id)
+def _store_classification(
+    session, state: ConversationState, result: dict, *, confirmed_new_cycle: bool | None = None
+) -> dict:
+    """Persist the classification, the case and the derived customer state in one transaction.
+
+    The new-cycle decision and the recalculation live here, not in the node: the node keeps a
+    single database boundary, so a caller that stubs this function for a unit test keeps working.
+    """
+    customer = session.get(Customer, state.customer_id)
+    if confirmed_new_cycle is None:
+        confirmed_new_cycle = bool(
+            customer is not None and customer.state in CLOSED_CUSTOMER_STATES
+        )
+    case = get_or_create_case(
+        session, state.conversation_id, state.customer_id, force_new=confirmed_new_cycle
+    )
     case.service = result.get("service")
     case.priority = result.get("priority")
     set_case_status(case, result.get("status"))
+    if customer is not None:
+        recalculate_customer_state(session, customer, confirmed_new_cycle=confirmed_new_cycle)
     return {
         "case": {
             "id": case.id,
@@ -344,7 +361,10 @@ def classify_intent(state: ConversationState) -> dict:
         and not mid_capture
         and "_booking_offer" not in captured
         and "_manage_offer" not in captured
-        and is_acknowledgement_only(state)
+        and (
+            is_acknowledgement_only(state)
+            or text.strip().casefold() in {"gracias", "muchas gracias", "se agradece"}
+        )
     ):
         result = {**result, "intent": "smalltalk", "intents": ["smalltalk"]}
 
@@ -376,6 +396,14 @@ def classify_intent(state: ConversationState) -> dict:
                 "template_id": result.get("template_id"),
             }
         with session_scope() as session:
+            customer = session.get(Customer, state.customer_id)
+            if customer is not None and customer.state in CLOSED_CUSTOMER_STATES:
+                session.add(ConversationEvent(
+                    conversation_id=state.conversation_id,
+                    event="possible_new_cycle",
+                    cause="ambiguous_inbound_after_customer_closure",
+                    actor="rule",
+                ))
             unknown_count = _record_unknown_intent(session, state, text)
             record_activity(
                 session,
