@@ -306,6 +306,7 @@ class ConversationState:
                 "direction": m.direction.value,
                 "msg_type": m.msg_type.value,
                 "transcript": m.transcript,
+                **({"payload": m.payload} if m.msg_type == MessageType.LOCATION else {}),
                 "text": (
                     m.transcript
                     if m.msg_type == MessageType.AUDIO and m.transcript

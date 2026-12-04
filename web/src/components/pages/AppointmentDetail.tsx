@@ -19,6 +19,7 @@ import { useToast } from '../primitives/Toast';
 import { QUICK_ACTION_LABELS, fieldStateAge } from '../shared/visitState';
 import { composeAgendaTime } from '../shared/agendaTime';
 import { pathForRoute } from '../domain/panelRoutes';
+import { mapsUrl } from '../../lib/maps';
 
 export interface AppointmentDetailProps {
   appointmentId?: number;
@@ -258,7 +259,7 @@ export function AppointmentDetail({ appointmentId, role, data: controlledData, s
             <div className="appointment-detail__date-copy"><strong>{DATE_LONG_FORMAT.format(localStart)}</strong><span>{localStart.getFullYear()}</span></div>
             <div className="appointment-detail__time"><Icon icon={Clock3} /><strong>{TIME_FORMAT.format(localStart)}</strong><span>Hora de inicio</span></div>
           </div>
-          <div className="appointment-detail__address"><strong>Dirección</strong>{customer.address ? <a className="address-link" href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([customer.address, customer.comuna].filter(Boolean).join(', '))}`}><Icon icon={ExternalLink} size="sm" />{[customer.address, customer.comuna].filter(Boolean).join(', ')}</a> : <span>Dirección no registrada</span>}</div>
+          <div className="appointment-detail__address"><strong>Dirección</strong>{customer.address ? <a className="address-link" href={mapsUrl([customer.address, customer.comuna].filter(Boolean).join(', '))}><Icon icon={ExternalLink} size="sm" />{[customer.address, customer.comuna].filter(Boolean).join(', ')}</a> : <span>Dirección no registrada</span>}</div>
         </Card>
         <Card title="Cliente" icon={UserRound} className="appointment-detail__people">
           <div className="appointment-detail__identity"><Avatar name={customer.name ?? 'Cliente sin nombre'} /><div><strong>{customer.name ?? 'Cliente sin nombre'}</strong>{technician ? null : <a href={pathForRoute({ view: 'clients', clientId: customer.id })}>Ver ficha del cliente <Icon icon={ArrowRight} /></a>}</div></div>

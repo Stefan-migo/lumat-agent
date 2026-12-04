@@ -73,6 +73,7 @@ EXPECTED_KEYS = {
     "capture_consent_unclear",
     "capture_address_unverified",
     "capture_address_pin_offer",
+    "capture_location_ack",
     "capture_ack",
     # Answer to a question about the visit the customer already holds
     # (odd/tasks/appointment-status-query.md).
@@ -154,6 +155,8 @@ def test_the_defaults_keep_the_current_wording():
     assert REPLY_TEXT_DEFAULTS["manage_cancelled"] == (
         "Tu visita del {{visita}} quedó cancelada."
     )
+    assert REPLY_TEXT_DEFAULTS["capture_location_ack"] == "Recibí tu ubicación."
+    assert REPLY_TEXT_SLOTS["capture_location_ack"] == frozenset()
     assert REPLY_TEXT_DEFAULTS["handoff"] == (
         "Un asesor revisará tu caso y te contactará a la brevedad."
     )
