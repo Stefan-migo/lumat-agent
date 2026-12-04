@@ -40,7 +40,7 @@ def test_notification_center_isolated_read_state_and_filters():
             session, recipient="first", channel="email", content="Failure", source_entity="case",
             source_id="1", idempotency_key="case:1", user_id=first,
         )
-        notifications.create_panel_notification(session, user_id=other, operation_id=operation.id, title="Other", content="Private", source="case")
+        notifications.create_panel_notification(session, user_id=other, operation_id=operation.id, title="Other", content="Private", source="case", event="notification.delivery_failed")
         session.commit()
         rows = notifications.list_panel_notifications(session, user_id=first, status="pending", unread=True)
         assert len(rows) == 1
@@ -78,7 +78,7 @@ def test_event_fanout_creates_one_panel_notification_and_push_failure_is_audited
             session, recipient="admin", channel="push", content="New case", source_entity="case",
             source_id="9", idempotency_key="case:9", user_id=user_id,
         )
-        notifications.create_panel_notification(session, user_id=user_id, operation_id=operation.id, title="New case", content="New case", source="case")
+        notifications.create_panel_notification(session, user_id=user_id, operation_id=operation.id, title="New case", content="New case", source="case", event="visits.booked")
         session.commit()
         monkeypatch.setattr(notifications, "send_push", lambda *_: (_ for _ in ()).throw(RuntimeError("unsupported")))
         assert notifications.process_operation(session, operation.id) is False
@@ -94,7 +94,7 @@ def test_notify_admins_fans_out_and_stages_notification_envelope():
         session.flush()
         notifications.notify_admins(
             session, title="Nueva visita", content="Se agendó una visita.", source="appointment",
-            source_id=17, dedupe_key="appointment:17:booked",
+            event="visits.booked", source_id=17, dedupe_key="appointment:17:booked",
         )
         session.commit()
 
@@ -116,7 +116,7 @@ def test_notify_admins_replay_does_not_duplicate_rows_or_operations():
         for _ in range(2):
             notifications.notify_admins(
                 session, title="Visita reagendada", content="Se actualizó una visita.",
-                source="appointment", source_id="23", dedupe_key="appointment:23:rescheduled",
+                source="appointment", event="visits.rescheduled", source_id="23", dedupe_key="appointment:23:rescheduled",
             )
         session.commit()
 
@@ -147,7 +147,7 @@ def test_notify_admins_enqueues_one_push_per_active_admin_subscription_and_dedup
         for _ in range(2):
             notifications.notify_admins(
                 session, title="New visit", content="Visit booked.", source="appointment",
-                source_id=41, dedupe_key="appointment:41:booked",
+                event="visits.booked", source_id=41, dedupe_key="appointment:41:booked",
             )
         session.commit()
 

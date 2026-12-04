@@ -98,7 +98,7 @@ def test_an_emergency_points_at_the_conversation_where_it_happened():
         # source row is the case, and the place to act on it is the conversation.
         notify_admins(
             session, title="Emergencia detectada", content=f"Se detectó una emergencia en el caso #{case.id}.",
-            source="emergencia", source_id=case.id, dedupe_key=f"emergencia:{case.id}",
+            source="emergencia", event="emergency.detected", source_id=case.id, dedupe_key=f"emergencia:{case.id}",
             destination_entity="conversation", destination_id=conversation.id,
         )
         session.commit()
@@ -190,7 +190,7 @@ def test_a_cost_alert_has_no_destination_and_does_not_pretend_to_have_one():
     with SessionLocal() as session:
         notify_admins(
             session, title="Alerta de costo", content="Se superó el umbral diario.",
-            source="cost_alert", source_id="daily", dedupe_key="cost:daily",
+            source="cost_alert", event="cost.threshold_alert", source_id="daily", dedupe_key="cost:daily",
         )
         session.commit()
 

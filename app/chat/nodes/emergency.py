@@ -119,6 +119,7 @@ def emergency(state: ConversationState) -> dict:
                     title="Emergencia detectada",
                     content=f"Se detectó una emergencia en el caso #{case.id}.",
                     source="emergencia",
+                    event="emergency.detected",
                     source_id=case.id,
                     dedupe_key=f"emergencia:{case.id}",
                     # The notice is about the case, but the place to act on it is the conversation
