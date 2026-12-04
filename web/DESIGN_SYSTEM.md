@@ -489,6 +489,8 @@ unfinished surface, not a minimal one.
 - Emergencies and unacknowledged items sort or surface before routine cases.
 - Every emergency shows text plus an icon and acknowledgment state.
 - Inline updates preserve the row context and prevent duplicate submission.
+- Responsible person and amount edit inside the case card: each fact carries its own `Editar` trigger that reveals the control with `Guardar`/`Cancelar`, a visible pending state, and the save error beside that field. The row menu keeps the same two edits as the alternative access.
+- An inline save sends only the field being edited: it never echoes status or responsible person from the view, cancelling makes no request, and the amount keeps the non-negative CLP check.
 - `Reconocer emergencia` is distinct from resolving or closing the case.
 - Responsible person, service, priority, status, summary, and customer remain scannable.
 

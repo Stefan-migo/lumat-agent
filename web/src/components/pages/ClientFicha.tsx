@@ -45,6 +45,15 @@ const IDENTITY_DATE_FORMAT = new Intl.DateTimeFormat("es-CL", { day: "numeric", 
 const DATE_TIME_FORMAT = new Intl.DateTimeFormat("es-CL", { dateStyle: "short", timeStyle: "short" });
 const CLP_FORMAT = new Intl.NumberFormat("es-CL", { style: "currency", currency: "CLP", maximumFractionDigits: 0 });
 const MESSAGE_PREVIEW = 10;
+const INVALID_AMOUNT_MESSAGE = "Ingresa un monto CLP válido y no negativo";
+/** `undefined` = the typed text is not a non-negative CLP amount; `null` = clear the stored amount. */
+const parseCaseAmount = (raw: string): number | null | undefined => {
+  const text = raw.trim();
+  if (text === "") return null;
+  const parsed = Number(text);
+  if (!Number.isFinite(parsed) || parsed < 0) return undefined;
+  return parsed;
+};
 const EQUIPMENT_TYPE_LABELS: Record<string, string> = { calefont: "Calefont", caldera: "Caldera", calefaccion: "Sistema de calefacción" };
 const MERGE_COUNT_LABELS: Record<keyof ClientMergePreview["moved"], string> = { conversations: "conversaciones", cases: "casos", customer_notes: "notas", customer_equipment: "equipos", appointments: "visitas" };
 const FICHA_TABS = [{ id: "summary", label: "Resumen" }, { id: "cases", label: "Casos" }, { id: "visits", label: "Visitas" }, { id: "conversations", label: "Conversaciones" }];
@@ -169,6 +178,10 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [amountTarget, setAmountTarget] = useState<FichaCase | null>(null);
   const [amountInput, setAmountInput] = useState("");
   const [amountMutation, setAmountMutation] = useState(false);
+  // One inline field edits at a time, so a single pending field keeps the card's saves serial.
+  const [inlineCaseEdit, setInlineCaseEdit] = useState<{ field: "responsible" | "amount"; caseId: number; value: string } | null>(null);
+  const [inlineCaseMutation, setInlineCaseMutation] = useState<"responsible" | "amount" | null>(null);
+  const [inlineCaseFeedback, setInlineCaseFeedback] = useState<Feedback | null>(null);
   const [visitCancelTarget, setVisitCancelTarget] = useState<Appointment | null>(null);
   const [visitCancelReason, setVisitCancelReason] = useState("");
   const [visitCloseTarget, setVisitCloseTarget] = useState<Appointment | null>(null);
@@ -337,10 +350,9 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const saveCaseAmount = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (customerId === undefined || !amountTarget || amountMutation) return;
-    const amountText = amountInput.trim();
-    const parsedAmount = amountText === "" ? null : Number(amountInput);
-    if (parsedAmount !== null && (!Number.isFinite(parsedAmount) || parsedAmount < 0)) {
-      setCaseFeedback({ tone: "danger", title: "Ingresa un monto CLP válido y no negativo" });
+    const parsedAmount = parseCaseAmount(amountInput);
+    if (parsedAmount === undefined) {
+      setCaseFeedback({ tone: "danger", title: INVALID_AMOUNT_MESSAGE });
       return;
     }
     setAmountMutation(true);
@@ -367,6 +379,49 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     setAmountInput(target.amount === null ? "" : String(target.amount));
     setAmountTarget(target);
     setCaseFeedback(null);
+  };
+  const openInlineCaseEdit = (target: FichaCase, field: "responsible" | "amount") => {
+    setInlineCaseFeedback(null);
+    setInlineCaseEdit({
+      field,
+      caseId: target.id,
+      value: field === "responsible"
+        ? (target.responsible_id === null ? "" : String(target.responsible_id))
+        : (target.amount === null ? "" : String(target.amount)),
+    });
+  };
+  const cancelInlineCaseEdit = () => {
+    if (inlineCaseMutation) return;
+    setInlineCaseEdit(null);
+    setInlineCaseFeedback(null);
+  };
+  /**
+   * Inline saves send only the edited field: the card never echoes a status the server may have
+   * moved on, and an omitted field keeps its stored value (`update_case`'s `_UNSET` contract).
+   */
+  const saveInlineCaseEdit = async () => {
+    if (!inlineCaseEdit || inlineCaseMutation) return;
+    const edit = inlineCaseEdit;
+    setInlineCaseFeedback(null);
+    if (edit.field === "amount") {
+      const parsedAmount = parseCaseAmount(edit.value);
+      if (parsedAmount === undefined) { setInlineCaseFeedback({ tone: "danger", title: INVALID_AMOUNT_MESSAGE }); return; }
+      setInlineCaseMutation("amount");
+      try {
+        await updateCaseAmount(edit.caseId, parsedAmount);
+        await refresh();
+        setInlineCaseEdit(null);
+      } catch (error) { setInlineCaseFeedback({ tone: "danger", ...safeError(error, "caso") }); }
+      finally { setInlineCaseMutation(null); }
+      return;
+    }
+    setInlineCaseMutation("responsible");
+    try {
+      await postJson(`/panel/api/cases/${edit.caseId}/update`, { responsible_id: edit.value === "" ? null : Number(edit.value) });
+      await refresh();
+      setInlineCaseEdit(null);
+    } catch (error) { setInlineCaseFeedback({ tone: "danger", ...safeError(error, "caso") }); }
+    finally { setInlineCaseMutation(null); }
   };
   const saveCaseEdit = async () => {
     if (!caseEditTarget || !caseEdit.status) return;
@@ -515,10 +570,42 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   // Without a summary the placeholder dash would sit beside the captured rows as noise; the rows
   // already say what we know, so the dash only survives when there is nothing at all.
   const caseSummaryFallback = activeCase && capturedFieldRows(activeCase.captured).length ? "" : "—";
+  const activeCaseResponsible = data.users?.find((user) => user.id === activeCase?.responsible_id)?.username ?? "Sin asignar";
+  const activeInlineEdit = activeCase && inlineCaseEdit?.caseId === activeCase.id ? inlineCaseEdit : null;
+  const inlineResponsibleOptions = [{ value: "", label: "Sin asignar" }, ...(data.users ?? []).map((user) => ({ value: String(user.id), label: user.username }))];
   const activeCaseBody = activeCase ? <>
     <div className="client-ficha__case-eyebrow"><span className="client-ficha__status-dot"/> CASO ACTIVO <span>#{activeCase.id}</span><Menu trigger="icon" label="Acciones del caso" items={[{ value: "edit", label: "Editar caso", icon: BriefcaseBusiness }, { value: "amount", label: "Definir monto", icon: CircleDollarSign }]} onSelect={(value) => value === "amount" ? openAmountEditor(activeCase) : openCaseEditor(activeCase)} /></div>
     <h2 className="client-ficha__case-title">{activeCase.service}</h2><div className="client-ficha__case-badges"><Badge tone={caseStatusTone(activeCase.status)}>{caseStatusLabel(activeCase.status)}</Badge><Badge tone="warning">Prioridad {activeCase.priority}</Badge></div><div className="client-ficha__case-summary"><ConversationSummary summary={caseSummaryText ?? caseSummaryFallback} captured={activeCase.captured} fallback={<Markdown content={caseSummaryText ?? caseSummaryFallback} />} /></div>
-    <div className="client-ficha__case-details"><div><small>Responsable</small><strong><Avatar name={data.users.find((user) => user.id === activeCase.responsible_id)?.username ?? "Sin asignar"} /> {data.users.find((user) => user.id === activeCase.responsible_id)?.username ?? "Sin asignar"}</strong></div><div><small>Monto del servicio</small><strong>{activeCase.amount === null ? "Sin registrar" : CLP_FORMAT.format(activeCase.amount)}</strong></div></div>
+    <div className="client-ficha__case-details">
+      <div className={activeInlineEdit?.field === "responsible" ? "client-ficha__case-fact is-editing" : "client-ficha__case-fact"}>
+        {activeInlineEdit?.field === "responsible" ? <div className="client-ficha__case-inline">
+          <Select label="Responsable" size="sm" value={activeInlineEdit.value} disabled={inlineCaseMutation !== null} onChange={(event) => setInlineCaseEdit({ ...activeInlineEdit, value: event.target.value })} options={inlineResponsibleOptions} />
+          <div className="client-ficha__case-inline-actions">
+            <Button variant="tertiary" onClick={cancelInlineCaseEdit} disabled={inlineCaseMutation !== null}>Cancelar</Button>
+            <Button onClick={() => void saveInlineCaseEdit()} disabled={inlineCaseMutation !== null}>{inlineCaseMutation === "responsible" ? "Guardando…" : "Guardar responsable"}</Button>
+          </div>
+          <LocalFeedback feedback={inlineCaseFeedback} />
+        </div> : <>
+          <small>Responsable</small>
+          <strong><Avatar name={activeCaseResponsible} /> {activeCaseResponsible}</strong>
+          <Button variant="tertiary" aria-label="Cambiar responsable" onClick={() => openInlineCaseEdit(activeCase, "responsible")}>Editar</Button>
+        </>}
+      </div>
+      <div className={activeInlineEdit?.field === "amount" ? "client-ficha__case-fact is-editing" : "client-ficha__case-fact"}>
+        {activeInlineEdit?.field === "amount" ? <div className="client-ficha__case-inline">
+          <Input label="Monto del servicio" size="sm" type="number" min={0} step={1} suffix="CLP" value={activeInlineEdit.value} disabled={inlineCaseMutation !== null} onChange={(event) => setInlineCaseEdit({ ...activeInlineEdit, value: event.target.value })} />
+          <div className="client-ficha__case-inline-actions">
+            <Button variant="tertiary" onClick={cancelInlineCaseEdit} disabled={inlineCaseMutation !== null}>Cancelar</Button>
+            <Button onClick={() => void saveInlineCaseEdit()} disabled={inlineCaseMutation !== null}>{inlineCaseMutation === "amount" ? "Guardando…" : "Guardar monto"}</Button>
+          </div>
+          <LocalFeedback feedback={inlineCaseFeedback} />
+        </div> : <>
+          <small>Monto del servicio</small>
+          <strong>{activeCase.amount === null ? "Sin registrar" : CLP_FORMAT.format(activeCase.amount)}</strong>
+          <Button variant="tertiary" aria-label="Cambiar monto" onClick={() => openInlineCaseEdit(activeCase, "amount")}>Editar</Button>
+        </>}
+      </div>
+    </div>
     {activeCase.emergency ? <Badge tone={activeCase.ack_by === null ? "danger" : "warning"}>{activeCase.ack_by === null ? "Emergencia sin reconocer" : `Emergencia reconocida por ${activeCase.ack_by}`}</Badge> : null}<LocalFeedback feedback={caseEditTarget || amountTarget ? null : caseFeedback} />
   </> : <EmptyState title="Sin caso activo" />;
   const archivedCaseMenu = (row: FichaCase) => (

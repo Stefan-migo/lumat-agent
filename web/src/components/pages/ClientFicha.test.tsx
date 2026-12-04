@@ -170,7 +170,8 @@ describe("ClientFicha page grammar", () => {
     expect(screen.getByRole("heading", { name: "Reparación" })).toBeInTheDocument();
     expect(screen.getByText("Emergencia sin reconocer")).toBeInTheDocument();
     expect(screen.getByText("operador", { selector: ".client-ficha__case-details strong" })).toBeInTheDocument();
-    expect(screen.queryByText("operador⌄")).not.toBeInTheDocument();
+    // The facts stay read-only until the owner asks for the inline editor (see "inline case editing").
+    expect(within(document.querySelector(".client-ficha__case-details") as HTMLElement).queryByLabelText("Responsable")).not.toBeInTheDocument();
     await clickCaseMenuItem(user, "Editar caso");
     expect(screen.getByLabelText("Estado")).toBeInTheDocument();
     await user.click(screen.getByRole("tab", { name: "Casos" }));
@@ -1011,5 +1012,92 @@ describe("ClientFicha slice 2 — product register", () => {
     expect(screen.getAllByText("Texto").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Turno 1 · Texto").length).toBeGreaterThan(0);
     expect(screen.getByText("Mostrando 1 mensaje")).toBeInTheDocument();
+  });
+});
+
+describe("ClientFicha inline case editing", () => {
+  beforeEach(() => vi.clearAllMocks());
+  afterEach(() => vi.restoreAllMocks());
+
+  const twoUsers = { ...ficha, users: [{ id: 9, username: "operador" }, { id: 10, username: "tecnico" }] };
+  const caseFacts = () => document.querySelector(".client-ficha__case-details") as HTMLElement;
+
+  it("edits the responsible person inline and sends only that field", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockResolvedValue({ ok: true });
+    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : twoUsers);
+    render(<ClientFicha customerId={7} data={twoUsers} memories={memories} />);
+
+    await user.click(screen.getByRole("button", { name: "Cambiar responsable" }));
+    await user.selectOptions(within(caseFacts()).getByLabelText("Responsable"), "10");
+    await user.click(within(caseFacts()).getByRole("button", { name: "Guardar responsable" }));
+
+    // Only the edited field travels: a stale status in this view can never overwrite the server's.
+    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/update", { responsible_id: 10 });
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10"));
+    expect(screen.queryByRole("button", { name: "Guardar responsable" })).not.toBeInTheDocument();
+  });
+
+  it("clears the responsible person inline with null", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockResolvedValue({ ok: true });
+    render(<ClientFicha customerId={7} data={twoUsers} memories={memories} />);
+
+    await user.click(screen.getByRole("button", { name: "Cambiar responsable" }));
+    await user.selectOptions(within(caseFacts()).getByLabelText("Responsable"), "");
+    await user.click(within(caseFacts()).getByRole("button", { name: "Guardar responsable" }));
+
+    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/update", { responsible_id: null });
+  });
+
+  it("edits the amount inline through the existing amount API", async () => {
+    const user = userEvent.setup();
+    vi.mocked(updateCaseAmount).mockResolvedValue({ ok: true, case: { ...ficha.history.cases[0], amount: 250000, customer: ficha.customer } });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await user.click(screen.getByRole("button", { name: "Cambiar monto" }));
+    await user.type(within(caseFacts()).getByLabelText("Monto del servicio"), "250000");
+    await user.click(within(caseFacts()).getByRole("button", { name: "Guardar monto" }));
+
+    expect(updateCaseAmount).toHaveBeenCalledWith(2, 250000);
+  });
+
+  it("rejects an out-of-range inline amount without calling the API", async () => {
+    const user = userEvent.setup();
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await user.click(screen.getByRole("button", { name: "Cambiar monto" }));
+    const field = within(caseFacts()).getByLabelText("Monto del servicio");
+    // fireEvent bypasses native constraint validation, mirroring a value submitted outside the number UI.
+    fireEvent.change(field, { target: { value: "-1" } });
+    await user.click(within(caseFacts()).getByRole("button", { name: "Guardar monto" }));
+
+    expect(updateCaseAmount).not.toHaveBeenCalled();
+    expect(within(caseFacts()).getByRole("alert")).toHaveTextContent("Ingresa un monto CLP válido y no negativo");
+  });
+
+  it("cancels an inline edit without calling the API", async () => {
+    const user = userEvent.setup();
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await user.click(screen.getByRole("button", { name: "Cambiar responsable" }));
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cancelar" }));
+
+    expect(postJson).not.toHaveBeenCalled();
+    expect(updateCaseAmount).not.toHaveBeenCalled();
+    expect(within(caseFacts()).getByRole("button", { name: "Cambiar responsable" })).toBeInTheDocument();
+  });
+
+  it("keeps the inline editor open with feedback when the save fails", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockRejectedValue(new ApiError(500, "private error"));
+    render(<ClientFicha customerId={7} data={twoUsers} memories={memories} />);
+
+    await user.click(screen.getByRole("button", { name: "Cambiar responsable" }));
+    await user.selectOptions(within(caseFacts()).getByLabelText("Responsable"), "10");
+    await user.click(within(caseFacts()).getByRole("button", { name: "Guardar responsable" }));
+
+    expect(await within(caseFacts()).findByRole("heading", { name: "No pudimos guardar el caso" })).toBeInTheDocument();
+    expect(within(caseFacts()).getByRole("button", { name: "Guardar responsable" })).toBeInTheDocument();
   });
 });
