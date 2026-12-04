@@ -157,6 +157,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [stateFeedback, setStateFeedback] = useState<Feedback | null>(null);
   const [noteFeedback, setNoteFeedback] = useState<Feedback | null>(null);
   const [caseFeedback, setCaseFeedback] = useState<Feedback | null>(null);
+  const [evaluationMutation, setEvaluationMutation] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [profile, setProfile] = useState({ name: "", email: "", comuna: "", address: "" });
@@ -482,6 +483,14 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     if (!caseEditTarget || !caseEdit.status) return;
     if (await updateCase(caseEditTarget.id, caseEdit.status, caseEdit.responsibleId ? Number(caseEdit.responsibleId) : null)) setCaseEditTarget(null);
   };
+  const startEvaluation = async (caseId: number) => {
+    if (evaluationMutation) return;
+    setEvaluationMutation(true);
+    setCaseFeedback(null);
+    try { await postJson(`/panel/api/cases/${caseId}/evaluation`, {}); await refresh(); }
+    catch (error) { setCaseFeedback({ tone: "danger", title: error instanceof ApiError ? error.detail : "No se pudo iniciar la evaluación" }); }
+    finally { setEvaluationMutation(false); }
+  };
   const acknowledgeCase = async (caseId: number) => {
     setCaseFeedback(null);
     try { await postJson(`/panel/api/cases/${caseId}/ack`); await refresh(); }
@@ -491,7 +500,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     if (customerId === undefined || !selectedState || selectedState === customer.state || mutation) return;
     setMutation("state"); setStateFeedback(null);
     try { await changeClientState(customerId, selectedState); await refresh(); setStateDialogOpen(false); toast.show("Estado guardado"); }
-    catch (error) { setStateFeedback({ tone: "danger", ...safeError(error, "estado") }); }
+    catch (error) { setStateFeedback({ tone: "danger", title: error instanceof ApiError && error.status === 400 ? error.detail : safeError(error, "estado").title, ...(error instanceof ApiError && error.status !== 400 ? { detail: undefined } : {}) }); }
     finally { setMutation(null); }
   };
   const saveNote = async () => {
@@ -630,7 +639,8 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const inlineResponsibleOptions = [{ value: "", label: "Sin asignar" }, ...(data.users ?? []).map((user) => ({ value: String(user.id), label: user.username }))];
   const activeCaseBody = activeCase ? <>
     <div className="client-ficha__case-eyebrow"><span className="client-ficha__status-dot"/> CASO ACTIVO <span>#{activeCase.id}</span><Menu trigger="icon" label="Acciones del caso" items={[{ value: "edit", label: "Editar caso", icon: BriefcaseBusiness }, { value: "amount", label: "Definir monto", icon: CircleDollarSign }]} onSelect={(value) => value === "amount" ? openAmountEditor(activeCase) : openCaseEditor(activeCase)} /></div>
-    <h2 className="client-ficha__case-title">{activeCase.service}</h2><div className="client-ficha__case-badges"><Badge tone={caseStatusTone(activeCase.status)}>{caseStatusLabel(activeCase.status)}</Badge><Badge tone="warning">Prioridad {activeCase.priority}</Badge></div><div className="client-ficha__case-summary"><ConversationSummary summary={caseSummaryText ?? caseSummaryFallback} captured={activeCase.captured} fallback={<Markdown content={caseSummaryText ?? caseSummaryFallback} />} /></div>
+    <h2 className="client-ficha__case-title">{activeCase.service}</h2><div className="client-ficha__case-badges"><Badge tone={caseStatusTone(activeCase.status)}>{caseStatusLabel(activeCase.status)}</Badge><Badge tone="warning">Prioridad {activeCase.priority}</Badge></div>
+    {activeCase.is_open && !activeCase.evaluation_started_at ? <Button onClick={() => void startEvaluation(activeCase.id)} disabled={evaluationMutation}>{evaluationMutation ? "Iniciando…" : "Iniciar evaluación"}</Button> : null}<div className="client-ficha__case-summary"><ConversationSummary summary={caseSummaryText ?? caseSummaryFallback} captured={activeCase.captured} fallback={<Markdown content={caseSummaryText ?? caseSummaryFallback} />} /></div>
     <div className="client-ficha__case-details">
       <div className={activeInlineEdit?.field === "responsible" ? "client-ficha__case-fact is-editing" : "client-ficha__case-fact"}>
         {activeInlineEdit?.field === "responsible" ? <div className="client-ficha__case-inline">
@@ -693,7 +703,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
         <div><dt>Teléfono</dt><dd>{customer.phone_e164 ?? "—"}<CopyButton value={customer.phone_e164 ?? ""} label="Copiar teléfono" /></dd></div>
         <div><dt>Correo</dt><dd>{customer.email ?? "—"}<CopyButton value={customer.email ?? ""} label="Copiar correo" /></dd></div>
         <div><dt>Dirección</dt><dd>{customer.address ?? "—"}{customer.comuna ? <><br/>{customer.comuna}</> : null}<CopyButton value={[customer.address, customer.comuna].filter(Boolean).join(", ")} label="Copiar dirección" /></dd></div>
-        <div className="client-ficha__customer-state"><dt>Estado del cliente</dt><dd><Badge tone={customerStateTone(customer.state)}>{customerStateLabel(customer.state)}</Badge></dd></div>
+        <div className="client-ficha__customer-state"><dt>Estado del cliente</dt><dd><Badge tone={customerStateTone(customer.state)}>{customerStateLabel(customer.state)}</Badge>{customer.possible_new_cycle ? <Badge tone="warning">Posible nuevo ciclo</Badge> : null}</dd></div>
         <div><dt>Consentimiento</dt><dd>{customer.consent_status ? "Sí" : "No"}</dd></div>
       </dl>
     </Card>

@@ -440,6 +440,32 @@ describe("ClientFicha page grammar", () => {
     expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/ack");
   });
 
+  it("starts an active case evaluation once and refreshes the ficha", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockResolvedValue({ ok: true });
+    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : ficha);
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await user.click(screen.getByRole("button", { name: "Iniciar evaluación" }));
+
+    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/evaluation", {});
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
+  });
+
+  it("shows the server's active-work reason when manual customer closure is rejected", async () => {
+    const user = userEvent.setup();
+    const reason = "No se puede cerrar el cliente mientras existan casos abiertos o visitas reservadas sin resolver.";
+    vi.mocked(changeClientState).mockRejectedValue(new ApiError(400, reason));
+    render(<ClientFicha customerId={7} data={{ ...ficha, customer: { ...ficha.customer, allowed_transitions: ["pendiente", "finalizado"] } }} memories={memories} />);
+
+    await clickCustomerMenuItem(user, "Cambiar estado");
+    await user.click(screen.getByRole("radio", { name: "Finalizado" }));
+    await user.click(screen.getByRole("button", { name: "Guardar estado" }));
+
+    expect(await screen.findByText(reason)).toBeInTheDocument();
+    expect(changeClientState).toHaveBeenCalledWith(7, "finalizado");
+  });
+
   it("edits an archived case from its row menu on the Casos tab", async () => {
     const user = userEvent.setup();
     vi.mocked(postJson).mockResolvedValue({ ok: true });
@@ -1126,6 +1152,20 @@ describe("ClientFicha slice 2 — product register", () => {
     expect(screen.getByText("Mostrando 1 mensaje")).toBeInTheDocument();
   });
 });
+
+  it("does not offer Iniciar evaluación once the case carries a start date", () => {
+    const started: ClientFichaResponse = {
+      ...ficha,
+      history: {
+        ...ficha.history,
+        cases: ficha.history.cases.map((row) =>
+          row.id === 2 ? { ...row, evaluation_started_at: "2026-07-15T13:00:00Z", evaluation_started_by: "operador" } : row),
+      },
+    };
+    render(<ClientFicha customerId={7} data={started} memories={memories} />);
+
+    expect(screen.queryByRole("button", { name: "Iniciar evaluación" })).not.toBeInTheDocument();
+  });
 
 describe("ClientFicha inline case editing", () => {
   beforeEach(() => vi.clearAllMocks());

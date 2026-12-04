@@ -91,7 +91,6 @@ export interface AutomationInstallation { id: number; recipe_id: string; paramet
 export interface AutomationRecipesResponse { recipes: AutomationRecipe[]; }
 export interface AutomationInstallationsResponse { installations: AutomationInstallation[]; }
 export interface AutomationInstallationResponse { installation: AutomationInstallation; }
-export interface AutomationImpact { cancelled: number; in_flight: number; }
 
 export interface LoginResponse {
   ok: true;
@@ -114,6 +113,7 @@ export interface Customer {
   consent_at: string | null;
   created_at: string | null;
   archived_at?: string | null;
+  possible_new_cycle?: boolean;
 }
 
 export interface CustomerEquipment {
@@ -449,6 +449,8 @@ export interface Case {
   summary: string | null;
   escalated_at: string | null;
   closed_at: string | null;
+  evaluation_started_at?: string | null;
+  evaluation_started_by?: string | null;
   archived_at?: string | null;
   acknowledged_at: string | null;
   ack_by: string | null;
@@ -650,6 +652,8 @@ export interface ClientFichaResponse {
       captured?: CapturedFields | null;
       escalated_at: string | null;
       closed_at: string | null;
+      evaluation_started_at?: string | null;
+      evaluation_started_by?: string | null;
       archived_at?: string | null;
       acknowledged_at: string | null;
       ack_by: string | null;
