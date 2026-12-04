@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { NotificationCenter } from './NotificationCenter';
 import type { PanelNotification } from '../../types';
 
@@ -59,13 +59,54 @@ describe('NotificationCenter', () => {
     expect(onUnreadOnlyChange).toHaveBeenCalledExactlyOnceWith(false);
   });
 
-  it('uses the shared unread filter and exposes marking pending/error states', () => {
-    const onUnreadOnlyChange = vi.fn();
-    renderCenter({ onUnreadOnlyChange, pendingReadIds: [1], readErrors: { 1: 'No pudimos marcar la notificación como leída.' } });
-    fireEvent.click(screen.getByLabelText('Solo no leídas'));
-    expect(onUnreadOnlyChange).toHaveBeenCalledWith(true);
-    expect(screen.getByRole('button', { name: 'Marcando…' })).toBeDisabled();
+  it('shows all and unread tabs with the unread count and no checkbox', () => {
+    renderCenter();
+    expect(screen.getByRole('tablist', { name: 'Filtrar notificaciones' })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Todas' })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /No leídas.*4/ })).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+  });
+
+  it('filters rows when choosing Todas and No leídas', () => {
+    const rows = notifications.map((notification) => ({ ...notification }));
+    rows[0].read_at = '2026-09-03T12:00:01Z';
+    const { rerender } = renderCenter({ notifications: rows, unreadOnly: true });
+    fireEvent.click(screen.getByRole('tab', { name: 'Todas' }));
+    rerender(<NotificationCenter notifications={rows} state={{ status: 'ready', unread: 3 }} unreadOnly={false} onUnreadOnlyChange={vi.fn()} onMarkRead={vi.fn()} pendingReadIds={[]} readErrors={{}} onOpenNotification={vi.fn()} />);
+    expect(screen.getByText('Nueva visita')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: /No leídas/ }));
+    rerender(<NotificationCenter notifications={rows} state={{ status: 'ready', unread: 3 }} unreadOnly={true} onUnreadOnlyChange={vi.fn()} onMarkRead={vi.fn()} pendingReadIds={[]} readErrors={{}} onOpenNotification={vi.fn()} />);
+    expect(screen.queryByText('Nueva visita')).not.toBeInTheDocument();
+    expect(screen.getByText('Emergencia')).toBeInTheDocument();
+  });
+
+  it('removes a marked notification from No leídas and keeps it marked in Todas', () => {
+    const onMarkRead = vi.fn();
+    const { rerender } = renderCenter({ unreadOnly: true, onMarkRead });
+    // Every fixture row is unread, so the page offers one action per row.
+    fireEvent.click(screen.getAllByRole('button', { name: 'Marcar como leída' })[0]);
+    expect(onMarkRead).toHaveBeenCalledWith(1);
+    const marked = notifications.map((notification, index) => index === 0 ? { ...notification, read_at: '2026-09-03T12:00:01Z' } : notification);
+    rerender(<NotificationCenter notifications={marked} state={{ status: 'ready', unread: 3 }} unreadOnly={true} onUnreadOnlyChange={vi.fn()} onMarkRead={onMarkRead} pendingReadIds={[]} readErrors={{}} onOpenNotification={vi.fn()} />);
+    expect(screen.queryByText('Nueva visita')).not.toBeInTheDocument();
+    rerender(<NotificationCenter notifications={marked} state={{ status: 'ready', unread: 3 }} unreadOnly={false} onUnreadOnlyChange={vi.fn()} onMarkRead={onMarkRead} pendingReadIds={[]} readErrors={{}} onOpenNotification={vi.fn()} />);
+    expect(screen.getByText('Nueva visita')).toBeInTheDocument();
+    expect(screen.getByText('Leída')).toBeInTheDocument();
+    // Only the row just read loses its action; the other unread rows keep theirs.
+    const readRow = screen.getByText('Nueva visita').closest('li') as HTMLElement;
+    expect(within(readRow).queryByRole('button', { name: 'Marcar como leída' })).not.toBeInTheDocument();
+
+    rerender(<NotificationCenter notifications={notifications} state={{ status: 'ready', unread: 4 }} unreadOnly={true} onUnreadOnlyChange={vi.fn()} onMarkRead={onMarkRead} pendingReadIds={[]} readErrors={{ 1: 'No pudimos marcar la notificación como leída.' }} onOpenNotification={vi.fn()} />);
+    expect(screen.getByText('Nueva visita')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Marcar como leída' }).length).toBeGreaterThan(0);
     expect(screen.getByRole('alert')).toHaveTextContent('No pudimos marcar la notificación como leída');
+  });
+
+  it('keeps filter-specific empty state copy', () => {
+    const { rerender } = renderCenter({ notifications: [], unreadOnly: false });
+    expect(screen.getByText('No hay notificaciones')).toBeInTheDocument();
+    rerender(<NotificationCenter notifications={[]} state={{ status: 'ready', unread: 0 }} unreadOnly={true} onUnreadOnlyChange={vi.fn()} onMarkRead={vi.fn()} pendingReadIds={[]} readErrors={{}} onOpenNotification={vi.fn()} />);
+    expect(screen.getByText('No hay notificaciones no leídas')).toBeInTheDocument();
   });
 
   it('renders loading and error states', () => {

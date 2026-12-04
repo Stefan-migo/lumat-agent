@@ -795,9 +795,9 @@ describe('AppShell — notification destinations and shared state', () => {
     });
     render(<AppShell user={admin} />);
     await act(async () => { window.dispatchEvent(new Event('focus')); await Promise.resolve(); await Promise.resolve(); });
-    // The page opens on "Solo no leídas", where a read row leaves the list. Switch to every
+    // The page opens on "No leídas", where a read row leaves the list. Switch to every
     // notification so the confirmed read stays visible for the race this test pins.
-    await userEvent.setup().click(screen.getByLabelText('Solo no leídas'));
+    await userEvent.setup().click(screen.getByRole('tab', { name: 'Todas' }));
     await userEvent.setup().click(await screen.findByRole('button', { name: 'Marcar como leída' }));
     expect(await screen.findByText('Leída')).toBeInTheDocument();
     await act(async () => { resolveOld(new Response(JSON.stringify({ notifications: [{ id: 55, user_id: 1, operation_id: 2, title: 'Emergencia', content: 'Revisar.', source: 'emergencia', source_entity: null, source_id: null, channel: 'panel', status: 'sent', read_at: null, created_at: null }] }), { status: 200 })); await Promise.resolve(); });
@@ -926,7 +926,7 @@ describe('AppShell — agent shell grammar', () => {
 
     expect(await headerActions(container).findByRole('button', { name: 'Notificaciones (1 sin leer)' })).toBeInTheDocument();
     // Same as above: observe the badge under the "Todas" filter, which the page offers on demand.
-    await userEvent.setup().click(screen.getByLabelText('Solo no leídas'));
+    await userEvent.setup().click(screen.getByRole('tab', { name: 'Todas' }));
     await userEvent.setup().click(await screen.findByRole('button', { name: 'Marcar como leída' }));
     expect(await headerActions(container).findByRole('button', { name: 'Notificaciones' })).toBeInTheDocument();
     expect(screen.getByText('Leída')).toBeInTheDocument();
@@ -944,8 +944,8 @@ describe('AppShell — agent shell grammar', () => {
     });
     render(<AppShell user={admin} />);
 
-    const filter = await screen.findByLabelText('Solo no leídas');
-    await waitFor(() => expect(filter).toBeChecked());
+    const filter = await screen.findByRole('tab', { name: /No leídas/ });
+    await waitFor(() => expect(filter).toHaveAttribute('aria-selected', 'true'));
     expect(await screen.findByText('Aviso urgente')).toBeInTheDocument();
     expect(screen.queryByText('Aviso ya resuelto')).not.toBeInTheDocument();
   });
