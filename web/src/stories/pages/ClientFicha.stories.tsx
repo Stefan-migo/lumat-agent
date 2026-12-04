@@ -12,10 +12,10 @@ const appointment = {
   customer_id: customer.id,
   case_id: 8,
   technician_id: 3,
-  local_start: "2026-07-15T09:00:00",
+  local_start: "2027-07-15T09:00:00",
   timezone: "America/Santiago",
-  starts_at: "2026-07-15T12:00:00Z",
-  ends_at: "2026-07-15T13:00:00Z",
+  starts_at: "2027-07-15T12:00:00Z",
+  ends_at: "2027-07-15T13:00:00Z",
   duration_minutes: 60,
   status: "booked",
   calendar_status: "synced",
@@ -30,6 +30,9 @@ const ficha: ClientFichaResponse = {
     messages: [{ id: 91, conversation_id: 41, direction: "inbound", msg_type: "text", text: "Hola, mi calefón no enciende hace dos días", media_url: null, created_at: "2026-07-15T12:00:00Z" }],
     messages_total: 1,
     appointments: [appointment],
+    appointments_total: 1,
+    upcoming_appointments: [appointment],
+    conversations_total: 1,
   },
   notes: [{ id: 3, customer_id: customer.id, note: "Confirmar por WhatsApp antes de la visita.", author: "operador", created_at: null }],
   memo: "",
@@ -43,6 +46,40 @@ export function UnansweredEmergency() {
 
 export function ClientFichaView() {
   return <ClientFicha data={ficha} memories={memories} />;
+}
+
+/** Twelve visits and twelve conversations: the history pages instead of growing without a bound. */
+export function PagedHistory() {
+  const appointments = Array.from({ length: 12 }, (_, index) => ({
+    ...appointment,
+    id: 100 + index,
+    service: `Visita ${index + 1}`,
+    starts_at: new Date(Date.UTC(2026, 5, 30 - index, 12)).toISOString(),
+    ends_at: new Date(Date.UTC(2026, 5, 30 - index, 13)).toISOString(),
+  }));
+  const conversations = Array.from({ length: 12 }, (_, index) => ({
+    id: 200 + index,
+    state: "closed",
+    summary: `Conversación ${index + 1}`,
+    created_at: new Date(Date.UTC(2026, 5, 30 - index, 9)).toISOString(),
+    closed_at: null,
+  }));
+  return (
+    <ClientFicha
+      data={{
+        ...ficha,
+        history: {
+          ...ficha.history,
+          conversations: conversations.slice(0, 10),
+          conversations_total: 12,
+          appointments: appointments.slice(0, 10),
+          appointments_total: 12,
+          upcoming_appointments: [appointment],
+        },
+      }}
+      memories={memories}
+    />
+  );
 }
 
 /** Captured rows replace the prose value inside the existing `Datos capturados` block. */
@@ -120,7 +157,7 @@ const meta = {
       },
     },
   },
-  excludeStories: ["ClientFichaView", "NoMemo", "ClientFichaCalendarFailure", "ClientFichaLoading", "ClientFichaError", "ClientFichaDenied", "UnansweredEmergency", "ArchivedClientFicha"],
+  excludeStories: ["ClientFichaView", "NoMemo", "ClientFichaCalendarFailure", "ClientFichaLoading", "ClientFichaError", "ClientFichaDenied", "UnansweredEmergency", "ArchivedClientFicha", "PagedHistory"],
 } satisfies Meta;
 
 export default meta;
@@ -134,3 +171,4 @@ export const Loading: Story = { render: () => <ClientFichaLoading /> };
 export const ErrorState: Story = { render: () => <ClientFichaError /> };
 export const Denied: Story = { render: () => <ClientFichaDenied /> };
 export const Archived: Story = { render: () => <ArchivedClientFicha /> };
+export const PagedVisitAndConversationHistory: Story = { render: () => <PagedHistory /> };

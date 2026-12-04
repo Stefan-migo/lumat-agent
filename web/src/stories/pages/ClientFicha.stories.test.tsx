@@ -11,7 +11,7 @@ const customerName = customer.name ?? "Cliente";
 const fichaResponse: ClientFichaResponse = {
   customer,
   history: {
-    conversations: [], cases: [], messages: [], messages_total: 0, appointments: [],
+    conversations: [], cases: [], messages: [], messages_total: 0, appointments: [], appointments_total: 0, upcoming_appointments: [], conversations_total: 0,
   },
     notes: [],
   users: [],
@@ -24,10 +24,10 @@ const failedCalendarAppointment = {
   customer_id: customer.id,
   case_id: 8,
   technician_id: 3,
-  local_start: "2026-07-15T09:00:00",
+  local_start: "2027-07-15T09:00:00",
   timezone: "America/Santiago",
-  starts_at: "2026-07-15T12:00:00Z",
-  ends_at: "2026-07-15T13:00:00Z",
+  starts_at: "2027-07-15T12:00:00Z",
+  ends_at: "2027-07-15T13:00:00Z",
   duration_minutes: 60,
   status: "booked",
   calendar_status: "error",
@@ -93,7 +93,7 @@ describe("ClientFicha page", () => {
 
     render(<ClientFicha data={{
       ...fichaResponse,
-      history: { ...fichaResponse.history, appointments: [failedCalendarAppointment] },
+      history: { ...fichaResponse.history, appointments: [failedCalendarAppointment], appointments_total: 1, upcoming_appointments: [failedCalendarAppointment] },
     }} memories={[]} onRetryCalendar={onRetryCalendar} />);
     await user.click(screen.getByRole("tab", { name: "Visitas" }));
     expect(screen.getByRole("heading", { name: "Próximas visitas" })).toBeInTheDocument();

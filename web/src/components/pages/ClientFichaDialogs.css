@@ -73,6 +73,19 @@
 .client-ficha-page .client-ficha__case-details { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-2); }
 .client-ficha-page .client-ficha__case-details > div + div { padding-left: var(--space-2); border-left: 1px solid var(--border); }
 .client-ficha-page .client-ficha__case-details strong { min-width: 0; flex-wrap: wrap; overflow-wrap: anywhere; }
+.client-ficha-page .client-ficha__case-fact { align-content: start; }
+.client-ficha-page .client-ficha__case-details > .client-ficha__case-fact.is-editing { grid-column: 1 / -1; padding-left: 0; border-left: 0; }
+.client-ficha-page .client-ficha__case-inline { display: grid; gap: var(--space-2); min-width: 0; max-width: 34rem; }
+.client-ficha-page .client-ficha__case-inline-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.client-ficha-page .client-ficha__case-inline-actions > .btn { flex: 0 0 auto; }
+/* The shared table footer hides its count and pager below 40rem and leaves only the mobile count.
+   The client history must stay pageable and readable at those widths (F08/F09), so this page keeps
+   both visible and lets them wrap instead of disappearing. */
+@media (max-width: 40rem) {
+  .client-ficha-page .table-footer { flex-wrap: wrap; justify-content: flex-start; }
+  .client-ficha-page .table-footer__count { display: inline; }
+  .client-ficha-page .table-footer__pagination { display: flex; flex-wrap: wrap; }
+}
 @media (max-width: 640px) { .client-ficha-dialog__profile-row { grid-template-columns: 1fr; } }
 @media (max-width: 640px) { .client-ficha-dialog__merge-cards { grid-template-columns: 1fr; } .client-ficha-dialog__merge-phone { padding-left: 0; border-left: 0; } .client-ficha-dialog > footer { flex-direction: column-reverse; } .client-ficha-dialog > footer > * { width: 100%; } }
 @media (max-width: 640px) { .client-ficha-dialog__context-phone { padding-left: 0; border-left: 0; } }

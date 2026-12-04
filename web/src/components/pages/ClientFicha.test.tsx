@@ -90,6 +90,9 @@ const ficha: ClientFichaResponse = {
     messages: [{ id: 3, conversation_id: 1, direction: "inbound", msg_type: "text", text: "Necesito ayuda", media_url: null, created_at: "2026-07-15T12:00:00Z" }],
     messages_total: 12,
     appointments: [],
+    appointments_total: 0,
+    upcoming_appointments: [],
+    conversations_total: 1,
   },
   users: [{ id: 9, username: "operador" }],
   notes: [{ id: 4, customer_id: 7, note: "Confirmar por WhatsApp", author: "operador", created_at: null }],
@@ -170,7 +173,8 @@ describe("ClientFicha page grammar", () => {
     expect(screen.getByRole("heading", { name: "Reparación" })).toBeInTheDocument();
     expect(screen.getByText("Emergencia sin reconocer")).toBeInTheDocument();
     expect(screen.getByText("operador", { selector: ".client-ficha__case-details strong" })).toBeInTheDocument();
-    expect(screen.queryByText("operador⌄")).not.toBeInTheDocument();
+    // The facts stay read-only until the owner asks for the inline editor (see "inline case editing").
+    expect(within(document.querySelector(".client-ficha__case-details") as HTMLElement).queryByLabelText("Responsable")).not.toBeInTheDocument();
     await clickCaseMenuItem(user, "Editar caso");
     expect(screen.getByLabelText("Estado")).toBeInTheDocument();
     await user.click(screen.getByRole("tab", { name: "Casos" }));
@@ -202,7 +206,7 @@ describe("ClientFicha page grammar", () => {
     expect(archiveCase).toHaveBeenCalledWith(1);
     await user.click(within(archive).getAllByRole("button", { name: "Desarchivar" })[0]);
     expect(unarchiveCase).toHaveBeenCalledWith(3);
-    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&include_archived_cases=true"));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10&include_archived_cases=true"));
   });
 
   it("paginates previous cases across desktop and mobile and clamps after the case count changes", async () => {
@@ -238,9 +242,10 @@ describe("ClientFicha page grammar", () => {
         ...ficha.history,
         cases: ficha.history.cases.map((row) => row.id === 2 ? { ...row, summary: '**Calefón** en revisión' } : row),
         conversations: [
-          ficha.history.conversations[0],
           { ...ficha.history.conversations[0], id: 3, summary: '**Coordinar** visita' },
+          ficha.history.conversations[0],
         ],
+        conversations_total: 2,
       },
     };
     const user = userEvent.setup();
@@ -342,7 +347,7 @@ describe("ClientFicha page grammar", () => {
     await user.click(within(dialog).getByRole("button", { name: "Guardar monto" }));
 
     expect(updateCaseAmount).toHaveBeenCalledWith(2, 200000);
-    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10"));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
   });
 
   it("rejects a negative case amount before calling the API", async () => {
@@ -373,7 +378,7 @@ describe("ClientFicha page grammar", () => {
     await user.selectOptions(screen.getByLabelText("Responsable"), "");
     await user.click(screen.getByRole("button", { name: "Guardar cambios" }));
     expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/update", { status: "cerrado", responsible_id: null });
-    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10"));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
     await user.click(screen.getByRole("tab", { name: "Casos" }));
     await clickCaseMenuItem(user, "Editar caso");
     await user.click(screen.getByRole("button", { name: "Reconocer" }));
@@ -456,7 +461,7 @@ describe("ClientFicha page grammar", () => {
 
     expect(changeClientState).toHaveBeenCalledWith(7, "pendiente");
     expect(addClientNote).toHaveBeenCalledWith(7, "Llamar mañana");
-    expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10");
+    expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10");
     expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7/memories");
     expect(await screen.findByText("Nota agregada", { selector: ".toast__message" })).toBeInTheDocument();
   });
@@ -475,7 +480,7 @@ describe("ClientFicha page grammar", () => {
     await user.click(within(dialog).getByRole("button", { name: "Guardar cambios" }));
 
     expect(updateClientNote).toHaveBeenCalledWith(7, 4, "Nueva nota");
-    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10"));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
   });
 
   it("confirms deletion of a customer note", async () => {
@@ -491,7 +496,7 @@ describe("ClientFicha page grammar", () => {
     await user.click(within(dialog).getByRole("button", { name: "Eliminar nota" }));
 
     expect(deleteClientNote).toHaveBeenCalledWith(7, 4);
-    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10"));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
   });
 
   it("renders the ficha allowed transitions as selectable radio cards and hides save for terminal states", async () => {
@@ -656,7 +661,7 @@ describe("ClientFicha customer controls", () => {
     const futureAppointment = { id: 44, service: "Reparación", customer_id: 7, case_id: 2, technician_id: 3, local_start: futureStart, timezone: "UTC", starts_at: futureStart, ends_at: futureStart, duration_minutes: 60, status: "booked" };
     vi.mocked(archiveCustomer).mockResolvedValue({ customer: ficha.customer });
     vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : ficha);
-    render(<ToastProvider><ClientFicha customerId={7} data={{ ...ficha, history: { ...ficha.history, appointments: [futureAppointment] } }} memories={memories} /></ToastProvider>);
+    render(<ToastProvider><ClientFicha customerId={7} data={{ ...ficha, history: { ...ficha.history, appointments: [futureAppointment], appointments_total: 1, upcoming_appointments: [futureAppointment] } }} memories={memories} /></ToastProvider>);
     await clickCustomerMenuItem(user, "Archivar");
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByText("caso abierto")).toBeInTheDocument();
@@ -772,7 +777,7 @@ describe("ClientFicha merge dialog", () => {
     await user.click(await within(dialog).findByRole("button", { name: "Confirmar fusión" }));
 
     expect(await screen.findByRole("heading", { level: 1, name: "José Soto" })).toBeInTheDocument();
-    expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/8?messages_limit=10");
+    expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/8?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10");
   });
 
   it("surfaces the backend guard detail in the merge dialog", async () => {
@@ -866,6 +871,59 @@ describe("ClientFicha slice 2 — product register", () => {
     expect(within(dialog).getByText("Coordinar visita")).toBeInTheDocument();
   });
 
+  it("loads the newest visit page and requests page two when history pagination advances", async () => {
+    const user = userEvent.setup();
+    const visits = Array.from({ length: 11 }, (_, index) => ({ id: 100 - index, service: `Visita ${100 - index}`, customer_id: 7, case_id: 2, technician_id: 9, local_start: `2026-07-${String(15 - index).padStart(2, "0")}T12:00:00Z`, timezone: "UTC", starts_at: `2026-07-${String(15 - index).padStart(2, "0")}T12:00:00Z`, ends_at: `2026-07-${String(15 - index).padStart(2, "0")}T13:00:00Z`, duration_minutes: 60, status: "cancelled" }));
+    vi.mocked(apiFetch).mockImplementation(async (path) => {
+      if (path.endsWith("/memories")) return { memories };
+      if (path.endsWith("/pending")) return { relations: [] };
+      const page = Number(new URL(`http://localhost${path}`).searchParams.get("appointments_page"));
+      return { ...ficha, history: { ...ficha.history, appointments: page === 1 ? visits.slice(0, 10) : visits.slice(10), appointments_total: 11 } };
+    });
+    render(<ClientFicha customerId={7} memories={memories} />);
+    await user.click(await screen.findByRole("tab", { name: "Visitas" }));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith(expect.stringContaining("appointments_page=1")));
+    const desktopRows = () => desktopOnly(screen.getAllByRole("link", { name: /Visita/ })).map((link) => link.textContent);
+    await waitFor(() => expect(desktopRows()).toEqual(visits.slice(0, 10).map((visit) => visit.service)));
+    await user.click(screen.getByRole("button", { name: "Página siguiente" }));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith(expect.stringContaining("appointments_page=2")));
+    await waitFor(() => expect(desktopRows()).toEqual(["Visita 90"]));
+    expect(apiFetch).toHaveBeenCalledWith(expect.stringContaining("appointments_page=1"));
+  });
+
+  it("defaults to the newest conversation, preserves its open action, and pages conversations", async () => {
+    const user = userEvent.setup();
+    const conversations = Array.from({ length: 11 }, (_, index) => ({ id: 50 - index, state: "human", summary: `Conversación ${50 - index}`, created_at: `2026-07-${String(15 - index).padStart(2, "0")}T12:00:00Z`, closed_at: null }));
+    vi.mocked(apiFetch).mockImplementation(async (path) => {
+      if (path.endsWith("/memories")) return { memories };
+      if (path.endsWith("/pending")) return { relations: [] };
+      const page = Number(new URL(`http://localhost${path}`).searchParams.get("conversations_page"));
+      const rows = page === 1 ? conversations.slice(0, 10) : conversations.slice(10);
+      return { ...ficha, history: { ...ficha.history, conversations: rows, conversations_total: 11 } };
+    });
+    vi.mocked(getConversation).mockResolvedValue({ conversation: conversations[0], messages: [], messages_total: 0 } as unknown as ConversationThread);
+    render(<ClientFicha customerId={7} memories={memories} />);
+    await user.click(await screen.findByRole("tab", { name: "Conversaciones" }));
+    await waitFor(() => expect(getConversation).toHaveBeenCalledWith(50, 10));
+    const conversationRows = screen.getByRole("region", { name: "Conversaciones" }).querySelectorAll(".client-ficha__conversations-table tbody tr");
+    expect(conversationRows).toHaveLength(10);
+    expect(conversationRows[0]).toHaveTextContent("#50");
+    expect(conversationRows[9]).toHaveTextContent("#41");
+    expect(screen.getAllByRole("button", { name: "Abrir conversación" }).length).toBeGreaterThan(0);
+    await user.click(screen.getByRole("button", { name: "Página siguiente" }));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith(expect.stringContaining("conversations_page=2")));
+  });
+
+  it("keeps history reads side-effect free", async () => {
+    const user = userEvent.setup();
+    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : ficha);
+    render(<ClientFicha customerId={7} memories={memories} />);
+    await user.click(await screen.findByRole("tab", { name: "Visitas" }));
+    await user.click(screen.getByRole("tab", { name: "Conversaciones" }));
+    expect(postJson).not.toHaveBeenCalled();
+    expect(updateCaseAmount).not.toHaveBeenCalled();
+  });
+
   it("formats history dates in the Chilean locale instead of slicing the ISO string", () => {
     render(<ClientFicha data={ficha} memories={memories} />);
 
@@ -877,7 +935,7 @@ describe("ClientFicha slice 2 — product register", () => {
   it("links each visit to its appointment detail and keeps calendar retry outside the link", async () => {
     const user = userEvent.setup();
     const visit = { id: 42, service: "Reparación", customer_id: 7, case_id: 2, technician_id: 3, local_start: "2026-07-15T12:00:00Z", timezone: "UTC", starts_at: "2026-07-15T12:00:00Z", ends_at: "2026-07-15T13:00:00Z", duration_minutes: 60, status: "booked", calendar_error: "Proveedor no disponible" };
-    render(<ClientFicha data={{ ...ficha, history: { ...ficha.history, appointments: [visit] } }} memories={memories} onRetryCalendar={vi.fn()} />);
+    render(<ClientFicha data={{ ...ficha, history: { ...ficha.history, appointments: [visit], appointments_total: 1 } }} memories={memories} onRetryCalendar={vi.fn()} />);
 
     await user.click(screen.getByRole("tab", { name: "Visitas" }));
     const link = desktopOnly(screen.getAllByRole("link", { name: /Reparación/ }))[0];
@@ -891,7 +949,7 @@ describe("ClientFicha slice 2 — product register", () => {
   it("moves the reschedule action into the visit row menu", async () => {
     const user = userEvent.setup();
     const visit = { id: 42, service: "Reparación", customer_id: 7, case_id: 2, technician_id: 3, local_start: "2099-07-15T12:00:00Z", timezone: "UTC", starts_at: "2099-07-15T12:00:00Z", ends_at: "2099-07-15T13:00:00Z", duration_minutes: 60, status: "booked" };
-    render(<ClientFicha data={{ ...ficha, history: { ...ficha.history, appointments: [visit] } }} memories={memories} />);
+    render(<ClientFicha data={{ ...ficha, history: { ...ficha.history, appointments: [visit], appointments_total: 1, upcoming_appointments: [visit] } }} memories={memories} />);
 
     await user.click(screen.getByRole("tab", { name: "Visitas" }));
     expect(screen.queryByRole("button", { name: "Reprogramar" })).not.toBeInTheDocument();
@@ -904,7 +962,7 @@ describe("ClientFicha slice 2 — product register", () => {
     vi.mocked(cancelAppointment).mockResolvedValue({ ok: true, appointment: {} });
     vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : ficha);
     const visit = { id: 42, service: "Reparación", customer_id: 7, case_id: 2, technician_id: 3, local_start: "2099-07-15T12:00:00Z", timezone: "UTC", starts_at: "2099-07-15T12:00:00Z", ends_at: "2099-07-15T13:00:00Z", duration_minutes: 60, status: "booked" };
-    render(<ClientFicha customerId={7} data={{ ...ficha, history: { ...ficha.history, appointments: [visit] } }} memories={memories} />);
+    render(<ClientFicha customerId={7} data={{ ...ficha, history: { ...ficha.history, appointments: [visit], appointments_total: 1, upcoming_appointments: [visit] } }} memories={memories} />);
 
     await user.click(screen.getByRole("tab", { name: "Visitas" }));
     await user.click(desktopOnly(screen.getAllByRole("button", { name: "Acciones de la visita #42" }))[0]);
@@ -921,7 +979,7 @@ describe("ClientFicha slice 2 — product register", () => {
     vi.mocked(closeAppointment).mockResolvedValue({ ok: true, appointment: {} });
     vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : ficha);
     const visit = { id: 43, service: "Reparación", customer_id: 7, case_id: 2, technician_id: 3, local_start: "2099-07-15T12:00:00Z", timezone: "UTC", starts_at: "2099-07-15T12:00:00Z", ends_at: "2099-07-15T13:00:00Z", duration_minutes: 60, status: "booked" };
-    render(<ClientFicha customerId={7} data={{ ...ficha, history: { ...ficha.history, appointments: [visit] } }} memories={memories} />);
+    render(<ClientFicha customerId={7} data={{ ...ficha, history: { ...ficha.history, appointments: [visit], appointments_total: 1, upcoming_appointments: [visit] } }} memories={memories} />);
 
     await user.click(screen.getByRole("tab", { name: "Visitas" }));
     await user.click(desktopOnly(screen.getAllByRole("button", { name: "Acciones de la visita #43" }))[0]);
@@ -978,7 +1036,7 @@ describe("ClientFicha slice 2 — product register", () => {
     const user = userEvent.setup();
     const earlierConversation = { ...ficha.history.conversations[0], id: 2, state: "closed", summary: "Consulta anterior" };
     const earlierMessages = [{ ...ficha.history.messages[0], id: 9, conversation_id: 2, text: "Hola de nuevo" }];
-    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : { ...ficha, history: { ...ficha.history, conversations: [earlierConversation, ficha.history.conversations[0]] } });
+    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : { ...ficha, history: { ...ficha.history, conversations: [ficha.history.conversations[0], earlierConversation], conversations_total: 2 } });
     vi.mocked(getConversation).mockImplementation(async (id) => id === 2
       ? ({ conversation: earlierConversation, messages: earlierMessages, messages_total: 1 } as unknown as ConversationThread)
       : ({ conversation: ficha.history.conversations[0], messages: ficha.history.messages, messages_total: 1 } as unknown as ConversationThread));
@@ -1011,5 +1069,92 @@ describe("ClientFicha slice 2 — product register", () => {
     expect(screen.getAllByText("Texto").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Turno 1 · Texto").length).toBeGreaterThan(0);
     expect(screen.getByText("Mostrando 1 mensaje")).toBeInTheDocument();
+  });
+});
+
+describe("ClientFicha inline case editing", () => {
+  beforeEach(() => vi.clearAllMocks());
+  afterEach(() => vi.restoreAllMocks());
+
+  const twoUsers = { ...ficha, users: [{ id: 9, username: "operador" }, { id: 10, username: "tecnico" }] };
+  const caseFacts = () => document.querySelector(".client-ficha__case-details") as HTMLElement;
+
+  it("edits the responsible person inline and sends only that field", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockResolvedValue({ ok: true });
+    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : twoUsers);
+    render(<ClientFicha customerId={7} data={twoUsers} memories={memories} />);
+
+    await user.click(screen.getByRole("button", { name: "Cambiar responsable" }));
+    await user.selectOptions(within(caseFacts()).getByLabelText("Responsable"), "10");
+    await user.click(within(caseFacts()).getByRole("button", { name: "Guardar responsable" }));
+
+    // Only the edited field travels: a stale status in this view can never overwrite the server's.
+    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/update", { responsible_id: 10 });
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
+    expect(screen.queryByRole("button", { name: "Guardar responsable" })).not.toBeInTheDocument();
+  });
+
+  it("clears the responsible person inline with null", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockResolvedValue({ ok: true });
+    render(<ClientFicha customerId={7} data={twoUsers} memories={memories} />);
+
+    await user.click(screen.getByRole("button", { name: "Cambiar responsable" }));
+    await user.selectOptions(within(caseFacts()).getByLabelText("Responsable"), "");
+    await user.click(within(caseFacts()).getByRole("button", { name: "Guardar responsable" }));
+
+    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/update", { responsible_id: null });
+  });
+
+  it("edits the amount inline through the existing amount API", async () => {
+    const user = userEvent.setup();
+    vi.mocked(updateCaseAmount).mockResolvedValue({ ok: true, case: { ...ficha.history.cases[0], amount: 250000, customer: ficha.customer } });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await user.click(screen.getByRole("button", { name: "Cambiar monto" }));
+    await user.type(within(caseFacts()).getByLabelText("Monto del servicio"), "250000");
+    await user.click(within(caseFacts()).getByRole("button", { name: "Guardar monto" }));
+
+    expect(updateCaseAmount).toHaveBeenCalledWith(2, 250000);
+  });
+
+  it("rejects an out-of-range inline amount without calling the API", async () => {
+    const user = userEvent.setup();
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await user.click(screen.getByRole("button", { name: "Cambiar monto" }));
+    const field = within(caseFacts()).getByLabelText("Monto del servicio");
+    // fireEvent bypasses native constraint validation, mirroring a value submitted outside the number UI.
+    fireEvent.change(field, { target: { value: "-1" } });
+    await user.click(within(caseFacts()).getByRole("button", { name: "Guardar monto" }));
+
+    expect(updateCaseAmount).not.toHaveBeenCalled();
+    expect(within(caseFacts()).getByRole("alert")).toHaveTextContent("Ingresa un monto CLP válido y no negativo");
+  });
+
+  it("cancels an inline edit without calling the API", async () => {
+    const user = userEvent.setup();
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await user.click(screen.getByRole("button", { name: "Cambiar responsable" }));
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cancelar" }));
+
+    expect(postJson).not.toHaveBeenCalled();
+    expect(updateCaseAmount).not.toHaveBeenCalled();
+    expect(within(caseFacts()).getByRole("button", { name: "Cambiar responsable" })).toBeInTheDocument();
+  });
+
+  it("keeps the inline editor open with feedback when the save fails", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockRejectedValue(new ApiError(500, "private error"));
+    render(<ClientFicha customerId={7} data={twoUsers} memories={memories} />);
+
+    await user.click(screen.getByRole("button", { name: "Cambiar responsable" }));
+    await user.selectOptions(within(caseFacts()).getByLabelText("Responsable"), "10");
+    await user.click(within(caseFacts()).getByRole("button", { name: "Guardar responsable" }));
+
+    expect(await within(caseFacts()).findByRole("heading", { name: "No pudimos guardar el caso" })).toBeInTheDocument();
+    expect(within(caseFacts()).getByRole("button", { name: "Guardar responsable" })).toBeInTheDocument();
   });
 });

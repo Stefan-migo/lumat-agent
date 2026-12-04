@@ -29,6 +29,7 @@ from app.models import (
     CustomerNote,
     CustomerEquipment,
     CustomerState,
+    AppointmentStatus,
     Message,
     Appointment,
     Memory,
@@ -723,6 +724,10 @@ def unarchive_customer(session: Session, customer: Customer, *, actor: str) -> C
 def customer_history(
     session: Session, customer_id: int, messages_limit: int | None = None, *,
     include_archived_cases: bool = False,
+    appointments_page: int = 1,
+    appointments_page_size: int = 10,
+    conversations_page: int = 1,
+    conversations_page_size: int = 10,
 ) -> dict:
     """Complete linked history: conversations, cases, messages (CR-5).
 
@@ -734,10 +739,15 @@ def customer_history(
     # `app.chat.state` (which imports `get_or_create_customer` from this module).
     from app.services.cases import case_is_open
 
+    conversations_total = session.scalar(
+        select(func.count(Conversation.id)).where(Conversation.customer_id == customer_id)
+    ) or 0
     conversations = session.scalars(
         select(Conversation)
         .where(Conversation.customer_id == customer_id)
-        .order_by(Conversation.created_at, Conversation.id)
+        .order_by(Conversation.created_at.desc(), Conversation.id.desc())
+        .offset((conversations_page - 1) * conversations_page_size)
+        .limit(conversations_page_size)
     ).all()
     cases_query = select(Case).where(Case.customer_id == customer_id)
     if not include_archived_cases:
@@ -766,12 +776,28 @@ def customer_history(
         messages = list(
             session.scalars(messages_query.order_by(Message.created_at, Message.id))
         )
+    appointments_total = session.scalar(
+        select(func.count(Appointment.id)).where(Appointment.customer_id == customer_id)
+    ) or 0
     appointments = session.scalars(
         select(Appointment)
         .where(Appointment.customer_id == customer_id)
+        .order_by(Appointment.starts_at.desc(), Appointment.id.desc())
+        .offset((appointments_page - 1) * appointments_page_size)
+        .limit(appointments_page_size)
+    ).all()
+    now = datetime.now(timezone.utc)
+    upcoming_appointments = session.scalars(
+        select(Appointment)
+        .where(
+            Appointment.customer_id == customer_id,
+            Appointment.status == AppointmentStatus.BOOKED,
+            Appointment.starts_at > now,
+        )
         .order_by(Appointment.starts_at, Appointment.id)
     ).all()
     return {
+        "conversations_total": conversations_total,
         "conversations": [
             {
                 "id": c.id,
@@ -820,6 +846,23 @@ def customer_history(
             for m in messages
         ],
         "messages_total": messages_total,
+        "appointments_total": appointments_total,
+        "upcoming_appointments": [
+            {
+                "id": a.id,
+                "case_id": a.case_id,
+                "service": a.service,
+                "technician_id": a.technician_id,
+                "local_start": a.local_start,
+                "timezone": a.timezone,
+                "starts_at": a.starts_at,
+                "ends_at": a.ends_at,
+                "status": a.status.value,
+                "calendar_status": a.calendar_sync.status if a.calendar_sync else None,
+                "calendar_error": a.calendar_sync.error if a.calendar_sync else None,
+            }
+            for a in upcoming_appointments
+        ],
         "appointments": [
             {
                 "id": a.id,

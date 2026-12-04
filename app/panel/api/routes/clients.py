@@ -281,6 +281,10 @@ def client_ficha(
     customer_id: int,
     messages_limit: int | None = None,
     include_archived_cases: bool = False,
+    appointments_page: int = Query(default=1, ge=1),
+    appointments_page_size: int = Query(default=10, ge=1, le=50),
+    conversations_page: int = Query(default=1, ge=1),
+    conversations_page_size: int = Query(default=10, ge=1, le=50),
     session: Session = Depends(get_db),
     current: User = Depends(require_operator_json),
 ) -> dict:
@@ -300,6 +304,10 @@ def client_ficha(
         "history": customers.customer_history(
             session, customer_id, messages_limit,
             include_archived_cases=include_archived_cases,
+            appointments_page=appointments_page,
+            appointments_page_size=appointments_page_size,
+            conversations_page=conversations_page,
+            conversations_page_size=conversations_page_size,
         ),
         "notes": [
             to_note_dict(n) for n in customers.list_notes(session, customer_id)

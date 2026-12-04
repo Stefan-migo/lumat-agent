@@ -659,7 +659,10 @@ export interface ClientFichaResponse {
       created_at: string | null;
     }>;
     messages_total: number;
-    appointments?: Appointment[];
+    appointments: Appointment[];
+    appointments_total: number;
+    upcoming_appointments: Appointment[];
+    conversations_total: number;
   };
   notes: CustomerNote[];
   /** CR-7: latest customer_memo (empty string when none yet). */

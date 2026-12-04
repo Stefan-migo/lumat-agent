@@ -417,6 +417,7 @@ Do not add autonomous-resolution, response-time, satisfaction, or revenue metric
 - Keep the status tabs and grouped secondary consent/archive filters. Make active filters visible and keep recovery scoped to the filter that caused an empty result. Clearing search must not silently clear the other filters.
 - `Seleccionar esta página` means the visible current page only. Count, confirmation, and archive/restore targets must agree exactly; reset bulk selection when its search, filters, or page changes and never restore it when returning from a ficha. Keep the visible result range accurate, for example `11–20 de 34`.
 - The ficha groups identity, consent, state control, notes, and history.
+- The ficha's visit and conversation histories paginate on the server and stay recent-first. Keep the visible range and the pager at every width: this page overrides the shared footer that otherwise hides both below 40rem, because a history nobody can page is not a mobile variant.
 - Destructive or blocking customer-state changes require clear consequences and recovery guidance.
 
 ### Agenda
@@ -489,6 +490,8 @@ unfinished surface, not a minimal one.
 - Emergencies and unacknowledged items sort or surface before routine cases.
 - Every emergency shows text plus an icon and acknowledgment state.
 - Inline updates preserve the row context and prevent duplicate submission.
+- Responsible person and amount edit inside the case card: each fact carries its own `Editar` trigger that reveals the control with `Guardar`/`Cancelar`, a visible pending state, and the save error beside that field. The row menu keeps the same two edits as the alternative access.
+- An inline save sends only the field being edited: it never echoes status or responsible person from the view, cancelling makes no request, and the amount keeps the non-negative CLP check.
 - `Reconocer emergencia` is distinct from resolving or closing the case.
 - Responsible person, service, priority, status, summary, and customer remain scannable.
 
