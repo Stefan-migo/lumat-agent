@@ -995,6 +995,42 @@ def _complete_capture():
     }
 
 
+def _named_future_day() -> date:
+    """A day these tests name explicitly: never today, always ahead.
+
+    The first version asked for "el sábado" and seeded availability at
+    `now + 2 days`, which is only Saturday when the suite runs on a Thursday. On
+    2026-12-04 the merged tree failed in CI for exactly that reason: the preview
+    answered "no me quedan horarios" because the seeded slot was on Sunday. The day
+    is now computed, seeded and named with the same date.
+    """
+    return _local_today() + timedelta(days=3)
+
+
+def _day_question(day: date) -> str:
+    return f"¿Tienen hora el {_WEEKDAYS_ES[day.isoweekday() - 1]} {day:%d/%m}?"
+
+
+def _day_morning(day: date) -> str:
+    return f"el {_WEEKDAYS_ES[day.isoweekday() - 1]} en la mañana"
+
+
+def _preview_text(day: date) -> str:
+    """The day preview `availability_preview_day` renders for this day."""
+    return (
+        f"Para el {_WEEKDAYS_ES[day.isoweekday() - 1]} {day.day} tengo "
+        "a las 09:00, 09:30 y 10:00. ¿Cuál te acomoda?"
+    )
+
+
+def _pick_text(day: date) -> str:
+    """The pick prompt, whose `momento` is the first slot's own label."""
+    return (
+        f"Esos son los horarios que tengo para el {_WEEKDAYS_ES[day.isoweekday() - 1]} "
+        f"{day:%d/%m}. ¿Cuál te acomoda?"
+    )
+
+
 def test_the_hours_a_preview_listed_are_not_listed_again(mock_openai_chat):
     """S3: one list per decision, not the same three hours twice in a row.
 
@@ -1003,16 +1039,17 @@ def test_the_hours_a_preview_listed_are_not_listed_again(mock_openai_chat):
     sábado en la mañana", and the next reply listed the very same three hours
     again, now numbered.
     """
+    day = _named_future_day()
     conv_id, _, _, tech_id, _ = _seed_conversation(captured=_complete_capture())
     with SessionLocal() as session:
-        _available_slot(session, tech_id, datetime.now(timezone.utc))
+        _day_block(session, tech_id, day, hour=9, hours=3)
         session.commit()
 
-    preview = _invoke(conv_id, _add_message(conv_id, "¿Tienen hora el sábado?", "wamid.preview.ask"))
-    assert preview == ["Para el sábado 5 tengo a las 09:00, 09:30 y 10:00. ¿Cuál te acomoda?"]
+    preview = _invoke(conv_id, _add_message(conv_id, _day_question(day), "wamid.preview.ask"))
+    assert preview == [_preview_text(day)]
 
     refined = _invoke(
-        conv_id, _add_message(conv_id, "el sábado en la mañana", "wamid.preview.refine")
+        conv_id, _add_message(conv_id, _day_morning(day), "wamid.preview.refine")
     )
 
     assert len(refined) == 1
@@ -1026,13 +1063,14 @@ def test_the_hours_a_preview_listed_are_not_listed_again(mock_openai_chat):
 
 def test_the_previewed_hours_can_be_picked_right_after_the_refresh(mock_openai_chat):
     """S2+S3 end to end: preview, refinement, then the hour books the visit."""
+    day = _named_future_day()
     conv_id, customer_id, _, tech_id, _ = _seed_conversation(captured=_complete_capture())
     with SessionLocal() as session:
-        _available_slot(session, tech_id, datetime.now(timezone.utc))
+        _day_block(session, tech_id, day, hour=9, hours=3)
         session.commit()
 
-    _invoke(conv_id, _add_message(conv_id, "¿Tienen hora el sábado?", "wamid.preview.e2e.ask"))
-    _invoke(conv_id, _add_message(conv_id, "el sábado en la mañana", "wamid.preview.e2e.refine"))
+    _invoke(conv_id, _add_message(conv_id, _day_question(day), "wamid.preview.e2e.ask"))
+    _invoke(conv_id, _add_message(conv_id, _day_morning(day), "wamid.preview.e2e.refine"))
     picked = _invoke(conv_id, _add_message(conv_id, "9:30", "wamid.preview.e2e.pick"))
 
     assert any("confirm" in reply.lower() for reply in picked), picked
@@ -1043,16 +1081,17 @@ def test_the_previewed_hours_can_be_picked_right_after_the_refresh(mock_openai_c
 
 
 def test_a_spoken_hour_on_a_named_day_picks_that_days_slot(mock_openai_chat):
-    """S1: "el sábado a las 9 y media" chooses the Saturday slot, not the Monday one.
+    """S1: "el <día> a las 9 y media" chooses that day's slot, not the other one.
 
     Two days offering the same hour make the clock alone ambiguous, and the owner
     named this shape explicitly: the day in the sentence is what separates them.
+    Both days are computed, so the case holds whatever date the suite runs on.
     """
+    chosen = _named_future_day()
+    other = chosen + timedelta(days=2)
     conv_id, customer_id, _, tech_id, _ = _seed_conversation()
     with SessionLocal() as session:
-        saturday = _local_today() + timedelta(days=2)
-        monday = saturday + timedelta(days=2)
-        for day in (saturday, monday):
+        for day in (chosen, other):
             starts = datetime.combine(day, time(9, 30), tzinfo=timezone.utc)
             scheduling.add_availability(
                 session, technician_id=tech_id, starts_at=starts,
@@ -1061,15 +1100,14 @@ def test_a_spoken_hour_on_a_named_day_picks_that_days_slot(mock_openai_chat):
         session.commit()
 
     _invoke(conv_id, _add_message(conv_id, "si", "wamid.named.ask"))
-    picked = _invoke(
-        conv_id, _add_message(conv_id, "el sábado a las 9 y media", "wamid.named.pick")
-    )
+    named = f"el {_WEEKDAYS_ES[chosen.isoweekday() - 1]} a las 9 y media"
+    picked = _invoke(conv_id, _add_message(conv_id, named, "wamid.named.pick"))
 
     assert any("confirm" in reply.lower() for reply in picked), picked
     with SessionLocal() as session:
         appointment = session.scalar(select(Appointment).where(Appointment.customer_id == customer_id))
         assert appointment is not None
-        assert appointment.local_start.date() == saturday
+        assert appointment.local_start.date() == chosen
         assert appointment.local_start.strftime("%H:%M") == "09:30"
 
 
@@ -1148,12 +1186,13 @@ def test_a_preview_mid_capture_cannot_book_before_the_address(mock_openai_chat):
     It must never let a customer book while capture still owes fields — that is why
     the preview records a note instead of `_booking_offer`.
     """
+    day = _named_future_day()
     conv_id, _, _, tech_id, _ = _seed_conversation(captured=_mid_capture())
     with SessionLocal() as session:
-        _available_slot(session, tech_id, datetime.now(timezone.utc))
+        _day_block(session, tech_id, day, hour=9, hours=3)
         session.commit()
 
-    _invoke(conv_id, _add_message(conv_id, "¿Tienen hora el sábado?", "wamid.mid.ask"))
+    _invoke(conv_id, _add_message(conv_id, _day_question(day), "wamid.mid.ask"))
     replies = _invoke(conv_id, _add_message(conv_id, "9:30", "wamid.mid.pick"))
 
     assert not any("confirmada" in reply.lower() for reply in replies), replies
@@ -1165,13 +1204,14 @@ def test_a_preview_mid_capture_cannot_book_before_the_address(mock_openai_chat):
 @pytest.mark.parametrize("corruption", ["stale", "malformed", "absent", "garbage"])
 def test_a_stale_or_malformed_preview_note_changes_nothing(mock_openai_chat, corruption):
     """S3: an unusable note is ignored, never a reason to reprint or to book."""
+    day = _named_future_day()
     conv_id, _, _, tech_id, _ = _seed_conversation(captured=_complete_capture())
     with SessionLocal() as session:
-        _available_slot(session, tech_id, datetime.now(timezone.utc))
+        _day_block(session, tech_id, day, hour=9, hours=3)
         session.commit()
 
-    preview = _invoke(conv_id, _add_message(conv_id, "¿Tienen hora el sábado?", "wamid.note.ask"))
-    assert preview == ["Para el sábado 5 tengo a las 09:00, 09:30 y 10:00. ¿Cuál te acomoda?"]
+    preview = _invoke(conv_id, _add_message(conv_id, _day_question(day), "wamid.note.ask"))
+    assert preview == [_preview_text(day)]
     with SessionLocal() as session:
         conversation = session.get(Conversation, conv_id)
         captured = dict(conversation.captured_data or {})
@@ -1191,7 +1231,7 @@ def test_a_stale_or_malformed_preview_note_changes_nothing(mock_openai_chat, cor
         conversation.captured_data = captured
         session.commit()
 
-    refined = _invoke(conv_id, _add_message(conv_id, "el sábado en la mañana", "wamid.note.refine"))
+    refined = _invoke(conv_id, _add_message(conv_id, _day_morning(day), "wamid.note.refine"))
 
     assert any("1." in reply for reply in refined), refined
     with SessionLocal() as session:
@@ -1200,16 +1240,17 @@ def test_a_stale_or_malformed_preview_note_changes_nothing(mock_openai_chat, cor
 
 def test_the_preview_note_is_consumed_once(mock_openai_chat):
     """S3: the pick prompt happens once per preview, then the clarification is back."""
+    day = _named_future_day()
     conv_id, _, _, tech_id, _ = _seed_conversation(captured=_complete_capture())
     with SessionLocal() as session:
-        _available_slot(session, tech_id, datetime.now(timezone.utc))
+        _day_block(session, tech_id, day, hour=9, hours=3)
         session.commit()
 
-    _invoke(conv_id, _add_message(conv_id, "¿Tienen hora el sábado?", "wamid.once.ask"))
-    first = _invoke(conv_id, _add_message(conv_id, "el sábado en la mañana", "wamid.once.1"))
-    second = _invoke(conv_id, _add_message(conv_id, "el sábado en la mañana", "wamid.once.2"))
+    _invoke(conv_id, _add_message(conv_id, _day_question(day), "wamid.once.ask"))
+    first = _invoke(conv_id, _add_message(conv_id, _day_morning(day), "wamid.once.1"))
+    second = _invoke(conv_id, _add_message(conv_id, _day_morning(day), "wamid.once.2"))
 
-    assert first == ["Esos son los horarios que tengo para el sábado 05/12. ¿Cuál te acomoda?"]
+    assert first == [_pick_text(day)]
     assert second == [REPLY_TEXT_DEFAULTS["booking_unclear"]]
     with SessionLocal() as session:
         assert session.query(Appointment).count() == 0

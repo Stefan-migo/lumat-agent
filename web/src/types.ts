@@ -381,6 +381,14 @@ export interface ActiveConversationsResponse { conversations: ActiveConversation
 
 export type MessageDirection = 'inbound' | 'outbound';
 
+export interface MessageLocation {
+  latitude: number;
+  longitude: number;
+  name?: string;
+  address?: string;
+  url?: string;
+}
+
 export interface Message {
   id: number;
   conversation_id: number;
@@ -388,6 +396,7 @@ export interface Message {
   msg_type: string;
   text: string | null;
   media_url: string | null;
+  location?: MessageLocation;
   media_available?: boolean;
   media_download_url?: string | null;
   caption?: string | null;
