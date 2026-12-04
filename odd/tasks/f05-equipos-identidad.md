@@ -74,3 +74,8 @@ L7. (2026-12-04) Evidencia de cierre.
 - La suite backend completa (`bash scripts/test.sh full`) se corre a continuación por el cambio en `app/models.py`, que es superficie de forma.
 
 L8. (2026-12-04) Corte de slice: 663 líneas autoradas en 2 commits sobre `origin/main` — `5fc455994` backend, migraciones y pruebas (489 líneas) y `dde718499` ficha (174). Cada unidad quedó en su commit. La forma de entrega (un PR de 663 líneas o dos encadenados: backend primero) se decide con el owner al publicar. Nada se pusheó.
+
+L9. (2026-12-04) La suite completa encontró seis regresiones que los archivos enfocados no veían, y ninguna era aceptable:
+- `NotNullViolation` en `customer_equipment` al insertar sin `identification_status` (semilla de desarrollo y tres pruebas de caso/ficha y de fusión). Corregido con un default **de ORM** a `pending`: un registro creado sin decisión explícita es una mención, nunca una verificación, y la columna sigue sin default en la base, que es lo que la prueba de migración exige.
+- `test_equipment_repromotion_preserves_operator_type_when_capture_omits_it`: mi filtro por tipo rompía la re-promoción cuando la captura omite el tipo. Ahora una captura sin tipo refresca la mención pendiente de la conversación conservando el tipo que puso el operador, y una captura con tipo también alcanza una mención previa sin tipo.
+Tras el arreglo pasan los seis archivos afectados (`test_chat_capture`, `test_customers`, `test_seed_dev`, `test_case_ficha`, `test_api_clients`, `test_migrations`) y se repite la suite completa, obligatoria porque `app/models.py` es superficie de forma.

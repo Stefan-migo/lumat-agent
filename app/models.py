@@ -537,7 +537,10 @@ class CustomerEquipment(Base):
     source_conversation_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("conversations.id")
     )
-    identification_status: Mapped[str] = mapped_column(String(20), nullable=False)
+    # No server default: legacy rows are backfilled explicitly by migration 072. The ORM
+    # default keeps a forgotten insert from claiming a human verified it — it becomes a
+    # pending mention instead, which an operator still has to confirm.
+    identification_status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
     merged_into_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("customer_equipment.id")
     )

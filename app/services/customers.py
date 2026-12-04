@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -689,15 +689,24 @@ def promote_captured_equipment(
     # Only an unlinked pending mention for this conversation and this equipment type is
     # eligible to be refreshed. A confirmed row is never selected, so chatbot inference can
     # never rewrite what an operator verified, and a new mention is stored beside it.
-    equipment = session.scalar(
-        select(CustomerEquipment)
-        .where(
-            CustomerEquipment.source_conversation_id == conversation_id,
-            CustomerEquipment.identification_status == "pending",
-            CustomerEquipment.merged_into_id.is_(None),
-            func.coalesce(CustomerEquipment.equipment_type, "") == (equipment_type or ""),
+    conditions = [
+        CustomerEquipment.source_conversation_id == conversation_id,
+        CustomerEquipment.identification_status == "pending",
+        CustomerEquipment.merged_into_id.is_(None),
+    ]
+    if equipment_type is not None:
+        # A specific capture refreshes the mention of that same device, or the earlier vague
+        # mention of this conversation that still has no type.
+        conditions.append(
+            or_(
+                func.coalesce(CustomerEquipment.equipment_type, "") == equipment_type,
+                CustomerEquipment.equipment_type.is_(None),
+            )
         )
-        .order_by(CustomerEquipment.id.desc())
+    # A capture without a type has nothing to tell rows apart with, so it refreshes the
+    # conversation's single pending mention and keeps whatever type an operator set there.
+    equipment = session.scalar(
+        select(CustomerEquipment).where(*conditions).order_by(CustomerEquipment.id.desc())
     )
     if equipment is None:
         equipment = CustomerEquipment(
