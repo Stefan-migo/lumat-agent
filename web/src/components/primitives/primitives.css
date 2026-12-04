@@ -703,12 +703,18 @@
 }
 .client-ficha__identity {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
+  min-width: 0;
   margin-bottom: var(--space-3);
 }
 .client-ficha-page > .page-frame__titlebar { display: none; }
+/* The shared content grid has no explicit column, so its implicit `auto` track grew to the
+   widest card's min-content and every card was cut at the viewport edge. Pin the track to the
+   page width here, for this page only; the cards then shrink and their own content wraps. */
+.client-ficha-page .page-frame__content { grid-template-columns: minmax(0, 1fr); }
 .client-ficha-page .detail-region { grid-template-columns: minmax(0, 1.7fr) minmax(16rem, 1fr); }
 .client-ficha-page .detail-region__rail,
 .client-ficha-page .detail-region__main { display: contents; }
@@ -753,7 +759,9 @@
   display: flex;
   align-items: center;
   gap: var(--space-3);
+  min-width: 0;
 }
+.client-ficha__identity-actions { flex-wrap: wrap; }
 .client-ficha__identity h1,
 .client-ficha__identity p { margin: 0; }
 .client-ficha__identity h1 { font-size: var(--text-2xl); }
@@ -764,7 +772,12 @@
 }
 @media (max-width: 40rem) {
   .client-ficha__identity { align-items: stretch; flex-direction: column; }
-  .client-ficha__identity-actions { display: grid; grid-template-columns: 1fr 1fr; }
+  /* Two columns fit from 390px down to the 20rem two-button floor; narrower widths stack so
+     neither action is pushed past the viewport edge. */
+  .client-ficha__identity-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); }
+  /* The ficha has four section tabs and no room to scroll them honestly at 320px: wrapping keeps
+     every section visible and reachable instead of clipping the last one behind a hidden bar. */
+  .client-ficha-page .tabs [role="tablist"] { flex-wrap: wrap; overflow-x: visible; }
 }
 .client-ficha__hero-avatar { width: 4.5rem; height: 4.5rem; font-size: var(--text-2xl); }
 .client-ficha__identity h1 { font-size: clamp(var(--text-2xl), 3vw, var(--text-4xl)); font-weight: var(--weight-bold); }
