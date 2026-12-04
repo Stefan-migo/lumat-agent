@@ -32,9 +32,9 @@ S9. F09 fuera de alcance: «La eliminación de la vista previa no quedó decidid
 | T1 | F07 RED: pruebas del payload parcial y de la tarjeta (espera, error por campo, cancelar) | S1, S2 | inline | `fix(cases): …` |
 | T2 | F07 GREEN: monto y responsable editables desde la tarjeta, reutilizando diálogo y selector | S1, S2 | inline | `fix(cases): …` |
 | T3 | F07: contrato en `web/DESIGN_SYSTEM.md` y verificación visual 320/390/1280 | S1, S2 | inline | (mismo commit que T2) |
-| T4 | F08: `customer_history` paginado (rango y total) con `starts_at, id` descendente | S3, S4, S5 | inline | `feat(panel): …` |
-| T5 | F08: `Pagination` en la ficha, próximas visitas y reservadas intactas | S3, S4, S5 | inline | `feat(panel): …` |
-| T6 | F09: conversaciones paginadas, selección inicial y vista previa de últimos 10 | S6, S7, S8, S9 | inline | `feat(panel): …` |
+| T4 | F08: `customer_history` paginado (rango y total) con `starts_at, id` descendente | S3, S4, S5 | worker | `feat(panel): paginate …` |
+| T5 | F08: `Pagination` en la ficha, próximas visitas y reservadas intactas | S3, S4, S5 | worker | `feat(panel): paginate …` |
+| T6 | F09: conversaciones paginadas, selección inicial y vista previa de últimos 10 | S6, S7, S8, S9 | worker | `feat(panel): paginate …` |
 
 ## Log
 
@@ -45,3 +45,15 @@ L2. (2026-12-03) Autorización del owner, verbatim: «U6 y después U5, mismo wo
 L3. (2026-12-03) Worktree creado con consentimiento del owner: `rapso worktree create ficha-caso-historial --yes` → `../lumat-agent-odd-ficha-caso-historial`, rama `odd/ficha-caso-historial`.
 
 L4. (2026-12-03) Gotchas heredados y vigentes: el worktree no hereda `node_modules`, `.venv`, `graphify-out/` ni `infra/.env`; el Graph Check lo ejecuta el padre desde el worktree principal y se lo informa a cada writer. Las pruebas con Postgres requieren que el owner ejecute `cp ../lumat-agent/infra/.env infra/.env && infra/test-db.sh up` en el worktree, porque la política bloquea rutas `.env*` para el agente. `bash scripts/test.sh quick` arrastra 12 fallos preexistentes idénticos en `main` limpio.
+
+L5. (2026-12-03) Slice U5 (F08 + F09) delegado a `gentle-ai-worker` en dos intentos: el primero dejó la implementación sin pruebas y la suite frontend en rojo (12 fallos) con `tsc -b` roto por fixtures; el segundo cerró el trabajo. El padre corrigió tres defectos que el primero no reportó: las páginas no entraban en la clave de refresco de `useAsyncData` (el paginador quedaba inerte), el tamaño de página estaba duplicado en vez de una constante (`HISTORY_PAGE_SIZE`), y la consulta de próximas visitas comparaba el enum `AppointmentStatus.BOOKED` contra el string `"booked"`. El padre además simplificó la clave de refresco (el worker la había armado con un emparejamiento de Cantor ilegible) y corrigió el pie de tabla en mobile.
+
+L6. (2026-12-03) Evidencia de cierre del slice U5.
+- RED observado por el worker con `git stash push` de sólo el fuente (servicio, ruta, ficha y tipos): 6 fallos backend y 2 frontend; tras `git stash pop`, verde.
+- Pruebas agregadas: 6 backend (recorrido de 12 visitas sin repetir ni perder filas, empate de fecha por id descendente, historial vacío con total 0, próximas visitas reservadas ascendentes sin reclasificar una reservada pasada, 31 conversaciones más recientes primero, y 422 para página 0 y tamaño 51 sin tocar filas) y 3 frontend (pedido de `appointments_page=2`, selección inicial de la conversación más reciente con `Abrir conversación` presente, y lectura sin mutaciones).
+- Comandos y resultados: `bash scripts/test.sh quick` verde; `bash scripts/test.sh db tests/functional/test_api_clients.py` 43 pruebas verdes; `npm run build` (`tsc -b`) verde; `npm test` 1517 pruebas en 125 archivos verdes; `bash scripts/test.sh full` exit 0 (14 min, sobre `origin/main` ya mergeado).
+- Visual: historia de visitas y de conversaciones capturadas a 320/390/1280 con sonda `scrollWidth` vs `clientWidth`, sin desbordamiento. Hallazgo real: el pie de tabla compartido oculta rango y paginador bajo 40rem y deja sólo `.table-footer__mobile-count`, así que la historia quedaba sin paginar en mobile; la ficha lo reintroduce en `ClientFichaDialogs.css` y queda documentado en `DESIGN_SYSTEM.md`.
+- Decisión de diseño: tamaño de página 10 por colección (`HISTORY_PAGE_SIZE`), servidor entre 1 y 50; las próximas visitas no se paginan porque son el bloque operativo.
+- Deuda reportada, fuera de alcance: los casos anteriores de la misma ficha tampoco se paginan en mobile por la misma regla global; no se tocó.
+
+L7. (2026-12-03) Corte de slice: la rama acumula 642 líneas autoradas en 3 commits sobre `origin/main` — `1d2f13558` U6/F07 (241 líneas) y el commit «feat(panel): paginate the visit and conversation histories» para U5/F08+F09 (~400), más el merge `813379a2a`. Cada unidad de trabajo quedó en su propio commit; la forma de entrega (un PR de 642 líneas o dos PRs encadenados, U6 primero) se decide con el owner al publicar. Nada se pusheó.

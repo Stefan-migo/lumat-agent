@@ -11,7 +11,7 @@ JSON-401 dependency (D4): unauthenticated calls get 401, never a 302
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 
@@ -32,6 +32,7 @@ from app.models import (  # noqa: E402
     Appointment,
     AppointmentHistory,
     AppointmentStatus,
+    User,
 )
 
 
@@ -789,6 +790,151 @@ def test_client_ficha_missing_returns_404_json(client, make_user):
     assert resp.status_code == 404
     assert resp.headers["content-type"].startswith("application/json")
     assert resp.json() == {"detail": "customer not found"}
+
+
+def _seed_history_appointments(customer_id: int, starts: list[datetime], *, statuses=None):
+    with SessionLocal() as session:
+        case = session.scalar(select(Case).where(Case.customer_id == customer_id))
+        technician_id = session.scalar(select(User.id).where(User.username == "oper"))
+        rows = []
+        for index, starts_at in enumerate(starts):
+            appointment = Appointment(
+                service=f"Visita {index}", customer_id=customer_id, case_id=case.id,
+                technician_id=technician_id, local_start=starts_at.replace(tzinfo=None),
+                timezone="UTC", starts_at=starts_at,
+                ends_at=starts_at.replace(hour=(starts_at.hour + 1) % 24),
+                duration_minutes=60, status=(statuses or [AppointmentStatus.CANCELLED] * len(starts))[index],
+            )
+            session.add(appointment)
+            rows.append(appointment)
+        session.commit()
+        return [row.id for row in rows]
+
+
+def test_client_history_appointments_paginate_without_losses_or_mutation(client, make_user):
+    customer_id = _seed_customer(messages=0)
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+    starts = [datetime(2026, 1, 1, 10, tzinfo=timezone.utc) + timedelta(days=i) for i in range(12)]
+    ids = _seed_history_appointments(customer_id, starts)
+
+    pages = [client.get(f"/panel/api/clients/{customer_id}", params={"appointments_page": page, "appointments_page_size": 5}) for page in (1, 2, 3)]
+    payloads = [response.json()["history"] for response in pages]
+    returned_ids = [row["id"] for history in payloads for row in history["appointments"]]
+    assert [response.status_code for response in pages] == [200, 200, 200]
+    assert all(set(history) >= {"appointments", "appointments_total", "upcoming_appointments", "conversations_total"} for history in payloads)
+    assert [len(history["appointments"]) for history in payloads] == [5, 5, 2]
+    assert set(payloads[0]["appointments"][0]) == {
+        "id", "case_id", "service", "technician_id", "local_start", "timezone", "starts_at", "ends_at", "status", "calendar_status", "calendar_error",
+    }
+    assert returned_ids == sorted(ids, key=lambda ident: starts[ids.index(ident)], reverse=True)
+    assert len(returned_ids) == len(set(returned_ids)) == 12
+    assert all(history["appointments_total"] == 12 for history in payloads)
+    with SessionLocal() as session:
+        stored = session.scalars(select(Appointment).where(Appointment.customer_id == customer_id)).all()
+        assert [(row.id, row.status) for row in stored] == [(ident, AppointmentStatus.CANCELLED) for ident in ids]
+
+
+def test_client_history_appointment_equal_start_ties_use_id_descending(client, make_user):
+    customer_id = _seed_customer(messages=0)
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+    same_start = datetime(2026, 7, 15, 10, tzinfo=timezone.utc)
+    ids = _seed_history_appointments(customer_id, [same_start] * 3)
+
+    response = client.get(f"/panel/api/clients/{customer_id}")
+
+    assert response.status_code == 200
+    history = response.json()["history"]
+    assert [row["id"] for row in history["appointments"]] == list(reversed(ids))
+    assert history["appointments_total"] == 3
+    with SessionLocal() as session:
+        stored = session.scalars(select(Appointment).where(Appointment.customer_id == customer_id)).all()
+        assert [(row.id, row.status) for row in stored] == [(ident, AppointmentStatus.CANCELLED) for ident in ids]
+
+
+def test_client_history_empty_appointments_returns_empty_and_zero(client, make_user):
+    customer_id = _seed_customer(messages=0)
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    response = client.get(f"/panel/api/clients/{customer_id}")
+
+    assert response.status_code == 200
+    history = response.json()["history"]
+    assert set(history) >= {"appointments", "appointments_total", "upcoming_appointments", "conversations_total"}
+    assert history["appointments"] == []
+    assert history["appointments_total"] == 0
+    assert history["upcoming_appointments"] == []
+    with SessionLocal() as session:
+        assert session.scalars(select(Appointment).where(Appointment.customer_id == customer_id)).all() == []
+
+
+def test_upcoming_appointments_are_future_booked_ascending_without_reclassifying_history(client, make_user):
+    customer_id = _seed_customer(messages=0)
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+    now = datetime.now(timezone.utc)
+    starts = [now - timedelta(days=365), now + timedelta(days=1), now + timedelta(days=2)]
+    ids = _seed_history_appointments(customer_id, starts, statuses=[AppointmentStatus.BOOKED] * 3)
+    with SessionLocal() as session:
+        session.get(Appointment, ids[2]).status = AppointmentStatus.CANCELLED
+        session.commit()
+
+    response = client.get(f"/panel/api/clients/{customer_id}")
+
+    assert response.status_code == 200
+    history = response.json()["history"]
+    assert [row["id"] for row in history["upcoming_appointments"]] == [ids[1]]
+    assert [row["status"] for row in history["upcoming_appointments"]] == ["booked"]
+    past = next(row for row in history["appointments"] if row["id"] == ids[0])
+    assert past["status"] == "booked"
+    assert history["appointments_total"] == 3
+    assert [row["id"] for row in history["appointments"]] == [ids[2], ids[1], ids[0]]
+    with SessionLocal() as session:
+        stored = session.scalars(select(Appointment).where(Appointment.customer_id == customer_id)).all()
+        assert [(row.id, row.status) for row in stored] == [(ids[0], AppointmentStatus.BOOKED), (ids[1], AppointmentStatus.BOOKED), (ids[2], AppointmentStatus.CANCELLED)]
+
+
+def test_client_history_conversations_paginate_newest_first(client, make_user):
+    customer_id = _seed_customer(messages=0)
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+    with SessionLocal() as session:
+        for index in range(30):
+            session.add(Conversation(customer_id=customer_id, wa_phone="+56911112222", created_at=datetime(2026, 1, 1, 0, index)))
+        session.commit()
+        before = [(row.id, row.state, row.created_at) for row in session.scalars(select(Conversation).where(Conversation.customer_id == customer_id).order_by(Conversation.created_at.desc(), Conversation.id.desc())).all()]
+        expected = [row[0] for row in before]
+
+    responses = [client.get(f"/panel/api/clients/{customer_id}", params={"conversations_page": page, "conversations_page_size": 10}) for page in (1, 2, 3, 4)]
+    histories = [response.json()["history"] for response in responses]
+    returned = [row["id"] for history in histories for row in history["conversations"]]
+    assert [response.status_code for response in responses] == [200, 200, 200, 200]
+    assert returned == expected
+    assert len(returned) == len(set(returned)) == 31
+    assert all(history["conversations_total"] == 31 for history in histories)
+    assert [len(history["conversations"]) for history in histories] == [10, 10, 10, 1]
+    assert set(histories[0]["conversations"][0]) == {"id", "state", "summary", "created_at", "closed_at"}
+    with SessionLocal() as session:
+        after = [(row.id, row.state, row.created_at) for row in session.scalars(select(Conversation).where(Conversation.customer_id == customer_id).order_by(Conversation.created_at.desc(), Conversation.id.desc())).all()]
+    assert [row[0] for row in after] == expected
+    assert after == before
+
+
+def test_client_history_rejects_invalid_pages_without_changing_rows(client, make_user):
+    customer_id = _seed_customer(messages=0)
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+    ids = _seed_history_appointments(customer_id, [datetime(2026, 7, 15, 10, tzinfo=timezone.utc)])
+
+    invalid = [client.get(f"/panel/api/clients/{customer_id}", params=params) for params in ({"appointments_page": 0}, {"appointments_page_size": 51})]
+
+    assert [response.status_code for response in invalid] == [422, 422]
+    assert all("detail" in response.json() for response in invalid)
+    with SessionLocal() as session:
+        stored = session.scalars(select(Appointment).where(Appointment.customer_id == customer_id)).all()
+        assert [(row.id, row.status) for row in stored] == [(ident, AppointmentStatus.CANCELLED) for ident in ids]
 
 
 # ---------------------------------------------------------------------------
