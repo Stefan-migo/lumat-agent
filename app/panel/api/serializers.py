@@ -92,6 +92,9 @@ def to_equipment_dict(equipment: CustomerEquipment) -> dict:
         "age": equipment.age,
         "details": equipment.details,
         "source_conversation_id": equipment.source_conversation_id,
+        "identification_status": equipment.identification_status,
+        "merged_into_id": equipment.merged_into_id,
+        "merged_by": equipment.merged_by,
         "created_at": _iso(equipment.created_at),
         "updated_at": _iso(equipment.updated_at),
     }

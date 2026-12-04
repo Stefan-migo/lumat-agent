@@ -76,6 +76,10 @@ class EquipmentBody(BaseModel):
     details: str | None = None
 
 
+class EquipmentLinkBody(BaseModel):
+    target_id: int
+
+
 class CreateCustomerBody(BaseModel):
     phone: str
     name: str | None = None
@@ -499,6 +503,61 @@ def client_equipment_list(
             for row in customers.list_customer_equipment(session, customer_id)
         ]
     }
+
+
+@router.post("/clients/{customer_id}/equipment/{equipment_id}/confirm")
+def client_equipment_confirm(
+    customer_id: int,
+    equipment_id: int,
+    session: Session = Depends(get_db),
+    current: User = Depends(require_operator_json),
+) -> dict:
+    _customer_or_404(session, customer_id)
+    equipment = _equipment_or_404(session, customer_id, equipment_id)
+    try:
+        customers.confirm_customer_equipment(session, equipment, actor=current.username)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    session.commit()
+    return {"equipment": to_equipment_dict(equipment)}
+
+
+@router.post("/clients/{customer_id}/equipment/{equipment_id}/link")
+def client_equipment_link(
+    customer_id: int,
+    equipment_id: int,
+    body: EquipmentLinkBody,
+    session: Session = Depends(get_db),
+    current: User = Depends(require_operator_json),
+) -> dict:
+    _customer_or_404(session, customer_id)
+    source = _equipment_or_404(session, customer_id, equipment_id)
+    target = session.get(CustomerEquipment, body.target_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="equipment not found")
+    try:
+        customers.link_customer_equipment(session, source, target, actor=current.username)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    session.commit()
+    return {"equipment": to_equipment_dict(source)}
+
+
+@router.get("/clients/{customer_id}/equipment/{equipment_id}/mentions")
+def client_equipment_mentions(
+    customer_id: int,
+    equipment_id: int,
+    session: Session = Depends(get_db),
+    current: User = Depends(require_operator_json),
+) -> dict:
+    _customer_or_404(session, customer_id)
+    equipment = _equipment_or_404(session, customer_id, equipment_id)
+    if equipment.merged_into_id is not None:
+        raise HTTPException(status_code=400, detail="linked equipment has no mention history")
+    return {"mentions": [
+        to_equipment_dict(row)
+        for row in customers.list_linked_equipment_mentions(session, equipment_id)
+    ]}
 
 
 @router.post("/clients/{customer_id}/equipment", status_code=status.HTTP_201_CREATED)

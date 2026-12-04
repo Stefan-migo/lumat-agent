@@ -116,6 +116,9 @@ def test_clients_endpoints_require_login_401_json(client):
         ("post", "/panel/api/clients/1/consent"),
         ("get", "/panel/api/clients/1/equipment"),
         ("post", "/panel/api/clients/1/equipment"),
+        ("post", "/panel/api/clients/1/equipment/1/confirm"),
+        ("post", "/panel/api/clients/1/equipment/1/link"),
+        ("get", "/panel/api/clients/1/equipment/1/mentions"),
         ("patch", "/panel/api/clients/1/equipment/1"),
         ("delete", "/panel/api/clients/1/equipment/1"),
         ("get", "/panel/api/clients/1/merge-preview?with=2"),
@@ -170,6 +173,164 @@ def test_customer_merge_routes_map_guards_and_missing_to_400_and_404(client, mak
     assert missing.status_code == 404
 
 
+def test_client_equipment_identity_confirmation_and_link_history(client, make_user):
+    customer_id = _seed_customer(phone="+56907210001", messages=0)
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+    with SessionLocal() as session:
+        conversation = session.scalar(select(Conversation).where(Conversation.customer_id == customer_id))
+        assert conversation is not None
+        confirmed = CustomerEquipment(customer_id=customer_id, equipment_type="caldera", identification_status="confirmed")
+        mention = CustomerEquipment(customer_id=customer_id, equipment_type="calefont", details="Mención de conversación", source_conversation_id=conversation.id, identification_status="pending")
+        session.add_all([confirmed, mention])
+        session.commit()
+        confirmed_id, mention_id, conversation_id = confirmed.id, mention.id, conversation.id
+
+    confirmed_response = client.post(f"/panel/api/clients/{customer_id}/equipment/{mention_id}/confirm")
+    assert confirmed_response.status_code == 200
+    assert confirmed_response.json()["equipment"]["identification_status"] == "confirmed"
+
+    with SessionLocal() as session:
+        mention = session.get(CustomerEquipment, mention_id)
+        assert mention is not None
+        mention.identification_status = "pending"
+        session.commit()
+    linked = client.post(
+        f"/panel/api/clients/{customer_id}/equipment/{mention_id}/link",
+        json={"target_id": confirmed_id},
+    )
+    assert linked.status_code == 200
+    assert linked.json()["equipment"]["merged_into_id"] == confirmed_id
+    active = client.get(f"/panel/api/clients/{customer_id}/equipment").json()["equipment"]
+    assert [row["id"] for row in active] == [confirmed_id]
+    history = client.get(f"/panel/api/clients/{customer_id}/equipment/{confirmed_id}/mentions")
+    assert history.status_code == 200
+    historical = history.json()["mentions"][0]
+    assert historical["id"] == mention_id
+    assert historical["source_conversation_id"] == conversation_id
+    assert historical["merged_by"] == "oper"
+    with SessionLocal() as session:
+        target = session.get(CustomerEquipment, confirmed_id)
+        mention = session.get(CustomerEquipment, mention_id)
+        assert target is not None and target.details is None
+        assert mention is not None and mention.details == "Mención de conversación"
+    with SessionLocal() as session:
+        mention = session.get(CustomerEquipment, mention_id)
+        assert mention is not None
+        assert mention.source_conversation_id == conversation_id
+        assert mention.created_at is not None
+        audits = session.scalars(select(AuditLog).where(
+            AuditLog.action.in_(("customer.equipment_confirmed", "customer.equipment_linked"))
+        )).all()
+        assert {audit.action for audit in audits} == {"customer.equipment_confirmed", "customer.equipment_linked"}
+        assert all(audit.actor == "oper" for audit in audits)
+
+
+def test_chatbot_promotion_keeps_mention_pending_beside_confirmed_equipment():
+    from app.services.customers import promote_captured_equipment
+
+    customer_id = _seed_customer(phone="+56907210004", messages=0)
+    with SessionLocal() as session:
+        customer = session.get(Customer, customer_id)
+        first_conversation = session.scalar(select(Conversation).where(Conversation.customer_id == customer_id))
+        second_conversation = Conversation(customer_id=customer_id, wa_phone="+56907210004")
+        session.add(second_conversation)
+        session.flush()
+        confirmed = CustomerEquipment(customer_id=customer_id, equipment_type="caldera", identification_status="confirmed")
+        session.add(confirmed)
+        session.flush()
+        promoted = promote_captured_equipment(
+            session, customer, second_conversation.id,
+            {"equipment_type": "calefont", "equipment": "Bosch antiguo"},
+        )
+        session.flush()
+        assert promoted is not None
+        assert promoted.identification_status == "pending"
+        assert promoted.source_conversation_id == second_conversation.id
+        assert promoted.details == "Bosch antiguo"
+        assert confirmed.equipment_type == "caldera"
+        assert first_conversation is not None
+        session.rollback()
+
+
+def test_chatbot_promotion_stores_a_mention_beside_a_confirmed_row_in_the_same_conversation():
+    from app.services.customers import promote_captured_equipment
+
+    customer_id = _seed_customer(phone="+56907210005", messages=0)
+    with SessionLocal() as session:
+        customer = session.get(Customer, customer_id)
+        conversation = session.scalar(select(Conversation).where(Conversation.customer_id == customer_id))
+        assert customer is not None and conversation is not None
+        confirmed = CustomerEquipment(
+            customer_id=customer_id, equipment_type="calefont", details="Verificado por el técnico",
+            source_conversation_id=conversation.id, identification_status="confirmed",
+        )
+        session.add(confirmed)
+        session.flush()
+
+        # The conversation already holds an operator-confirmed row: the new mention must still be
+        # stored, beside it, instead of being dropped or written over the confirmed data.
+        promoted = promote_captured_equipment(
+            session, customer, conversation.id, {"equipment_type": "calefont", "equipment": "Splendid nuevo"},
+        )
+        session.flush()
+        assert promoted is not None
+        assert promoted.id != confirmed.id
+        assert promoted.identification_status == "pending"
+        assert promoted.details == "Splendid nuevo"
+        assert promoted.source_conversation_id == conversation.id
+
+        again = promote_captured_equipment(
+            session, customer, conversation.id, {"equipment_type": "calefont", "equipment": "Splendid nuevo"},
+        )
+        session.flush()
+        assert again.id == promoted.id
+        pending_rows = session.scalars(
+            select(CustomerEquipment).where(
+                CustomerEquipment.source_conversation_id == conversation.id,
+                CustomerEquipment.identification_status == "pending",
+            )
+        ).all()
+        assert [row.id for row in pending_rows] == [promoted.id]
+        assert confirmed.identification_status == "confirmed"
+        assert confirmed.details == "Verificado por el técnico"
+        session.rollback()
+
+
+def test_equipment_link_rejects_cross_customer_self_and_cycle(client, make_user):
+    first_id = _seed_customer(phone="+56907210002", messages=0)
+    second_id = _seed_customer(phone="+56907210003", messages=0)
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+    with SessionLocal() as session:
+        first = CustomerEquipment(customer_id=first_id, identification_status="confirmed")
+        pending = CustomerEquipment(customer_id=first_id, identification_status="pending")
+        second = CustomerEquipment(customer_id=second_id, identification_status="confirmed")
+        session.add_all([first, pending, second])
+        session.commit()
+        first_equipment_id, pending_id, second_equipment_id = first.id, pending.id, second.id
+
+    cross_customer = client.post(
+        f"/panel/api/clients/{first_id}/equipment/{pending_id}/link", json={"target_id": second_equipment_id}
+    )
+    self_link = client.post(
+        f"/panel/api/clients/{first_id}/equipment/{pending_id}/link", json={"target_id": pending_id}
+    )
+    assert cross_customer.status_code == self_link.status_code == 400
+    assert cross_customer.json() == {"detail": "equipment must belong to the same customer"}
+    assert self_link.json() == {"detail": "equipment cannot be linked to itself"}
+
+    with SessionLocal() as session:
+        pending = session.get(CustomerEquipment, pending_id)
+        pending.merged_into_id = pending_id
+        session.commit()
+    cycle = client.post(
+        f"/panel/api/clients/{first_id}/equipment/{pending_id}/link", json={"target_id": first_equipment_id}
+    )
+    assert cycle.status_code == 400
+    assert cycle.json() == {"detail": "equipment link would create a cycle"}
+
+
 def test_client_equipment_crud_and_missing_resources(client, make_user):
     customer_id = _seed_customer()
     make_user("oper", "oper-pass", role="operador")
@@ -200,8 +361,10 @@ def test_client_equipment_crud_and_missing_resources(client, make_user):
     assert created.status_code == 201
     assert set(equipment) == {
         "id", "customer_id", "equipment_type", "brand", "model", "age",
-        "details", "source_conversation_id", "created_at", "updated_at",
+        "details", "source_conversation_id", "identification_status", "merged_into_id",
+        "merged_by", "created_at", "updated_at",
     }
+    assert equipment["identification_status"] == "confirmed"
     assert equipment["details"] == "Bosch 10L"
     assert updated.status_code == 200
     assert updated.json()["equipment"]["model"] == "Therm 5600"
