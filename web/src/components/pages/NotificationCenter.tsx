@@ -9,6 +9,7 @@ import { Icon } from '../primitives/Icon';
 import { EmptyState } from '../shared/EmptyState';
 import { PageFrame } from '../shared/PageFrame';
 import { StateMessage } from '../shared/StateMessage';
+import { Tabs } from '../primitives/Tabs';
 import './NotificationCenter.css';
 
 interface NotificationCenterProps {
@@ -53,21 +54,22 @@ export function NotificationCenter({ notifications, state, unreadOnly, onUnreadO
     className="notification-center-page"
   >
     <section className="notification-center__surface" aria-label="Centro de notificaciones">
-      <div className="notification-center__toolbar">
-        <label className="notification-center__filter">
-          <input type="checkbox" checked={unreadOnly} onChange={(event) => onUnreadOnlyChange(event.target.checked)} />
-          <span>Solo no leídas</span>
-        </label>
-        {state.status === 'ready' ? <span className="notification-center__count">{rows.length} {rows.length === 1 ? 'notificación' : 'notificaciones'}</span> : null}
-      </div>
-      {state.status === 'ready' && rows.length === 0
-        ? <EmptyState
-            title={unreadOnly ? 'No hay notificaciones no leídas' : 'No hay notificaciones'}
-            description={unreadOnly ? 'Todas tus notificaciones están leídas.' : 'Aquí verás avisos de visitas, emergencias, alertas de costo y fallos de notificación.'}
-          />
-        : rows.length > 0
-          ? <ul className="notification-center__list" aria-label="Notificaciones">
-              {rows.map((row) => {
+      <Tabs
+        ariaLabel="Filtrar notificaciones"
+        activeTab={unreadOnly ? 'unread' : 'all'}
+        onTabChange={(tab) => onUnreadOnlyChange(tab === 'unread')}
+        tabs={[{ id: 'all', label: 'Todas' }, { id: 'unread', label: <span>No leídas <span className="notification-center__tab-count">{state.status === 'ready' ? state.unread : 0}</span></span> }]}
+      >
+        {() => <>
+        <p className="notification-center__count-row">{state.status === 'ready' ? `${rows.length} ${rows.length === 1 ? 'notificación' : 'notificaciones'}` : ''}</p>
+        {state.status === 'ready' && rows.length === 0
+          ? <EmptyState
+              title={unreadOnly ? 'No hay notificaciones no leídas' : 'No hay notificaciones'}
+              description={unreadOnly ? 'Todas tus notificaciones están leídas.' : 'Aquí verás avisos de visitas, emergencias, alertas de costo y fallos de notificación.'}
+            />
+          : rows.length > 0
+            ? <ul className="notification-center__list" aria-label="Notificaciones">
+                {rows.map((row) => {
                 const time = formatNotificationTime(row.created_at);
                 const source = notificationSourcePresentation(row.source);
                 const destination = notificationDestination(row.source_entity, row.source_id);
@@ -81,8 +83,8 @@ export function NotificationCenter({ notifications, state, unreadOnly, onUnreadO
                   </div>
                   <p className="notification-center__content">{row.content}</p>
                   <div className="notification-center__meta">
-                    <span><Icon icon={source.icon} size="sm" aria-hidden="true" />Origen: {source.label}</span>
-                    <span>Canal: {notificationChannelLabel(row.channel)}</span>
+                    <span className="notification-center__metadata"><Icon icon={source.icon} size="sm" aria-hidden="true" />Origen: {source.label}</span>
+                    <span className="notification-center__metadata">Canal: {notificationChannelLabel(row.channel)}</span>
                     <time dateTime={row.created_at ?? undefined}>{time}</time>
                   </div>
                   {readErrors[row.id] ? <p className="notification-center__action-error" role="alert">{readErrors[row.id]}</p> : null}
@@ -93,9 +95,11 @@ export function NotificationCenter({ notifications, state, unreadOnly, onUnreadO
                     onClick={() => void onMarkRead(row.id)}
                   >{pending ? 'Marcando…' : 'Marcar como leída'}</Button> : null}
                 </li>;
-              })}
-            </ul>
-          : null}
+                })}
+              </ul>
+            : null}
+        </>}
+      </Tabs>
     </section>
   </PageFrame>;
 }
