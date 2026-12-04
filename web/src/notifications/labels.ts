@@ -1,4 +1,5 @@
 import { Bell, CalendarDays, CircleAlert, CircleDollarSign, ShieldAlert, type LucideIcon } from 'lucide-react';
+import type { NotificationPreference } from "../types";
 
 export interface NotificationSourcePresentation {
   icon: LucideIcon;
@@ -26,3 +27,23 @@ export function notificationChannelLabel(channel: string | null): string {
   const labels: Record<string, string> = { panel: 'Panel', push: 'Notificación push', email: 'Correo electrónico', whatsapp: 'WhatsApp', fallback: 'Canal alternativo' };
   return labels[channel] ?? 'Otro canal';
 }
+
+export const NOTIFICATION_CATEGORIES: Array<{ id: string; label: string; events: Array<Pick<NotificationPreference, "event"> & { label: string }> }> = [
+  { id: "visits", label: "Visitas", events: [
+    { event: "visits.booked", label: "Reservas" },
+    { event: "visits.cancelled", label: "Cancelaciones" },
+    { event: "visits.rescheduled", label: "Reprogramaciones" },
+    { event: "visits.no_show", label: "No presentación" },
+  ] },
+  { id: "emergency", label: "Emergencias", events: [
+    { event: "emergency.detected", label: "Emergencia detectada" },
+  ] },
+  { id: "cost", label: "Costos", events: [
+    { event: "cost.threshold_alert", label: "Alerta de límite de gasto" },
+  ] },
+  { id: "delivery", label: "Fallos de entrega", events: [
+    { event: "notification.delivery_failed", label: "Notificación no entregada" },
+  ] },
+];
+
+export const allNotificationPreferences = (): NotificationPreference[] => NOTIFICATION_CATEGORIES.flatMap(({ events }) => events.map(({ event }) => ({ event, enabled: true, updated_at: null })));
