@@ -364,7 +364,15 @@ Breakpoints respond to content, not device names. Never hide emergency, handoff,
 
 ## Page architecture
 
-`Automatizaciones` and `Usuarios` do not yet have page-architecture sections here; their absence is not permission to improvise.
+### Automatizaciones
+
+- Keep catalog configuration separate from installed automation management.
+- The installed row exposes an enable/disable switch action and a separate confirmed `Quitar` action; the switch must never invoke removal.
+- Before either disable or removal, show the server impact preview: operations still waiting to send and sends already in flight. The confirmation and post-commit feedback show actual cancellation and in-flight counts; explain that in-flight sends may complete.
+- `Quitar` logically removes the installation and preserves execution history and attribution. Say this explicitly and note that the recipe can be installed again.
+- Configuration editing remains separate from enable/disable and removal.
+
+`Usuarios` does not yet have a page-architecture section here; its absence is not permission to improvise.
 
 ### Asistente Lumat — chat
 

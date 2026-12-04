@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select, text
+import httpx
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.db import session_scope
@@ -382,22 +383,55 @@ def _notify_admins_of_permanent_failure(session: Session, operation: Notificatio
 
 
 def process_operation(
-    session: Session, operation_id: int, *, now: datetime | None = None, deliver=None
+    session: Session, operation_id: int, *, now: datetime | None = None, deliver=None,
+    yield_transaction: bool = False,
 ) -> bool:
+    """Claim one operation and deliver it.
+
+    `yield_transaction` keeps the production guarantee that no database lock survives the
+    provider call: the claiming transaction is committed before delivery. Callers that own an
+    outer transaction (tests, request handlers) leave it False, so their rollback still undoes
+    everything this call touched.
+    """
     now = now or datetime.now(timezone.utc)
+    installation_id = session.scalar(
+        select(AutomationInstallation.id)
+        .join(AutomationRule, AutomationRule.installation_id == AutomationInstallation.id)
+        .join(AutomationExecution, AutomationExecution.rule_id == AutomationRule.id)
+        .where(AutomationExecution.operation_id == operation_id)
+        .order_by(AutomationExecution.id).limit(1)
+    )
+    installation = None
+    if installation_id is not None:
+        installation = session.scalar(select(AutomationInstallation).where(
+            AutomationInstallation.id == installation_id
+        ).with_for_update())
     operation = session.scalar(
         select(NotificationOperation).where(NotificationOperation.id == operation_id).with_for_update()
     )
-    if operation is None or operation.status in {"sent", "permanently_failed"}:
+    if operation is None or operation.status not in {"pending", "retryable"}:
         return False
     if operation.next_attempt_at and operation.next_attempt_at > now:
         return False
-    operation.status = "sending"
-    operation.attempts += 1
-    operation.last_attempt_at = now
+    if installation is not None and (installation.removed_at is not None or not installation.enabled):
+        operation.status = "cancelled"
+        operation.error = "Automation is no longer active"
+        session.flush()
+        return False
+    claimed = session.execute(update(NotificationOperation).where(
+        NotificationOperation.id == operation_id,
+        NotificationOperation.status.in_(("pending", "retryable")),
+    ).values(status="sending", attempts=NotificationOperation.attempts + 1, last_attempt_at=now))
+    if claimed.rowcount != 1:
+        return False
+    session.flush()
+    session.refresh(operation)
     attempt = NotificationAttempt(operation_id=operation.id, attempt_number=operation.attempts, status="sending")
     session.add(attempt)
     session.flush()
+    if yield_transaction:
+        # Release the installation and operation locks before provider I/O.
+        session.commit()
     try:
         template_event = _operation_template_event(session, operation)
         if template_event is not None and operation.channel == "whatsapp":
@@ -436,7 +470,29 @@ def process_operation(
         attempt.status = "failed"
         attempt.error = error
         operation.error = error
-        if operation.attempts >= operation.max_attempts:
+        outcome_unknown = (
+            (isinstance(exc, httpx.TransportError) and not isinstance(exc, httpx.HTTPStatusError))
+            or "outcome is unknown" in error.lower()
+            or "delivery outcome unknown" in error.lower()
+        )
+        if outcome_unknown:
+            operation.status = "permanently_failed"
+            operation.error = f"Unknown delivery outcome; manual review required: {error}"
+            attempt.status = "unknown"
+            record_audit(session, actor="system", action="notification.outcome_unknown", entity="notification_operation", entity_id=str(operation.id), after={"error": operation.error})
+        elif installation is not None:
+            installation = session.scalar(select(AutomationInstallation).where(AutomationInstallation.id == installation.id).with_for_update().execution_options(populate_existing=True))
+            if installation.removed_at is not None or not installation.enabled:
+                operation.status = "cancelled"
+                operation.error = "Automation deactivated before retry scheduling"
+            elif operation.attempts >= operation.max_attempts:
+                operation.status = "permanently_failed"
+                record_audit(session, actor="system", action="notification.exhausted", entity="notification_operation", entity_id=str(operation.id), after={"attempts": operation.attempts, "error": error})
+                _notify_admins_of_permanent_failure(session, operation)
+            else:
+                operation.status = "retryable"
+                operation.next_attempt_at = now + timedelta(minutes=2 ** (operation.attempts - 1))
+        elif operation.attempts >= operation.max_attempts:
             operation.status = "permanently_failed"
             record_audit(session, actor="system", action="notification.exhausted", entity="notification_operation", entity_id=str(operation.id), after={"attempts": operation.attempts, "error": error})
             _notify_admins_of_permanent_failure(session, operation)
@@ -466,6 +522,6 @@ def sweep_due_operations(limit: int = DEFAULT_BATCH_SIZE, *, now: datetime | Non
         ids = session.scalars(
             select(NotificationOperation.id)
             .where(NotificationOperation.status.in_(("pending", "retryable")), NotificationOperation.next_attempt_at <= now)
-            .order_by(NotificationOperation.id).limit(limit).with_for_update(skip_locked=True)
+            .order_by(NotificationOperation.id).limit(limit)
         ).all()
-        return sum(process_operation(session, operation_id, now=now) for operation_id in ids)
+        return sum(process_operation(session, operation_id, now=now, yield_transaction=True) for operation_id in ids)

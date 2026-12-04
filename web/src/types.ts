@@ -91,6 +91,7 @@ export interface AutomationInstallation { id: number; recipe_id: string; paramet
 export interface AutomationRecipesResponse { recipes: AutomationRecipe[]; }
 export interface AutomationInstallationsResponse { installations: AutomationInstallation[]; }
 export interface AutomationInstallationResponse { installation: AutomationInstallation; }
+export interface AutomationImpact { cancelled: number; in_flight: number; }
 
 export interface LoginResponse {
   ok: true;

@@ -13,7 +13,7 @@ from app.models import AuditLog, Appointment, AutomationExecution, AutomationRul
 from app.webhook.ingest import NormalizedMessage, persist_message
 from app.services.events import publish_event
 from app.services import cases, scheduling
-from app.services.automation_installations import install
+from app.services.automation_installations import install, set_enabled
 from app.services.settings import get_setting
 from app.services import recipes
 from _testdb import admin_database_url
@@ -139,12 +139,43 @@ def test_event_fanout_creates_one_operation_per_policy_channel(migrated_db):
         ]
 
 
+def test_evaluation_before_deactivation_is_cancelled_in_same_coordination(migrated_db):
+    from app.services.automation import evaluate_event
+
+    recipe = recipes.get_recipe("appointment_confirmation")
+    with SessionLocal() as session:
+        installation = install(session, recipe.recipe_id, {"channel": "whatsapp"}, actor="admin", enabled=True)
+        event = publish_event(session, event_type=recipe.event_type, entity_type="appointment", entity_id="before-disable", payload={"recipient": "+56912345678", "origin": "panel"}, dedupe_key="before-disable:appointment")
+        assert evaluate_event(session, event) == [session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id)).id]
+        operation = session.scalar(select(NotificationOperation).where(NotificationOperation.event_id == event.id))
+        assert operation.status == "pending"
+        set_enabled(session, installation, False, actor="admin")
+        session.commit()
+        session.refresh(operation)
+        assert operation.status == "cancelled"
+
+
+def test_evaluation_after_deactivation_does_not_enqueue(migrated_db):
+    from app.services.automation import evaluate_event
+
+    recipe = recipes.get_recipe("appointment_confirmation")
+    with SessionLocal() as session:
+        installation = install(session, recipe.recipe_id, {"channel": "whatsapp"}, actor="admin", enabled=True)
+        rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id))
+        set_enabled(session, installation, False, actor="admin")
+        event = publish_event(session, event_type=recipe.event_type, entity_type="appointment", entity_id="deactivated", payload={"recipient": "+56912345678"}, dedupe_key="deactivated:appointment")
+        assert evaluate_event(session, event) == []
+        assert session.scalar(select(NotificationOperation).where(NotificationOperation.event_id == event.id)) is None
+        assert session.get(AutomationRule, rule.id).enabled is False
+        session.commit()
+
+
 def test_recipe_event_targets_customer_and_uses_recipe_content(migrated_db):
     from app.services.automation import evaluate_event
 
     recipe = recipes.get_recipe("appointment_confirmation")
     with SessionLocal() as session:
-        installation = install(session, recipe.recipe_id, {"channel": "whatsapp"}, actor="admin")
+        installation = install(session, recipe.recipe_id, {"channel": "whatsapp"}, actor="admin", enabled=True)
         rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id))
         rule.enabled = True
         event = publish_event(
@@ -161,7 +192,7 @@ def test_recipe_event_targets_admin_setting_and_uses_recipe_content(migrated_db)
 
     recipe = recipes.get_recipe("case_new_request")
     with SessionLocal() as session:
-        installation = install(session, recipe.recipe_id, {"channel": "whatsapp"}, actor="admin")
+        installation = install(session, recipe.recipe_id, {"channel": "whatsapp"}, actor="admin", enabled=True)
         rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id))
         rule.enabled = True
         event = publish_event(

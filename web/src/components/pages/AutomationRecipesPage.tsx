@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from 'react';
 import { CalendarCheck, CalendarClock, CalendarDays, CalendarX, FileText, Info, Mail, MessageCircle, RefreshCw, Star, Timer, Trash2, UserX, Wrench } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import { ApiError, createAutomationInstallation, deleteAutomationInstallation, disableAutomationInstallation, enableAutomationInstallation, listAutomationInstallations, listAutomationRecipes, updateAutomationInstallation } from '../../api';
+import { ApiError, createAutomationInstallation, deleteAutomationInstallation, disableAutomationInstallation, enableAutomationInstallation, getAutomationInstallationImpact, listAutomationInstallations, listAutomationRecipes, updateAutomationInstallation } from '../../api';
 import { useAsyncData } from '../../hooks/useAsyncData';
 import type { AutomationInstallation, AutomationRecipe, AutomationInstallationsResponse, AutomationRecipesResponse } from '../../types';
 import { Badge } from '../primitives/Badge';
@@ -66,6 +66,19 @@ function parameterSummary(parameters: Record<string, unknown>, recipe?: Automati
   }).join(' · ');
 }
 
+/** Spanish counts read wrong at one: "1 operaciones" is a defect, not a style choice. */
+function countLabel(count: number, singular: string, plural: string): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+function cancelSentence(cancelled: number, inFlight: number): string {
+  return `Se cancelarán ${countLabel(cancelled, 'operación pendiente o reintentable', 'operaciones pendientes o reintentables')}. ${countLabel(inFlight, 'envío en curso podría completarse', 'envíos en curso podrían completarse')}.`;
+}
+
+function cancelledToast(cancelled: number, inFlight: number): string {
+  return `Se cancelaron ${countLabel(cancelled, 'operación', 'operaciones')}; ${countLabel(inFlight, 'envío en curso podría completarse', 'envíos en curso podrían completarse')}.`;
+}
+
 export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomationRecipes, loadInstallations: fetchInstallations = listAutomationInstallations }: AutomationRecipesPageProps) {
   const toast = useToast();
   const [refresh, setRefresh] = useState(0);
@@ -74,6 +87,8 @@ export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomati
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<{ recipe: AutomationRecipe; installation?: AutomationInstallation } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<AutomationInstallation | null>(null);
+  const [confirmDisable, setConfirmDisable] = useState<AutomationInstallation | null>(null);
+  const [impact, setImpact] = useState<{ cancelled: number; in_flight: number } | null>(null);
   const [parameters, setParameters] = useState<Record<string, unknown>>({});
   const [pending, setPending] = useState<string | number | null>(null);
   const [actionError, setActionError] = useState('');
@@ -114,10 +129,28 @@ export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomati
       : createAutomationInstallation(recipe.recipe_id, parameters), installation ? 'Automatización actualizada.' : 'Automatización configurada.');
   };
   const recipeName = (installation: AutomationInstallation) => recipeList.find((recipe) => recipe.recipe_id === installation.recipe_id)?.name ?? installation.recipe_id;
+  const openImpactDialog = async (installation: AutomationInstallation, action: 'remove' | 'disable') => {
+    setPending(installation.id); setActionError('');
+    try {
+      const preview = await getAutomationInstallationImpact(installation.id);
+      setImpact(preview);
+      if (action === 'remove') setConfirmRemove(installation);
+      else setConfirmDisable(installation);
+    } catch (error) { setActionError(error instanceof ApiError ? error.detail : 'No pudimos calcular el impacto.'); }
+    finally { setPending(null); }
+  };
+  const feedback = (label: string, result: { cancelled: number; in_flight: number }) =>
+    `${label} ${cancelledToast(result.cancelled, result.in_flight)}`;
   const removeInstallation = async (installation: AutomationInstallation) => {
     setPending(installation.id); setActionError('');
-    try { await deleteAutomationInstallation(installation.id); setConfirmRemove(null); setRefresh((value) => value + 1); toast.show('Automatización quitada.'); }
+    try { const result = await deleteAutomationInstallation(installation.id); setConfirmRemove(null); setImpact(null); setRefresh((value) => value + 1); toast.show(feedback('Automatización quitada.', result)); }
     catch (error) { setActionError(error instanceof ApiError ? error.detail : 'No pudimos quitar la automatización.'); }
+    finally { setPending(null); }
+  };
+  const disableInstallation = async (installation: AutomationInstallation) => {
+    setPending(installation.id); setActionError('');
+    try { const result = await disableAutomationInstallation(installation.id); setConfirmDisable(null); setImpact(null); setRefresh((value) => value + 1); toast.show(feedback('Automatización desactivada.', result)); }
+    catch (error) { setActionError(error instanceof ApiError ? error.detail : 'No pudimos desactivar la automatización.'); }
     finally { setPending(null); }
   };
   const showEmptyInstallBanner = installations.state === 'ready' && installationList.length === 0;
@@ -130,7 +163,7 @@ export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomati
     state={showEmptyInstallBanner ? <div className="automation-recipes__empty-banner"><Icon icon={Timer} /><StateMessage tone="info" role="status" title="Aún no tienes automatizaciones instaladas." detail="Elige una plantilla para comenzar." /></div> : undefined}
     className="automation-recipes"
   >
-    {actionError && selected === null && confirmRemove === null ? <StateMessage tone="danger" role="alert" title="No se guardaron los cambios" detail={actionError} /> : null}
+    {actionError && selected === null && confirmRemove === null && confirmDisable === null ? <StateMessage tone="danger" role="alert" title="No se guardaron los cambios" detail={actionError} /> : null}
     {recipes.state === 'denied' ? stateBlock(recipes.state, recipes.retry, 'el catálogo') : null}
     {installations.state === 'denied' ? stateBlock(installations.state, installations.retry, 'las instalaciones') : null}
     {recipes.state === 'error' ? stateBlock(recipes.state, recipes.retry, 'el catálogo') : null}
@@ -177,9 +210,9 @@ export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomati
             return <article className="automation-recipes__row automation-recipes__installed-row" key={installation.id}>
               <div className="automation-recipes__recipe-copy"><h3>{recipe?.name ?? installation.recipe_id}</h3><p>{parameterSummary(installation.parameters, recipe) || 'Sin parámetros configurados'}</p></div>
               <Badge tone={installation.enabled ? 'success' : 'neutral'}>{installation.enabled ? 'Activa' : 'Inactiva'}</Badge>
-              <Button variant="secondary" disabled={pending !== null} onClick={() => void run(installation.id, () => installation.enabled ? disableAutomationInstallation(installation.id) : enableAutomationInstallation(installation.id), installation.enabled ? 'Automatización desactivada.' : 'Automatización activada.')}>{pending === installation.id ? 'Guardando…' : installation.enabled ? 'Desactivar' : 'Activar'}</Button>
+              <Button variant="secondary" disabled={pending !== null} onClick={() => installation.enabled ? void openImpactDialog(installation, 'disable') : void run(installation.id, () => enableAutomationInstallation(installation.id), 'Automatización activada.')}>{pending === installation.id ? 'Guardando…' : installation.enabled ? 'Desactivar' : 'Activar'}</Button>
               {recipe ? <Button variant="secondary" disabled={pending !== null} onClick={() => openConfiguration(recipe, installation)}>Editar</Button> : null}
-              <Button variant="secondary" disabled={pending !== null} onClick={() => { setActionError(''); setConfirmRemove(installation); }}>Quitar</Button>
+              <Button variant="secondary" disabled={pending !== null} onClick={() => void openImpactDialog(installation, 'remove')}>Quitar</Button>
             </article>;
           })}</div>
         </section> : null}
@@ -192,10 +225,17 @@ export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomati
         <div className="automation-recipes__dialog-actions"><Button type="submit" disabled={pending !== null}>{pending ? selected.installation ? 'Guardando…' : 'Configurando…' : selected.installation ? 'Guardar cambios' : 'Configurar'}</Button><Button type="button" variant="secondary" disabled={pending !== null} onClick={() => setSelected(null)}>Cancelar</Button></div>
       </form> : null}
     </Dialog>
-    <Dialog open={confirmRemove !== null} onClose={() => setConfirmRemove(null)} title={confirmRemove ? `Quitar ${recipeName(confirmRemove)}` : 'Quitar automatización'} description="Se borrará la configuración de esta automatización y dejará de enviarse." icon={Trash2} variant="sheet">
+    <Dialog open={confirmDisable !== null} onClose={() => { setConfirmDisable(null); setImpact(null); }} title={confirmDisable ? `Desactivar ${recipeName(confirmDisable)}` : 'Desactivar automatización'} description="Se detendrán nuevas programaciones y se cancelarán las operaciones que aún no comienzan a enviarse." icon={Info} variant="sheet">
+      {confirmDisable ? <div className="automation-recipes__form">
+        {actionError ? <StateMessage tone="danger" role="alert" title="No pudimos desactivar la automatización" detail={actionError} /> : null}
+        <p className="automation-recipes__confirm-copy">{cancelSentence(impact?.cancelled ?? 0, impact?.in_flight ?? 0)}</p>
+        <div className="automation-recipes__dialog-actions"><Button disabled={pending !== null} onClick={() => void disableInstallation(confirmDisable)}>{pending === confirmDisable.id ? 'Desactivando…' : 'Confirmar desactivación'}</Button><Button type="button" variant="secondary" disabled={pending !== null} onClick={() => { setConfirmDisable(null); setImpact(null); }}>Cancelar</Button></div>
+      </div> : null}
+    </Dialog>
+    <Dialog open={confirmRemove !== null} onClose={() => { setConfirmRemove(null); setImpact(null); }} title={confirmRemove ? `Quitar ${recipeName(confirmRemove)}` : 'Quitar automatización'} description="La automatización dejará de evaluarse y se conservará su historial." icon={Trash2} variant="sheet">
       {confirmRemove ? <div className="automation-recipes__form">
         {actionError ? <StateMessage tone="danger" role="alert" title="No pudimos quitar la automatización" detail={actionError} /> : null}
-        <p className="automation-recipes__confirm-copy">Esta acción no se puede deshacer. Podrás volver a configurar la automatización desde el catálogo.</p>
+        <p className="automation-recipes__confirm-copy">{cancelSentence(impact?.cancelled ?? 0, impact?.in_flight ?? 0)} Podrás volver a instalarla desde el catálogo; su historial se conservará.</p>
         <div className="automation-recipes__dialog-actions">
           <Button disabled={pending !== null} onClick={() => void removeInstallation(confirmRemove)}>{pending === confirmRemove.id ? 'Quitando…' : 'Quitar'}</Button>
           <Button type="button" variant="secondary" disabled={pending !== null} onClick={() => setConfirmRemove(null)}>Cancelar</Button>

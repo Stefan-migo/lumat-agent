@@ -30,7 +30,7 @@ def _not_found() -> HTTPException:
 
 def _installation(session: Session, installation_id: int):
     installation = automation_installations.get_installation(session, installation_id)
-    if installation is None:
+    if installation is None or installation.removed_at is not None:
         raise _not_found()
     return installation
 
@@ -89,13 +89,19 @@ def update_installation(installation_id: int, body: ParametersBody, session: Ses
 
 def _set_enabled(installation_id: int, enabled: bool, session: Session, current: User) -> dict:
     try:
-        installation = _installation(session, installation_id)
+        installation = automation_installations._lock_installation(session, installation_id)
+        if installation.removed_at is not None:
+            raise _not_found()
+        impact = automation_installations.cancellation_counts(session, installation) if not enabled else {"cancelled": 0, "in_flight": 0}
         automation_installations.set_enabled(session, installation, enabled, actor=current.username)
         session.commit()
-        return {"ok": True, "installation": to_installation_dict(installation)}
+        return {"ok": True, "installation": to_installation_dict(installation), **impact}
     except HTTPException:
         session.rollback()
         raise
+    except ValueError:
+        session.rollback()
+        raise _not_found()
     except Exception:
         session.rollback()
         raise
@@ -111,13 +117,19 @@ def disable_installation(installation_id: int, session: Session = Depends(get_db
     return _set_enabled(installation_id, False, session, current)
 
 
+@router.get("/automation-installations/{installation_id}/impact")
+def installation_impact(installation_id: int, session: Session = Depends(get_db), current: User = Depends(require_admin_json)) -> dict:
+    installation = _installation(session, installation_id)
+    return automation_installations.cancellation_counts(session, installation)
+
+
 @router.delete("/automation-installations/{installation_id}")
 def delete_installation(installation_id: int, session: Session = Depends(get_db), current: User = Depends(require_admin_json)) -> dict:
     try:
         installation = _installation(session, installation_id)
-        automation_installations.uninstall(session, installation, actor=current.username)
+        impact = automation_installations.uninstall(session, installation, actor=current.username)
         session.commit()
-        return {"ok": True}
+        return {"ok": True, **impact}
     except HTTPException:
         session.rollback()
         raise

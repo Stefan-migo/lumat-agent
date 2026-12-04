@@ -33,6 +33,44 @@ def _user(username: str) -> int:
         return user.id
 
 
+@pytest.mark.parametrize("status", ["sent", "permanently_failed", "sending", "cancelled"])
+def test_processor_rejects_every_nonprocessable_status(status):
+    with SessionLocal() as session:
+        operation = notifications.create_operation(
+            session, recipient="customer", channel="email", content="Do not resend", source_entity="case",
+            source_id=status, idempotency_key=f"processor-status:{status}", status=status,
+        )
+        session.commit()
+        operation_id = operation.id
+        deliveries = []
+        assert notifications.process_operation(session, operation_id, deliver=lambda *_: deliveries.append(True)) is False
+        session.commit()
+        stored = session.get(NotificationOperation, operation_id)
+        assert stored.status == status
+        assert stored.attempts == 0
+        assert deliveries == []
+
+
+def test_unknown_delivery_outcome_is_closed_without_retry(monkeypatch):
+    deliveries = []
+    monkeypatch.setattr(notifications, "send_whatsapp", lambda *_: (deliveries.append(True), (_ for _ in ()).throw(RuntimeError("Delivery outcome is unknown")))[1])
+    with SessionLocal() as session:
+        operation = notifications.create_operation(
+            session, recipient="+56912345678", channel="whatsapp", content="Maybe sent",
+            source_entity="case", source_id="unknown", idempotency_key="processor:unknown",
+        )
+        session.commit()
+        operation_id = operation.id
+        assert notifications.process_operation(session, operation_id) is False
+        session.commit()
+        stored = session.get(NotificationOperation, operation_id)
+        assert stored.status == "permanently_failed"
+        assert "manual review required" in stored.error
+        assert stored.attempts == 1
+        assert notifications.process_operation(session, operation_id) is False
+        assert deliveries == [True]
+
+
 def test_notification_center_isolated_read_state_and_filters():
     first, other = _user("first"), _user("other")
     with SessionLocal() as session:
