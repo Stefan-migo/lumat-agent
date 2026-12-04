@@ -4,10 +4,43 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses CalVer in the `YYYY.MM.N` format.
 
-## [Unreleased]
+## [2026.12.2] - 2026-12-04
+
+### Agregado
+
+- El **equipo físico del cliente se distingue de la mención en la conversación**: cada fila declara si está
+  confirmada, pendiente de identificación o sin verificar, se puede confirmar y se puede vincular una mención a un
+  equipo confirmado sin perder su procedencia (#928). La unicidad pasa de «una fila por conversación» a «una mención
+  pendiente por conversación y tipo de equipo», así que un equipo verificado ya no bloquea una mención nueva.
+- Cada usuario **activa o desactiva los avisos internos por evento** desde Configuración (#929), en vez de recibir
+  todo lo que el panel genera.
+- **Desactivar o quitar una automatización** cancela lo que estaba encolado y conserva historial y auditoría; las
+  instalaciones se marcan como removidas en lugar de borrarse (#930).
+- El **estado del cliente se deriva de sus hechos vigentes** —casos y visitas— en vez de escribirse a mano, y la
+  ficha permite **iniciar la evaluación** y explica **por qué se rechaza un cierre** (#931, #932).
+- El **caso se edita desde su propia tarjeta** y el historial de la ficha pagina en el servidor (#926).
+- Los **datos capturados se leen como filas etiqueta/valor** y el memo deja de atribuirse una procedencia que no
+  tiene (#924); se muestran aunque no exista un resumen guardado (#925).
+- La **hora que el cliente escribe** se lee como horario y la misma oferta no se repite (#922); el **pin de WhatsApp
+  se toma como dirección** del cliente y se dibuja en el panel (#923).
+- La **vista previa de disponibilidad pasa a ser la respuesta** al cliente, y una dirección rechazada se explica con
+  su motivo (#919).
+- El asistente **separa la navegación lateral de las acciones del proyecto** (#916).
 
 ### Corregido
 
+- El **cierre reconoce un «no» que responde su propia pregunta** y despide en vez de repetirla; un **síntoma
+  descrito sin el «no» delante** deja de recibir la oferta de KB miss; y los **artefactos fuera de alcance** dejan de
+  viajar en el listado de servicios, que era su propio párrafo en la base de conocimiento (#917).
+- **Un cierre exitoso sale de la banda de vencidas**, el compositor informa el motivo real del fallo y cambian los
+  defaults de notificaciones (#921).
+- Vuelve el **acceso manual a conversaciones cerradas** (#918) y la **página de notificaciones filtra con pestañas**
+  Todas / No leídas, como el popover (#927).
+- Los **tipos de equipo heredados** se etiquetan con su grafía canónica: `calefón` se lee «Calefont» en vez de
+  mostrarse crudo, y `calefon` se reconoce como alias del valor guardado (#933).
+- La **ficha de cliente cabe en un viewport de 320 px**: su track de contenido se fija a `minmax(0, 1fr)`, la fila
+  de identidad envuelve y las cuatro pestañas envuelven en vez de dejar la última detrás de una barra invisible
+  (#934).
 - Un **síntoma descrito sin el «no» delante** deja de leerse como consulta de horario. En producción (conversación
   54) «no estoy seguro, pero dejo de prender hace un par de días» respondía a la pregunta de diagnóstico del bot y
   recibía la oferta de KB miss («No tengo ese dato. ¿Prefieres que te tome los datos…?»): la palabra «días» alcanzaba
@@ -23,6 +56,8 @@ and this project uses CalVer in the `YYYY.MM.N` format.
   consecutivos con otro pregunta del bot entre medio. Ahora un rechazo que responde la pregunta de cierre cierra la
   conversación y despide; la pregunta se reconoce por los textos configurados (`messages.smalltalk`,
   `messages.smalltalk_decline`), que producción ya tiene sobreescritos, y no por un default.
+- A una **comuna sin cobertura no se le ofrecen horas**: se pregunta la comuna antes de responder con la agenda
+  (#920).
 
 ## [2026.12.1] - 2026-12-02
 
