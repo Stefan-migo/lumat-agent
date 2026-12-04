@@ -304,6 +304,7 @@ def maybe_alert_owner(
                 f"(${spend:.2f} de ${limit:.2f})."
             ),
             source="cost_alert",
+            event="cost.threshold_alert",
             source_id=entity_id,
             dedupe_key=f"cost-alert:{scope}:{entity_id}:{threshold}",
         )

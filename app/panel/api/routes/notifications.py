@@ -7,13 +7,13 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import NotificationOperation, PanelNotification, PushSubscription, User
+from app.models import NotificationOperation, NotificationPreference, PanelNotification, PushSubscription, User
 from app.panel.api.deps import require_admin_json, require_user_json
-from app.panel.api.serializers import to_notification_dict, to_panel_notification_dict
+from app.panel.api.serializers import to_notification_dict, to_notification_preference_dict, to_panel_notification_dict
 from app.panel.deps import get_db
 from app.config import get_settings
 from app.services.audit import record_audit
-from app.services.notifications import list_panel_notifications, mark_all_notifications_read, mark_notification_read
+from app.services.notifications import NOTIFICATION_EVENTS, list_panel_notifications, mark_all_notifications_read, mark_notification_read
 
 router = APIRouter(tags=["panel-api-notifications"])
 
@@ -21,6 +21,10 @@ router = APIRouter(tags=["panel-api-notifications"])
 @router.get("/push-config")
 def push_config(current: User = Depends(require_user_json)) -> dict:
     return {"public_key": get_settings().vapid_public_key}
+
+class NotificationPreferenceBody(BaseModel):
+    enabled: bool
+
 
 class PushSubscriptionBody(BaseModel):
     endpoint: str
@@ -46,6 +50,38 @@ def list_notification_operations(
 @router.get("/notifications")
 def list_notifications(unread: bool | None = None, status: str | None = None, source: str | None = None, session: Session = Depends(get_db), current: User = Depends(require_user_json)) -> dict:
     return {"notifications": [to_panel_notification_dict(row) for row in list_panel_notifications(session, user_id=current.id, unread=unread, status=status, source=source)]}
+
+@router.get("/notifications/preferences")
+def list_notification_preferences(session: Session = Depends(get_db), current: User = Depends(require_user_json)) -> dict:
+    stored = {
+        row.event: row
+        for row in session.scalars(select(NotificationPreference).where(NotificationPreference.user_id == current.id)).all()
+    }
+    return {"preferences": [
+        {"event": event, "enabled": stored[event].enabled, "updated_at": to_notification_preference_dict(stored[event])["updated_at"]}
+        if event in stored else {"event": event, "enabled": True, "updated_at": None}
+        for event in NOTIFICATION_EVENTS
+    ]}
+
+
+@router.put("/notifications/preferences/{event}")
+def save_notification_preference(event: str, body: NotificationPreferenceBody, session: Session = Depends(get_db), current: User = Depends(require_user_json)) -> dict:
+    if event not in NOTIFICATION_EVENTS:
+        raise HTTPException(status_code=422, detail="unknown notification event")
+    row = session.scalar(select(NotificationPreference).where(
+        NotificationPreference.user_id == current.id,
+        NotificationPreference.event == event,
+    ))
+    if row is None:
+        row = NotificationPreference(user_id=current.id, event=event, enabled=body.enabled)
+        session.add(row)
+    else:
+        row.enabled = body.enabled
+    session.flush()
+    result = to_notification_preference_dict(row)
+    session.commit()
+    return {"preference": result}
+
 
 @router.post("/notifications/{notification_id}/read")
 def read_notification(notification_id: int, session: Session = Depends(get_db), current: User = Depends(require_user_json)) -> dict:

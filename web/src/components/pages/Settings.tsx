@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowUp, Ban, Bell, BookOpen, Bot, CalendarCheck, CalendarClock, CalendarDays, CalendarSearch, CalendarX, Camera, ChevronDown, CircleHelp, ClipboardList, ClipboardX, Clock3, Code2, Coins, Database, DoorOpen, Eye, Files, FileText, FolderOpen, FolderPlus, GitMerge, Globe, Headset, History, Info, KeyRound, LayoutDashboard, ListChecks, Mail, MapPinOff, Maximize2, MessageCircle, MessageCircleQuestion, MessagesSquare, MonitorSmartphone, Moon, Paperclip, Pencil, Plus, Receipt, Search, ShieldAlert, ShieldCheck, SlidersHorizontal, SquarePen, Trash2, UserRound, Users, Wrench, Zap } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { ApiError, apiFetch, deleteModelApiKey, deleteSmtpPassword, fetchTechnicians, getAssistantCapabilities, postJson, saveEmailSettings, saveModelApiKey, saveSmtpPassword, type ModelApiKeyStatus } from "../../api";
+import { ApiError, apiFetch, deleteModelApiKey, deleteSmtpPassword, fetchTechnicians, getAssistantCapabilities, getNotificationPreferences, postJson, saveEmailSettings, saveModelApiKey, saveNotificationPreference, saveSmtpPassword, type ModelApiKeyStatus } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
-import type { AssistantCapabilities, Settings as SettingsData, SmtpEmailSettings, UserRef } from "../../types";
+import type { AssistantCapabilities, NotificationPreference, Settings as SettingsData, SmtpEmailSettings, UserRef } from "../../types";
 import { Button } from "../primitives/Button";
 import { Badge } from "../primitives/Badge";
 import { Accordion } from "../primitives/Accordion";
@@ -26,6 +26,7 @@ import { Markdown } from "../shared/Markdown";
 import { StateMessage } from "../shared/StateMessage";
 import { useToast } from "../primitives/Toast";
 import { SettingsVersionHistory } from "../domain/SettingsVersionHistory";
+import { allNotificationPreferences, NOTIFICATION_CATEGORIES } from "../../notifications/labels";
 import "./Settings.css";
 
 export type SettingsState = AsyncDataState | "saved" | "saving" | "validation" | "server-error" | "stale";
@@ -55,7 +56,7 @@ const GROUPS = [
     { id: "schedule", label: "Horarios y avisos", icon: Clock3 }, { id: "coverage", label: "Cobertura", icon: Globe }, { id: "tarifa", label: "Tarifas", icon: Receipt },
   ] },
   { id: "integrations", label: "Integraciones", sections: [
-    { id: "capabilities", label: "Capacidades", icon: Wrench }, { id: "model-api-key", label: "API key de modelos", icon: KeyRound }, { id: "email", label: "Correo", icon: Mail },
+    { id: "capabilities", label: "Capacidades", icon: Wrench }, { id: "model-api-key", label: "API key de modelos", icon: KeyRound }, { id: "email", label: "Correo", icon: Mail }, { id: "notifications", label: "Notificaciones", icon: Bell },
   ] },
   { id: "cost-group", label: "Costos", sections: [{ id: "costs", label: "Costos", icon: Coins }] },
   { id: "cuenta", label: "Cuenta", sections: [{ id: "sessions", label: "Dispositivos", icon: MonitorSmartphone }] },
@@ -465,6 +466,52 @@ function ConductOrderEditor({ order, questions, options, onChangeOrder, onChange
     {remaining.length ? <div className="settings-conduct__add">
       <Menu label="Agregar campo" ariaLabel="Agregar campo" showChevron items={remaining.map((field) => ({ value: field.value, label: field.label }))} onSelect={(value) => onChangeOrder([...order, value])} />
     </div> : null}
+  </div>;
+}
+
+function NotificationPreferencesPanel() {
+  const [preferences, setPreferences] = useState<NotificationPreference[]>(allNotificationPreferences);
+  const [loadState, setLoadState] = useState<"loading" | "ready" | "error">("loading");
+  const [pendingEvent, setPendingEvent] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    void getNotificationPreferences().then(({ preferences: loaded }) => {
+      if (!active) return;
+      const values = new Map(loaded.map((preference) => [preference.event, preference]));
+      setPreferences(allNotificationPreferences().map((preference) => values.get(preference.event) ?? preference));
+      setLoadState("ready");
+    }).catch(() => { if (active) setLoadState("error"); });
+    return () => { active = false; };
+  }, []);
+  const changePreference = async (event: string, enabled: boolean) => {
+    const previous = preferences.find((preference) => preference.event === event)?.enabled ?? true;
+    setPreferences((current) => current.map((preference) => preference.event === event ? { ...preference, enabled } : preference));
+    setPendingEvent(event);
+    setError(null);
+    try {
+      const { preference } = await saveNotificationPreference(event, enabled);
+      setPreferences((current) => current.map((item) => item.event === event ? preference : item));
+    } catch (cause) {
+      setPreferences((current) => current.map((item) => item.event === event ? { ...item, enabled: previous } : item));
+      setError(cause instanceof ApiError ? cause.detail : "No pudimos guardar esta preferencia. Intenta nuevamente.");
+    } finally { setPendingEvent(null); }
+  };
+  if (loadState === "loading") return <Card title="Notificaciones"><StateMessage tone="info" role="status" spinner title="Cargando preferencias de notificaciones" /></Card>;
+  if (loadState === "error") return <Card title="Notificaciones"><StateMessage tone="danger" role="alert" title="No pudimos cargar las preferencias" detail="Intenta nuevamente más tarde." /></Card>;
+  return <div className="settings-notifications">
+    <p className="settings-notifications__note"><Info aria-hidden="true" />Estas preferencias solo afectan las notificaciones internas del panel. No cambian los avisos push ni los envíos por correo o WhatsApp.</p>
+    {error ? <p className="settings-notifications__error" role="alert">{error}</p> : null}
+    {NOTIFICATION_CATEGORIES.map(({ id, label, events }) => <Card key={id} title={label}>
+      <div className="settings-notifications__events">{events.map(({ event, label: eventLabel }) => {
+        const preference = preferences.find((item) => item.event === event);
+        return <label className="settings-notifications__toggle" key={event}>
+          <span>{eventLabel}</span>
+          <input type="checkbox" checked={preference?.enabled ?? true} disabled={pendingEvent !== null} onChange={(change) => void changePreference(event, change.target.checked)} aria-label={eventLabel} />
+          {pendingEvent === event ? <span className="settings-notifications__pending" role="status">Guardando…</span> : null}
+        </label>;
+      })}</div>
+    </Card>)}
   </div>;
 }
 
@@ -1055,6 +1102,7 @@ export function Settings({ data: controlledData, state: controlledState, onRetry
           </div>
         </Card> : null}
         {active === "sessions" ? <PanelSessions /> : null}
+        {active === "notifications" ? <NotificationPreferencesPanel /> : null}
         {active === "email" ? <Card title="Correo" description="Configura el servidor SMTP que usa el sistema para enviar correos.">
           <div className="settings-email">
             <p className="settings-email__origin">{emailPasswordOrigin}</p>

@@ -30,6 +30,7 @@ from app.models import (
     NotificationTemplateVersion,
     NotificationOperation,
     PanelNotification,
+    NotificationPreference,
     TechnicianVisitState,
     InternalChatMessage,
     InternalChatThread,
@@ -484,11 +485,16 @@ def to_notification_dict(operation: NotificationOperation) -> dict:
     }
 
 
+def to_notification_preference_dict(preference: NotificationPreference) -> dict:
+    return {"event": preference.event, "enabled": preference.enabled, "updated_at": _iso(preference.updated_at)}
+
+
 def to_panel_notification_dict(notification: PanelNotification) -> dict:
     operation = notification.operation if hasattr(notification, "operation") else None
     return {
         "id": notification.id, "user_id": notification.user_id, "operation_id": notification.operation_id,
         "title": notification.title, "content": notification.content, "source": notification.source,
+        "event": notification.event,
         "channel": operation.channel if operation else None,
         "source_entity": operation.source_entity if operation else None,
         "source_id": operation.source_id if operation else None,

@@ -506,7 +506,8 @@ unfinished surface, not a minimal one.
 
 ### Configuración
 
-- Group settings by business consequence: agent scope, emergency detection, tone, spend limits, Meta pricing, and current spend.
+- Group settings by business consequence: agent scope, emergency detection, tone, spend limits, Meta pricing, current spend, and internal notification preferences.
+- The `Notificaciones` section groups one labelled per-event toggle under Visitas, Emergencias, Costos, and Fallos de entrega. It controls only internal panel notifications; it never configures push, email, WhatsApp, or automation recipes.
 - Explain effects in plain Spanish before the input, especially escalation and cost-stop behavior.
 - Use one save action per independently persisted group.
 - Show saved, saving, validation, server-error, and stale-value states.

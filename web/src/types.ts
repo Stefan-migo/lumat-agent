@@ -196,6 +196,8 @@ export interface PendingMemoryRelationsResponse { relations: MemoryRelation[]; }
 
 export interface PanelNotification { id: number; user_id: number; operation_id: number; title: string; content: string; source: string; source_entity?: string | null; source_id?: string | null; channel: string | null; status: string; read_at: string | null; created_at: string | null; }
 export interface NotificationsResponse { notifications: PanelNotification[]; }
+export interface NotificationPreference { event: string; enabled: boolean; updated_at: string | null; }
+export interface NotificationPreferencesResponse { preferences: NotificationPreference[]; }
 
 export type InternalChatStatus = 'processing' | 'processed' | 'failed' | 'approval_pending' | 'rejected' | 'cancelled';
 export interface AssistantPlan { tool?: string | null; arguments?: Record<string, unknown>; summary?: string; status?: string; requires_approval?: boolean; }

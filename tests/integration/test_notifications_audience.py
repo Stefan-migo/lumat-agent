@@ -30,10 +30,19 @@ def _user(username: str, role: UserRole = UserRole.OPERADOR, *, active: bool = T
         return user.id
 
 
+_EVENT_BY_SOURCE = {
+    "appointment": "visits.booked",
+    "emergencia": "emergency.detected",
+    "cost_alert": "cost.threshold_alert",
+    "notification_failure": "notification.delivery_failed",
+}
+
+
 def _notify(*, recipients: list[int] | None = None, source: str = "appointment") -> tuple[int, int]:
     with SessionLocal() as session:
         notify_admins(
             session, title="Aviso", content="Aviso de prueba", source=source,
+            event=_EVENT_BY_SOURCE[source],
             source_id="17", dedupe_key=f"{source}:17",
             recipient_user_ids=recipients,
         )

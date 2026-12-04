@@ -66,6 +66,7 @@ EXPECTED_TABLES = {
     "automation_executions",
     "automation_installations",  # 045_automation_installations.sql (recipe installations)
     "panel_notifications",
+    "notification_preferences",
     "push_subscriptions",
     "internal_chat_threads",
     "internal_chat_messages",
@@ -827,6 +828,7 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("071_simulation_isolation",),
         ("072_equipment_identity",),
         ("073_equipment_mention_uniqueness",),
+        ("074_notification_preferences",),
     ]
 
 
@@ -1014,6 +1016,55 @@ def test_case_amount_is_nullable_numeric_without_default(migrated_db, admin_conn
         "WHERE table_name = 'cases' AND column_name = 'amount'"
     ).fetchone()
     assert column == ("numeric", "YES", None)
+
+
+def test_migration_074_adds_nullable_event_and_user_preferences_without_seeding(tmp_path):
+    with _scratch_migration_db(tmp_path, 73, 74) as (conn, apply_074, _):
+        user_id = conn.execute(
+            "INSERT INTO users (username, password_hash) VALUES ('migration-074-user', 'test') RETURNING id"
+        ).fetchone()[0]
+        customer_id = conn.execute(
+            "INSERT INTO customers (phone_e164) VALUES ('+56907400001') RETURNING id"
+        ).fetchone()[0]
+        operation_id = conn.execute(
+            "INSERT INTO notification_operations (recipient, channel, content, source_entity, source_id, idempotency_key, status) "
+            "VALUES ('panel', 'panel', 'legacy notice', 'panel', 'legacy', 'migration-074-legacy', 'sent') RETURNING id"
+        ).fetchone()[0]
+        notification_id = conn.execute(
+            "INSERT INTO panel_notifications (user_id, operation_id, title, content, source, status) "
+            "VALUES (%s, %s, 'Legacy', 'Legacy notice', 'appointment', 'sent') RETURNING id",
+            (user_id, operation_id),
+        ).fetchone()[0]
+        result = apply_074()
+        assert result.returncode == 0, f"074 failed:\\n{result.stdout}\\n{result.stderr}"
+        assert conn.execute(
+            "SELECT event FROM panel_notifications WHERE id=%s", (notification_id,)
+        ).fetchone() == (None,)
+        assert conn.execute(
+            "SELECT data_type, is_nullable, column_default FROM information_schema.columns "
+            "WHERE table_name='panel_notifications' AND column_name='event'"
+        ).fetchone() == ("character varying", "YES", None)
+        assert conn.execute("SELECT count(*) FROM notification_preferences").fetchone() == (0,)
+        columns = conn.execute(
+            "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns "
+            "WHERE table_name='notification_preferences' ORDER BY ordinal_position"
+        ).fetchall()
+        assert columns == [
+            ("id", "bigint", "NO", "nextval('notification_preferences_id_seq'::regclass)"),
+            ("user_id", "bigint", "NO", None),
+            ("event", "character varying", "NO", None),
+            ("enabled", "boolean", "NO", None),
+            ("updated_at", "timestamp with time zone", "NO", "now()"),
+        ]
+        conn.execute(
+            "INSERT INTO notification_preferences (user_id, event, enabled) VALUES (%s, 'visits.booked', false)",
+            (user_id,),
+        )
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            conn.execute(
+                "INSERT INTO notification_preferences (user_id, event, enabled) VALUES (%s, 'visits.booked', true)",
+                (user_id,),
+            )
 
 
 def test_migration_072_marks_existing_equipment_unverified(tmp_path):

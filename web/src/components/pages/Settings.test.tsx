@@ -88,7 +88,7 @@ const groupForSection: Record<string, string> = {
   Agente: "Chatbot", Persona: "Chatbot", Conducta: "Chatbot", Mensajes: "Chatbot",
   "Horarios y avisos": "Operación", Cobertura: "Operación", Tarifas: "Operación",
   Capacidades: "Integraciones", "API key de modelos": "Integraciones", Correo: "Integraciones", Costos: "Costos",
-  Dispositivos: "Cuenta",
+  Dispositivos: "Cuenta", Notificaciones: "Integraciones",
 };
 async function selectSection(user: ReturnType<typeof userEvent.setup>, label: string) {
   await user.click(within(screen.getByRole("tablist", { name: "Super-secciones de configuración" })).getByRole("tab", { name: groupForSection[label] }));
@@ -308,11 +308,54 @@ describe("Settings", () => {
     await user.click(screen.getByRole("tab", { name: "Operación" }));
     expect(members()).toEqual(["Horarios y avisos", "Cobertura", "Tarifas"]);
     await user.click(screen.getByRole("tab", { name: "Integraciones" }));
-    expect(members()).toEqual(["Capacidades", "API key de modelos", "Correo"]);
+    expect(members()).toEqual(["Capacidades", "API key de modelos", "Correo", "Notificaciones"]);
     await user.click(screen.getByRole("tab", { name: "Costos" }));
     expect(members()).toEqual(["Costos"]);
     await user.click(screen.getByRole("tab", { name: "Cuenta" }));
     expect(members()).toEqual(["Dispositivos"]);
+  });
+
+  it("loads and saves notification preferences grouped by category", async () => {
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/notifications/preferences") && !init?.method) {
+        return new Response(JSON.stringify({ preferences: [
+          { event: "visits.booked", enabled: false, updated_at: null },
+          { event: "visits.cancelled", enabled: true, updated_at: null },
+          { event: "visits.rescheduled", enabled: true, updated_at: null },
+          { event: "visits.no_show", enabled: true, updated_at: null },
+          { event: "emergency.detected", enabled: true, updated_at: null },
+          { event: "cost.threshold_alert", enabled: true, updated_at: null },
+          { event: "notification.delivery_failed", enabled: true, updated_at: null },
+        ] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ preference: { event: "visits.booked", enabled: true, updated_at: "2026-12-04T00:00:00Z" } }), { status: 200 });
+    });
+    renderSettings(<Settings data={settings()} state="ready" capabilities={capabilities} />);
+    await selectSection(user, "Notificaciones");
+    expect(await screen.findByRole("heading", { name: "Visitas" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Reservas" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Cancelaciones" })).toBeChecked();
+    expect(screen.getByRole("heading", { name: "Emergencias" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Costos" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Fallos de entrega" })).toBeInTheDocument();
+    expect(screen.getByText(/solo afectan las notificaciones internas del panel/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("checkbox", { name: "Reservas" }));
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledWith("/panel/api/notifications/preferences/visits.booked", expect.objectContaining({ method: "PUT", body: JSON.stringify({ enabled: true }) })));
+  });
+
+  it("shows a recoverable error when saving notification preferences fails", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => init?.method === "PUT"
+      ? new Response(JSON.stringify({ detail: "Preference unavailable" }), { status: 503 })
+      : new Response(JSON.stringify({ preferences: [{ event: "visits.booked", enabled: false, updated_at: null }] }), { status: 200 }));
+    renderSettings(<Settings data={settings()} state="ready" capabilities={capabilities} />);
+    await selectSection(user, "Notificaciones");
+    const toggle = await screen.findByRole("checkbox", { name: "Reservas" });
+    await user.click(toggle);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Preference unavailable");
+    expect(toggle).not.toBeChecked();
   });
 
   it("renders the caller's devices in Cuenta → Dispositivos", async () => {

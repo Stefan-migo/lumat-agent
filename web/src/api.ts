@@ -192,6 +192,9 @@ export const sendMedia = (conversationId: number, input: { file: File; requestId
 };
 export const retryMessage = (id: number, messageId: number) => command<{ ok: true; message: Message }>(`/panel/api/conversations/${id}/messages/${messageId}/retry`, { expected_status: 'failed', request_id: requestId() });
 export interface NotificationFilters { unread?: boolean; status?: string; source?: string; }
+export const getNotificationPreferences = () => apiFetch<import('./types').NotificationPreferencesResponse>('/panel/api/notifications/preferences');
+export const saveNotificationPreference = (event: string, enabled: boolean) =>
+  apiFetch<{ preference: import('./types').NotificationPreference }>(`/panel/api/notifications/preferences/${encodeURIComponent(event)}`, { method: 'PUT', body: JSON.stringify({ enabled }) });
 export function listNotifications(filters: NotificationFilters = {}) { const params = new URLSearchParams(); if (filters.unread !== undefined) params.set('unread', String(filters.unread)); if (filters.status) params.set('status', filters.status); if (filters.source) params.set('source', filters.source); const query = params.toString(); return apiFetch<NotificationsResponse>(`/panel/api/notifications${query ? `?${query}` : ''}`); }
 export const markNotificationRead = (id: number) => postJson<{ notification: PanelNotification }>(`/panel/api/notifications/${id}/read`);
 export const markAllNotificationsRead = () => postJson<{ ok: true; read: number }>('/panel/api/notifications/read-all');

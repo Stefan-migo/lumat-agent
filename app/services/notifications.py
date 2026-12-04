@@ -8,7 +8,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session, selectinload
 
 from app.db import session_scope
-from app.models import Appointment, AutomationExecution, AutomationInstallation, AutomationRule, Customer, NotificationAttempt, NotificationOperation, NotificationTemplateVersion, PanelNotification, PushSubscription, User, UserRole
+from app.models import Appointment, AutomationExecution, AutomationInstallation, AutomationRule, Customer, NotificationAttempt, NotificationOperation, NotificationPreference, NotificationTemplateVersion, PanelNotification, PushSubscription, User, UserRole
 from app.services.audit import record_audit
 from app.services.send import send_text
 from app.services.push import send_push
@@ -16,6 +16,16 @@ from app.services.realtime import stage_event
 
 SWEEP_LOCK_KEY = 832731
 DEFAULT_BATCH_SIZE = 50
+
+NOTIFICATION_EVENTS = {
+    "visits.booked": ("visits", "Reservas"),
+    "visits.cancelled": ("visits", "Cancelaciones"),
+    "visits.rescheduled": ("visits", "Reprogramaciones"),
+    "visits.no_show": ("visits", "No presentación"),
+    "emergency.detected": ("emergency", "Emergencias"),
+    "cost.threshold_alert": ("cost", "Costos"),
+    "notification.delivery_failed": ("delivery", "Fallos de entrega"),
+}
 
 
 class MissingReminderEmail(Exception):
@@ -168,12 +178,18 @@ def create_operation(session: Session, **values) -> NotificationOperation:
     return operation
 
 
-def create_panel_notification(session: Session, *, user_id: int, operation_id: int, title: str, content: str, source: str) -> PanelNotification:
+def create_panel_notification(session: Session, *, user_id: int, operation_id: int, title: str, content: str, source: str, event: str) -> PanelNotification | None:
     existing = session.scalar(select(PanelNotification).where(PanelNotification.user_id == user_id, PanelNotification.operation_id == operation_id))
     if existing is not None:
         return existing
+    preference = session.scalar(select(NotificationPreference).where(
+        NotificationPreference.user_id == user_id,
+        NotificationPreference.event == event,
+    ))
+    if preference is not None and not preference.enabled:
+        return None
     operation = session.get(NotificationOperation, operation_id)
-    row = PanelNotification(user_id=user_id, operation_id=operation_id, title=title, content=content, source=source, status=operation.status if operation else "pending")
+    row = PanelNotification(user_id=user_id, operation_id=operation_id, title=title, content=content, source=source, event=event, status=operation.status if operation else "pending")
     session.add(row)
     session.flush()
     return row
@@ -185,6 +201,7 @@ def notify_admins(
     title: str,
     content: str,
     source: str,
+    event: str,
     source_id: str | int,
     dedupe_key: str,
     recipient_user_ids: list[int] | None = None,
@@ -223,6 +240,7 @@ def notify_admins(
             title=title,
             content=content,
             source=source,
+            event=event,
         )
     subscriptions = session.scalars(
         select(PushSubscription)
@@ -359,6 +377,7 @@ def _notify_admins_of_permanent_failure(session: Session, operation: Notificatio
             title="Falló una notificación",
             content=notice.content,
             source="notification_failure",
+            event="notification.delivery_failed",
         )
 
 

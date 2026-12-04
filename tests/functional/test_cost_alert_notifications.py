@@ -36,6 +36,7 @@ def test_cost_alert_fans_out_once_to_admin_panel_and_push_while_email_succeeds(m
         assert len(panel_rows) == 1
         assert panel_rows[0].user_id == admin.id
         assert panel_rows[0].source == "cost_alert"
+        assert panel_rows[0].event == "cost.threshold_alert"
         assert len(pushes) == 2
         assert {operation.recipient for operation in pushes} == active_ids
         assert len(operations) == 3
@@ -60,6 +61,7 @@ def test_permanently_failed_operation_creates_one_panel_only_failure_notice(migr
         notices = session.scalars(select(PanelNotification).where(PanelNotification.source == "notification_failure")).all()
         assert len(notices) == 1
         assert notices[0].user_id == admin.id
+        assert notices[0].event == "notification.delivery_failed"
         assert str(operation_id) in notices[0].content
         assert session.scalar(select(NotificationOperation.id).where(NotificationOperation.channel == "push")) is None
 
