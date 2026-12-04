@@ -60,3 +60,12 @@ L1. (2026-12-04) Aprobación del owner, verbatim: «Apruebo el alcance funcional
 L2. (2026-12-04) Correcciones obligatorias ya incorporadas al alcance: la unicidad vive en `automation_installations.recipe_id` y `automation_rules.installation_id` (no existe `automation_rules.recipe_id`); la cancelación cubre `retryable` no tomadas sin mirar intentos históricos; el procesador hoy sólo descarta `sent` y `permanently_failed`; y las carreras se resuelven con coordinación, no releyendo estado.
 
 L3. (2026-12-04) Consentimiento de worktree de F10 otorgado en el mismo mensaje. Worktree `../lumat-agent-odd-f10-desactivacion`, rama `odd/f10-desactivacion`, base `84638981c`.
+
+L4. (2026-12-04) Evidencia de cierre.
+- La suite completa encontró un defecto de diseño propio: el worker había puesto un `session.commit()` dentro de `process_operation`, tomando la transacción del llamador. Eso rompía el contrato del servicio y filtraba estado entre pruebas. Corregido con `yield_transaction: bool = False`: sólo el barrido de entrega —camino de producción— cede su transacción y commitea antes del HTTP; el resto conserva su `rollback`.
+- Fuga del arnés: `notification_template_versions` nunca estuvo en `TRUNCATE_TABLES` de `tests/conftest.py`, aunque el comentario dice «full set». Agregada.
+- Backend enfocado: 139 pruebas verdes en los nueve archivos de automatizaciones y notificaciones. `bash scripts/test.sh full` → exit 0, obligatorio porque `app/models.py` y `tests/conftest.py` son superficies de forma.
+- Panel: 8 pruebas verdes y `npm run build` verde.
+- Validación visual en el panel real, base aislada, a 320/390/1280: documento, marco, tarjetas y los dos diálogos sin desbordamiento; el preview del interruptor mostró «Se cancelarán 3 … 1 envíos en curso», idéntico al `GET /impact`; el `POST /disable` devolvió `{cancelled: 3, in_flight: 1}` y el toast repitió esos números; «Quitar» mantuvo su diálogo propio y su `DELETE`; el interruptor nunca emitió `DELETE`; en base, 10 operaciones quedaron `cancelled`, la `sending` **no** se canceló, las 11 ejecuciones se conservaron y la instalación quitada quedó con `removed_at`/`removed_by` sin dejar operaciones huérfanas.
+- Corrección cosmética detectada en esa validación: el texto decía «1 operaciones» y «1 envíos». Se pluralizó con `countLabel`/`cancelSentence`/`cancelledToast` y se actualizaron las expectativas de la prueba.
+- No verificado: navegadores distintos de Chrome en esos anchos, y semántica de teclado/lector de pantalla de los diálogos.
