@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -496,7 +496,10 @@ def list_customer_equipment(
     return list(
         session.scalars(
             select(CustomerEquipment)
-            .where(CustomerEquipment.customer_id == customer_id)
+            .where(
+                CustomerEquipment.customer_id == customer_id,
+                CustomerEquipment.merged_into_id.is_(None),
+            )
             .order_by(CustomerEquipment.created_at, CustomerEquipment.id)
         )
     )
@@ -521,6 +524,7 @@ def create_customer_equipment(
         model=_normalize_equipment_value(model),
         age=_normalize_equipment_value(age),
         details=_normalize_equipment_value(details),
+        identification_status="confirmed",
     )
     session.add(equipment)
     session.flush()
@@ -577,6 +581,99 @@ def delete_customer_equipment(
     session.delete(equipment)
 
 
+def confirm_customer_equipment(
+    session: Session, equipment: CustomerEquipment, *, actor: str
+) -> CustomerEquipment:
+    """Confirm an unverified equipment record and audit the operator action."""
+    if equipment.merged_into_id is not None:
+        raise ValueError("linked equipment cannot be confirmed")
+    if equipment.identification_status == "confirmed":
+        raise ValueError("equipment is already confirmed")
+    before = equipment.identification_status
+    equipment.identification_status = "confirmed"
+    record_audit(
+        session,
+        actor=actor,
+        action="customer.equipment_confirmed",
+        entity="customer_equipment",
+        entity_id=str(equipment.id),
+        before={"identification_status": before},
+        after={"identification_status": "confirmed"},
+    )
+    return equipment
+
+
+def link_customer_equipment(
+    session: Session,
+    source: CustomerEquipment,
+    target: CustomerEquipment,
+    *,
+    actor: str,
+) -> CustomerEquipment:
+    """Link a pending mention to a confirmed same-customer equipment without changing target."""
+    if source.customer_id != target.customer_id:
+        raise ValueError("equipment must belong to the same customer")
+    if source.id == target.id:
+        raise ValueError("equipment cannot be linked to itself")
+    if target.identification_status != "confirmed":
+        raise ValueError("target equipment must be confirmed")
+    if target.merged_into_id is not None:
+        raise ValueError("target equipment is already linked")
+    if source.identification_status not in {"pending", "unverified"}:
+        raise ValueError("source equipment must be pending or unverified")
+    seen = set()
+    cursor = source
+    for _ in range(100):
+        if cursor.id in seen:
+            raise ValueError("equipment link would create a cycle")
+        seen.add(cursor.id)
+        if cursor.merged_into_id is None:
+            break
+        cursor = session.get(CustomerEquipment, cursor.merged_into_id)
+        if cursor is None:
+            raise ValueError("equipment link chain is invalid")
+    else:
+        raise ValueError("equipment link chain exceeds maximum depth")
+    if source.merged_into_id is not None:
+        raise ValueError("source equipment is already linked")
+    seen = {source.id}
+    cursor = target
+    for _ in range(100):
+        if cursor.id in seen:
+            raise ValueError("equipment link would create a cycle")
+        seen.add(cursor.id)
+        if cursor.merged_into_id is None:
+            break
+        cursor = session.get(CustomerEquipment, cursor.merged_into_id)
+        if cursor is None:
+            raise ValueError("equipment link chain is invalid")
+    else:
+        raise ValueError("equipment link chain exceeds maximum depth")
+    source.merged_into_id = target.id
+    source.merged_by = actor
+    record_audit(
+        session,
+        actor=actor,
+        action="customer.equipment_linked",
+        entity="customer_equipment",
+        entity_id=str(source.id),
+        before={"merged_into_id": None, "merged_by": None},
+        after={"merged_into_id": target.id, "merged_by": actor},
+    )
+    return source
+
+
+def list_linked_equipment_mentions(
+    session: Session, equipment_id: int
+) -> list[CustomerEquipment]:
+    """Return retained source mentions linked to the confirmed equipment."""
+    return list(session.scalars(
+        select(CustomerEquipment)
+        .where(CustomerEquipment.merged_into_id == equipment_id)
+        .order_by(CustomerEquipment.created_at, CustomerEquipment.id)
+    ))
+
+
 def promote_captured_equipment(
     session: Session,
     customer: Customer,
@@ -589,10 +686,27 @@ def promote_captured_equipment(
     if equipment_type is None and details is None:
         return None
 
-    equipment = session.scalar(
-        select(CustomerEquipment).where(
-            CustomerEquipment.source_conversation_id == conversation_id
+    # Only an unlinked pending mention for this conversation and this equipment type is
+    # eligible to be refreshed. A confirmed row is never selected, so chatbot inference can
+    # never rewrite what an operator verified, and a new mention is stored beside it.
+    conditions = [
+        CustomerEquipment.source_conversation_id == conversation_id,
+        CustomerEquipment.identification_status == "pending",
+        CustomerEquipment.merged_into_id.is_(None),
+    ]
+    if equipment_type is not None:
+        # A specific capture refreshes the mention of that same device, or the earlier vague
+        # mention of this conversation that still has no type.
+        conditions.append(
+            or_(
+                func.coalesce(CustomerEquipment.equipment_type, "") == equipment_type,
+                CustomerEquipment.equipment_type.is_(None),
+            )
         )
+    # A capture without a type has nothing to tell rows apart with, so it refreshes the
+    # conversation's single pending mention and keeps whatever type an operator set there.
+    equipment = session.scalar(
+        select(CustomerEquipment).where(*conditions).order_by(CustomerEquipment.id.desc())
     )
     if equipment is None:
         equipment = CustomerEquipment(
@@ -600,6 +714,7 @@ def promote_captured_equipment(
             source_conversation_id=conversation_id,
             equipment_type=equipment_type,
             details=details,
+            identification_status="pending",
         )
         session.add(equipment)
         session.flush()
@@ -616,6 +731,7 @@ def promote_captured_equipment(
 
     before = {"equipment_type": equipment.equipment_type, "details": equipment.details}
     equipment.customer_id = customer.id
+    equipment.identification_status = "pending"
     if equipment_type is not None:
         equipment.equipment_type = equipment_type
     if details is not None:

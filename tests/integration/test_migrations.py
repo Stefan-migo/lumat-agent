@@ -825,6 +825,8 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("069_panel_sessions",),
         ("070_session_safety",),
         ("071_simulation_isolation",),
+        ("072_equipment_identity",),
+        ("073_equipment_mention_uniqueness",),
     ]
 
 
@@ -1014,6 +1016,34 @@ def test_case_amount_is_nullable_numeric_without_default(migrated_db, admin_conn
     assert column == ("numeric", "YES", None)
 
 
+def test_migration_072_marks_existing_equipment_unverified(tmp_path):
+    with _scratch_migration_db(tmp_path, 71, 72) as (conn, apply_072, _):
+        customer_id = conn.execute(
+            "INSERT INTO customers (phone_e164) VALUES ('+56907200001') RETURNING id"
+        ).fetchone()[0]
+        equipment_id = conn.execute(
+            "INSERT INTO customer_equipment (customer_id, equipment_type, details) "
+            "VALUES (%s, 'calefont', 'legacy mention') RETURNING id",
+            (customer_id,),
+        ).fetchone()[0]
+
+        result = apply_072()
+        assert result.returncode == 0, f"072 failed:\\n{result.stdout}\\n{result.stderr}"
+        assert conn.execute(
+            "SELECT identification_status, merged_into_id, merged_by, details "
+            "FROM customer_equipment WHERE id = %s", (equipment_id,)
+        ).fetchone() == ("unverified", None, None, "legacy mention")
+        assert conn.execute(
+            "SELECT column_default FROM information_schema.columns "
+            "WHERE table_name='customer_equipment' AND column_name='identification_status'"
+        ).fetchone() == (None,)
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                "UPDATE customer_equipment SET identification_status='invalid' WHERE id=%s",
+                (equipment_id,),
+            )
+
+
 # --- tables ----------------------------------------------------------------
 
 def test_all_tables_exist(migrated_db, admin_conn):
@@ -1184,7 +1214,8 @@ def test_app_role_full_crud_on_customer_equipment(migrated_db, app_conn):
         "SELECT id FROM customers WHERE phone_e164 = '+56922222223'"
     ).fetchone()[0]
     app_conn.execute(
-        "INSERT INTO customer_equipment (customer_id, details) VALUES (%s, 'capture')",
+        "INSERT INTO customer_equipment (customer_id, details, identification_status) "
+        "VALUES (%s, 'capture', 'pending')",
         (customer_id,),
     )
     app_conn.execute(

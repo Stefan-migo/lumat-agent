@@ -124,6 +124,9 @@ export interface CustomerEquipment {
   age: string | null;
   details: string | null;
   source_conversation_id: number | null;
+  identification_status: 'confirmed' | 'pending' | 'unverified';
+  merged_into_id: number | null;
+  merged_by: string | null;
   created_at: string | null;
   updated_at: string | null;
 }

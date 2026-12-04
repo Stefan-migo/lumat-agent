@@ -520,12 +520,9 @@ class CustomerEquipment(Base):
     __tablename__ = "customer_equipment"
     __table_args__ = (
         Index("idx_customer_equipment_customer_id", "customer_id"),
-        Index(
-            "uq_customer_equipment_source_conversation",
-            "source_conversation_id",
-            unique=True,
-            postgresql_where="source_conversation_id IS NOT NULL",
-        ),
+        # Conversation uniqueness moved to migration 072: one unlinked pending mention per
+        # conversation and equipment type, so a confirmed row cannot block a fresh mention.
+        Index("idx_customer_equipment_source_conversation", "source_conversation_id"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -540,6 +537,14 @@ class CustomerEquipment(Base):
     source_conversation_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("conversations.id")
     )
+    # No server default: legacy rows are backfilled explicitly by migration 072. The ORM
+    # default keeps a forgotten insert from claiming a human verified it — it becomes a
+    # pending mention instead, which an operator still has to confirm.
+    identification_status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    merged_into_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("customer_equipment.id")
+    )
+    merged_by: Mapped[str | None] = mapped_column(String(100))
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

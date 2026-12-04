@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Archive, ArrowLeftRight, BriefcaseBusiness, CalendarDays, CalendarX, CircleAlert, Clock3, Copy, Check, ChevronRight, FileText, Home, Mail, MapPin, MessageSquare, NotebookPen, Pencil, Phone, RefreshCw, ShieldCheck, Smartphone, Thermometer, UserRound, CircleDollarSign, Trash2, X, Bot, ArrowDownLeft, ArrowUpRight } from "lucide-react";
-import { addClientNote, ApiError, apiFetch, archiveCase, archiveCustomer, cancelAppointment, changeClientState, closeAppointment, createClientEquipment, deleteClientNote, fetchClients, getConversation, listClientEquipment, mergeClient, postJson, previewClientMerge, resolveMemoryRelation, unarchiveCase, unarchiveCustomer, updateCaseAmount, updateClientEquipment, updateClientNote, updateCustomerConsent, updateCustomerProfile, type CustomerEquipmentUpdate } from "../../api";
+import { addClientNote, ApiError, apiFetch, archiveCase, archiveCustomer, cancelAppointment, changeClientState, closeAppointment, createClientEquipment, confirmClientEquipment, deleteClientNote, fetchClients, getConversation, listClientEquipment, listLinkedEquipmentMentions, linkClientEquipment, mergeClient, postJson, previewClientMerge, resolveMemoryRelation, unarchiveCase, unarchiveCustomer, updateCaseAmount, updateClientEquipment, updateClientNote, updateCustomerConsent, updateCustomerProfile, type CustomerEquipmentUpdate } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
 import type { Appointment, ClientFichaResponse, ClientMergePreview, Customer, CustomerEquipment, CustomerProfileUpdateRequest, CustomerState, Memory, MemoryRelation, MemoryRelationKind, MemoriesResponse, PendingMemoryRelationsResponse } from "../../types";
 import { ClientMemories } from "../domain/ClientMemories";
@@ -46,6 +46,7 @@ const DATE_TIME_FORMAT = new Intl.DateTimeFormat("es-CL", { dateStyle: "short", 
 const CLP_FORMAT = new Intl.NumberFormat("es-CL", { style: "currency", currency: "CLP", maximumFractionDigits: 0 });
 const MESSAGE_PREVIEW = 10;
 const HISTORY_PAGE_SIZE = 10;
+const EQUIPMENT_PREVIEW_LIMIT = 5;
 const INVALID_AMOUNT_MESSAGE = "Ingresa un monto CLP válido y no negativo";
 /** `undefined` = the typed text is not a non-negative CLP amount; `null` = clear the stored amount. */
 const parseCaseAmount = (raw: string): number | null | undefined => {
@@ -165,6 +166,12 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [archiveFeedback, setArchiveFeedback] = useState<Feedback | null>(null);
   const [customerMutation, setCustomerMutation] = useState<"profile" | "consent" | "archive" | null>(null);
   const [equipmentRefresh, setEquipmentRefresh] = useState(0);
+  const [equipmentExpanded, setEquipmentExpanded] = useState(false);
+  const [equipmentLinkTarget, setEquipmentLinkTarget] = useState<CustomerEquipment | null>(null);
+  const [equipmentLinkSelection, setEquipmentLinkSelection] = useState("");
+  const [equipmentHistoryTarget, setEquipmentHistoryTarget] = useState<number | null>(null);
+  const [equipmentMentionHistory, setEquipmentMentionHistory] = useState<CustomerEquipment[]>([]);
+  const [equipmentLinkMutation, setEquipmentLinkMutation] = useState(false);
   const [equipmentOpen, setEquipmentOpen] = useState(false);
   const [editingEquipment, setEditingEquipment] = useState<CustomerEquipment | null>(null);
   const [equipmentForm, setEquipmentForm] = useState<CustomerEquipmentUpdate>({ equipment_type: "", brand: "", model: "", age: "", details: "" });
@@ -345,6 +352,40 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     setEquipmentForm({ equipment_type: current?.equipment_type ?? "", brand: current?.brand ?? "", model: current?.model ?? "", age: current?.age ?? "", details: current?.details ?? "" });
     setEquipmentFeedback(null);
     setEquipmentOpen(true);
+  };
+  const confirmEquipment = async (entry: CustomerEquipment) => {
+    if (fichaCustomerId === undefined || equipmentLinkMutation) return;
+    setEquipmentFeedback(null);
+    setEquipmentLinkMutation(true);
+    try {
+      await confirmClientEquipment(fichaCustomerId, entry.id);
+      setEquipmentRefresh((value) => value + 1);
+    } catch (error) { setEquipmentFeedback({ tone: "danger", ...safeError(error, "equipo") }); }
+    finally { setEquipmentLinkMutation(false); }
+  };
+  const submitEquipmentLink = async () => {
+    if (fichaCustomerId === undefined || !equipmentLinkTarget || !equipmentLinkSelection || equipmentLinkMutation) return;
+    setEquipmentFeedback(null);
+    setEquipmentLinkMutation(true);
+    try {
+      await linkClientEquipment(fichaCustomerId, equipmentLinkTarget.id, Number(equipmentLinkSelection));
+      setEquipmentLinkTarget(null);
+      setEquipmentLinkSelection("");
+      setEquipmentRefresh((value) => value + 1);
+    } catch (error) { setEquipmentFeedback({ tone: "danger", ...safeError(error, "equipo") }); }
+    finally { setEquipmentLinkMutation(false); }
+  };
+  const toggleEquipmentHistory = async (entry: CustomerEquipment) => {
+    if (equipmentHistoryTarget === entry.id) {
+      setEquipmentHistoryTarget(null);
+      return;
+    }
+    if (fichaCustomerId === undefined) return;
+    try {
+      const response = await listLinkedEquipmentMentions(fichaCustomerId, entry.id);
+      setEquipmentMentionHistory(response.mentions);
+      setEquipmentHistoryTarget(entry.id);
+    } catch (error) { setEquipmentFeedback({ tone: "danger", ...safeError(error, "equipo") }); }
   };
   const saveEquipment = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -782,15 +823,35 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
                <header className="client-ficha__card-heading"><h2>Equipos</h2><Button variant="secondary" disabled={customerId === undefined || equipmentMutation} onClick={() => openEquipment()}>＋ Agregar equipo</Button></header>
               {equipmentData.state === "loading" ? <p role="status">Cargando equipos…</p> : null}
               {equipmentData.state === "error" || equipmentData.state === "denied" ? <StateMessage tone="danger" role="alert" title="No pudimos cargar los equipos" /> : null}
-              {equipmentRows.length ? <ul className="client-ficha__equipment-list">
-                 {equipmentRows.map((entry) => <li className="client-ficha__equipment-row" key={entry.id}>
-                   <div className="client-ficha__equipment-eyebrow">{entry.equipment_type ? <Badge>{EQUIPMENT_TYPE_LABELS[entry.equipment_type] ?? entry.equipment_type}</Badge> : <span>Sin especificar</span>}</div>
-                   <strong>{[entry.brand, entry.model, entry.age].filter(Boolean).join(" · ") || "Sin datos estructurados"}</strong>
-                   {entry.details ? <p>{entry.details}</p> : null}
-                   <Button variant="secondary" disabled={equipmentMutation} onClick={() => openEquipment(entry)}>Editar equipo</Button>
-                 </li>)}
-               </ul> : equipmentData.state === "empty" || equipmentData.state === "ready" ? <div className="client-ficha__equipment-empty"><Thermometer aria-hidden="true" /><strong>Sin equipos registrados</strong><Button variant="secondary" disabled={customerId === undefined || equipmentMutation} onClick={() => openEquipment()}>Agregar equipo</Button></div> : null}
-              {equipmentOpen ? null : <LocalFeedback feedback={equipmentFeedback} />}
+              {equipmentRows.filter((entry) => entry.merged_into_id === null).length ? <>
+                <ul className="client-ficha__equipment-list">
+                  {(equipmentExpanded ? equipmentRows : equipmentRows.slice(0, EQUIPMENT_PREVIEW_LIMIT)).map((entry) => <li className="client-ficha__equipment-row" key={entry.id}>
+                    <div className="client-ficha__equipment-eyebrow">
+                      {entry.equipment_type ? <Badge>{EQUIPMENT_TYPE_LABELS[entry.equipment_type] ?? entry.equipment_type}</Badge> : <span>Sin especificar</span>}
+                      {entry.identification_status === "pending" ? <Badge tone="warning">Pendiente de identificación</Badge> : entry.identification_status === "unverified" ? <Badge tone="neutral">Sin verificar</Badge> : <Badge tone="success">Confirmado</Badge>}
+                    </div>
+                    <strong>{[entry.brand, entry.model, entry.age].filter(Boolean).join(" · ") || "Sin datos estructurados"}</strong>
+                    {entry.details ? <p>{entry.details}</p> : null}
+                    {entry.source_conversation_id !== null ? <small>Conversación #{entry.source_conversation_id} · {formatIdentityDate(entry.created_at)}</small> : null}
+                    <div className="client-ficha__equipment-actions">
+                      <Button variant="secondary" disabled={equipmentMutation} onClick={() => openEquipment(entry)}>Editar equipo</Button>
+                      {entry.identification_status !== "confirmed" ? <>
+                        <Button variant="secondary" disabled={equipmentLinkMutation || customerId === undefined} onClick={() => void confirmEquipment(entry)}>Confirmar identificación</Button>
+                        <Button variant="secondary" disabled={equipmentLinkMutation || customerId === undefined || !equipmentRows.some((row) => row.identification_status === "confirmed" && row.merged_into_id === null)} onClick={() => { setEquipmentLinkTarget(entry); setEquipmentLinkSelection(""); setEquipmentFeedback(null); }}>Vincular mención</Button>
+                      </> : <Button variant="secondary" disabled={customerId === undefined} onClick={() => void toggleEquipmentHistory(entry)}>{equipmentHistoryTarget === entry.id ? "Ocultar menciones" : "Ver menciones vinculadas"}</Button>}
+                    </div>
+                    {equipmentHistoryTarget === entry.id ? <div className="client-ficha__equipment-history" aria-label="Historial de menciones vinculadas">
+                      {equipmentMentionHistory.length ? equipmentMentionHistory.map((mention) => <article className="client-ficha__equipment-history-row" key={mention.id}>
+                        <strong>{mention.equipment_type ? EQUIPMENT_TYPE_LABELS[mention.equipment_type] ?? mention.equipment_type : "Mención de conversación"}</strong>
+                        {mention.details ? <p>{mention.details}</p> : null}
+                        <small>Conversación #{mention.source_conversation_id ?? "—"} · {formatIdentityDate(mention.created_at)} · Vinculada por {mention.merged_by ?? "—"}</small>
+                      </article>) : <p>No hay menciones vinculadas.</p>}
+                    </div> : null}
+                  </li>)}
+                </ul>
+                {equipmentRows.length > EQUIPMENT_PREVIEW_LIMIT ? <Button variant="tertiary" onClick={() => setEquipmentExpanded((value) => !value)}>{equipmentExpanded ? "Ver menos" : `Ver todos (${equipmentRows.length})`}</Button> : null}
+              </> : equipmentData.state === "empty" || equipmentData.state === "ready" ? <div className="client-ficha__equipment-empty"><Thermometer aria-hidden="true" /><strong>Sin equipos registrados</strong><Button variant="secondary" disabled={customerId === undefined || equipmentMutation} onClick={() => openEquipment()}>Agregar equipo</Button></div> : null}
+              {equipmentOpen || equipmentLinkTarget ? null : <LocalFeedback feedback={equipmentFeedback} />}
             </Card>
           </section>
           <Dialog open={equipmentOpen} onClose={() => setEquipmentOpen(false)} title={editingEquipment ? "Editar equipo" : "Agregar equipo"} icon={Smartphone} description="Registra un equipo asociado al cliente.">
@@ -801,6 +862,25 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
               <LocalFeedback feedback={equipmentFeedback} />
               <footer><Button type="button" variant="secondary" onClick={() => setEquipmentOpen(false)}>Cancelar</Button><Button type="submit" disabled={equipmentMutation}>{equipmentMutation ? "Guardando…" : editingEquipment ? "Guardar equipo" : "Agregar equipo"}</Button></footer>
             </form>
+          </Dialog>
+          <Dialog open={equipmentLinkTarget !== null} onClose={() => setEquipmentLinkTarget(null)} title="Vincular mención" icon={ArrowLeftRight} description="Asocia esta mención con un equipo confirmado del mismo cliente.">
+            <div className="client-ficha-dialog">
+              {equipmentLinkTarget ? <p>{equipmentLinkTarget.details ?? equipmentLinkTarget.equipment_type ?? "Mención de conversación"}</p> : null}
+              <Select
+                label="Equipo identificado"
+                value={equipmentLinkSelection}
+                onChange={(event) => setEquipmentLinkSelection(event.target.value)}
+                options={[
+                  { value: "", label: "Selecciona un equipo confirmado" },
+                  ...equipmentRows.filter((row) => row.identification_status === "confirmed" && row.merged_into_id === null).map((row) => ({
+                    value: String(row.id),
+                    label: [row.equipment_type, row.brand, row.model].filter(Boolean).join(" · ") || `Equipo #${row.id}`,
+                  })),
+                ]}
+              />
+              <LocalFeedback feedback={equipmentFeedback} />
+              <footer><Button variant="secondary" disabled={equipmentLinkMutation} onClick={() => setEquipmentLinkTarget(null)}>Cancelar</Button><Button disabled={equipmentLinkMutation || !equipmentLinkSelection} onClick={() => void submitEquipmentLink()}>{equipmentLinkMutation ? "Vinculando…" : "Vincular equipo"}</Button></footer>
+            </div>
           </Dialog>
 
           <button type="button" className="client-ficha__history-entry" onClick={() => setHistoryOpen(true)}>

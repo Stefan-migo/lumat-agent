@@ -285,6 +285,9 @@ export type CustomerEquipmentUpdate = Partial<Pick<CustomerEquipment, 'equipment
 export const listClientEquipment = (clientId: number) => apiFetch<{ equipment: CustomerEquipment[] }>(`/panel/api/clients/${clientId}/equipment`);
 export const createClientEquipment = (clientId: number, body: CustomerEquipmentUpdate) => postJson<{ equipment: CustomerEquipment }>(`/panel/api/clients/${clientId}/equipment`, body);
 export const updateClientEquipment = (clientId: number, equipmentId: number, body: CustomerEquipmentUpdate) => patchJson<{ equipment: CustomerEquipment }>(`/panel/api/clients/${clientId}/equipment/${equipmentId}`, body);
+export const confirmClientEquipment = (clientId: number, equipmentId: number) => postJson<{ equipment: CustomerEquipment }>(`/panel/api/clients/${clientId}/equipment/${equipmentId}/confirm`);
+export const linkClientEquipment = (clientId: number, equipmentId: number, targetId: number) => postJson<{ equipment: CustomerEquipment }>(`/panel/api/clients/${clientId}/equipment/${equipmentId}/link`, { target_id: targetId });
+export const listLinkedEquipmentMentions = (clientId: number, equipmentId: number) => apiFetch<{ mentions: CustomerEquipment[] }>(`/panel/api/clients/${clientId}/equipment/${equipmentId}/mentions`);
 export const resolveMemoryRelation = (customerId: number, relationId: number, relation: MemoryRelationKind) => postJson<{ ok: true; relation: MemoryRelation }>(`/panel/api/clients/${customerId}/memory-relations/${relationId}`, { relation });
 export const listAutomationRules = () => apiFetch<AutomationRulesResponse>('/panel/api/automation-rules');
 export const getAutomationRule = (id: number) => apiFetch<AutomationRuleResponse>(`/panel/api/automation-rules/${id}`);
