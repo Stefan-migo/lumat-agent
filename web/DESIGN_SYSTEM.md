@@ -426,6 +426,7 @@ Do not add autonomous-resolution, response-time, satisfaction, or revenue metric
 - `Seleccionar esta página` means the visible current page only. Count, confirmation, and archive/restore targets must agree exactly; reset bulk selection when its search, filters, or page changes and never restore it when returning from a ficha. Keep the visible result range accurate, for example `11–20 de 34`.
 - The ficha groups identity, consent, state control, notes, and history.
 - The ficha's visit and conversation histories paginate on the server and stay recent-first. Keep the visible range and the pager at every width: this page overrides the shared footer that otherwise hides both below 40rem, because a history nobody can page is not a mobile variant.
+- The ficha fits a 320px viewport. Pin this page's content grid to `minmax(0, 1fr)`: the shared `.page-frame__content` declares no column, so its implicit `auto` track otherwise grows to the widest card's min-content and cuts every card at the edge. Let the identity row wrap instead of pushing its actions out, and wrap the four section tabs onto a second line rather than scrolling the last section out of reach. Fix the page's own track; never hide the excess on the shared container.
 - Destructive or blocking customer-state changes require clear consequences and recovery guidance.
 
 ### Agenda
