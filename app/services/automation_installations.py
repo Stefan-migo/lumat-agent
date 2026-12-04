@@ -1,9 +1,11 @@
 """Persistence and compilation of installed automation recipes."""
 
-from sqlalchemy import delete, select
+from datetime import datetime, timezone
+
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from app.models import AutomationExecution, AutomationInstallation, AutomationRule
+from app.models import AutomationExecution, AutomationInstallation, AutomationRule, NotificationOperation
 from app.services.audit import record_audit
 from app.services.recipes import get_recipe
 
@@ -21,6 +23,8 @@ def installation_snapshot(installation: AutomationInstallation) -> dict:
         "created_by": installation.created_by,
         "created_at": installation.created_at.isoformat() if installation.created_at else None,
         "updated_at": installation.updated_at.isoformat() if installation.updated_at else None,
+        "removed_at": installation.removed_at.isoformat() if installation.removed_at else None,
+        "removed_by": installation.removed_by,
     }
 
 
@@ -59,7 +63,7 @@ def install(
     recipe = get_recipe(recipe_id)
     if recipe is None:
         raise ValueError("unknown recipe")
-    if session.scalar(select(AutomationInstallation).where(AutomationInstallation.recipe_id == recipe_id)) is not None:
+    if session.scalar(select(AutomationInstallation).where(AutomationInstallation.recipe_id == recipe_id, AutomationInstallation.removed_at.is_(None))) is not None:
         raise RecipeAlreadyInstalled("recipe already installed")
     validated = recipe.validate_parameters(parameters)
     installation = AutomationInstallation(recipe_id=recipe_id, parameters=validated, enabled=enabled, created_by=actor)
@@ -83,13 +87,46 @@ def update_parameters(session: Session, installation: AutomationInstallation, pa
     return installation
 
 
+def _lock_installation(session: Session, installation_id: int) -> AutomationInstallation:
+    installation = session.scalar(select(AutomationInstallation).where(AutomationInstallation.id == installation_id).with_for_update())
+    if installation is None:
+        raise ValueError("automation installation not found")
+    return installation
+
+
+def cancellation_counts(session: Session, installation: AutomationInstallation) -> dict[str, int]:
+    operation_ids = select(AutomationExecution.operation_id).join(AutomationRule, AutomationRule.id == AutomationExecution.rule_id).where(
+        AutomationRule.installation_id == installation.id, AutomationExecution.operation_id.is_not(None)
+    ).distinct()
+    pending = int(session.scalar(select(func.count()).select_from(NotificationOperation).where(
+        NotificationOperation.id.in_(operation_ids), NotificationOperation.status.in_(("pending", "retryable"))
+    )) or 0)
+    in_flight = int(session.scalar(select(func.count()).select_from(NotificationOperation).where(
+        NotificationOperation.id.in_(operation_ids), NotificationOperation.status == "sending"
+    )) or 0)
+    return {"cancelled": pending, "in_flight": in_flight}
+
+
+def cancel_pending(session: Session, installation: AutomationInstallation) -> dict[str, int]:
+    counts = cancellation_counts(session, installation)
+    operation_ids = select(AutomationExecution.operation_id).join(AutomationRule, AutomationRule.id == AutomationExecution.rule_id).where(
+        AutomationRule.installation_id == installation.id, AutomationExecution.operation_id.is_not(None)
+    )
+    session.execute(update(NotificationOperation).where(
+        NotificationOperation.id.in_(operation_ids), NotificationOperation.status.in_(("pending", "retryable"))
+    ).values(status="cancelled", error="Automation deactivated before sending"))
+    return counts
+
+
 def set_enabled(session: Session, installation: AutomationInstallation, enabled: bool, *, actor: str) -> AutomationInstallation:
+    installation = _lock_installation(session, installation.id)
     before = installation_snapshot(installation)
     installation.enabled = enabled
     _compile(session, installation, actor)
+    counts = cancel_pending(session, installation) if not enabled else {"cancelled": 0, "in_flight": 0}
     session.flush()
     action = "automation.installation.enable" if enabled else "automation.installation.disable"
-    record_audit(session, actor=actor, action=action, entity="automation_installation", entity_id=str(installation.id), before=before, after=installation_snapshot(installation))
+    record_audit(session, actor=actor, action=action, entity="automation_installation", entity_id=str(installation.id), before=before, after={**installation_snapshot(installation), **counts})
     return installation
 
 
@@ -98,18 +135,23 @@ def get_installation(session: Session, installation_id: int) -> AutomationInstal
 
 
 def list_installations(session: Session) -> list[AutomationInstallation]:
-    return list(session.scalars(select(AutomationInstallation).order_by(AutomationInstallation.id)))
+    return list(session.scalars(select(AutomationInstallation).where(AutomationInstallation.removed_at.is_(None)).order_by(AutomationInstallation.id)))
 
 
-def uninstall(session: Session, installation: AutomationInstallation, *, actor: str) -> None:
-    """Remove an installation together with its compiled rule and that rule's history."""
+def uninstall(session: Session, installation: AutomationInstallation, *, actor: str) -> dict[str, int]:
+    """Logically remove an installation while preserving its full execution history."""
+    installation = _lock_installation(session, installation.id)
     before = installation_snapshot(installation)
-    installation_id = installation.id
-    rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation_id))
+    now = datetime.now(timezone.utc)
+    installation.enabled = False
+    installation.removed_at = now
+    installation.removed_by = actor
+    rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id).with_for_update())
     if rule is not None:
-        session.execute(delete(AutomationExecution).where(AutomationExecution.rule_id == rule.id))
-        session.delete(rule)
-        session.flush()
-    session.delete(installation)
+        rule.enabled = False
+        rule.removed_at = now
+        rule.removed_by = actor
+    counts = cancel_pending(session, installation)
     session.flush()
-    record_audit(session, actor=actor, action="automation.installation.delete", entity="automation_installation", entity_id=str(installation_id), before=before)
+    record_audit(session, actor=actor, action="automation.installation.remove", entity="automation_installation", entity_id=str(installation.id), before=before, after={**installation_snapshot(installation), **counts})
+    return counts

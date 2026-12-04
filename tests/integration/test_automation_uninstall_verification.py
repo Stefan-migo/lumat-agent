@@ -32,18 +32,19 @@ def test_isolation_and_dependency_order(migrated_db):
         a_id, b_id, rule_a_id, rule_b_id = a.id, b.id, rule_a.id, rule_b.id
         uninstall(session, a, actor="admin")
         session.flush()
-        assert session.get(AutomationInstallation, a_id) is None
-        assert session.scalar(select(AutomationRule).where(AutomationRule.id == rule_a_id)) is None
-        assert session.scalars(select(AutomationExecution).where(AutomationExecution.rule_id == rule_a_id)).all() == []
+        assert session.get(AutomationInstallation, a_id).removed_at is not None
+        assert session.get(AutomationInstallation, a_id).removed_by == "admin"
+        assert session.scalar(select(AutomationRule).where(AutomationRule.id == rule_a_id)).removed_at is not None
+        assert len(session.scalars(select(AutomationExecution).where(AutomationExecution.rule_id == rule_a_id)).all()) == 1
         assert session.get(AutomationInstallation, b_id) is not None
         assert session.scalar(select(AutomationRule).where(AutomationRule.id == rule_b_id)) is not None
         survivors = session.scalars(select(AutomationExecution).where(AutomationExecution.rule_id == rule_b_id)).all()
         assert len(survivors) == 1 and survivors[0].execution_key == "probe:b"
-        assert len(session.scalars(select(AuditLog).where(AuditLog.action == "automation.installation.delete")).all()) == 1
+        assert len(session.scalars(select(AuditLog).where(AuditLog.action == "automation.installation.remove")).all()) == 1
         session.commit()
 
 
-def test_disabled_blocks_reinstall_until_uninstalled(migrated_db):
+def test_logically_removed_installation_allows_reinstall(migrated_db):
     with SessionLocal() as session:
         inst = _install(session, A, enabled=False)
         assert inst.enabled is False

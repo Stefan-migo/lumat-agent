@@ -38,15 +38,19 @@ def test_admin_ok_and_single_audit_snapshot(client, make_user):
     _login(client, make_user, "probe-admin2", "pw", "admin")
     created = _create(client, A)
     resp = client.delete(f"{URL}/{created['id']}")
-    assert resp.status_code == 200 and resp.json() == {"ok": True}
+    assert resp.status_code == 200 and resp.json() == {"ok": True, "cancelled": 0, "in_flight": 0}
     with SessionLocal() as session:
-        rows = session.query(AuditLog).filter_by(action="automation.installation.delete").all()
+        rows = session.query(AuditLog).filter_by(action="automation.installation.remove").all()
         assert len(rows) == 1
         row = rows[0]
         assert row.entity == "automation_installation" and row.entity_id == str(created["id"]) and row.actor == "probe-admin2"
         assert row.before == {"id": created["id"], "recipe_id": A, "parameters": {"channel": "whatsapp"}, "enabled": False,
-                              "created_by": "probe-admin2", "created_at": row.before["created_at"], "updated_at": row.before["updated_at"]}
-        assert row.after is None
+                              "created_by": "probe-admin2", "created_at": row.before["created_at"], "updated_at": row.before["updated_at"],
+                              "removed_at": None, "removed_by": None}
+        assert row.after["removed_by"] == "probe-admin2"
+    with SessionLocal() as session:
+        assert session.query(AutomationInstallation).filter_by(id=created["id"]).one().removed_at is not None
+        assert session.query(AutomationRule).filter_by(installation_id=created["id"]).one().removed_at is not None
     assert client.delete(f"{URL}/{created['id']}").status_code == 404
 
 

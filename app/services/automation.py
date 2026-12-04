@@ -122,6 +122,14 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
         select(AutomationRule).where(AutomationRule.event_type == event.event_type)
     ).all()
     for rule in rules:
+        installation = None
+        if rule.installation_id is not None:
+            installation = session.scalar(select(AutomationInstallation).where(
+                AutomationInstallation.id == rule.installation_id
+            ).with_for_update())
+            rule = session.scalar(select(AutomationRule).where(AutomationRule.id == rule.id))
+            if installation is None or installation.removed_at is not None or not installation.enabled:
+                continue
         execution_key = f"automation:{rule.id}:event:{event.id}"
         existing = session.scalar(select(AutomationExecution).where(AutomationExecution.execution_key == execution_key))
         if existing is not None:
