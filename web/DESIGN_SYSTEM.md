@@ -465,6 +465,9 @@ outcome. It is work waiting for a decision, not a period, so it never becomes an
   the semantic surfaces (`--surface`, `--border`, `--fg-muted`) and no raw hex.
 - At narrow widths a row stacks — customer and service first, date second, actions full width — with
   touch targets of at least 44px.
+- The Conversaciones split view starts at `80rem`. Between the `40rem` table switch and `79.99rem`
+  the queue table keeps the full content width, and the thread replaces it instead of competing for
+  the same row.
 
 A section that presents a list of entities follows the grammar of the page it sits in
 (`Card`/`DataTable`/row-cards plus its own BEM block). Bare `<ul>`/`<li>` markup with no classes is an
@@ -472,9 +475,12 @@ unfinished surface, not a minimal one.
 
 ### Conversaciones and human inbox
 
-- At desktop widths, retain the queue beside the selected thread with independent scrolling, an explicit selection state, and the existing deep links. Below desktop widths, the queue and thread are separate screens; the thread has its own back action, including on direct entry.
-- List rows show customer, explicit conversation state, assignee, summary, freshness, and created date.
-- In the compact queue (mobile and the desktop split view), the customer, summary, and conversation metadata form one visually identifiable open action with a trailing chevron, a descriptive accessible name, and a touch target at least 44px tall. Keep opening the thread separate from queue actions such as taking or closing the conversation.
+- The queue is a five-column `DataTable` inside one `Card`: `Cliente y conversación`, `Estado y prioridad`, `Caso`, `Última actividad`, `Acciones`. Search and the assignee filter share one toolbar row at the top of that card, and the result range sits in its footer.
+- From `80rem` up, the queue and the selected thread share the width: the queue is pinned at `40rem` and the thread takes every remaining pixel (`minmax(0, 1fr)`), so the thread — where operators spend their time — is the surface that grows with the window. Both scroll independently, selection is explicit, and the existing deep links are kept; an empty selection keeps a placeholder. Below `80rem` the queue table owns the full content width and the thread is its own screen with its own back action, including on direct entry.
+- When the queue column cannot host the labelled row action, the action collapses to an icon button that keeps `aria-label` and `title` = `Tomar conversación` at a 44px target, and customer names truncate with `title` carrying the full value. Nothing in the card is clipped and the queue never scrolls horizontally.
+- The thread header is one row at `80rem` and above: avatar, customer name, `+phone · #id`, conversation state badge, the primary take action (only when takeable) and one overflow menu holding every other header action. The customer name has priority: the phone line and then the state badge collapse before the name truncates, and the badge uses the compact labels `Agente` / `Humana` for its narrow form while keeping the full state name as its accessible name.
+- List rows show customer, explicit conversation state, assignee, summary, freshness, and created date. Assignee and created date remain open: the conversation payload carries `responsible_id` without a name, and the reference shows neither field.
+- Below the shared `40rem` table switch the queue becomes compact cards: the customer, summary, and conversation metadata form one visually identifiable open action with a trailing chevron, a descriptive accessible name, and a touch target at least 44px tall. Keep opening the thread separate from queue actions such as taking or closing the conversation.
 - Group the conversation tabs, search, and assignee filter as one queue-control area. The tabs are filters and wrap rather than scroll horizontally, keeping every filter visible in split-view and mobile widths. `Cerradas` is the archive view requested with `state=closed`; live tabs exclude closed conversations. Show active filter context once, using removable chips; the query text stays in the search field. Let operators remove one filter without clearing the others; keep the Emergencias shortcut. Distinguish filtered-empty recovery from an empty inbox and from load errors.
 - Retain the queue's query, assignee, tab, and page while moving between the mobile queue and thread, without placing the phone search in the URL. Keep the result range visible and hide pagination controls when there is only one page.
 - A human-assigned row may receive a warning-tinted leading treatment, never a color-only highlight.

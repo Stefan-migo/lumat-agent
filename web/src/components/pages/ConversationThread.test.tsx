@@ -10,6 +10,15 @@ const migratedConversation = (id: number, state: Conversation['state'] = 'human'
 const conversations = [migratedConversation(101, 'bot'), migratedConversation(102, 'closed', '2026-08-02T08:15:00-04:00'), migratedConversation(103), migratedConversation(105, 'human', '2026-08-10T14:30:00-04:00')];
 const messages: Message[] = [{ id: 1, conversation_id: 101, direction: 'inbound', msg_type: 'text', text: 'Hello', media_url: null, created_at: '2026-08-20T08:15:00-04:00' }, { id: 2, conversation_id: 101, direction: 'outbound', msg_type: 'text', text: 'Reply', media_url: null, created_at: '2026-08-20T08:16:00-04:00' }];
 
+/** Stubs the wide split tier (`min-width: 80rem`) so the header renders its single overflow menu. */
+function stubWideTier() {
+  vi.stubGlobal('matchMedia', vi.fn((media: string) => ({ media, matches: media === '(min-width: 80rem)', addEventListener: vi.fn(), removeEventListener: vi.fn() })));
+}
+/** Stubs the phone tier the owner keeps as the reference (`max-width: 39.99rem`). */
+function stubNarrowTier() {
+  vi.stubGlobal('matchMedia', vi.fn((media: string) => ({ media, matches: media === '(max-width: 39.99rem)', addEventListener: vi.fn(), removeEventListener: vi.fn() })));
+}
+
 const thread = { conversation: { id: 9, customer_id: 4, wa_phone: '+5694', state: 'human', responsible_id: 7, version: 2, summary: 'Help', latest_inbound_at: '2026-08-27T10:00:00Z', reply_window_open: true, delivery_summary: { failed: 0, pending: 0, sending: 0, sent: 0, unknown: 0 }, last_message_at: '2026-08-27T10:00:00Z', created_at: '2026-08-27T09:00:00Z', closed_at: null }, messages: [{ id: 1, conversation_id: 9, direction: 'inbound' as const, msg_type: 'text', text: 'Hola', media_url: null, delivery_status: null, delivery_error: null, delivery_attempts: 0, last_attempt_at: null, delivered_at: null, created_at: '2026-08-27T09:00:00Z' }], messages_total: 1 };
 
 it('follows new messages without interrupting someone reading older messages', () => {
@@ -313,6 +322,7 @@ it('keeps conversation actions in the thread header and context actions-free', a
   const user = userEvent.setup();
   render(<ConversationThread data={{ ...thread, conversation: {
     ...thread.conversation,
+    state: 'bot',
     customer: { id: 4, name: 'María González', phone_e164: '+5694' },
     case: { id: 22, service: 'Urgencia', priority: 'high', status: 'open', emergency: true, summary: 'Needs help', acknowledged_at: null, closed_at: null },
     case_id: 22,
@@ -337,63 +347,113 @@ it('keeps conversation actions in the thread header and context actions-free', a
   }
 });
 
-// Native review R3-002 claimed the mobile menu omits emergency acknowledgement. It does not:
-// both menus are built by the same `conversationMenuItems`, which appends the acknowledge item
+// Native review R3-002 claimed the mobile menu omits emergency acknowledgement. It does not: the
+// single overflow menu is built by `conversationMenuItems`, which appends the acknowledge item
 // outside the per-view options. This locks the behaviour so a refactor cannot drop it.
-it('offers emergency acknowledgement from the mobile action menu', async () => {
-  const user = userEvent.setup();
-  render(<ConversationThread data={{ ...thread, conversation: {
-    ...thread.conversation,
-    customer: { id: 4, name: 'María González', phone_e164: '+5694' },
-    case: { id: 22, service: 'Urgencia', priority: 'high', status: 'open', emergency: true, summary: null, acknowledged_at: null, closed_at: null },
-    case_id: 22,
-    emergency: true,
-    acknowledged_at: null,
-  }, messages: thread.messages }} state="ready" interactive />);
+it('offers emergency acknowledgement from the narrow action menu', async () => {
+  stubNarrowTier();
+  try {
+    const user = userEvent.setup();
+    render(<ConversationThread data={{ ...thread, conversation: {
+      ...thread.conversation,
+      customer: { id: 4, name: 'María González', phone_e164: '+5694' },
+      case: { id: 22, service: 'Urgencia', priority: 'high', status: 'open', emergency: true, summary: null, acknowledged_at: null, closed_at: null },
+      case_id: 22,
+      emergency: true,
+      acknowledged_at: null,
+    }, messages: thread.messages }} state="ready" interactive />);
 
-  await user.click(screen.getByRole('button', { name: 'Más acciones de la conversación' }));
-  expect(await screen.findByRole('menuitem', { name: 'Reconocer emergencia' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Acciones de la conversación' }));
+    expect(await screen.findByRole('menuitem', { name: 'Reconocer emergencia' })).toBeInTheDocument();
+  } finally { vi.unstubAllGlobals(); }
 });
 
-// ODD panel-polish S1/S2 — the operator's own report about this band. On desktop the overflow menu
-// belongs at the end of the row, after take/info/client. On a phone the info control was dead: the
-// panel it toggles is `display: none` below the mobile breakpoint, so the chat information has to be
-// reachable from the overflow menu instead of from a button that does nothing.
-describe('conversation header action order', () => {
+// ODD conversaciones-tabla-escritorio S9/T9 — the wide split thread keeps one identity row: avatar,
+// name, phone/id, state, the primary take action and ONE overflow menu. Everything else the band used
+// to carry inline (client record, client details) lives inside that menu. The narrow tier keeps the
+// phone grammar the owner calls the reference: client record as its own control, take and chat
+// information inside the same single menu.
+describe('conversation header action surface', () => {
   const headerData = { ...thread, conversation: { ...thread.conversation, customer: { id: 4, name: 'María González', phone_e164: '+5694' } }, messages: thread.messages };
 
-  it('places the three-dot menu after take, info and client', () => {
-    render(<ConversationThread data={headerData} state="ready" interactive />);
-    const actions = document.querySelector('.conversation-thread__header-actions');
-    expect(actions).not.toBeNull();
-    const names = [...actions!.querySelectorAll('button')].map((button) => button.getAttribute('aria-label') ?? button.textContent?.trim() ?? '');
-    expect(names).toEqual([
-      'Tomar conversación',
-      'Detalles del cliente',
-      'Cliente',
-      'Acciones de la conversación',
-      'Más acciones de la conversación',
-    ]);
+  it('exposes exactly one overflow menu and keeps the customer record inside it', async () => {
+    stubWideTier();
+    try {
+      const user = userEvent.setup();
+      render(<ConversationThread data={headerData} state="ready" interactive />);
+      const header = document.querySelector('.conversation-thread__header');
+      expect(header).not.toBeNull();
+      expect(header!.querySelectorAll('.menu__trigger')).toHaveLength(1);
+
+      await user.click(screen.getByRole('button', { name: 'Acciones de la conversación' }));
+      const menu = document.querySelector('.menu__content');
+      expect(menu).not.toBeNull();
+      expect(menu).toContainElement(await screen.findByRole('menuitem', { name: 'Cliente' }));
+      expect(menu).toContainElement(screen.getByRole('menuitem', { name: 'Detalles del cliente' }));
+    } finally { vi.unstubAllGlobals(); }
   });
 
-  it('hides the take, info and desktop menu controls below the mobile breakpoint', () => {
+  it('shows the primary take action only while the conversation is takeable', () => {
+    const { unmount } = render(<ConversationThread data={{ ...headerData, conversation: { ...headerData.conversation, state: 'bot' } }} state="ready" interactive />);
+    expect(screen.getByRole('button', { name: 'Tomar conversación' })).toBeInTheDocument();
+    unmount();
+
+    render(<ConversationThread data={headerData} state="ready" interactive />);
+    expect(screen.queryByRole('button', { name: 'Tomar conversación' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the narrow tier grammar: one menu carrying take and the chat information', async () => {
+    stubNarrowTier();
+    try {
+      const user = userEvent.setup();
+      render(<ConversationThread data={{ ...headerData, conversation: { ...headerData.conversation, state: 'bot' } }} state="ready" interactive />);
+      expect(document.querySelectorAll('.conversation-thread__header .menu__trigger')).toHaveLength(1);
+      // The client record stays its own control on a phone, exactly as the owner's reference does.
+      expect(screen.getByRole('button', { name: 'Cliente' })).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Acciones de la conversación' }));
+      expect(await screen.findByRole('menuitem', { name: 'Tomar conversación' })).toBeInTheDocument();
+      expect(screen.getByRole('menuitem', { name: 'Información del chat' })).toBeInTheDocument();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('drops the inline secondary controls and forbids wrapping in the wide header', () => {
     const css = readFileSync(join(process.cwd(), 'src/components/pages/ConversationThread.css'), 'utf8');
-    const mobile = css.match(/@media \(max-width: 39\.99rem\) \{([\s\S]*?)\n\}/)?.[1] ?? '';
-    expect(mobile).not.toBe('');
-    for (const selector of ['.conversation-thread__take', '.conversation-thread__info', '.conversation-thread__menu--desktop']) {
-      expect(mobile).toMatch(new RegExp(`${selector.replace('.', '\\.')}[^{]*\\{\\s*display:\\s*none;`));
+    const wide = css.match(/@media \(min-width: 80rem\) \{([\s\S]*?)\n\}/)?.[1] ?? '';
+    expect(wide).not.toBe('');
+    expect(wide).toMatch(/\.conversation-thread__header\s*\{[^}]*flex-wrap:\s*nowrap;/s);
+    for (const selector of ['.conversation-thread__info', '.conversation-thread__client']) {
+      expect(wide).toMatch(new RegExp(`${selector.replace('.', '\\.')}[^{]*\\{\\s*display:\\s*none;`));
     }
-    expect(mobile).toMatch(/\.conversation-thread__menu--mobile[^{]*\{\s*display:\s*(?:flex|inline-flex|block);/);
   });
 
   it('opens the chat information from the overflow menu it now lives in', async () => {
-    const user = userEvent.setup();
-    render(<ConversationThread data={headerData} state="ready" interactive />);
-    await user.click(screen.getByRole('button', { name: 'Más acciones de la conversación' }));
-    await user.click(await screen.findByRole('menuitem', { name: 'Información del chat' }));
-    expect(await screen.findByRole('heading', { name: 'Información del chat' })).toBeInTheDocument();
-    expect(screen.getByRole('complementary', { name: /inspector de conversación/i })).toBeInTheDocument();
+    stubNarrowTier();
+    try {
+      const user = userEvent.setup();
+      render(<ConversationThread data={headerData} state="ready" interactive />);
+      await user.click(screen.getByRole('button', { name: 'Acciones de la conversación' }));
+      await user.click(await screen.findByRole('menuitem', { name: 'Información del chat' }));
+      expect(await screen.findByRole('heading', { name: 'Información del chat' })).toBeInTheDocument();
+      expect(screen.getByRole('complementary', { name: /inspector de conversación/i })).toBeInTheDocument();
+    } finally { vi.unstubAllGlobals(); }
   });
+});
+
+// ODD conversaciones-tabla-escritorio S10/T9 — the composer is one row: the reply field plus three
+// icon-only controls. The labels stay in the accessible name and in `title`, never in visible text.
+it('renders the composer controls as icon-only buttons that keep their accessible names', () => {
+  render(<ConversationThread data={thread} state="ready" interactive />);
+  const row = document.querySelector('.ai-agent-grammar__composer-row');
+  expect(row).not.toBeNull();
+
+  const controls = ['Adjuntar archivo', 'Grabar audio', 'Enviar respuesta'].map((name) => within(row as HTMLElement).getByRole('button', { name }));
+  for (const control of controls) {
+    expect(control.textContent?.trim(), `${control.getAttribute('aria-label')} shows a visible text label`).toBe('');
+    expect(control.getAttribute('title')?.trim(), `${control.getAttribute('aria-label')} has no title`).toBeTruthy();
+  }
+  // One row in reading order: field, attach, record, send.
+  expect([...row!.querySelectorAll('button')]).toEqual(controls);
 });
 
 it('gives every inspector details element its own summary', async () => {
@@ -562,5 +622,58 @@ describe('conversation mockup layout', () => {
     const speakers = document.querySelectorAll('.ai-agent-grammar__message-meta');
     expect(speakers).toHaveLength(1);
     expect(speakers[0]).toHaveTextContent('Lumat');
+  });
+});
+
+// ODD conversaciones-tabla-escritorio S9b/T10 — inside the one-line thread header the customer name
+// outranks the secondary chrome: the state chip shortens to its compact label and the `+phone · #id`
+// line steps out before the name truncates.
+describe('conversation header name priority', () => {
+  const namedThread = { ...thread, conversation: { ...thread.conversation, customer: { id: 4, name: 'María José Rodríguez', phone_e164: '+56912345678' } }, messages: thread.messages };
+
+  it('keeps one chip that carries both labels without touching the accessible state name', () => {
+    stubWideTier();
+    try {
+      render(<ConversationThread data={namedThread} state="ready" interactive />);
+      const header = document.querySelector('.conversation-thread__header') as HTMLElement;
+      const name = header.querySelector('h1') as HTMLElement;
+      expect(name.textContent).toBe('María José Rodríguez');
+      expect(name).toHaveAttribute('title', 'María José Rodríguez');
+
+      const chip = header.querySelector('.conversation-thread__state') as HTMLElement;
+      // The wrapper announces the full state at every width; the two labels are decorative.
+      expect(chip).toHaveAttribute('aria-label', 'Atención humana');
+      const full = chip.querySelector('.conversation-thread__state-long') as HTMLElement;
+      const short = chip.querySelector('.conversation-thread__state-short') as HTMLElement;
+      expect(full).toHaveAttribute('aria-hidden', 'true');
+      expect(full.textContent).toBe('Atención humana');
+      expect(short).toHaveAttribute('aria-hidden', 'true');
+      expect(short.textContent).toBe('Humana');
+      // The short label is not part of the taught vocabulary: it is the compact form of the same state.
+      expect(header.querySelectorAll('.conversation-thread__state .badge')).toHaveLength(2);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('collapses the phone line, then the chip, before it lets the name truncate', () => {
+    const css = readFileSync(join(process.cwd(), 'src/components/pages/ConversationThread.css'), 'utf8');
+    const wide = css.match(/@media \(min-width: 80rem\) \{([\s\S]*?)\n\}/)?.[1] ?? '';
+    expect(wide).not.toBe('');
+
+    // The heading — the width the name, the phone/id line and the chip share — is the size container
+    // the collapse order queries, so the pane and not the viewport decides.
+    expect(wide).toMatch(/\.conversation-thread__heading \{[^}]*container: heading \/ inline-size;/);
+    const metaThreshold = Number(wide.match(/@container heading \(max-width: ([\d.]+)rem\) \{\s*\.conversation-thread__header-meta \{ display: none;/)?.[1]);
+    const chipThreshold = Number(wide.match(/@container heading \(max-width: ([\d.]+)rem\) \{[^}]*\.conversation-thread__state-long \{ display: none;/)?.[1]);
+    expect(metaThreshold, 'the phone line has no collapse threshold').toBeGreaterThan(0);
+    expect(chipThreshold, 'the chip has no collapse threshold').toBeGreaterThan(0);
+    // The phone line steps out at the wider threshold, the chip shortens at the narrower one: neither
+    // is dropped before the name has to give way, and the name is only ever truncated (never wrapped).
+    expect(metaThreshold).toBeGreaterThan(chipThreshold);
+    expect(wide).toMatch(/\.conversation-thread__state-long \{ display: none; \}/);
+    expect(wide).toMatch(/\.conversation-thread__state-short \{ display: contents; \}/);
+    expect(css).toMatch(/\.conversation-thread__heading h1 \{[^}]*text-overflow: ellipsis;/);
+    expect(css).toMatch(/\.conversation-thread__heading h1 \{[^}]*white-space: nowrap;/);
+    // Nothing in the header wraps: it stays one row at most 56px tall (S9).
+    expect(wide).toMatch(/\.conversation-thread__header \{[^}]*flex-wrap: nowrap;/);
   });
 });

@@ -9,6 +9,12 @@
 /* Page identity header: one compact band (avatar + name + phone + state + actions) so the thread
    keeps the vertical space and the width. Design reference: the 2026-10-31 conversation mockup. */
 .conversation-thread__header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); margin-bottom: var(--space-3); }
+/* State chip of the identity row: never wraps, never shrinks. It carries two labels so the pane —
+   not the viewport — decides which one it can host (S9b): the compact one is display:none until
+   the heading query below swaps them, and `display: contents` keeps the chip a single 26px box. */
+.conversation-thread__state { display: inline-flex; flex: 0 0 auto; white-space: nowrap; }
+.conversation-thread__state-long { display: contents; }
+.conversation-thread__state-short { display: none; }
 .conversation-thread__header h1 { margin: 0; font-size: var(--text-xl); }
 .conversation-thread__back { flex: 0 0 auto; }
 .conversation-thread__hero-avatar { flex: 0 0 auto; width: calc(var(--space-8) * 1.5); height: calc(var(--space-8) * 1.5); font-size: var(--text-lg); }
@@ -16,8 +22,10 @@
 
 /* The conversation owns the whole content area. The shell gives the content cell a minmax(0, 1fr)
    row of a 100dvh grid, so once these three rules are in play the workspace takes the height that
-   is actually left instead of a fixed clamp that left dead space under the card. */
-.conversation-thread-page { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+   is actually left instead of a fixed clamp that left dead space under the card.
+   It is also the size container the header queries: the split pane, not the viewport, decides how
+   much the one-line identity band can carry (S9). */
+.conversation-thread-page { display: flex; flex-direction: column; height: 100%; min-height: 0; container: thread / inline-size; }
 .conversation-thread-page .page-frame__content { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
 .conversation-thread-page .conversation-workspace { flex: 1 1 auto; height: auto; min-height: 0; }
 /* Bubbles hug the card edges. The shared grammar centres a 52rem column for the assistant chat; a
@@ -70,12 +78,10 @@
 .ai-agent-grammar__header-copy { display: grid; flex: 1 1 auto; gap: var(--space-1); min-width: 0; }
 .ai-agent-grammar__header-copy h2 { margin: 0; font-size: var(--text-md); font-weight: var(--weight-semibold); }
 
-/* The header band orders its controls once, in the markup: take, info, client, overflow menu last
-   (owner request, panel-polish S1 — the three dots close the row). Narrow screens drop the take and
-   info controls and route the chat information through the overflow menu; see the mobile block. */
-.conversation-thread__menu { display: flex; flex-wrap: wrap; gap: var(--space-2); }
-.conversation-thread__menu--mobile { display: none; }
-
+/* One overflow menu per thread, built once in the markup and filled per tier by the component: the
+   wide split row carries the client record and the client details inside it (S9), the phone tier
+   carries take and the chat information instead. */
+.conversation-thread__menu { display: flex; align-items: center; gap: var(--space-1); }
 /* Composer: closed-window warning, locked row, closed note (reference ConversationThread.png). */
 .ai-agent-grammar__window-warning { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--warning-border); border-radius: var(--radius-md); background: var(--warning-bg); color: var(--warning); }
 .ai-agent-grammar__window-warning > svg { flex: 0 0 auto; }
@@ -83,7 +89,13 @@
 .ai-agent-grammar__window-warning strong { font-weight: var(--weight-semibold); }
 .ai-agent-grammar__window-warning span { color: var(--warning); font-size: var(--text-sm); }
 .ai-agent-grammar__composer { display: grid; gap: var(--space-3); }
-.ai-agent-grammar__composer-row { display: flex; align-items: center; gap: var(--space-3); }
+/* One-row composer (S10): the reply field then the icon-only controls, on a single 44px line. Only
+   the recording state wraps, because it adds its timer and two labelled controls. */
+.ai-agent-grammar__composer-row { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--space-2); }
+.ai-agent-grammar__composer-row:has([role="timer"]) { flex-wrap: wrap; }
+.ai-agent-grammar__composer-row:has([role="timer"]) .conversation-thread__media-tools { flex: 1 0 100%; }
+/* Icon-only composer controls: no visible text label, 44px touch target, name and tooltip kept. */
+.conversation-thread__icon-button { min-width: 44px; min-height: 44px; padding: 0; }
 .ai-agent-grammar__composer-field { position: relative; display: flex; flex: 1 1 auto; align-items: center; min-width: 0; }
 .ai-agent-grammar__composer-field .field { flex: 1 1 auto; min-width: 0; }
 .ai-agent-grammar__composer-row .btn { flex: 0 0 auto; align-self: center; }
@@ -91,11 +103,14 @@
 .ai-agent-grammar__composer--locked .field__label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .ai-agent-grammar__composer--locked .field__control { padding-left: calc(var(--space-3) + var(--icon-md) + var(--space-2)); resize: none; }
 .ai-agent-grammar__closed-note { margin: 0; color: var(--corp-fg-muted); font-size: var(--text-sm); }
-.conversation-thread__media-tools, .conversation-thread__selected-file { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.conversation-thread__media-tools { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--space-1); }
+.conversation-thread__selected-file { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .conversation-thread__file-input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .conversation-thread__selected-file { justify-content: space-between; padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-md); }
 .conversation-thread__selected-file .field { flex: 1 1 100%; }
-.conversation-thread__recording-help { color: var(--corp-fg-muted); font-size: var(--text-sm); }
+/* The disabled record button already carries this copy in its title; the inline line would break the
+   one-row composer, so it stays in the DOM for assistive technology only. */
+.conversation-thread__recording-help { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* Context inspector (reference ConversationThread.png): identity, linked case, captured data. */
 .ai-agent-grammar__inspector section { gap: var(--space-3); }
@@ -126,8 +141,7 @@
   /* The info control toggles a panel that is hidden at this width, so on a phone it did nothing.
      The chat information is the "Información del chat" item inside the overflow menu instead, and
      the menu stays the last control in the row (panel-polish S2). */
-  .conversation-thread__take, .conversation-thread__info, .conversation-thread__menu--desktop { display: none; }
-  .conversation-thread__menu--mobile { display: flex; }
+  .conversation-thread__take, .conversation-thread__info { display: none; }
 }
 
 /* The chat owns the available height: messages scroll independently of the reply controls. */
@@ -142,7 +156,7 @@
 .conversation-thread__heading h1 { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-thread__header-meta { color: var(--corp-fg-muted); font-size: var(--text-xs); }
 .conversation-thread-page .ai-agent-grammar__composer-field .field__label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.conversation-thread-page .ai-agent-grammar__composer-field textarea { min-height: 44px; max-height: 8rem; border-radius: var(--radius-lg); }
+.conversation-thread-page .ai-agent-grammar__composer-field textarea { height: 44px; min-height: 44px; max-height: 8rem; border-radius: var(--radius-lg); }
 .conversation-thread-page .ai-agent-grammar__composer-row .btn { min-width: 44px; min-height: 44px; }
 
 @media (max-width: 39.99rem) {
@@ -155,14 +169,45 @@
   .conversation-thread__client span { display: none; }
   .conversation-thread-page .ai-agent-grammar__composer-zone { padding: var(--space-2) var(--space-3) max(var(--space-2), env(safe-area-inset-bottom)); max-height: min(16rem, calc(var(--inbox-visible-height, 100dvh) * .55)); overflow-y: auto; }
   .conversation-thread__media-tools .btn { min-width: 44px; min-height: 44px; }
-  .conversation-thread__media-tools .btn:has(> span) { padding: 0; justify-content: center; }
-  .conversation-thread__media-tools .btn > span { display: none; }
 }
 @media (max-width: 39.99rem) {
   .conversation-thread-page .ai-agent-grammar__composer-row { gap: var(--space-1); }
   .conversation-thread__media-tools { gap: 0; }
-  .conversation-thread__media-tools .btn:has(> span) { border-color: transparent; background: transparent; }
-  .conversation-thread__recording-help { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  .ai-agent-grammar__composer-row:has([role="timer"]) { flex-wrap: wrap; }
-  .ai-agent-grammar__composer-row:has([role="timer"]) .conversation-thread__media-tools { flex: 1 0 100%; }
+  /* The phone keeps its quiet, borderless icon controls — the owner's reference composer. */
+  .conversation-thread__media-tools .conversation-thread__icon-button { border-color: transparent; background: transparent; }
+}
+
+/* One identity row from the split gate up (S9): avatar, truncated name, phone/id, state chip, the
+   primary take action and the three dots. Nothing wraps, and the secondary actions keep their
+   handlers while their inline controls leave the band for the menu the component fills.
+   The split pane — not the viewport — decides what the row can carry: the pane is only ~33rem wide at
+   1440 and ~23rem at the 80rem gate, so the phone/id line then the leading avatar step out before the
+   name is squeezed to nothing, and the primary action collapses to its icon (its label stays the
+   accessible name and the tooltip). */
+@media (min-width: 80rem) {
+  .conversation-thread__header { flex-wrap: nowrap; align-items: stretch; gap: var(--space-1); }
+  /* The heading is also the size container the collapse order queries: it is exactly the width the
+     customer name, the phone/id line and the state chip have to share (S9b). */
+  .conversation-thread__heading { display: flex; flex: 1 1 auto; flex-wrap: nowrap; align-items: center; gap: var(--space-2); overflow: hidden; container: heading / inline-size; }
+  .conversation-thread__heading h1 { flex: 0 1 auto; min-width: 0; }
+  .conversation-thread__header-meta { flex: 0 0 auto; white-space: nowrap; }
+  .conversation-thread__info, .conversation-thread__client { display: none; }
+  .conversation-thread__header-actions { gap: var(--space-1); }
+  @container thread (max-width: 40rem) {
+    .conversation-thread__take-label { display: none; }
+    .conversation-thread__take { min-width: 44px; min-height: 44px; padding: 0; justify-content: center; }
+  }
+  /* S9b — the name outranks the chrome. The phone/id line steps out at 34rem of heading, the state
+     chip shortens to its compact label at 26rem, and only below that does the name truncate. At 1440
+     the pane leaves a ~24rem heading, so a 20-character customer name renders in full. */
+  @container heading (max-width: 34rem) {
+    .conversation-thread__header-meta { display: none; }
+  }
+  @container heading (max-width: 26rem) {
+    .conversation-thread__state-long { display: none; }
+    .conversation-thread__state-short { display: contents; }
+  }
+  @container thread (max-width: 26rem) {
+    .conversation-thread__hero-avatar { display: none; }
+  }
 }

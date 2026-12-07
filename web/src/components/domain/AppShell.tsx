@@ -62,10 +62,12 @@ function routeForRole(route: PanelRoute, role: User['role']): PanelRoute {
   return allowed ? route : { view: defaultViewForRole(role) };
 }
 
-const WIDE_INBOX_QUERY = '(min-width: 64rem)';
-const wideInboxMatches = () => window.matchMedia?.(WIDE_INBOX_QUERY).matches ?? false;
-function subscribeWideInbox(update: () => void) {
-  const query = window.matchMedia?.(WIDE_INBOX_QUERY);
+/** The queue only sits beside the thread from 80rem, where five columns plus a readable thread fit.
+ *  Below it the queue keeps the full content width and the thread is its own screen. */
+const SPLIT_QUERY = '(min-width: 80rem)';
+const splitMatched = () => window.matchMedia?.(SPLIT_QUERY).matches ?? false;
+function subscribeSplit(update: () => void) {
+  const query = window.matchMedia?.(SPLIT_QUERY);
   query?.addEventListener('change', update);
   return () => query?.removeEventListener('change', update);
 }
@@ -196,7 +198,7 @@ export function AppShell({ user, onLogout, inspector }: AppShellProps) {
   const kbDocId = route.kbDocId ?? null;
   const appointmentId = route.appointmentId ?? null;
 
-  const wideInbox = useSyncExternalStore(subscribeWideInbox, wideInboxMatches);
+  const splitInbox = useSyncExternalStore(subscribeSplit, splitMatched);
   const inboxRef = useRef<HTMLDivElement>(null);
   const lastQueueTab = useRef<NonNullable<PanelRoute['conversationTab']>>('all');
   const queueTab = route.conversationTab ?? (conversationId === null ? 'all' : lastQueueTab.current);
@@ -236,15 +238,15 @@ export function AppShell({ user, onLogout, inspector }: AppShellProps) {
       : view === 'automation-rules' ? <AutomationRecipesPage />
       : view === 'clients' ? clientId !== null ? <ClientFicha customerId={clientId} initialTab={route.clientTab} /> : <ClientesList initialContext={clientesListContext} onContextChange={setClientesListContext} onOpenClient={(id) => navigateToRoute({ view: 'clients', clientId: id })} />
         : view === 'conversations' ? <div ref={inboxRef} className={`conversations-inbox${conversationId === null ? '' : ' conversations-inbox--thread'}`}>
-            {wideInbox || conversationId === null ? <section className="conversations-inbox__queue" aria-label="Cola de conversaciones">
-              <ConversationsList compact={wideInbox} currentUserId={user.id} queueTab={queueTab} initialQueueContext={conversationQueueContext} onQueueContextChange={setConversationQueueContext}
+            {splitInbox || conversationId === null ? <section className="conversations-inbox__queue" aria-label="Cola de conversaciones">
+              <ConversationsList currentUserId={user.id} queueTab={queueTab} initialQueueContext={conversationQueueContext} onQueueContextChange={setConversationQueueContext}
                 selectedConversationId={conversationId} onQueueTabChange={(tab) => navigateToRoute({ view: 'conversations', conversationTab: tab })}
                 refreshKey={conversationRefresh} onOpenThread={openConversation} />
             </section> : null}
             {conversationId !== null ? <div className="conversations-inbox__thread">
               <ConversationThread key={conversationId} interactive conversationId={conversationId} refreshKey={conversationRefresh}
-                onMutate={refreshConversations} onBack={wideInbox ? undefined : backToQueue} />
-            </div> : wideInbox ? <div className="conversations-inbox__placeholder">
+                onMutate={refreshConversations} onBack={splitInbox ? undefined : backToQueue} />
+            </div> : splitInbox ? <div className="conversations-inbox__placeholder">
               <h2>Selecciona una conversación</h2>
               <p>Abre un chat de la lista para revisar sus mensajes y continuar la atención.</p>
             </div> : null}

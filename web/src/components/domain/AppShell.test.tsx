@@ -611,11 +611,61 @@ it('keeps the desktop conversation queue visible, selected and navigable alongsi
     render(<AppShell user={admin} />);
     expect(await screen.findByRole('heading', { name: 'Ana', level: 1 })).toBeInTheDocument();
     const queue = screen.getByRole('region', { name: 'Cola de conversaciones' });
-    expect(within(queue).getByRole('button', { name: 'Abrir conversación de Ana' })).toHaveAttribute('aria-current', 'page');
-    await userEvent.setup().click(within(queue).getByRole('button', { name: 'Abrir conversación de Camila' }));
+    expect(within(queue).getByRole('button', { name: 'Abrir conversación #19' })).toHaveAttribute('aria-current', 'page');
+    await userEvent.setup().click(within(queue).getByRole('button', { name: 'Abrir conversación #20' }));
     expect(await screen.findByRole('heading', { name: 'Camila', level: 1 })).toBeInTheDocument();
     expect(window.location.pathname).toBe('/panel/app/conversations/20');
-    expect(within(queue).getByRole('button', { name: 'Abrir conversación de Camila' })).toHaveAttribute('aria-current', 'page');
+    expect(within(queue).getByRole('button', { name: 'Abrir conversación #20' })).toHaveAttribute('aria-current', 'page');
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('renders the five-column conversation table in the desktop queue', async () => {
+  vi.stubGlobal('matchMedia', vi.fn((media: string) => ({ media, matches: media === '(min-width: 64rem)', addEventListener: vi.fn(), removeEventListener: vi.fn() })));
+  window.history.replaceState({}, '', '/panel/app/conversations');
+  const conversation = { id: 19, state: 'human', customer_id: 19, customer: { id: 19, name: 'Ana' }, summary: 'Consulta de prueba', reply_window_open: true };
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const path = new URL(String(input), window.location.origin).pathname;
+    return new Response(JSON.stringify(path === '/panel/api/conversations' ? { items: [conversation], counts: { all: 1, human: 1 }, total: 1 } : {}));
+  });
+  try {
+    render(<AppShell user={admin} />);
+    const queue = await screen.findByRole('region', { name: 'Cola de conversaciones' });
+    const table = await within(queue).findByRole('table');
+    for (const heading of ['Cliente y conversación', 'Estado y prioridad', 'Caso', 'Última actividad', 'Acciones']) {
+      expect(within(table).getByRole('columnheader', { name: heading })).toBeInTheDocument();
+    }
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('gives the thread its own screen with a back action between 64rem and 80rem', async () => {
+  vi.stubGlobal('matchMedia', vi.fn((media: string) => ({ media, matches: media === '(min-width: 64rem)', addEventListener: vi.fn(), removeEventListener: vi.fn() })));
+  window.history.replaceState({}, '', '/panel/app/conversations/19');
+  const conversation = { id: 19, state: 'human', customer_id: 19, customer: { id: 19, name: 'Ana' }, summary: 'Consulta de prueba', reply_window_open: true };
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const path = new URL(String(input), window.location.origin).pathname;
+    return new Response(JSON.stringify(path === '/panel/api/conversations' ? { items: [conversation], counts: { all: 1, human: 1 }, total: 1 }
+      : path === '/panel/api/conversations/19' ? { conversation, messages: [], messages_total: 0 } : {}));
+  });
+  try {
+    render(<AppShell user={admin} />);
+    expect(await screen.findByRole('heading', { name: 'Ana', level: 1 })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Volver a conversaciones' })).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Cola de conversaciones' })).toBeNull();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('keeps the queue beside the thread without a back action at 80rem and above', async () => {
+  vi.stubGlobal('matchMedia', vi.fn((media: string) => ({ media, matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })));
+  window.history.replaceState({}, '', '/panel/app/conversations');
+  const conversation = { id: 19, state: 'human', customer_id: 19, customer: { id: 19, name: 'Ana' }, summary: 'Consulta de prueba', reply_window_open: true };
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const path = new URL(String(input), window.location.origin).pathname;
+    return new Response(JSON.stringify(path === '/panel/api/conversations' ? { items: [conversation], counts: { all: 1, human: 1 }, total: 1 } : {}));
+  });
+  try {
+    render(<AppShell user={admin} />);
+    expect(await screen.findByRole('heading', { name: 'Selecciona una conversación' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Volver a conversaciones' })).toBeNull();
   } finally { vi.unstubAllGlobals(); }
 });
 
