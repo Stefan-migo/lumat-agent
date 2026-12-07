@@ -1,9 +1,12 @@
 import { expect, test, type Page } from "@playwright/test";
 
+// One row per presentation tier: split view from 80rem, the five-column table on its own from the
+// shared 40rem table switch, and the compact cards below it.
 const viewports = [
-  { name: "split-view desktop", width: 1280, height: 900 },
-  { name: "full-width desktop", width: 1000, height: 900 },
-  { name: "mobile", width: 390, height: 844 },
+  { name: "split view", width: 1440, height: 900, split: true },
+  { name: "split view minimum", width: 1280, height: 900, split: true },
+  { name: "full-width table", width: 1000, height: 900, split: false },
+  { name: "mobile", width: 390, height: 844, split: false },
 ];
 const tabLabels = ["Todas", "Atención humana", "Emergencias", "Con caso", "Cerradas"];
 const requests: Array<{ method: string; url: string }> = [];
@@ -77,6 +80,15 @@ for (const viewport of viewports) {
     await stubBackend(page);
     await page.goto("conversations");
 
+    const desktopTable = viewport.width > 640;
+    if (desktopTable) {
+      await expect(page.locator(".table-card__desktop")).toBeVisible();
+      await expect(page.locator(".table-cards--mobile")).toBeHidden();
+    } else {
+      await expect(page.locator(".table-card__desktop")).toBeHidden();
+      await expect(page.locator(".table-cards--mobile")).toBeVisible();
+    }
+
     const after = await expectTabsInView(page);
     console.log(`${viewport.name} tab geometry: ${JSON.stringify(after)}`);
     const closedTab = page.getByRole("tab", { name: "Cerradas" });
@@ -93,11 +105,37 @@ for (const viewport of viewports) {
     await page.getByRole("button", { name: "Página siguiente" }).click();
     await expect(page.getByTestId("conversation-card-12")).toContainText("Conversación cerrada antigua");
     expect(requests.some(({ url }) => new URL(url).pathname === "/panel/api/conversations" && new URL(url).searchParams.get("offset") === "10" && new URL(url).searchParams.get("state") === "closed")).toBe(true);
-    const olderCard = page.getByTestId("conversation-card-12");
-    const compactOpen = olderCard.locator(".conversations-list__open");
-    if (await compactOpen.isVisible()) await compactOpen.click();
-    else await page.getByTestId("conversation-row-12").click();
+    const geometry = await page.evaluate(() => {
+      const queue = document.querySelector(".conversations-inbox__queue") as HTMLElement;
+      const inbox = document.querySelector(".conversations-inbox") as HTMLElement;
+      const card = document.querySelector(".conversations-list__card") as HTMLElement;
+      const tracks = getComputedStyle(inbox).gridTemplateColumns;
+      return {
+        queueClientWidth: queue.clientWidth,
+        queueScrollWidth: queue.scrollWidth,
+        queueWidth: Math.round(queue.getBoundingClientRect().width),
+        cardWidth: Math.round(card.getBoundingClientRect().width),
+        trackCount: tracks === "none" ? 1 : tracks.split(" ").length,
+        scrollbarWidth: getComputedStyle(queue).scrollbarWidth,
+      };
+    });
+    expect(geometry.queueScrollWidth, `queue horizontal overflow; measurement=${JSON.stringify(geometry)}`).toBeLessThanOrEqual(geometry.queueClientWidth + 1);
+    expect(geometry.cardWidth, `card wider than its column; measurement=${JSON.stringify(geometry)}`).toBeLessThanOrEqual(geometry.queueWidth);
+    expect(geometry.trackCount, `split columns; measurement=${JSON.stringify(geometry)}`).toBe(viewport.split ? 2 : 1);
+    if (viewport.split) expect(geometry.queueWidth, `split queue width; measurement=${JSON.stringify(geometry)}`).toBeGreaterThanOrEqual(640);
+    expect(geometry.scrollbarWidth, `queue scroll affordance; measurement=${JSON.stringify(geometry)}`).not.toBe("none");
+
+    if (desktopTable) await page.getByTestId("conversation-row-12").click();
+    else await page.getByTestId("conversation-card-12").locator(".conversations-list__open").click();
     await expect(page.getByText("Necesito revisar mi conversación anterior.", { exact: true })).toBeVisible();
+    const backToQueue = page.getByRole("button", { name: "Volver a conversaciones" });
+    if (viewport.split) {
+      await expect(backToQueue).toBeHidden();
+      await expect(page.locator(".conversations-inbox__queue")).toBeVisible();
+    } else {
+      await expect(backToQueue).toBeVisible();
+      await expect(page.locator(".conversations-inbox__queue")).toHaveCount(0);
+    }
     await expect(page.getByText("La conversación quedó cerrada.", { exact: true })).toBeVisible();
     await expect.poll(() => requests.some(({ url }) => new URL(url).pathname === "/panel/api/conversations/12")).toBe(true);
     expect(requests.filter(({ method }) => ["POST", "PUT", "PATCH", "DELETE"].includes(method))).toEqual([]);

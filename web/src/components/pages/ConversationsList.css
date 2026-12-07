@@ -1,10 +1,6 @@
 .conversations-list__queue { display: grid; min-width: 0; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
 .conversations-list__queue .tabs { display: grid; min-width: 0; gap: var(--space-2); }
 /* Queue filters wrap within the available column instead of hiding tabs in a horizontal scroller. */
-html:has(.conversations-inbox__queue),
-.conversations-inbox__queue { scrollbar-width: none; }
-html:has(.conversations-inbox__queue)::-webkit-scrollbar,
-.conversations-inbox__queue::-webkit-scrollbar { display: none; }
 .conversations-list__queue .tabs [role="tablist"] { flex-wrap: wrap; gap: var(--space-1); overflow: visible; padding-inline: var(--space-1); }
 .conversations-list__queue .tabs__tab { min-width: 0; flex: 0 1 auto; padding-inline: var(--space-2); white-space: normal; }
 .conversations-list__queue .tabs__tab-copy { min-width: 0; }
@@ -26,11 +22,14 @@ html:has(.conversations-inbox__queue)::-webkit-scrollbar,
 .conversations-list__filter-chip > span { min-width: 0; overflow-wrap: anywhere; }
 .conversations-list__filter-chip:hover { border-color: var(--primary-700); }
 
-.conversations-list__summary { max-width: 22rem; overflow: hidden; color: var(--corp-fg-muted); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
+.conversations-list__summary { max-width: 100%; overflow: hidden; color: var(--corp-fg-muted); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
 .conversations-list__status { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-1); }
 .conversations-list__case { color: var(--corp-fg-muted); font-size: var(--text-sm); }
 
 /* Client name reads as plain bold text, not a browser button. */
+.conversations-list__card .table__resource,
+.conversations-list__card .table__resource-body,
+.conversations-list__queue .tabs__panel { min-width: 0; }
 .conversations-list__identity { padding: 0; border: 0; background: transparent; color: var(--corp-text); font: inherit; font-weight: var(--weight-semibold); text-align: left; cursor: pointer; }
 .conversations-list__identity:hover { color: var(--corp-primary); }
 
@@ -50,6 +49,9 @@ html:has(.conversations-inbox__queue)::-webkit-scrollbar,
 .conversations-list__mobile-meta, .conversations-list__mobile-meta .conversations-list__status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
 .conversations-list__mobile-meta .conversations-list__activity { flex-flow: row wrap; align-items: baseline; color: var(--corp-fg-muted); font-size: var(--text-xs); }
 .conversations-list__mobile-card:has(.conversations-list__open[aria-current]) { border-color: var(--primary-700); background: var(--primary-100); }
+.conversations-list__card .table tbody tr:has(.conversations-list__identity[aria-current]) { background: var(--primary-100); box-shadow: inset 3px 0 0 var(--primary-700); }
+/* Reference rows keep the case identifier and the state chip on one line. */
+.conversations-list__card .table tbody td .badge { white-space: nowrap; }
 .conversations-list__mobile-card > .conversations-list__actions:empty { display: none; }
 .conversations-list__mobile-card > .conversations-list__actions .menu__trigger { min-width: 44px; min-height: 44px; }
 .conversations-list__mobile-card:has(.conversations-list__actions > .btn) > * { grid-column: 1 / -1; }
@@ -78,15 +80,19 @@ html:has(.conversations-inbox__queue)::-webkit-scrollbar,
 @media (min-width: 64rem) {
   .panel-shell:has(.conversations-inbox) .panel-shell__content-area { height: 100dvh; min-height: 0; }
   .panel-shell:has(.conversations-inbox) .panel-shell__content { max-width: none; padding: 0; overflow: hidden; }
-  .conversations-inbox { display: grid; grid-template-columns: minmax(17rem, 24rem) minmax(0, 1fr); height: 100%; min-height: 0; }
-  .conversations-inbox__queue { min-width: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--space-4); border-inline-end: 1px solid var(--border); }
-  .conversations-inbox__queue .table-toolbar { grid-template-columns: minmax(0, 1fr); }
-  .conversations-inbox__queue .conversations-list__filter { justify-self: start; }
+  .conversations-inbox { height: 100%; min-height: 0; }
+  .conversations-inbox__queue { min-width: 0; height: 100%; overflow-y: auto; overscroll-behavior: contain; padding: var(--space-4); scrollbar-width: thin; }
   .conversations-list__queue .conversations-list__card { overflow: visible; }
-  .conversations-list__compact { display: grid; gap: var(--space-2); }
   .conversations-inbox__thread { padding: var(--space-4); }
   .conversations-inbox__placeholder { display: grid; align-content: center; justify-items: center; padding: var(--space-5); text-align: center; color: var(--corp-fg-muted); }
   .conversations-inbox__placeholder h2 { margin: 0; color: var(--corp-text); }
+}
+
+/* Split view: five table columns plus a readable thread. Below this the queue owns the width. */
+@media (min-width: 80rem) {
+  .conversations-inbox { display: grid; grid-template-columns: minmax(40rem, 1.5fr) minmax(0, 1fr); }
+  .conversations-inbox__queue { border-inline-end: 1px solid var(--border); }
+  .conversations-inbox__thread { overflow-y: auto; }
 }
 
 @media (max-width: 63.99rem) {

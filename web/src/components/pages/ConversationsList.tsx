@@ -25,7 +25,7 @@ export type ConversationsListState = AsyncDataState | "fatal-error";
 export type QueueTab = "all" | "human" | "emergency" | "case" | "closed";
 export type QueueAssignee = "all" | "mine";
 export interface ConversationsQueueContext { tab: QueueTab; query: string; assignee: QueueAssignee; page: number; }
-export interface ConversationsListProps { data?: ConversationsResponse | null; state?: ConversationsListState; onRetry?: () => void; onOpenThread?: (id: number) => void; onQueueTabChange?: (tab: QueueTab) => void; onQueueContextChange?: (context: ConversationsQueueContext) => void; customerName?: (id: number) => string; refreshKey?: number; currentUserId?: number; initialQueueTab?: QueueTab; queueTab?: QueueTab; initialQueueContext?: ConversationsQueueContext; compact?: boolean; selectedConversationId?: number | null; }
+export interface ConversationsListProps { data?: ConversationsResponse | null; state?: ConversationsListState; onRetry?: () => void; onOpenThread?: (id: number) => void; onQueueTabChange?: (tab: QueueTab) => void; onQueueContextChange?: (context: ConversationsQueueContext) => void; customerName?: (id: number) => string; refreshKey?: number; currentUserId?: number; initialQueueTab?: QueueTab; queueTab?: QueueTab; initialQueueContext?: ConversationsQueueContext; selectedConversationId?: number | null; }
 
 const priority = (conversation: Conversation) => conversation.emergency && !conversation.acknowledged_at ? 0 : conversation.state === "human" ? 1 : conversation.state === "closed" ? 3 : 2;
 const tabFilters = (tab: QueueTab) => ({
@@ -52,7 +52,7 @@ function stateMessage(state: ConversationsListState, error: unknown) {
   return state === "fatal-error" ? <StateMessage tone="danger" role="alert" title="No pudimos cargar las conversaciones" /> : null;
 }
 
-export function ConversationsList({ data: controlledData, state: controlledState, onRetry, onOpenThread, onQueueTabChange, onQueueContextChange, customerName, refreshKey = 0, currentUserId, initialQueueTab = "all", queueTab, initialQueueContext, compact = false, selectedConversationId }: ConversationsListProps = {}) {
+export function ConversationsList({ data: controlledData, state: controlledState, onRetry, onOpenThread, onQueueTabChange, onQueueContextChange, customerName, refreshKey = 0, currentUserId, initialQueueTab = "all", queueTab, initialQueueContext, selectedConversationId }: ConversationsListProps = {}) {
   const cardId = useId();
   const [localTab, setTab] = useState<QueueTab>(() => initialQueueContext?.tab ?? initialQueueTab);
   const tab = queueTab ?? localTab;
@@ -114,7 +114,7 @@ export function ConversationsList({ data: controlledData, state: controlledState
   const columns: Column<Conversation>[] = [
     { key: "identity", header: "Cliente y conversación", width: "38%", render: (c) => {
       const name = nameFor(c);
-      return <div className="table__resource"><Avatar name={name} className="table__resource-avatar" /><div className="table__resource-body"><button type="button" className="table__resource-name conversations-list__identity" data-testid={`conversation-row-${c.id}`} aria-label={`Abrir conversación #${c.id}`} aria-current={selectedId === c.id ? "page" : undefined} onClick={() => openThread(c)}>{name}</button><span className="table__resource-meta">{c.customer?.phone_e164 ?? c.wa_phone ?? "—"} · #{c.id}</span><span className="conversations-list__summary">{c.summary ? plainSummary(c.summary) : "Sin resumen disponible"}</span></div></div>;
+      return <div className="table__resource"><Avatar name={name} className="table__resource-avatar" /><div className="table__resource-body"><button type="button" className="table__resource-name conversations-list__identity" data-testid={`conversation-row-${c.id}`} aria-label={`Abrir conversación #${c.id}`} aria-current={selectedId === c.id ? "page" : undefined} onClick={() => openThread(c)}>{name}</button><span className="table__resource-meta">{c.customer?.phone_e164 ?? c.wa_phone ?? "—"} · #{c.id}</span><span className="conversations-list__summary" title={c.summary ? plainSummary(c.summary) : "Sin resumen disponible"}>{c.summary ? plainSummary(c.summary) : "Sin resumen disponible"}</span></div></div>;
     } },
     { key: "state", header: "Estado y prioridad", render: conversationBadges },
     { key: "case", header: "Caso", render: (c) => c.case_id != null ? <Badge tone="neutral">Caso #{c.case_id}</Badge> : "—" },
@@ -163,7 +163,7 @@ export function ConversationsList({ data: controlledData, state: controlledState
           </DropdownMenu.Portal>
         </DropdownMenu.Root> : null}{state === "error" || state === "fatal-error" || state === "denied" ? <Button variant="secondary" onClick={retry}>Reintentar</Button> : null}</div>
         {activeFilters.length ? <div className="conversations-list__applied-filters" role="group" aria-label="Filtros aplicados">{activeFilters.map((filter) => <button key={filter.label} type="button" className="conversations-list__filter-chip" aria-label={`Quitar filtro ${filter.label}`} onClick={filter.remove}><span>{"text" in filter ? filter.text : filter.label}</span><Icon icon={X} size="sm" aria-hidden="true" /></button>)}</div> : null}
-        {state === "ready" && visibleRows.length === 0 ? emptyState : state === "ready" ? <>{!compact ? <div className="table-card__desktop"><DataTable columns={columns} rows={visibleRows} rowKey={(c) => String(c.id)} actions={rowActions} /></div> : null}<ul className={`table-cards ${compact ? "conversations-list__compact" : "table-cards--mobile"}`} aria-label="Lista de conversaciones">
+        {state === "ready" && visibleRows.length === 0 ? emptyState : state === "ready" ? <><div className="table-card__desktop"><DataTable columns={columns} rows={visibleRows} rowKey={(c) => String(c.id)} actions={rowActions} /></div><ul className="table-cards table-cards--mobile" aria-label="Lista de conversaciones">
           {visibleRows.map((c) => {
             const name = nameFor(c);
             const descriptionId = `${cardId}-${c.id}`;
@@ -180,7 +180,7 @@ export function ConversationsList({ data: controlledData, state: controlledState
                 <span className="conversations-list__row-copy">
                   <span className="conversations-list__row-name">{name}</span>
                   <span id={descriptionId} className="conversations-list__row-details">
-                    <span className="conversations-list__summary">{c.summary ? plainSummary(c.summary) : "Sin resumen disponible"}</span>
+                    <span className="conversations-list__summary" title={c.summary ? plainSummary(c.summary) : "Sin resumen disponible"}>{c.summary ? plainSummary(c.summary) : "Sin resumen disponible"}</span>
                     <span className="conversations-list__mobile-meta">
                       {conversationBadges(c)}
                       {c.case_id != null ? <span className="conversations-list__case">Caso #{c.case_id}</span> : null}
