@@ -1,5 +1,5 @@
 import { useStickToBottom } from "../domain/useStickToBottom";
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowLeft, Bot, CheckCheck, CircleCheck, Clock, Copy, Info, Lock, Paperclip, SendHorizonal, ShieldAlert, UserRound, UserRoundPlus, WifiOff, Mic, Square, X } from "lucide-react";
 import { ApiError, acknowledgeCase, changeConversationState, getConversation, listActiveConversations, listConversations, retryMessage, sendMedia, sendMessage } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
@@ -23,6 +23,23 @@ import { pathForRoute } from "../domain/panelRoutes";
 import { realtimeClient, type ConnectionStatus } from "../../realtime";
 import { hasValidCoordinates, mapsUrl } from "../../lib/maps";
 import "./ConversationThread.css";
+
+/** The wide split tier: the header collapses to one identity row and every secondary action
+ *  moves into the overflow menu (ODD conversaciones-tabla-escritorio S9). */
+const WIDE_QUERY = "(min-width: 80rem)";
+/** The phone tier the owner keeps as the reference: take and the chat information live in the menu. */
+const NARROW_QUERY = "(max-width: 39.99rem)";
+/** `window.matchMedia` is absent in jsdom, and a browser without it is treated as the desktop tier. */
+function useMediaMatch(query: string) {
+  const subscribe = useCallback((update: () => void) => {
+    const list = window.matchMedia?.(query);
+    list?.addEventListener("change", update);
+    return () => list?.removeEventListener("change", update);
+  }, [query]);
+  return useSyncExternalStore(subscribe, () => window.matchMedia?.(query).matches ?? false);
+}
+/** The customer record is a route, not a client-side view: it keeps its full-page navigation. */
+const openClientRecord = (customerId: number) => { window.location.href = pathForRoute({ view: "clients", clientId: customerId }); };
 
 export interface ConversationThreadProps { conversationId?: number; data?: ThreadData | null; state?: AsyncDataState | "stale"; customerName?: (id: number) => string; refreshKey?: number; onMutate?: () => void; onBack?: () => void; interactive?: boolean; }
 export function NoReplyNote() { return <StateMessage tone="info" role="status" title="Canal automático" detail="Este es un canal automático — no respondas a este mensaje (HH-5)." />; }
@@ -109,6 +126,10 @@ function activityText(activity: { event: string; cause?: string | null }) {
 const MESSAGE_PREVIEW = 10;
 /** Day separator label, e.g. "9 de octubre de 2026", the shape the mockup uses above each day. */
 const formatDay = (isoDay: string) => new Intl.DateTimeFormat("es-CL", { dateStyle: "long" }).format(new Date(`${isoDay}T12:00:00`));
+// The state chip carries the full label while the split pane can host it and this compact one
+// when it cannot — the chip shortens before the customer name truncates (S9b).
+const SHORT_STATE_LABELS: Record<string, string> = { bot: "Agente", human: "Humana", closed: "Cerrada" };
+const shortStateLabel = (state: string) => SHORT_STATE_LABELS[state] ?? conversationLabel(state);
 // Case priority arrives as either the API's English enum or the domain's Spanish value.
 const PRIORITY_LABELS: Record<string, string> = { high: "Prioridad alta", alta: "Prioridad alta", medium: "Prioridad normal", media: "Prioridad normal", normal: "Prioridad normal", low: "Prioridad baja", baja: "Prioridad baja" };
 const priorityLabel = (value: string) => PRIORITY_LABELS[value] ?? `Prioridad ${value}`;
@@ -164,6 +185,14 @@ export function ConversationThread({ conversationId, data: controlledData, state
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
+  // Collapsed when a conversation opens: the thread is what the operator came for, and the details
+  // are one click away. Narrow screens hide the overlay entirely (ConversationThread.css) and use
+  // the "Información del chat" sheet from the conversation menu instead.
+  const [detailOpen, setDetailOpen] = useState(false);
+  // Tier gates for the header band and its single overflow menu (S9). The CSS handles the layout;
+  // these decide which actions live inside the menu at each tier.
+  const wideThread = useMediaMatch(WIDE_QUERY);
+  const narrowThread = useMediaMatch(NARROW_QUERY);
   const [connection, setConnection] = useState<ConnectionStatus>("disconnected");
   const [liveActivity, setLiveActivity] = useState<Array<{ event: string; cause?: string | null; actor?: string | null }>>([]);
   const fetchThread = useCallback(async () => { if (conversationId === undefined) throw new Error("conversation id is required"); return getConversation(conversationId, messagesExpanded ? undefined : MESSAGE_PREVIEW); }, [conversationId, messagesExpanded, refreshKey]);
@@ -246,7 +275,9 @@ export function ConversationThread({ conversationId, data: controlledData, state
   const stopRecording = (cancel = false) => { cancelRecordingRef.current = cancel; recorderRef.current?.stop(); if (cancel) { releaseStream(); setRecording(false); } };
   useEffect(() => { if (!recording) return; const timer = window.setInterval(() => setRecordingSeconds((value) => value + 1), 1000); return () => window.clearInterval(timer); }, [recording]);
   const acknowledgesEmergency = Boolean(conversation?.case && conversation?.emergency && !conversation.acknowledged_at && conversation.case_id != null);
-  const conversationMenuItems = (options: { includeTake?: boolean; includeInfo?: boolean } = {}): MenuItem[] => conversation ? [
+  const conversationMenuItems = (options: { includeTake?: boolean; includeInfo?: boolean; includeDetails?: boolean; includeClient?: boolean } = {}): MenuItem[] => conversation ? [
+    ...(options.includeDetails ? [{ value: "details", label: "Detalles del cliente", icon: Info }] : []),
+    ...(options.includeClient ? [{ value: "client", label: "Cliente", icon: UserRound }] : []),
     ...(options.includeInfo ? [{ value: "info", label: "Información del chat", icon: Info }] : []),
     ...(options.includeTake ? [{ value: "human", label: "Tomar conversación", icon: UserRoundPlus, disabled: busy || conversation.state === "human" }] : []),
     { value: "bot", label: "Devolver al agente", icon: Bot, disabled: busy || conversation.state !== "human" },
@@ -256,6 +287,8 @@ export function ConversationThread({ conversationId, data: controlledData, state
   const runMenuAction = (value: string) => {
     if (value === "info") { setInfoOpen(true); return; }
     if (!conversation) return;
+    if (value === "details") { setDetailOpen((open) => !open); return; }
+    if (value === "client") { openClientRecord(conversation.customer_id); return; }
     if (value === "human") void mutate(() => changeConversationState(conversation.id, "human", conversation.version ?? 0));
     else if (value === "bot") void mutate(() => changeConversationState(conversation.id, "bot", conversation.version ?? 0));
     else if (value === "closed") void mutate(() => changeConversationState(conversation.id, "closed", conversation.version ?? 0));
@@ -263,20 +296,20 @@ export function ConversationThread({ conversationId, data: controlledData, state
     // Any other value is deliberately ignored: an unknown menu action must never mutate state
     // (previously anything unexpected fell through to emergency acknowledgement).
   };
-  // One control per slot, ordered once in the markup: take, info, client, then the overflow menu
-  // last. The mobile block in ConversationThread.css drops the take and info controls and keeps the
-  // mobile menu, so both layouts read in the order the owner asked for (S1/S2, panel-polish).
-  const takeAction = conversation ? <Button className="conversation-thread__take" disabled={busy || conversation.state === "human"} onClick={() => void mutate(() => changeConversationState(conversation.id, "human", conversation.version ?? 0))}><UserRoundPlus aria-hidden="true" />Tomar conversación</Button> : null;
-  const desktopMenu = conversation ? <span className="conversation-thread__menu conversation-thread__menu--desktop"><Menu trigger="icon" align="end" collisionPadding={8} label="Acciones de la conversación" disabled={busy} items={conversationMenuItems()} onSelect={runMenuAction} /></span> : null;
-  const mobileMenu = conversation ? <span className="conversation-thread__menu conversation-thread__menu--mobile"><Menu trigger="icon" align="end" collisionPadding={8} label="Más acciones de la conversación" disabled={busy} items={conversationMenuItems({ includeTake: true, includeInfo: true })} onSelect={runMenuAction} /></span> : null;
+  // Ordered once in the markup: the primary take action, the phone-only client record, then the
+  // single overflow menu last (S9). From 80rem the header is one row of avatar, name, phone/id, state,
+  // take and three dots: the client record and the client details move into that menu, and
+  // ConversationThread.css hides their inline controls. On a phone the client record stays its own
+  // control while the menu carries take and the chat information — the owner's reference layout.
+  const takeable = interactive && conversation !== undefined && conversation.state !== "human";
+  const takeAction = conversation ? <Button className="conversation-thread__take" aria-label="Tomar conversación" title="Tomar conversación" disabled={busy} onClick={() => void mutate(() => changeConversationState(conversation.id, "human", conversation.version ?? 0))}><UserRoundPlus aria-hidden="true" /><span className="conversation-thread__take-label">Tomar conversación</span></Button> : null;
+  const overflowMenu = conversation && interactive
+    ? <span className="conversation-thread__menu"><Menu trigger="icon" align="end" collisionPadding={8} label="Acciones de la conversación" disabled={busy} items={conversationMenuItems({ includeTake: narrowThread, includeInfo: narrowThread, includeDetails: wideThread, includeClient: wideThread })} onSelect={runMenuAction} /></span>
+    : null;
   const loadError = fetched.error;
   const loadTitle = loadError instanceof ApiError && loadError.status === 401 ? "Sesión requerida" : loadError instanceof ApiError && loadError.status === 403 ? "No tienes permiso para ver este panel" : "No pudimos cargar la conversación";
   const displayName = conversation ? (conversation.customer?.name ?? customerName?.(conversation.customer_id) ?? `Cliente #${conversation.customer_id}`) : undefined;
   const phone = conversation?.customer?.phone_e164 ?? conversation?.wa_phone ?? null;
-  // Collapsed when a conversation opens: the thread is what the operator came for, and the details
-  // are one click away. Narrow screens hide the overlay entirely (ConversationThread.css) and use
-  // the "Información del chat" sheet from the conversation menu instead.
-  const [detailOpen, setDetailOpen] = useState(false);
   // Opening another conversation is a fresh start: the details collapse again instead of staying
   // open from the previous customer.
   useEffect(() => { setDetailOpen(false); }, [conversationId]);
@@ -285,16 +318,23 @@ export function ConversationThread({ conversationId, data: controlledData, state
         {onBack ? <Button variant="tertiary" className="conversation-thread__back" aria-label="Volver a conversaciones" onClick={onBack}><ArrowLeft aria-hidden="true" /></Button> : null}
         {conversation ? <Avatar className="conversation-thread__hero-avatar" name={displayName ?? "Conversación"} /> : null}
         <div className="conversation-thread__heading">
-          <h1>{displayName ?? "Conversación"}</h1>
+          {/* One line, truncated, full name in `title`: the wide row never wraps (S9). */}
+          <h1 title={displayName}>{displayName ?? "Conversación"}</h1>
           {conversation ? <span className="conversation-thread__header-meta">{phone ? `${phone} · ` : ""}#{conversation.id}</span> : null}
-          {conversation ? <span role="status" aria-label={conversationLabel(conversation.state)}><StatusBadge status={conversation.state as "bot" | "human" | "closed"} /></span> : null}
+          {/* One chip, two labels: ConversationThread.css shows the full one while the heading can
+              host it and the compact one when it cannot (S9b). Both are hidden from assistive
+              technology — the wrapper already announces the full state name at every width — and a
+              state whose compact label is already the full one carries a single badge. */}
+          {conversation ? <span className="conversation-thread__state" role="status" aria-label={conversationLabel(conversation.state)}>
+            <span className="conversation-thread__state-long" aria-hidden="true"><StatusBadge status={conversation.state as "bot" | "human" | "closed"} /></span>
+            {shortStateLabel(conversation.state) !== conversationLabel(conversation.state) ? <span className="conversation-thread__state-short" aria-hidden="true"><StatusBadge status={conversation.state as "bot" | "human" | "closed"} label={shortStateLabel(conversation.state)} /></span> : null}
+          </span> : null}
         </div>
         {conversation ? <div className="conversation-thread__header-actions">
-          {interactive ? takeAction : null}
+          {takeable ? takeAction : null}
           <Button className="conversation-thread__info" variant="secondary" aria-label="Detalles del cliente" aria-pressed={detailOpen} onClick={() => setDetailOpen((open) => !open)}><Icon icon={Info} size="sm" /></Button>
-          <Button className="conversation-thread__client" variant="secondary" aria-label="Cliente" onClick={() => { window.location.href = pathForRoute({ view: "clients", clientId: conversation.customer_id }); }}><UserRound aria-hidden="true" /><span>Cliente</span></Button>
-          {interactive ? desktopMenu : null}
-          {interactive ? mobileMenu : null}
+          <Button className="conversation-thread__client" variant="secondary" aria-label="Cliente" onClick={() => openClientRecord(conversation.customer_id)}><UserRound aria-hidden="true" /><span>Cliente</span></Button>
+          {overflowMenu}
         </div> : null}
       </header>
         {connection !== "connected" ? <p className="conversations-offline" role="status"><Icon icon={WifiOff} aria-hidden="true" /><strong>{connection === "reconnecting" ? "Reconectando la conexión en tiempo real." : "Sin conexión en tiempo real."}</strong><span>El histórico guardado sigue disponible.</span></p> : null}
@@ -324,16 +364,16 @@ export function ConversationThread({ conversationId, data: controlledData, state
              <div className="ai-agent-grammar__composer-row"><div className="ai-agent-grammar__composer-field">{!windowOpen ? <Icon icon={Lock} aria-hidden="true" className="ai-agent-grammar__composer-lock" /> : null}<Textarea label="Respuesta" rows={windowOpen ? undefined : 1} placeholder={windowOpen ? "Escribe un mensaje" : "Respuesta no disponible"} value={text} disabled={!windowOpen || busy} onChange={(e) => setText(e.target.value)} /></div>
              <div className="conversation-thread__media-tools">
                <input ref={inputRef} className="conversation-thread__file-input" type="file" aria-label="Adjuntar archivo" accept="image/*,video/*,audio/*,application/pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv" disabled={!windowOpen || busy} onChange={(event) => { setSelectedFile(event.target.files?.[0] ?? null); setCaption(""); event.currentTarget.value = ""; }} />
-               <Button variant="secondary" aria-label="Adjuntar archivo" disabled={!windowOpen || busy} onClick={() => inputRef.current?.click()}><Paperclip aria-hidden="true" /><span>Adjuntar</span></Button>
-               {recording ? <><span role="timer" aria-label="Tiempo de grabación">{Math.floor(recordingSeconds / 60)}:{String(recordingSeconds % 60).padStart(2, "0")}</span><Button variant="secondary" aria-label="Cancelar grabación" disabled={busy} onClick={() => stopRecording(true)}>Cancelar</Button><Button aria-label="Detener y enviar audio" disabled={busy} onClick={() => stopRecording(false)}><Square aria-hidden="true" />Detener y enviar</Button></> : <Button variant="secondary" aria-label="Grabar audio" disabled={!windowOpen || busy || !supportedRecordingMime} title={!supportedRecordingMime ? "La grabación de audio no está disponible en este navegador." : undefined} onClick={() => void startRecording()}><Mic aria-hidden="true" /><span>Grabar audio</span></Button>}
+               <Button className="conversation-thread__icon-button" variant="secondary" aria-label="Adjuntar archivo" title="Adjuntar archivo" disabled={!windowOpen || busy} onClick={() => inputRef.current?.click()}><Paperclip aria-hidden="true" /></Button>
+               {recording ? <><span role="timer" aria-label="Tiempo de grabación">{Math.floor(recordingSeconds / 60)}:{String(recordingSeconds % 60).padStart(2, "0")}</span><Button variant="secondary" aria-label="Cancelar grabación" disabled={busy} onClick={() => stopRecording(true)}>Cancelar</Button><Button aria-label="Detener y enviar audio" disabled={busy} onClick={() => stopRecording(false)}><Square aria-hidden="true" />Detener y enviar</Button></> : <Button className="conversation-thread__icon-button" variant="secondary" aria-label="Grabar audio" disabled={!windowOpen || busy || !supportedRecordingMime} title={!supportedRecordingMime ? "La grabación de audio no está disponible en este navegador." : "Grabar audio"} onClick={() => void startRecording()}><Mic aria-hidden="true" /></Button>}
                {!supportedRecordingMime ? <span className="conversation-thread__recording-help">La grabación de audio no está disponible en este navegador.</span> : null}
              </div>
-               <Button type="submit" aria-label="Enviar respuesta" disabled={!windowOpen || busy || !text.trim()}><SendHorizonal aria-hidden="true" /></Button>
+               <Button className="conversation-thread__icon-button" type="submit" aria-label="Enviar respuesta" title="Enviar respuesta" disabled={!windowOpen || busy || !text.trim()}><SendHorizonal aria-hidden="true" /></Button>
              </div>
              {selectedFile ? <div className="conversation-thread__selected-file"><span>{selectedFile.name} · {(selectedFile.size / 1024).toFixed(1)} KB</span><Textarea label="Texto del archivo (opcional)" rows={2} value={caption} disabled={busy} onChange={(event) => setCaption(event.target.value)} /><Button disabled={!windowOpen || busy} onClick={() => sendSelectedFile(selectedFile, caption)}>Enviar archivo</Button></div> : null}
                         </form> : <div className="ai-agent-grammar__composer ai-agent-grammar__composer--locked">
              <p className="conversation-thread__window-note" role="status" aria-label={lockedComposerReason}><Icon icon={Lock} aria-hidden="true" /> {lockedComposerReason}</p>
-             <div className="ai-agent-grammar__composer-row"><div className="ai-agent-grammar__composer-field"><Icon icon={Lock} aria-hidden="true" className="ai-agent-grammar__composer-lock" /><Textarea label="Respuesta" rows={1} placeholder="Respuesta no disponible" value="" disabled onChange={() => {}} /></div><Button aria-label="Enviar respuesta" disabled><SendHorizonal aria-hidden="true" /></Button></div>
+             <div className="ai-agent-grammar__composer-row"><div className="ai-agent-grammar__composer-field"><Icon icon={Lock} aria-hidden="true" className="ai-agent-grammar__composer-lock" /><Textarea label="Respuesta" rows={1} placeholder="Respuesta no disponible" value="" disabled onChange={() => {}} /></div><Button className="conversation-thread__icon-button" aria-label="Enviar respuesta" title="Enviar respuesta" disabled><SendHorizonal aria-hidden="true" /></Button></div>
            </div>}
            {mutationError && <p role="alert">La entrega falló: {mutationError}</p>}
          </div> : null}

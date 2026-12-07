@@ -4,7 +4,7 @@
 .conversations-list__queue .tabs [role="tablist"] { flex-wrap: wrap; gap: var(--space-1); overflow: visible; padding-inline: var(--space-1); }
 .conversations-list__queue .tabs__tab { min-width: 0; flex: 0 1 auto; padding-inline: var(--space-2); white-space: normal; }
 .conversations-list__queue .tabs__tab-copy { min-width: 0; }
-.conversations-list__queue .conversations-list__card { display: grid; gap: var(--space-2); padding: var(--space-1) 0 0; border: 0; background: transparent; }
+.conversations-list__queue .conversations-list__card { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); padding: var(--space-1) 0 0; border: 0; background: transparent; }
 
 /* Offline banner lives in primitives.css (`.conversations-offline`) — shared by the list and the thread. */
 
@@ -31,6 +31,11 @@
 .conversations-list__card .table__resource-body,
 .conversations-list__queue .tabs__panel { min-width: 0; }
 .conversations-list__identity { padding: 0; border: 0; background: transparent; color: var(--corp-text); font: inherit; font-weight: var(--weight-semibold); text-align: left; cursor: pointer; }
+/* The identity cell is the flexible one: the name, the phone/id line and the summary truncate
+   instead of pushing the five columns past the card (S5). The full name stays in `title` and the
+   full phone/id in the thread and the conversation inspector. */
+.conversations-list__card .conversations-list__identity,
+.conversations-list__card .table__resource-meta { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversations-list__identity:hover { color: var(--corp-primary); }
 
 .conversations-list__activity { display: flex; flex-direction: column; gap: var(--space-1); white-space: nowrap; }
@@ -38,6 +43,36 @@
 
 .conversations-list__actions { justify-content: flex-end; align-items: center; }
 .conversations-list__actions .btn { white-space: nowrap; }
+/* Five reference columns (S2). The widths live here rather than on the column definitions: the
+   identity column takes the spare width and the rest size to their own content. */
+.conversations-list__card .table th:nth-child(1) { width: 38%; }
+
+/* ---- S11: the queue still fits at its 40rem minimum ------------------------------------
+   From the split gate the queue column is pinned to 40rem, so its card is 581px wide at 1440 and at
+   1280 while the five columns need ~790px at their natural width. Below 55rem of queue (a card
+   narrower than ~830px) the table takes the fixed five-column layout, the chips take the compact
+   badge metrics, and the labelled row action collapses to its 44px icon — `aria-label` and `title`
+   carry `Tomar conversación` at every width. Above it the card fits the natural layout and the
+   labelled action, exactly as before. */
+.conversations-inbox__queue { container: queue / inline-size; }
+
+@container queue (max-width: 55rem) {
+  .conversations-list__card .table-card__desktop .table { table-layout: fixed; }
+  .conversations-list__card .table-card__desktop .table th:nth-child(1) { width: 27%; }
+  .conversations-list__card .table-card__desktop .table th:nth-child(2) { width: 26%; }
+  .conversations-list__card .table-card__desktop .table th:nth-child(3) { width: 12%; }
+  .conversations-list__card .table-card__desktop .table th:nth-child(4) { width: 17%; }
+  .conversations-list__card .table-card__desktop .table th:nth-child(5) { width: 18%; }
+  .conversations-list__card .table-card__desktop .table th,
+  .conversations-list__card .table-card__desktop .table td { padding-inline: var(--space-2); }
+  /* Compact chip metrics: each state label still reads on one line at this width, and a longer
+     one wraps inside the column instead of spilling into the next cell. */
+  .conversations-list__card .table-card__desktop .table tbody td .badge { max-width: 100%; gap: var(--space-1); padding-inline: var(--space-1); font-size: var(--text-xs); white-space: normal; overflow-wrap: anywhere; }
+  /* Icon-only row action: a 44px target whose accessible name and tooltip stay the label. */
+  .conversations-list__card .table-card__desktop .table__actions-cell .conversations-list__actions { gap: var(--space-1); }
+  .conversations-list__card .table-card__desktop .conversations-list__action-label { display: none; }
+  .conversations-list__card .table-card__desktop .conversations-list__actions .btn { min-width: 44px; min-height: 44px; padding: 0; }
+}
 
 /* Compact queue rows: thread navigation and management actions are sibling controls. */
 .conversations-list__mobile-card { grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-1); padding: var(--space-1); }
@@ -88,9 +123,11 @@
   .conversations-inbox__placeholder h2 { margin: 0; color: var(--corp-text); }
 }
 
-/* Split view: five table columns plus a readable thread. Below this the queue owns the width. */
+/* Split view: five table columns plus a readable thread. Below this the queue owns the width.
+   The queue is pinned to the 40rem table minimum (from 1440 that is 640px of queue) and the thread —
+   the surface the operator is actually reading — takes every remaining pixel (S8). */
 @media (min-width: 80rem) {
-  .conversations-inbox { display: grid; grid-template-columns: minmax(40rem, 1.5fr) minmax(0, 1fr); }
+  .conversations-inbox { display: grid; grid-template-columns: 40rem minmax(0, 1fr); }
   .conversations-inbox__queue { border-inline-end: 1px solid var(--border); }
   .conversations-inbox__thread { overflow-y: auto; }
 }
