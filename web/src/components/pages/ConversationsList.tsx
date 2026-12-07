@@ -103,8 +103,11 @@ export function ConversationsList({ data: controlledData, state: controlledState
         ]
       : []),
   ];
+  // The row action names itself through `aria-label` and `title` at every width, so the queue can
+  // collapse it to its 44px icon when the 40rem card cannot host the label (S11), the same way the
+  // thread composer already does, without losing the accessible name.
   const rowActions = (c: Conversation) => <div className="table__actions conversations-list__actions">
-    {c.state === "bot" ? <Button variant="secondary" disabled={busyId === c.id} onClick={() => void runAction(c.id, () => takeConversation(c.id, c.version ?? 0))}><UserRoundPlus aria-hidden="true" />Tomar conversación</Button> : null}
+    {c.state === "bot" ? <Button variant="secondary" aria-label="Tomar conversación" title="Tomar conversación" disabled={busyId === c.id} onClick={() => void runAction(c.id, () => takeConversation(c.id, c.version ?? 0))}><UserRoundPlus aria-hidden="true" /><span className="conversations-list__action-label">Tomar conversación</span></Button> : null}
     {menuItems(c).length ? <Menu trigger="icon" align="end" collisionPadding={8} label={`Acciones para ${nameFor(c)}`} disabled={busyId === c.id} items={menuItems(c)} onSelect={(value) => {
       if (value === "acknowledge") void runAction(c.id, () => acknowledgeCase(c.case_id!));
       else if (value === "to-bot") void runAction(c.id, () => changeConversationState(c.id, "bot", c.version ?? 0));
@@ -112,9 +115,12 @@ export function ConversationsList({ data: controlledData, state: controlledState
     }} /> : null}
   </div>;
   const columns: Column<Conversation>[] = [
-    { key: "identity", header: "Cliente y conversación", width: "38%", render: (c) => {
+    // Column widths are a presentation concern and live in ConversationsList.css: the identity
+    // column takes the spare width at the natural layout and a fixed share when the queue cannot
+    // host the labelled row action (S11).
+    { key: "identity", header: "Cliente y conversación", render: (c) => {
       const name = nameFor(c);
-      return <div className="table__resource"><Avatar name={name} className="table__resource-avatar" /><div className="table__resource-body"><button type="button" className="table__resource-name conversations-list__identity" data-testid={`conversation-row-${c.id}`} aria-label={`Abrir conversación #${c.id}`} aria-current={selectedId === c.id ? "page" : undefined} onClick={() => openThread(c)}>{name}</button><span className="table__resource-meta">{c.customer?.phone_e164 ?? c.wa_phone ?? "—"} · #{c.id}</span><span className="conversations-list__summary" title={c.summary ? plainSummary(c.summary) : "Sin resumen disponible"}>{c.summary ? plainSummary(c.summary) : "Sin resumen disponible"}</span></div></div>;
+      return <div className="table__resource"><Avatar name={name} className="table__resource-avatar" /><div className="table__resource-body"><button type="button" className="table__resource-name conversations-list__identity" data-testid={`conversation-row-${c.id}`} title={name} aria-label={`Abrir conversación #${c.id}`} aria-current={selectedId === c.id ? "page" : undefined} onClick={() => openThread(c)}>{name}</button><span className="table__resource-meta">{c.customer?.phone_e164 ?? c.wa_phone ?? "—"} · #{c.id}</span><span className="conversations-list__summary" title={c.summary ? plainSummary(c.summary) : "Sin resumen disponible"}>{c.summary ? plainSummary(c.summary) : "Sin resumen disponible"}</span></div></div>;
     } },
     { key: "state", header: "Estado y prioridad", render: conversationBadges },
     { key: "case", header: "Caso", render: (c) => c.case_id != null ? <Badge tone="neutral">Caso #{c.case_id}</Badge> : "—" },

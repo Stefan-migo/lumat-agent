@@ -1,4 +1,6 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ConversationsList } from './ConversationsList';
@@ -318,5 +320,49 @@ describe('production conversations list', () => {
     })));
     const request = fetchMock.mock.calls.find(([url]) => url === '/panel/api/conversations/12/state')?.[1];
     expect(JSON.parse(request?.body as string)).toEqual(expect.objectContaining({ state: 'closed', expected_version: 2 }));
+  });
+});
+
+// ODD conversaciones-tabla-escritorio S11/T10 — the queue is pinned to a 40rem column, so the row
+// action keeps its name through `aria-label` and `title` at every width and the stylesheet collapses
+// it to its 44px icon only where the card cannot host the label.
+describe('conversation queue row action width', () => {
+  const rowAction = (desktop: HTMLElement) => within(desktop).getAllByRole('button', { name: 'Tomar conversación' });
+
+  it('names the take action through aria-label and title for every takeable row', () => {
+    render(<ConversationsList data={queue([row(5, 'bot', null), row(9, 'bot', null)])} />);
+    const desktop = document.querySelector('.table-card__desktop') as HTMLElement;
+    const actions = rowAction(desktop);
+    expect(actions).toHaveLength(2);
+    for (const action of actions) {
+      expect(action).toHaveAttribute('aria-label', 'Tomar conversación');
+      expect(action).toHaveAttribute('title', 'Tomar conversación');
+      // The visible label lives in its own span so the compact tier can hide it without touching the
+      // accessible name; the mobile cards keep it on screen.
+      expect(action.querySelector('.conversations-list__action-label')?.textContent).toBe('Tomar conversación');
+    }
+    const mobile = document.querySelector('.table-cards--mobile') as HTMLElement;
+    expect(within(mobile).getAllByRole('button', { name: 'Tomar conversación' })).toHaveLength(2);
+  });
+
+  it('collapses the row action and the five columns only inside the desktop table', () => {
+    const css = readFileSync(join(process.cwd(), 'src/components/pages/ConversationsList.css'), 'utf8');
+    // The natural layout keeps the identity column's share, as the column definition used to.
+    expect(css).toMatch(/\.conversations-list__card \.table th:nth-child\(1\) \{ width: 38%; \}/);
+
+    const compact = css.match(/@container queue \(max-width: 55rem\) \{([\s\S]*?)\n\}/)?.[1] ?? '';
+    expect(compact, 'the queue has no compact tier').not.toBe('');
+    // A fixed five-column layout: the widths fill the card exactly, so the table cannot outgrow it.
+    expect(compact).toMatch(/\.table-card__desktop \.table \{ table-layout: fixed; \}/);
+    const widths = [...compact.matchAll(/th:nth-child\(\d\) \{ width: (\d+)%; \}/g)].map((match) => Number(match[1]));
+    expect(widths).toEqual([27, 26, 12, 17, 18]);
+    expect(widths.reduce((total, width) => total + width, 0)).toBe(100);
+    // The icon-only action keeps a 44px target, like the thread composer (S10).
+    expect(compact).toMatch(/\.conversations-list__actions \.btn \{ min-width: 44px; min-height: 44px; padding: 0; \}/);
+
+    // The label is hidden for the desktop table only: the compact cards keep their labelled action.
+    const labelHiders = [...css.matchAll(/[^\n{]*\.conversations-list__action-label[^{]*\{[^}]*display: none;[^}]*\}/g)].map((match) => match[0]);
+    expect(labelHiders).toHaveLength(1);
+    expect(labelHiders[0]).toContain('.table-card__desktop');
   });
 });
