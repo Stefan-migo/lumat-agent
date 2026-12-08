@@ -555,7 +555,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
             {simpleThreads.length > 0 ? <ul className="assistant-workspace__simple-threads">{simpleThreads.map((thread) => <li key={thread.id} className="assistant-workspace__thread-row"><button type="button" className="assistant-workspace__thread-row-open" aria-current={thread.id === activeThreadId ? "page" : undefined} onClick={() => { setSimpleNavOpen(false); navigateToThread(thread.id, "default"); }}><Icon icon={MessageSquareText} size="sm" /><span>{thread.title || "Sin título"}</span></button></li>)}</ul> : null}
             {defaultThreads.state === "error" ? <Button variant="secondary" onClick={() => void loadDefaultThreads()}>Reintentar</Button> : null}
           </section>
-          <button type="button" className="assistant-workspace__simple-link" onClick={() => { setSimpleNavOpen(false); setUserMemoriesOpen(true); }}><Icon icon={BrainCircuit} size="sm" /><span>Qué sabe de mí</span><Icon icon={ChevronRight} size="sm" /></button>
+          <button type="button" className="assistant-workspace__simple-link" onClick={() => { setSimpleNavOpen(false); setUserMemoriesOpen(true); }}><Icon icon={BrainCircuit} size="sm" /><span>Memoria</span><Icon icon={ChevronRight} size="sm" /></button>
         </aside>
       ) : null}
       {simpleMode ? null : <aside

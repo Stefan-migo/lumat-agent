@@ -811,6 +811,41 @@
 }
 
 .assistant-workspace__simple-threads { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+/* The classic row styling is scoped to the project-history containers, so the simple
+   rail has to style its own row: without this the button falls back to the UA default
+   (bordered box) and its title cannot shrink, which overflows the rail. */
+.assistant-workspace__simple-threads .assistant-workspace__thread-row { display: flex; width: 100%; min-width: 0; }
+
+.assistant-workspace__simple-threads .assistant-workspace__thread-row-open {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  padding: var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-2);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.assistant-workspace__simple-threads .assistant-workspace__thread-row-open:hover { background: var(--brand-bg); }
+.assistant-workspace__simple-threads .assistant-workspace__thread-row-open:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.assistant-workspace__simple-threads .assistant-workspace__thread-row-open svg { flex: 0 0 auto; }
+
+.assistant-workspace__simple-threads .assistant-workspace__thread-row-open span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .assistant-workspace__simple-threads .assistant-workspace__thread-row-open[aria-current="page"] { background: var(--brand-bg); color: var(--corp-text); font-weight: var(--weight-semibold); }
 
 .assistant-workspace__simple-link {
