@@ -96,18 +96,45 @@ def test_the_prompt_states_no_visit_without_inventing_one():
     assert "sábado en la mañana" not in rendered
 
 
-def test_the_fallback_summary_names_the_visit_and_omits_it_when_there_is_none():
-    """S4: the model may return nothing; the composed summary still tells the truth.
+def test_the_fallback_summary_follows_the_contract_and_names_the_visit():
+    """S4, S5: the model may return nothing; the composed summary keeps the summary contract.
 
-    «ninguna» belongs to the prompt's empty form, not to the fallback: a fallback
-    that says nothing but that would replace the generic sentence with less.
+    F2a/F2b: motive, classification and next step only. The captured dump is gone — equipment and
+    problem stay visible in the ficha's captured difference view, so repeating them here is the
+    duplication S5 removes — and the identity was never the summary's to state. «ninguna» belongs
+    to the prompt's empty form, not to the fallback: it would replace the generic sentence with less.
     """
-    state = _state(case={"service": "calefont"})
+    state = _state(
+        case={"service": "calefont", "priority": "alta", "status": "open"},
+        captured={
+            "availability": "sábado en la mañana",
+            "equipment": "Splendid tiro natural",
+            "failure": "no enciende",
+            "name": "Ana",
+            "phone": "+56911112222",
+        },
+    )
 
     with_visit = summary_node.compose_fallback_summary(state, "07/12 a las 09:00")
 
-    assert "Visita en la agenda: 07/12 a las 09:00." in with_visit
-    assert "Visita en la agenda" not in summary_node.compose_fallback_summary(state, None)
+    assert with_visit == (
+        "Motivo: calefont. Clasificación: prioridad alta, estado open. "
+        "Siguiente paso: visita agendada — 07/12 a las 09:00."
+    )
+    assert "Siguiente paso" not in summary_node.compose_fallback_summary(state, None)
+    # Nothing the ficha already owns is restated: no captured dump, no identity, no preference.
+    for gone in (
+        "Equipo:",
+        "Problema:",
+        "Evidencia:",
+        "Disponibilidad:",
+        "Splendid",
+        "no enciende",
+        "sábado en la mañana",
+        "Ana",
+        "+56911112222",
+    ):
+        assert gone not in with_visit
     assert summary_node.compose_fallback_summary(_state(case={}, captured={}), None) == (
         "Solicitud registrada sin detalle del problema."
     )

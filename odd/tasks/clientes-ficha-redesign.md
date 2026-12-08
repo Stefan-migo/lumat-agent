@@ -130,3 +130,22 @@ Accepted and recorded: the summary no longer restates the customer's preferred a
 through the captured dump); `compose_fallback_summary` still writes Equipo/Problema/Evidencia/
 Disponibilidad when the model returns nothing, which F2b aligns; the `Mensajes` tab still prints the
 stored summary verbatim through `plainSummary`, identity included, and moves to the shared helper in F2b.
+
+**L9** — F2b landed on the same branch. `Datos capturados` is a difference view: name, email, phone,
+comuna and address render only when they differ from the loaded customer (normalized comparison, phone by
+digits), equipment and problem always render because they have no ficha counterpart, and one `Actualizar
+ficha` writes exactly the differing update-capable fields through the existing client PATCH. A differing
+phone is listed but not sent, because that route does not accept it; the block says where it changes.
+
+**L10** — The payload carries no per-field capture timestamp: `captured` is a flat map of seven keys to
+strings with no time (`app/services/customers.py:1019`, `app/services/captured_fields.py:1-46`), and the
+case's own stamps are lifecycle events, not the capture moment. Each row therefore names its
+conversation (`Conversación #<id>`), falling back to `Origen no registrado`. Inventing a date was
+rejected.
+
+**L11** — Parent review of the F2b screenshot found three defects the worker's tests did not cover, now
+fixed and pinned: the parsed summary (`Motivo`, `Clasificación`, `Siguiente paso`) was rendering inside a
+disclosure labelled only `Datos capturados en la conversación` — the label now says both; the emergency
+chip was orphaned under the action footer instead of sitting with the state and priority chips; and the
+one-sentence narrative started lowercase because it took the raw motive. The narrative fix was observed
+RED (`expected 'el calefón…' to be 'El calefón…'`) before being restored green.

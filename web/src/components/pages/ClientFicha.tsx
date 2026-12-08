@@ -25,7 +25,7 @@ import { PageFrame } from "../shared/PageFrame";
 import { StateMessage } from "../shared/StateMessage";
 import { Markdown } from "../shared/Markdown";
 import { ConversationSummary, parseSummary, withoutClientIdentity } from "../shared/ConversationSummary";
-import { capturedFieldRows } from "../shared/capturedFields";
+import { capturedDifferenceRows, capturedUpdatePayload, type CapturedDifferenceRow } from "../shared/capturedFields";
 import { plainSummary } from "../shared/markdownText";
 import { ChangeCustomerStateDialog } from "../shared/ChangeCustomerStateDialog";
 import { AppointmentClosureDialog, type AppointmentClosureOutcome } from "../shared/AppointmentClosureDialog";
@@ -123,6 +123,46 @@ function stateMessage(state: FichaState) {
 function LocalFeedback({ feedback }: { feedback: Feedback | null }) {
   if (!feedback) return null;
   return <StateMessage tone={feedback.tone} role={feedback.tone === "danger" ? "alert" : "status"} title={feedback.title} detail={feedback.detail} />;
+}
+
+/** Where a captured value came from. The case payload carries no per-field capture timestamp —
+ *  `captured` is a flat `{field: text}` map — so the row names the conversation it was captured in
+ *  rather than inventing a date for it. */
+const capturedOrigin = (conversationId: number | null | undefined) => conversationId === null || conversationId === undefined
+  ? "Origen no registrado"
+  : `Conversación #${conversationId}`;
+
+/**
+ * S5 (F2b): `Datos capturados` as a difference against the ficha, not a copy of it. Only what the
+ * record does not already say is listed, each row states where it was captured, and one action
+ * writes exactly those values back through the existing client `PATCH`.
+ */
+function CapturedDifference({ rows, origin, pending, feedback, onApply }: {
+  rows: CapturedDifferenceRow[];
+  origin: string;
+  pending: boolean;
+  feedback: Feedback | null;
+  onApply: () => void;
+}) {
+  const writable = rows.filter((row) => row.update !== null);
+  // The phone is a difference like any other, but the client PATCH does not take it: a row we
+  // cannot write says where it is written instead of offering an action that would fail.
+  const lockedPhone = rows.some((row) => row.counterpart && row.update === null);
+  return <div className="client-ficha__captured-diff">
+    <p className="field__helper">Solo lo que difiere de la ficha</p>
+    <dl className="conversation-summary__segments">{rows.map((row) => <div className="conversation-summary__segment" key={row.field}>
+      <dt className="conversation-summary__label">{row.label}</dt>
+      <dd className="conversation-summary__value">{row.value}
+        <div className="field__helper">{row.counterpart ? `Ficha: ${row.current ?? "sin registrar"} · ${origin}` : origin}</div>
+      </dd>
+    </div>)}</dl>
+    {lockedPhone ? <p className="field__helper">El teléfono se actualiza desde la identidad del cliente.</p> : null}
+    {writable.length ? <div className="client-ficha__captured-actions">
+      <span className="field__helper">Se guardan solo los valores que difieren de la ficha.</span>
+      <Button variant="secondary" disabled={pending} onClick={onApply}>{pending ? "Actualizando…" : "Actualizar ficha"}</Button>
+    </div> : null}
+    <LocalFeedback feedback={feedback} />
+  </div>;
 }
 
 function CopyButton({ value, label }: { value: string; label: string }) {
@@ -231,6 +271,10 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [inlineCaseEdit, setInlineCaseEdit] = useState<{ field: "responsible" | "amount"; caseId: number; value: string } | null>(null);
   const [inlineCaseMutation, setInlineCaseMutation] = useState<"responsible" | "amount" | null>(null);
   const [inlineCaseFeedback, setInlineCaseFeedback] = useState<Feedback | null>(null);
+  // F2b (S5): one pending write for the captured difference view, kept apart from the profile
+  // dialog's own mutation so neither control freezes the other.
+  const [capturedMutation, setCapturedMutation] = useState(false);
+  const [capturedFeedback, setCapturedFeedback] = useState<Feedback | null>(null);
   const [visitCancelTarget, setVisitCancelTarget] = useState<Appointment | null>(null);
   const [visitCancelReason, setVisitCancelReason] = useState("");
   const [visitCloseTarget, setVisitCloseTarget] = useState<Appointment | null>(null);
@@ -517,6 +561,24 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     } catch (error) { setInlineCaseFeedback({ tone: "danger", ...safeError(error, "caso") }); }
     finally { setInlineCaseMutation(null); }
   };
+  /**
+   * F2b (S5): writes exactly the captured values that differ, through the existing client `PATCH`.
+   * Only a successful write refreshes the ficha — a failure keeps the captured values on screen,
+   * because they are the input, and dropping them would lose what the conversation learned.
+   */
+  const applyCapturedDifference = async () => {
+    if (fichaCustomerId === undefined || capturedMutation) return;
+    const body = capturedUpdatePayload(capturedDifference);
+    if (!Object.keys(body).length) return;
+    setCapturedFeedback(null);
+    setCapturedMutation(true);
+    try {
+      await updateCustomerProfile(fichaCustomerId, body);
+      await refresh();
+      toast.show("Ficha actualizada");
+    } catch (error) { setCapturedFeedback({ tone: "danger", ...safeError(error, "identidad") }); }
+    finally { setCapturedMutation(false); }
+  };
   const saveCaseEdit = async () => {
     if (!caseEditTarget || !caseEdit.status) return;
     if (await updateCase(caseEditTarget.id, caseEdit.status, caseEdit.responsibleId ? Number(caseEdit.responsibleId) : null)) setCaseEditTarget(null);
@@ -671,7 +733,8 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const caseSummaryText = activeCase?.summary?.trim() ?? "";
   const caseCapturedText = withoutClientIdentity(caseSummaryText);
   const caseNarrativeText = caseNarrative(caseSummaryText);
-  const hasCapturedRows = capturedFieldRows(activeCase?.captured).length > 0;
+  const capturedDifference = capturedDifferenceRows(activeCase?.captured, customer);
+  const capturedConversation = capturedOrigin(activeCase?.conversation_id);
   const activeCaseResponsible = data.users?.find((user) => user.id === activeCase?.responsible_id)?.username ?? "Sin asignar";
   const activeInlineEdit = activeCase && inlineCaseEdit?.caseId === activeCase.id ? inlineCaseEdit : null;
   const inlineResponsibleOptions = [{ value: "", label: "Sin asignar" }, ...(data.users ?? []).map((user) => ({ value: String(user.id), label: user.username }))];
@@ -687,8 +750,8 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
       <Menu trigger="icon" label="Acciones del caso" items={[{ value: "edit", label: "Editar caso", icon: BriefcaseBusiness }, { value: "amount", label: "Definir monto", icon: CircleDollarSign }]} onSelect={(value) => value === "amount" ? openAmountEditor(activeCase) : openCaseEditor(activeCase)} />
     </header>
     <h2 className="client-ficha__case-title">{sentenceCase(activeCase.service)}</h2>
-    <div className="client-ficha__case-badges">{activeCase.status ? <Badge tone={caseStatusTone(activeCase.status)}>{caseStatusLabel(activeCase.status)}</Badge> : null}{activeCase.priority ? <Badge tone="warning">Prioridad {activeCase.priority}</Badge> : null}</div>
-    <p className="client-ficha__case-narrative">{caseNarrativeText ?? "Sin resumen de la conversación"}</p>
+    <div className="client-ficha__case-badges">{activeCase.status ? <Badge tone={caseStatusTone(activeCase.status)}>{caseStatusLabel(activeCase.status)}</Badge> : null}{activeCase.priority ? <Badge tone="warning">Prioridad {activeCase.priority}</Badge> : null}{activeCase.emergency ? <Badge tone={activeCase.ack_by === null ? "danger" : "warning"}>{activeCase.ack_by === null ? "Emergencia sin reconocer" : `Emergencia reconocida por ${activeCase.ack_by}`}</Badge> : null}</div>
+    <p className="client-ficha__case-narrative">{caseNarrativeText ? sentenceCase(caseNarrativeText) : "Sin resumen de la conversación"}</p>
     <div className="client-ficha__case-details">
       <div className={activeInlineEdit?.field === "responsible" ? "client-ficha__case-fact is-editing" : "client-ficha__case-fact"}>
         {activeInlineEdit?.field === "responsible" ? <div className="client-ficha__case-inline">
@@ -724,10 +787,12 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
       {activeCase.is_open && !activeCase.evaluation_started_at ? <Button variant="secondary" onClick={() => void startEvaluation(activeCase.id)} disabled={evaluationMutation}>{evaluationMutation ? "Iniciando…" : "Iniciar evaluación"}</Button> : null}
       <Button variant="secondary" onClick={() => openCaseEditor(activeCase)}><Pencil aria-hidden="true" />Editar caso</Button>
     </div>
-    {activeCase.emergency ? <Badge tone={activeCase.ack_by === null ? "danger" : "warning"}>{activeCase.ack_by === null ? "Emergencia sin reconocer" : `Emergencia reconocida por ${activeCase.ack_by}`}</Badge> : null}
-    {caseCapturedText || hasCapturedRows ? <details className="client-ficha__case-captured">
-      <summary>Datos capturados en la conversación</summary>
-      <div className="client-ficha__case-summary"><ConversationSummary summary={caseCapturedText} captured={activeCase.captured} fallback={caseCapturedText ? <Markdown content={caseCapturedText} /> : null} /></div>
+    {caseCapturedText || capturedDifference.length ? <details className="client-ficha__case-captured">
+      <summary>Resumen y datos capturados de la conversación</summary>
+      <div className="client-ficha__case-summary">
+        {caseCapturedText ? <ConversationSummary summary={caseCapturedText} fallback={<Markdown content={caseCapturedText} />} /> : null}
+        {capturedDifference.length ? <CapturedDifference rows={capturedDifference} origin={capturedConversation} pending={capturedMutation} feedback={capturedFeedback} onApply={() => void applyCapturedDifference()} /> : null}
+      </div>
     </details> : null}
     <LocalFeedback feedback={caseEditTarget || amountTarget ? null : caseFeedback} />
   </> : <EmptyState title="Sin caso activo" />;
@@ -1002,7 +1067,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
             <ul className="table-cards table-cards--mobile client-ficha__conversation-cards" aria-label="Lista de conversaciones">
               {history.conversations.map((row) => <li className="table-card__item client-ficha__conversation-card" key={row.id}>
                 <div className="client-ficha__conversation-card-head"><strong>#{row.id}</strong><Badge tone={CONVERSATION_TONES[row.state] ?? "neutral"}><Bot aria-hidden="true" />{conversationLabel(row.state)}</Badge></div>
-                {row.summary ? <p>{plainSummary(row.summary)}</p> : null}
+                {row.summary ? <p>{plainSummary(withoutClientIdentity(row.summary))}</p> : null}
                 <div className="client-ficha__conversation-card-foot"><span>{formatIdentityDate(row.created_at)}</span><Button variant="secondary" onClick={() => { window.location.href = pathForRoute({ view: "conversations", conversationId: row.id }); }}>Abrir conversación</Button></div>
               </li>)}
             </ul>
@@ -1010,7 +1075,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
           <footer className="table-footer"><span className="table-footer__count">Mostrando {conversationsRangeStart}–{conversationsRangeEnd} de {conversationsTotal} conversaciones</span>{conversationsPageCount > 1 ? <Pagination page={conversationsPage} pageCount={conversationsPageCount} onPageChange={setConversationsPage} ariaLabel="Paginación de conversaciones" /> : null}</footer>
         </Card></section>
         <section aria-label="Mensajes" className="client-ficha__history-block"><Card title={`Mensajes de la conversación #${activeConversationId ?? "—"}`} description="Historial de mensajes del hilo seleccionado.">
-          {history.conversations.length > 1 ? <div className="client-ficha__messages-toolbar"><Select label="Conversación" value={activeConversationId === null ? "" : String(activeConversationId)} options={history.conversations.map((row) => ({ value: String(row.id), label: `#${row.id} · ${conversationLabel(row.state)}${row.summary ? ` · ${plainSummary(row.summary)}` : ""}` }))} onChange={(event) => setSelectedConversationId(Number(event.target.value))} /></div> : null}
+          {history.conversations.length > 1 ? <div className="client-ficha__messages-toolbar"><Select label="Conversación" value={activeConversationId === null ? "" : String(activeConversationId)} options={history.conversations.map((row) => ({ value: String(row.id), label: `#${row.id} · ${conversationLabel(row.state)}${row.summary ? ` · ${plainSummary(withoutClientIdentity(row.summary))}` : ""}` }))} onChange={(event) => setSelectedConversationId(Number(event.target.value))} /></div> : null}
           {conversationMessages.length ? <>
             <div className={surfaceClass(conversationMessages.length)}><div className="table-card__desktop client-ficha__messages-table"><DataTable columns={messageColumns} rows={conversationMessages} rowKey={(row) => String(row.id)} /></div></div>
             <ul className="table-cards table-cards--mobile client-ficha__message-cards" aria-label="Lista de mensajes">

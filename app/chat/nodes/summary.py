@@ -34,21 +34,47 @@ from app.services.users import technician_display_name
 # that writes the operator's summary.
 _NO_BOOKED_VISIT = "ninguna"
 
+# State values the capture writes before it knows the answer; they are not facts to print.
+_UNUSABLE_VALUES = frozenset({"", "unknown", "_pending", "none", "null"})
+
+
+def _usable(value: object) -> str | None:
+    """A state value worth printing, or None: placeholders and non-strings are not facts."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text if text and text.casefold() not in _UNUSABLE_VALUES else None
+
 
 def compose_fallback_summary(
     state: ConversationState, booked_visit: str | None = None
 ) -> str:
-    """Compose a summary from captured fields without reading conversation text."""
-    fields = (
-        ("Servicio", (state.case or {}).get("service")),
-        ("Equipo", (state.captured or {}).get("equipment")),
-        ("Problema", (state.captured or {}).get("failure")),
-        ("Evidencia", (state.captured or {}).get("evidence")),
-        ("Disponibilidad", (state.captured or {}).get("availability")),
+    """Compose the summary from the case state without reading conversation text.
+
+    Same contract as the prompt (F2a / S5): motive, classification and next step only. The captured
+    dump that used to be printed here is gone — the equipment and the problem are not lost, the
+    panel's captured difference view owns them (F2b), and restating them in the summary is exactly
+    the duplication this phase removes. Nothing the customer said about themselves appears either:
+    the identity belongs to `Datos del cliente`, never to the summary.
+    """
+    case = state.case or {}
+    sentences: list[str] = []
+    motive = _usable(case.get("service"))
+    if motive:
+        sentences.append(f"Motivo: {motive}.")
+    classification = ", ".join(
+        f"{label} {value}"
+        for label, value in (
+            ("prioridad", _usable(case.get("priority"))),
+            ("estado", _usable(case.get("status"))),
+        )
+        if value
     )
-    sentences = [f"{label}: {value}." for label, value in fields if value not in (None, "", "unknown", "_pending")]
+    if classification:
+        sentences.append(f"Clasificación: {classification}.")
     if booked_visit:
-        sentences.append(f"Visita en la agenda: {booked_visit}.")
+        # The one next step the machine can state without inventing it: the visit the agenda holds.
+        sentences.append(f"Siguiente paso: visita agendada — {booked_visit}.")
     return " ".join(sentences) or "Solicitud registrada sin detalle del problema."
 
 

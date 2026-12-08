@@ -688,9 +688,12 @@ def test_summary_prompt_states_no_customer_identity_and_no_captured_dump():
     assert "Visita en la agenda: ninguna" in rendered
 
 
-def test_compose_fallback_summary_uses_fixed_field_order():
+def test_compose_fallback_summary_follows_the_summary_contract_order():
+    # F2a/F2b (S5): motive, classification and next step — in that order — and never the captured
+    # dump. The equipment and the problem are not lost: the ficha's captured difference view owns
+    # them from now on, so restating them in the summary is the duplication this phase removes.
     state = _dummy_state(
-        case={"service": "calefont"},
+        case={"service": "calefont", "priority": "alta", "status": "open"},
         captured={
             "equipment": "Splendid  tiro natural",
             "failure": "no enciende",
@@ -700,14 +703,17 @@ def test_compose_fallback_summary_uses_fixed_field_order():
     )
 
     assert _sm.compose_fallback_summary(state) == (
-        "Servicio: calefont. Equipo: Splendid  tiro natural. Problema: no enciende. "
-        "Evidencia: video enviado. Disponibilidad: manana en la tarde."
+        "Motivo: calefont. Clasificación: prioridad alta, estado open."
+    )
+    assert all(
+        value not in _sm.compose_fallback_summary(state)
+        for value in ("Splendid", "no enciende", "video enviado", "manana en la tarde")
     )
 
 
 def test_compose_fallback_summary_omits_unknown_and_internal_fields():
     state = _dummy_state(
-        case={"service": "unknown"},
+        case={"service": "unknown", "priority": "alta", "status": "_pending"},
         captured={
             "equipment": "unknown",
             "failure": "fuga de agua",
@@ -724,14 +730,22 @@ def test_compose_fallback_summary_omits_unknown_and_internal_fields():
 
     result = _sm.compose_fallback_summary(state)
 
-    assert result == "Problema: fuga de agua."
+    # Only the usable classification survives: an unusable service and status are dropped, and the
+    # captured fields the ficha now owns never reach the text.
+    assert result == "Clasificación: prioridad alta."
     assert "RAW-MESSAGE-MUST-NOT-APPEAR" not in result
     assert "unknown" not in result
-    assert all(value not in result for value in ("Ana", "Santiago", "Calle 1"))
+    assert all(
+        value not in result
+        for value in ("Ana", "Santiago", "Calle 1", "fuga de agua", "_pending")
+    )
 
 
 def test_compose_fallback_summary_returns_literal_without_usable_fields():
-    state = _dummy_state(case={}, captured={"failure": "unknown", "_pending": "failure"})
+    state = _dummy_state(
+        case={"service": "unknown", "priority": "_pending"},
+        captured={"failure": "unknown", "_pending": "failure"},
+    )
 
     assert _sm.compose_fallback_summary(state) == "Solicitud registrada sin detalle del problema."
 
@@ -771,9 +785,12 @@ def test_generate_summary_empty_model_content_uses_fallback(monkeypatch):
 
     state = _dummy_state(case={"service": "calefont"}, captured={"failure": "no enciende"})
 
+    # The wiring is the subject here, not the wording: an empty completion must land on exactly what
+    # `compose_fallback_summary` states, and that function's contract has its own tests above.
     assert _sm.generate_summary(state, SimpleNamespace(name="Juan Perez")) == (
-        "Servicio: calefont. Problema: no enciende."
+        _sm.compose_fallback_summary(state)
     )
+    assert _sm.compose_fallback_summary(state) == "Motivo: calefont."
 
 
 # --- Task 4.2 / AC-8: no dead constants left; canned replies re-exported ------
