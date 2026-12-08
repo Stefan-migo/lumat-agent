@@ -97,6 +97,33 @@ describe("assistant simple mode (operator)", () => {
     expect(document.body.textContent ?? "").not.toMatch(FORBIDDEN_CONCEPTS);
   });
 
+  it("U1 — the mobile rail can be closed with its own control and with Escape", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      return jsonResponse(threadResponse());
+    });
+
+    render(<AgentChat role="operador" threadId={4} />);
+
+    const root = () => document.querySelector("[data-simple-nav]");
+    const toggle = await screen.findByRole("button", { name: "Conversaciones" });
+    expect(root()).toHaveAttribute("data-simple-nav", "closed");
+
+    fireEvent.click(toggle);
+    expect(root()).toHaveAttribute("data-simple-nav", "open");
+
+    // The scrim alone is not an affordance: the rail must carry a visible way out.
+    fireEvent.click(screen.getByRole("button", { name: "Cerrar conversaciones" }));
+    expect(root()).toHaveAttribute("data-simple-nav", "closed");
+
+    fireEvent.click(toggle);
+    expect(root()).toHaveAttribute("data-simple-nav", "open");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(root()).toHaveAttribute("data-simple-nav", "closed");
+  });
+
   it("U3 — creating a thread takes the default path with no picker", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);

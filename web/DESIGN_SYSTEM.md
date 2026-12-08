@@ -400,9 +400,11 @@ state, and an unknown value falls back to the role default.
   no project selector, no context or history tabs, no skills panel, no tool-selection control. The
   words `proyecto`, `contexto`, `skill` and `política` do not reach the surface, including its dialogs,
   titles and empty states.
-- The pane is one navigation block: `Nueva conversación`, the default space's threads, and `Qué sabe
-  de mí`. A new thread is born in the default space with no previous step, and the list asks for that
-  space only.
+- The pane is one navigation block: `Nueva conversación`, the default space's threads, and `Memoria`.
+  A new thread is born in the default space with no previous step, and the list asks for that space
+  only. On the drawer widths the pane carries a close control in its own title row, reusing the shared
+  pane-toggle; the scrim and `Escape` close it as well. A drawer that can only be dismissed by tapping
+  an invisible scrim is not an acceptable mobile variant.
 - A thread that stores its own tool selection (`inherited === false`) is not run here: show one notice
   line and a link to the classic view, and leave no actionable control of that thread — no approval
   card, no artifact download, no retry, no send or stop. That thread is inspected and adjusted in the

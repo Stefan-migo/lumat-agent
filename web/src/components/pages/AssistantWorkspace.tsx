@@ -157,6 +157,17 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
   const [navigationOpen, setNavigationOpen] = useState(false);
   const [simpleNavOpen, setSimpleNavOpen] = useState(false);
+
+  // The mobile rail is an overlay: without an explicit escape it can only be dismissed by
+  // tapping the scrim, which is invisible as an affordance. Escape must close it too.
+  useEffect(() => {
+    if (!simpleMode || !simpleNavOpen) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSimpleNavOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [simpleMode, simpleNavOpen]);
   const [userMemoriesOpen, setUserMemoriesOpen] = useState(false);
   const [projectSheetOpen, setProjectSheetOpen] = useState(false);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
@@ -545,7 +556,10 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
       {simpleMode ? (
         <aside id="assistant-simple-nav" className="assistant-workspace__simple-nav" aria-label="Conversaciones">
           <header className="assistant-workspace__simple-header">
-            <h2>Asistente Lumat</h2>
+            <div className="assistant-workspace__simple-header-row">
+              <h2>Asistente Lumat</h2>
+              <button type="button" className="assistant-workspace__pane-toggle assistant-workspace__simple-close" aria-label="Cerrar conversaciones" onClick={() => setSimpleNavOpen(false)}><Icon icon={PanelLeft} /></button>
+            </div>
             {(role === "admin" || role === "operador") ? <Button variant="primary" aria-label="Nueva conversación" onClick={onCreateDefaultThread}><Icon icon={MessageSquarePlus} /><span>Nueva conversación</span></Button> : null}
           </header>
           <section className="assistant-workspace__simple-thread-section" aria-label="Hilos">

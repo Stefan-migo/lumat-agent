@@ -869,6 +869,21 @@
 .assistant-workspace__simple-link:focus-visible { background: var(--brand-bg); }
 .assistant-workspace__simple-link:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 
+/* The modal drawer needs a visible way out. It reuses the pane-toggle the classic
+   header already uses for the same job, inside a title row — no floating control. */
+.assistant-workspace__simple-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.assistant-workspace__simple-close { display: none; }
+
+@media (max-width: 64rem) {
+  .assistant-workspace__simple-close { display: inline-flex; }
+}
+
 .assistant-workspace__simple-toggle { display: none; }
 
 @media (max-width: 64rem) {
