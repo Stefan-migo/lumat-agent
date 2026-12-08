@@ -146,3 +146,101 @@ describe("Menu — row affordances", () => {
     expect(trigger.querySelector("svg")).toBeNull();
   });
 });
+
+// S14 — a chip-shaped control is the shared menu trigger itself: the trigger renders the
+// label as the panel's chip, keeps the chevron, and takes its colour from the badge classes
+// instead of a page composing `Badge` markup over the menu grammar by hand.
+describe("Menu — chip trigger", () => {
+  const priorities = [
+    { value: "alta", label: "Alta" },
+    { value: "media", label: "Media" },
+  ];
+
+  it("renders the label as the panel's chip, keeps a decorative chevron, and names itself with the supplied label", async () => {
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    render(
+      <Menu
+        label="Alta"
+        ariaLabel="Prioridad: Alta"
+        tone="warning"
+        trigger="chip"
+        items={priorities}
+        onSelect={onSelect}
+      />,
+    );
+
+    const trigger = screen.getByRole("button", { name: "Prioridad: Alta" });
+    expect(trigger).toHaveTextContent("Alta");
+    expect(trigger).toHaveClass("menu__trigger", "menu__trigger--chip", "badge", "badge--warning");
+    expect(trigger).not.toHaveClass("menu__trigger--icon");
+    expect(trigger).toHaveAttribute("aria-haspopup", "menu");
+
+    const chevron = trigger.querySelector("svg");
+    expect(chevron).not.toBeNull();
+    expect(chevron).toHaveAttribute("aria-hidden", "true");
+
+    await user.click(trigger);
+    await user.click(await screen.findByRole("menuitem", { name: "Media" }));
+    expect(onSelect).toHaveBeenCalledWith("media");
+  });
+
+  it("takes the neutral badge tone when no tone is supplied, so the chip always has a tone class", () => {
+    render(
+      <Menu
+        label="Alta"
+        ariaLabel="Prioridad: Alta"
+        trigger="chip"
+        items={priorities}
+        onSelect={() => {}}
+      />,
+    );
+
+    const trigger = screen.getByRole("button", { name: "Prioridad: Alta" });
+    expect(trigger).toHaveClass("badge", "badge--neutral");
+    expect(trigger).toHaveAttribute("data-tone", "neutral");
+  });
+
+  // Audit follow-up: the chip's visible label is the value (`Alta`), so a popup labelled with the
+  // raw label leaves the menu named `Alta` instead of `Prioridad: Alta`.
+  it("names the open menu with the caller's label, not with the bare value the chip shows", async () => {
+    const user = userEvent.setup();
+    render(
+      <Menu
+        label="Alta"
+        ariaLabel="Prioridad: Alta"
+        tone="warning"
+        trigger="chip"
+        items={priorities}
+        onSelect={() => {}}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Prioridad: Alta" }));
+
+    expect(await screen.findByRole("menu", { name: "Prioridad: Alta" })).toBeInTheDocument();
+    expect(screen.queryByRole("menu", { name: "Alta" })).not.toBeInTheDocument();
+  });
+
+  it("does not open while the chip is disabled, and keeps the chip visible", () => {
+    const onSelect = vi.fn();
+    render(
+      <Menu
+        label="Alta"
+        ariaLabel="Prioridad: Alta"
+        tone="warning"
+        trigger="chip"
+        items={priorities}
+        onSelect={onSelect}
+        disabled
+      />,
+    );
+
+    const trigger = screen.getByRole("button", { name: "Prioridad: Alta" });
+    expect(trigger).toBeDisabled();
+    expect(trigger).toHaveTextContent("Alta");
+    fireEvent.click(trigger);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+});

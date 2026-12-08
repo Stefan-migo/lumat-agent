@@ -71,6 +71,30 @@ export function withoutClientIdentity(summary: string): string {
   return stripped.replace(IDENTITY_CLAUSE, " ").replace(/[^\S\n]{2,}/gu, " ").trim();
 }
 
+/** The evidence that makes a `Cliente:` clause an identity clause rather than an operational note.
+ *  It is the shape the prompt wrote (`(telefono <phone>)`), an email, or a `+`-prefixed number — a
+ *  bare long number is not identity evidence: `Cliente: autoriza un presupuesto de 1500000 CLP` is
+ *  an operational agreement and must stay. */
+const IDENTITY_EVIDENCE = /\btel[eé]fonos?\b|@|\+\d[\d\s().-]{5,}/iu;
+
+/**
+ * The stored text without the identity a legacy memo still carries.
+ *
+ * A memo stores the case summary verbatim, so one written before F2a still opens with
+ * `Cliente: <name> (telefono <phone>)`. Unlike the summary, a memo is operator prose: a `Cliente:`
+ * clause is removed only when it carries identity evidence, so `Cliente: prefiere contacto por la
+ * tarde` keeps the operational note it is. Nothing is migrated or rewritten in storage.
+ */
+export function withoutStoredIdentity(text: string): string {
+  const stripped = text
+    .replace(CONVERSATION_REFERENCE, "")
+    .replace(IDENTITY_CLAUSE, (match) => (IDENTITY_EVIDENCE.test(match) ? " " : match))
+    // In a legacy memo the identity line came first, so the prompt's own reference line only becomes
+    // the start of the text once that line is gone.
+    .replace(CONVERSATION_REFERENCE, "");
+  return stripped.replace(/[^\S\n]{2,}/gu, " ").replace(/\n{3,}/gu, "\n\n").trim();
+}
+
 /** One label and one value per captured field, in the shared contract order. */
 function CapturedRows({ rows }: { rows: { label: string; value: string }[] }) {
   return <dl className="conversation-summary__segments">{rows.map((row) => (

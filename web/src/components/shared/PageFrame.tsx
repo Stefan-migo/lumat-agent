@@ -7,6 +7,8 @@ export interface PageFrameProps {
   meta?: ReactNode;
   /** Optional leading icon tile rendered before the page title. */
   titleIcon?: LucideIcon;
+  /** Optional leading adornment rendered before the title block. */
+  leadingAdornment?: ReactNode;
   titleAdornment?: ReactNode;
   subtitle?: ReactNode;
   eyebrow?: ReactNode;
@@ -18,7 +20,7 @@ export interface PageFrameProps {
   children: ReactNode;
 }
 
-export function PageFrame({ title, meta, titleIcon, titleAdornment, subtitle, eyebrow, actions, state, hideCopy, headerClassName, className, children }: PageFrameProps) {
+export function PageFrame({ title, meta, titleIcon, leadingAdornment, titleAdornment, subtitle, eyebrow, actions, state, hideCopy, headerClassName, className, children }: PageFrameProps) {
   return (
     <main className={`page-frame${className ? ` ${className}` : ""}`}>
       <div className="page-frame__titlebar">
@@ -26,6 +28,7 @@ export function PageFrame({ title, meta, titleIcon, titleAdornment, subtitle, ey
           title={title}
           meta={meta}
           titleIcon={titleIcon}
+          leadingAdornment={leadingAdornment}
           titleAdornment={titleAdornment}
           subtitle={subtitle}
           eyebrow={eyebrow}

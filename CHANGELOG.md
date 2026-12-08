@@ -4,6 +4,33 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses CalVer in the `YYYY.MM.N` format.
 
+## [2026.12.3] - 2026-12-08
+
+### Agregado
+
+- La **ficha del cliente sigue el diseño de referencia**: dos columnas independientes —caso, memoria, notas y
+  próximas visitas a la izquierda; datos, equipos e historial a la derecha—, el caso activo con su eyebrow, una
+  sola frase y su menú, un único `Editar` en `Datos del cliente` y la memoria como extracto con markdown
+  renderizado (#939).
+- Las pestañas **`Casos`, `Visitas` y `Conversaciones`** muestran el contenido de la referencia: casos anteriores
+  con sus siete columnas a todo el ancho, `Reprogramar` junto al menú de la fila, la columna `Acciones` también en
+  el historial y la tarjeta de mensajes del hilo seleccionado (#942).
+- El **resumen deja de repetir la identidad del cliente** y los datos capturados se leen como diferencia contra la
+  ficha, con `Actualizar ficha` para escribir los valores distintos (#940).
+- El **caso y los datos del cliente se editan en el lugar**: responsable desde un desplegable, monto en línea con
+  CLP, prioridad como chip, estado y consentimiento dentro de `Datos del cliente`; la actualización parcial del
+  caso acepta `priority` (#941).
+- **Conversaciones en escritorio**: tabla de cinco columnas y vista partida de cola e hilo desde 80rem (#938).
+
+### Corregido
+
+- Una escritura exitosa seguida de una recarga fallida ya no rebobina el monto ni la prioridad: se conserva el
+  valor guardado y el mensaje nombra la recarga. Volver al monto anterior vuelve a enviarse (#942).
+- La **memoria del cliente deja de imprimir la identidad** que arrastran los memos guardados antes del cambio de
+  resumen, sin tocar lo almacenado y sin ocultar cláusulas operativas como un presupuesto autorizado (#942).
+- Las **horas de la ficha se leen en 24 h** también en el diálogo de historial, y el encabezado muestra las
+  iniciales del cliente (#942).
+
 ## [2026.12.2] - 2026-12-04
 
 ### Agregado
