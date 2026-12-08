@@ -28,8 +28,9 @@ eyebrow naming the source (`CONVERSACIÓN #<id>`), the short text, and a state c
 rendered through the existing `shared/Markdown.tsx`, never printed as raw text with literal `**`.
 
 **S5 — Captured data is a difference, not a copy.** What the conversation captured surfaces only where
-it differs from the ficha, with the date it was captured and an `Actualizar ficha` action; identical
-values are not repeated. (The reference shows no captured table at all.)
+it differs from the ficha, naming the conversation it came from — the payload carries no per-field
+capture timestamp (L10), so no date is invented — and an `Actualizar ficha` action writes the differing
+values; identical values are not repeated. (The reference shows no captured table at all.)
 
 **S6 — Single fields edit in place.** Responsable assigns from a dropdown in position; monto edits
 inline with CLP; prioridad is a chip-dropdown; estado and consentimiento edit inside `Datos del
@@ -48,6 +49,42 @@ page has one primary action overall.
 (which asked for the dialogs the owner now rejects) are explicitly reversed with the reason. New rows
 record the duplication, the dead gap and the raw-markdown memory. `DESIGN_SYSTEM.md` §client ficha is
 amended in the same change as the layout.
+
+**S10 — Each tab, as the reference draws it.** `ClientFichaTabCases.png`, `ClientFichaTabVisits.png` and
+`ClientFichaTabConversaciones.png` are the authority; the tab strip keeps its four labels and the active
+underline.
+
+- *Casos:* the card `Casos del cliente` with the description `Caso activo e historial de atención.`,
+  holding the S2 case panel; then a separate `Casos anteriores` card, full width under both columns, with
+  the columns `Caso`, `Servicio`, `Prioridad`, `Estado`, `Responsable`, `Monto CLP`, `Acciones` and the
+  footer `Mostrando 1 caso anterior`. The right column carries `Datos del cliente` alone.
+- *Visitas:* `Próximas visitas` (`Visitas pendientes de este cliente.`) and `Historial de visitas`,
+  both with the columns `Fecha y hora`, `Servicio`, `Estado`, `Acciones`; the date cell is the bold
+  `28 sep 2026` line over a muted clock line, `Acciones` is `Reprogramar` with its calendar icon beside
+  the row menu, and the history card closes with `Mostrando 1 visita del historial.`
+- *Conversaciones:* `Conversaciones del cliente` with the columns `Conversación`, `Estado`, `Resumen`,
+  `Creada`, `Acciones` — the state cell pairs the channel icon with its chip, and `Acciones` is
+  `Abrir conversación` beside the row menu; then `Mensajes de la conversación #<id>`
+  (`Historial de mensajes del hilo seleccionado.`) with the columns `Dirección`, `Tipo`, `Mensaje`,
+  `Fecha`, the direction cell a chip carrying its arrow icon, and the footer `Mostrando 2 mensajes`.
+- Every tab renders its loading, empty and error state, and every control in it is reachable by keyboard
+  through the panel's focus ring.
+
+**S11 — Times are 24-hour.** Every clock time on the ficha renders zero-padded 24-hour (`09:00`,
+`13:00`), never `01:00 p. m.`, through one shared formatter; the summary's `Próximas visitas` card uses
+the same one.
+
+**S12 — The header carries the avatar.** The ficha header renders the client's initials in a circle
+before the title, so `PageHeader` gains a leading adornment alongside the existing `titleAdornment`;
+every existing consumer keeps today's rendering.
+
+**S13 — The note row shows its date.** A note with a timestamp renders the panel's short date under its
+author, and the story and Playwright fixtures carry a real `created_at` instead of `null` so that line is
+actually exercised.
+
+**S14 — The chip trigger belongs to the shared `Menu`.** `Menu` gains `trigger="chip"` with a
+`.menu__trigger--chip` rule, and the priority chip uses it instead of composing `Badge` over the menu
+grammar.
 
 ## Phases
 
@@ -76,6 +113,24 @@ serializer exposes `origin_thread_id` so the memoria eyebrow names its conversat
 T5 — F2b — S5: `Datos capturados` becomes the difference against the ficha, with its capture date and
 an `Actualizar ficha` action that writes the differing values through the existing client PATCH.
 Commit C6.
+T6 — F3 (delivered) — S6: responsable assigned from a dropdown in position, inline CLP monto with
+`Definir monto`, the priority chip-menu, client state and consent edited inside `Datos del cliente`, and
+`priority` added to `CaseUpdateBody` with the audited `_set_priority` plus the AP-5 no-op guard.
+Commits `626f896ca`, `600aeb2ff`, `c7b13434d`.
+T7 — F4 — this document: S10–S14 and the F4 tasks. Commit C7.
+T8 — F4a — S10 *Casos*: the tab's cards against the reference, its states, and its CSS
+(`.client-ficha-*` selectors only) plus tests. Starts with the shared grid rows those three cards are
+still pinned to. Commit C8.
+T9 — F4b — S10 *Visitas* and S11: the two visit cards against the reference and one shared 24-hour
+formatter, used by the summary's card too, plus tests. Commit C9.
+T10 — F4c — S10 *Conversaciones*: the conversation list and the selected thread's messages against the
+reference, plus tests. Commit C10.
+T11 — F4d — S12: the leading header adornment in `PageHeader` and the ficha's initials circle, with the
+existing consumers pinned unchanged. Commit C11.
+T12 — F4e — S13: note fixtures with a real `created_at` in the story and the Playwright spec.
+Commit C12.
+T13 — F4f — S14: `Menu`'s chip trigger, its CSS rule, and the priority chip migrated onto it. Commit
+C13.
 
 ## Log
 
@@ -185,3 +240,120 @@ viewport; at 390 the cluster wraps to caption-plus-chips pairs with no overflow.
 over the panel's own menu grammar, which is what the existing tests pin. Worth a shared-primitive unit if
 another surface needs a chip trigger.
 
+**L17** — Owner's delivery decision for F4, verbatim: «Todo F4 en un worktree, commits por unidad».
+Worktree `../lumat-agent-odd-clientes-ficha-f4` on `odd/clientes-ficha-f4`, one commit per task; whether
+it ships as one PR or two is decided by the diff size at the end. The three tab references were read at
+1440 and transcribed into S10 so a worker does not have to interpret them: the Casos tab keeps the case
+panel beside `Datos del cliente` with `Casos anteriores` spanning both columns, both visit tables put a
+bold date over a clock line with `Reprogramar` as the row action, and the conversations tab pairs the
+channel icon with the state chip and gives the selected thread its own messages card.
+
+
+**L18** — T8–T11 landed as `315f2b862` (410 authored lines): the three tabs to S10, S11 completed, and
+S12. Verified by the parent on the rendered page at 1440 through the worktree's Storybook, one tab at a
+time against its reference: `Casos del cliente` with its description and `Casos anteriores` across both
+columns with the seven reference columns and `Mostrando 1 caso anterior`; `Reprogramar` plus the row menu
+on the upcoming visits and the `Acciones` column on the history with `Mostrando 1 visita del historial.`;
+the conversations list with the channel glyph and its chip, and the thread's own card with
+`Dirección | Tipo | Mensaje | Fecha` and `Mostrando 2 mensajes`, rendered by intercepting the thread
+request so the messages table was actually exercised. `npm run build` exit 0 and the whole `vitest` suite
+125 files / 1592 tests green on the committed tree.
+
+Two parent corrections over the worker's delivery, both against the reference: `Archivar` / `Desarchivar`
+were a second visible button inside `Acciones`, so they moved into the row menu and the archived state
+became a chip in `Estado` — one control per row, as the reference draws it; and the last twelve-hour path
+on the ficha, the `Historial del cliente` dialog's visit `Fecha`, now formats through `messageWhen`, which
+let `formatDateTime` and its `dateStyle/timeStyle: short` formatter go. S11 stays a test rather than a
+fix for the visit cards, which already rendered 24-hour.
+
+Accepted deviations, recorded: the conversation row's menu carries `Copiar enlace` (the reference draws
+a menu with no items, and opening the thread is already the row button); `Estado` tones keep the panel's
+own vocabulary (`Atención humana` neutral, `Saliente` neutral) instead of the reference's uniform green;
+and the ficha now always requests `include_archived_cases=true`, so every read is a little heavier than
+the previous opt-in call — the reference lists the archived cases without a control that hides them.
+
+**L19** — T12 and T13 landed as `36b76db58`: both ficha note fixtures
+carry a real `created_at` (story and Playwright), and `Menu` owns `trigger="chip"` with an optional
+`BadgeTone`, styled through the badge's own `--badge-*` channel so no tone token is restated. The local
+`ChipMenu` is gone; the priority control is the shared primitive with its tone, chevron, `Prioridad:
+<value>` name, the check mark on the stored option and its pending-disabled state. `.menu__trigger--chip`
+is the documented exception to the 40px control floor: a chip sits in a row of 28px chips.
+
+The worker's first pass put a story-level note assertion inside `ClientFicha.test.tsx` by importing the
+stories module, which the component ownership boundary rejects; the parent moved that assertion into
+`ClientFicha.stories.test.tsx` and the boundary test is green again with the whole suite at 125 files /
+1596 tests and `npm run build` exit 0. Rendered at 1440 the note row prints `11-09-26` under `operador`
+and the priority chip reads as a chip with its chevron; at 390 every tab reports no horizontal overflow.
+
+Recorded follow-ups, corrected in L21: the chip's menu was said to be labelled with the current value
+rather than `Prioridad`, which is not what the browser computes; the Playwright viewport spec was said to
+need a backend and to ride on CI, and both halves were wrong — it mocks `**/panel/api/**` and starts its
+own dev server, and CI runs `npm ci`, `npm run build` and `npm test` only. The `Historial del cliente`
+dialog's `Acciones`-free visit table keeps the panel's older row grammar, untouched on purpose.
+
+**L20** — Slice boundary for publishing: `315f2b862` (T8–T11, 410 authored lines), `36b76db58`
+(T12–T13) and the audit round (L21) are the three review slices, 1113 authored lines together on top of
+the spec commit. One PR read in three passes, or stacked PRs — the owner's call when publishing; nothing
+is pushed from here.
+
+**L21** — Independent audit round over `b94ccde02`. Every finding was checked against the code before
+anything was changed.
+
+*Confirmed — amount.* `commitCaseAmount` closed the editor and kept no value of its own, and `refresh()`
+had nothing to fall back on, so a successful `updateCaseAmount` followed by a rejected ficha read showed
+the stored amount again with no message. RED observed first: stored 125000, save 250000, reload rejects →
+the card read 125000 and rendered no feedback. Fixed with an `amountOverride` that survives a failed read
+and is cleared by the next successful one, plus `LocalFeedback` moved out of the editor branch — it sat
+inside the branch that closes on success, so the message had nowhere to render. A failed reload now says
+`No pudimos actualizar la ficha` / `El monto se guardó.`; a rejected write keeps the editor open on the
+typed value with `No pudimos guardar el caso`.
+
+*Confirmed — priority, the analogous path.* `saveCasePriority` cleared `priorityOverride` in `finally`, so
+a failed reload rewound the chip to the stored priority and reported the read failure as a rejected write.
+Fixed with the `written` flag the responsible control already used: only a rejected write rewinds, a
+failed reload keeps the saved chip and names the refresh. `refresh()` clears both overrides when a read
+succeeds.
+
+*Confirmed — legacy memory.* `ClientMemories` printed `contenido` verbatim, and the pre-F2a prompt
+(`db5bea85b`'s parent) wrote `Cliente: <name> (telefono <phone>)` as the summary's first line, which the
+memo stores, so every legacy memo re-printed the identity the ficha already owns. Fixed at presentation
+only in `withoutStoredIdentity`: it drops the prompt's `Conversacion <id>, turno <n>` line and a
+`Cliente:` clause only when that clause carries identity evidence (a phone, an email, a long digit run),
+so an operational `Cliente: prefiere contacto por la tarde` survives. Nothing is migrated, rewritten or
+deleted. Rendered proof at 1440 through the new `LegacyMemoState` story: the card reads `Intencion:
+revisar el calefon / Clasificacion del caso: gasfiteria / Datos capturados: comuna Nunoa / Cliente:
+prefiere contacto por la tarde.`
+
+*Rejected — priority menu label.* The popup is already named from its trigger, so the menu's accessible
+name is `Prioridad: <value>`; the L19 note that recorded it as an open follow-up was wrong. A `Menu` test
+pins it.
+
+*Corrected — verification record.* `client-ficha-viewport.spec.ts` mocks `**/panel/api/**` and starts its
+own dev server, so it needs no backend: it ran here, 5 passed. The panel job in
+`.github/workflows/tests.yml` runs `npm ci`, `npm run build` and `npm test` and never Playwright, so
+"its fixture change rides on CI" was false on both counts. S5 is reconciled with L10: the captured
+difference names the conversation it came from, because the payload carries no per-field capture
+timestamp to print.
+
+*Checks observed:* `npm run build` exit 0; `npx vitest run` 125 files / 1604 tests green (1596 before this
+round, +8); `npx playwright test playwright/client-ficha-viewport.spec.ts --workers=1` 5 passed;
+`src/deployment.test.ts` green, so `infra/nginx` is still read from outside `web/`. No backend check ran
+because no backend file changed.
+
+**L22** — Two cases the owner found in `00c24bfff`, both confirmed against the code and fixed with RED
+first.
+
+*Amount cannot be reverted after a failed reload.* `commitCaseAmount` compared the typed value against
+`target.amount` — the stale payload — while the card shows `amountOverride`. After a failed reload the
+card read 250000 and the stored payload still said 125000, so typing 125000 back was dismissed as "no
+change" and the second write never left. RED: `updateCaseAmount` called once instead of twice. The guard
+now compares against the amount the card shows, so reverting to the stored value is a real edit.
+
+*The memo filter hid operational numbers.* `IDENTITY_EVIDENCE` accepted any run of seven or more digits,
+so `Cliente: autoriza un presupuesto de 1500000 CLP.` was read as identity and the whole clause — the
+agreement itself — disappeared from the card. RED observed. The evidence is now tied to the shape the
+prompt actually wrote: the word `teléfono`, an email, or a `+`-prefixed number. A bare long number is
+operational and stays.
+
+*Checks:* `npm run build` exit 0; `npx vitest run` 125 files / 1606 tests green (+2); `npx playwright
+test playwright/client-ficha-viewport.spec.ts --workers=1` 5 passed. No backend file changed.

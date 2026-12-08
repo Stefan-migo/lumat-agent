@@ -34,11 +34,55 @@ const ficha: ClientFichaResponse = {
     upcoming_appointments: [appointment],
     conversations_total: 1,
   },
-  notes: [{ id: 3, customer_id: customer.id, note: "Confirmar por WhatsApp antes de la visita.", author: "operador", created_at: null }],
+  notes: [{ id: 3, customer_id: customer.id, note: "Confirmar por WhatsApp antes de la visita.", author: "operador", created_at: "2026-09-11T12:00:00Z" }],
   memo: "",
   states: ["nuevo", "contactado", "pendiente", "agendado", "en_evaluacion", "finalizado", "cancelado", "postventa"],
   users: [{ id: 3, username: "operador" }],
 };
+
+/** The reference's previous case, so `Casos anteriores` is exercised rather than empty. */
+const previousCase = {
+  ...ficha.history.cases[0],
+  id: 4,
+  service: "Visita de diagnóstico",
+  priority: "alta",
+  status: "escalado",
+  responsible_id: null,
+  is_open: false,
+  amount: null,
+  closed_at: "2026-09-08T12:00:00Z",
+};
+
+/** Local instants, so every story prints the reference's 24-hour clock whatever the machine's zone. */
+const visitAt = (id: number, startsAt: Date, status: string) => ({
+  ...appointment,
+  id,
+  service: "Mantención de calefón",
+  starts_at: startsAt.toISOString(),
+  ends_at: startsAt.toISOString(),
+  duration_minutes: 60,
+  status,
+});
+
+const visitsFicha: ClientFichaResponse = {
+  ...ficha,
+  history: {
+    ...ficha.history,
+    upcoming_appointments: [visitAt(5, new Date(2026, 8, 28, 12, 0), "booked"), visitAt(6, new Date(2026, 9, 5, 9, 0), "booked")],
+    appointments: [visitAt(7, new Date(2026, 8, 6, 11, 0), "no_show")],
+    appointments_total: 1,
+  },
+};
+
+/** T8 — S10 *Casos*: `Casos del cliente` beside `Datos del cliente`, `Casos anteriores` under both. */
+export function CasesTab() {
+  return <ClientFicha data={{ ...ficha, history: { ...ficha.history, cases: [ficha.history.cases[0], previousCase] } }} memories={memories} initialTab="cases" />;
+}
+
+/** T9 — S10 *Visitas* and S11: bold date over the 24-hour clock, `Reprogramar` in the row. */
+export function VisitsTab() {
+  return <ClientFicha data={visitsFicha} memories={memories} initialTab="visits" />;
+}
 
 export function UnansweredEmergency() {
   return <ClientFicha data={{ ...ficha, history: { ...ficha.history, cases: [{ ...ficha.history.cases[0], emergency: true }] } }} memories={memories} />;
@@ -110,6 +154,17 @@ export function CapturedData() {
   );
 }
 
+/** A memo stored before F2a (S5) still opens with `Cliente: <name> (telefono <phone>)` and a raw
+ *  captured dump: the card has to drop the identity at presentation and keep the report. */
+export function LegacyMemo() {
+  const legacy = {
+    ...memories.find((memory) => memory.topic_key === "customer_memo")!,
+    contenido:
+      "Cliente: Marcela Fuentes (telefono +56 9 1111 1111)\nConversacion 41, turno 1\nIntencion: revisar el calefon\nClasificacion del caso: gasfiteria\nDatos capturados: comuna Nunoa\nCliente: prefiere contacto por la tarde.",
+  };
+  return <ClientFicha data={ficha} memories={[legacy, ...memories.filter((memory) => memory.topic_key !== "customer_memo")]} />;
+}
+
 export function NoMemo() {
   return <ClientFicha data={ficha} memories={memories.filter((memory) => memory.topic_key !== "customer_memo")} />;
 }
@@ -157,7 +212,7 @@ const meta = {
       },
     },
   },
-  excludeStories: ["ClientFichaView", "NoMemo", "ClientFichaCalendarFailure", "ClientFichaLoading", "ClientFichaError", "ClientFichaDenied", "UnansweredEmergency", "ArchivedClientFicha", "PagedHistory"],
+  excludeStories: ["ClientFichaView", "NoMemo", "ClientFichaCalendarFailure", "ClientFichaLoading", "ClientFichaError", "ClientFichaDenied", "UnansweredEmergency", "ArchivedClientFicha", "PagedHistory", "CasesTab", "VisitsTab", "LegacyMemo"],
 } satisfies Meta;
 
 export default meta;
@@ -166,9 +221,12 @@ type Story = StoryObj<typeof meta>;
 export const Default: Story = { render: () => <ClientFichaView /> };
 export const ActiveUnansweredEmergency: Story = { render: () => <UnansweredEmergency /> };
 export const NoMemoState: Story = { render: () => <NoMemo /> };
+export const LegacyMemoState: Story = { render: () => <LegacyMemo /> };
 export const CalendarSyncFailure: Story = { render: () => <ClientFichaCalendarFailure /> };
 export const Loading: Story = { render: () => <ClientFichaLoading /> };
 export const ErrorState: Story = { render: () => <ClientFichaError /> };
 export const Denied: Story = { render: () => <ClientFichaDenied /> };
 export const Archived: Story = { render: () => <ArchivedClientFicha /> };
 export const PagedVisitAndConversationHistory: Story = { render: () => <PagedHistory /> };
+export const Casos: Story = { render: () => <CasesTab /> };
+export const Visitas: Story = { render: () => <VisitsTab /> };

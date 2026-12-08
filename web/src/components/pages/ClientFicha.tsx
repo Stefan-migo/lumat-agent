@@ -42,7 +42,6 @@ import {
 
 const DATE_FORMAT = new Intl.DateTimeFormat("es-CL", { dateStyle: "short" });
 const IDENTITY_DATE_FORMAT = new Intl.DateTimeFormat("es-CL", { day: "numeric", month: "short", year: "numeric" });
-const DATE_TIME_FORMAT = new Intl.DateTimeFormat("es-CL", { dateStyle: "short", timeStyle: "short" });
 const CLP_FORMAT = new Intl.NumberFormat("es-CL", { style: "currency", currency: "CLP", maximumFractionDigits: 0 });
 const MESSAGE_PREVIEW = 10;
 const HISTORY_PAGE_SIZE = 10;
@@ -72,12 +71,18 @@ const FICHA_TABS = [{ id: "summary", label: "Resumen" }, { id: "cases", label: "
 
 const formatDate = (value: string | null | undefined) => (value ? DATE_FORMAT.format(new Date(value)) : "—");
 const formatIdentityDate = (value: string | null | undefined) => (value ? IDENTITY_DATE_FORMAT.format(new Date(value)).replace(".", "") : "—");
-const formatDateTime = (value: string | null | undefined) => (value ? DATE_TIME_FORMAT.format(new Date(value)) : "—");
 const TIME_FORMAT = new Intl.DateTimeFormat("es-CL", { hour: "2-digit", minute: "2-digit", hour12: false });
 const CONVERSATION_TONES: Record<string, BadgeTone> = { bot: "success", human: "neutral", closed: "neutral", pending: "warning", escalated: "danger" };
 const MESSAGE_TYPE_LABELS: Record<string, string> = { text: "Texto", image: "Imagen", audio: "Audio", video: "Video", document: "Documento" };
 const messageTypeLabel = (value: string) => MESSAGE_TYPE_LABELS[value] ?? value;
 const messageWhen = (value: string | null | undefined) => value ? `${formatIdentityDate(value)} · ${TIME_FORMAT.format(new Date(value))}` : "—";
+/**
+ * S10 — the reference closes each card with a plain count (`Mostrando 1 caso anterior`,
+ * `Mostrando 1 visita del historial.`). A list that really pages keeps its range instead, because
+ * a bare count would hide that more rows exist behind the pagination control.
+ */
+const referenceCount = (total: number, pageCount: number, range: string, singular: string, plural: string) =>
+  pageCount > 1 ? range : `Mostrando ${total} ${total === 1 ? singular : plural}`;
 
 // Visitas tab: the date cell mirrors the reference (bold day/month/year + muted clock time),
 // the service is a drill-down link rendered as plain text, and the row action lives in a `...` menu.
@@ -215,39 +220,6 @@ const BLOCKING_CUSTOMER_STATES: Record<string, { title: string; consequence: str
 };
 
 /**
- * A chip that is also its own editor (S6): the badge opens the values its scale accepts and writes
- * the chosen one. The trigger is the shared `Badge` presentation — the chip must stay the same
- * object as the state chip beside it — and the surface underneath is the panel's menu grammar
- * (`menu__content` / `menu__item`, Radix dropdown), so keyboard semantics and the popover look stay
- * the panel's, not a local re-invention.
- */
-function ChipMenu({ label, value, tone, current, options, disabled, onSelect }: {
-  label: string;
-  value: string;
-  tone: BadgeTone;
-  current: string | null;
-  options: { value: string; label: string }[];
-  disabled?: boolean;
-  onSelect: (value: string) => void;
-}) {
-  return <DropdownMenu.Root>
-    <DropdownMenu.Trigger asChild disabled={disabled}>
-      <button type="button" className={`badge badge--${tone} client-ficha__chip`} data-tone={tone} aria-label={`${label}: ${value}`} aria-haspopup="menu">
-        {value}<ChevronDown aria-hidden="true" />
-      </button>
-    </DropdownMenu.Trigger>
-    <DropdownMenu.Portal>
-      <DropdownMenu.Content className="menu__content" aria-label={label} align="start">
-        {options.map((option) => <DropdownMenu.Item key={option.value} className="menu__item" data-current={option.value === current ? "true" : undefined} onSelect={() => onSelect(option.value)}>
-          {option.value === current ? <Check aria-hidden="true" /> : null}{option.label}
-        </DropdownMenu.Item>)}
-      </DropdownMenu.Content>
-    </DropdownMenu.Portal>
-  </DropdownMenu.Root>;
-}
-
-
-/**
  * The reference prints the case title in sentence case. Only the first letter is raised so an
  * operator's own wording and capitals ("Reparación de calefón") are never rewritten.
  */
@@ -281,7 +253,6 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [archivedCasePage, setArchivedCasePage] = useState(1);
   const [appointmentsPage, setAppointmentsPage] = useState(1);
   const [conversationsPage, setConversationsPage] = useState(1);
-  const [showArchivedCases, setShowArchivedCases] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [memoriesOpen, setMemoriesOpen] = useState(false);
   const [caseEditTarget, setCaseEditTarget] = useState<FichaCase | null>(null);
@@ -336,6 +307,9 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [amountEdit, setAmountEdit] = useState<{ caseId: number; value: string } | null>(null);
   const [amountMutation, setAmountMutation] = useState(false);
   const [amountFeedback, setAmountFeedback] = useState<Feedback | null>(null);
+  // The value the write already saved, kept until a successful read confirms it, so a failed ficha
+  // reload cannot rewind the card to the stored amount (audit finding, F4 follow-up).
+  const [amountOverride, setAmountOverride] = useState<{ caseId: number; amount: number | null } | null>(null);
   // Enter and Escape already decided the field, so the blur they cause must not save twice.
   const amountBlurSkip = useRef(false);
   const [priorityOverride, setPriorityOverride] = useState<{ caseId: number; priority: string } | null>(null);
@@ -352,15 +326,18 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [visitMutation, setVisitMutation] = useState(false);
   const [visitFeedback, setVisitFeedback] = useState<Feedback | null>(null);
   const [selectedConversationId, setSelectedConversationId] = useState<number | null>(null);
-  const fetchFicha = useCallback(async (includeArchived = showArchivedCases) => {
+  // S10 — the `Casos anteriores` card lists the previous cases directly, archived ones included,
+  // instead of hiding rows behind a toggle the reference does not draw. The ficha therefore asks
+  // for them on every read, so a tab switch never changes what the page has loaded.
+  const fetchFicha = useCallback(async () => {
     if (fichaCustomerId === undefined) throw new Error("customer id is required");
     const [ficha, memoryResponse, pendingResponse] = await Promise.all([
-      apiFetch<ClientFichaResponse>(`/panel/api/clients/${fichaCustomerId}?messages_limit=${MESSAGE_PREVIEW}&appointments_page=${appointmentsPage}&appointments_page_size=${HISTORY_PAGE_SIZE}&conversations_page=${conversationsPage}&conversations_page_size=${HISTORY_PAGE_SIZE}${includeArchived ? "&include_archived_cases=true" : ""}`),
+      apiFetch<ClientFichaResponse>(`/panel/api/clients/${fichaCustomerId}?messages_limit=${MESSAGE_PREVIEW}&appointments_page=${appointmentsPage}&appointments_page_size=${HISTORY_PAGE_SIZE}&conversations_page=${conversationsPage}&conversations_page_size=${HISTORY_PAGE_SIZE}&include_archived_cases=true`),
       apiFetch<MemoriesResponse>(`/panel/api/clients/${fichaCustomerId}/memories`),
       apiFetch<PendingMemoryRelationsResponse>(`/panel/api/clients/${fichaCustomerId}/memory-relations/pending`),
     ]);
     return { ficha, memories: memoryResponse.memories, pendingRelations: pendingResponse.relations };
-  }, [fichaCustomerId, showArchivedCases, appointmentsPage, conversationsPage]);
+  }, [fichaCustomerId, appointmentsPage, conversationsPage]);
   // `useAsyncData` re-runs only on its numeric refresh key, so the customer and both page numbers
   // travel inside it; a page change must refetch, otherwise the Pagination control is inert.
   const historyRefreshKey = (mergedCustomerId ?? 0) * 1_000_000 + appointmentsPage * 1_000 + conversationsPage;
@@ -397,7 +374,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
 
   const { customer, history } = data;
   const activeCase = history.cases.filter((row) => row.is_open).at(-1) ?? null;
-  const archivedCases = history.cases.filter((row) => row.id !== activeCase?.id && (showArchivedCases || !row.archived_at));
+  const archivedCases = history.cases.filter((row) => row.id !== activeCase?.id);
   const currentArchivedCasePage = Math.min(archivedCasePage, Math.max(1, archivedCasePageCount));
   const visibleArchivedCases = archivedCases.slice((currentArchivedCasePage - 1) * 5, currentArchivedCasePage * 5);
   const archivedRangeStart = archivedCases.length ? (currentArchivedCasePage - 1) * 5 + 1 : 0;
@@ -430,10 +407,13 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
       setRetryingCalendarId(null);
     }
   };
-  const refresh = async (includeArchived = showArchivedCases) => {
+  const refresh = async () => {
     if (fichaCustomerId === undefined) return;
-    const next = await fetchFicha(includeArchived);
+    const next = await fetchFicha();
     setRefreshed(next);
+    // A successful read is the authority again: the values the writes saved have landed.
+    setAmountOverride(null);
+    setPriorityOverride(null);
   };
   const cancelVisit = async () => {
     if (!visitCancelTarget || visitMutation) return;
@@ -465,6 +445,23 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
       if (value === "close") { setVisitCloseOutcome("completed"); setVisitFeedback(null); setVisitCloseTarget(row); }
     }} />
   );
+  // S10 — `Reprogramar` with its calendar icon is the upcoming row's action, and the row menu stays
+  // beside it; history rows carry the menu alone, exactly as the reference draws them.
+  const visitRescheduleAction = (row: Appointment) => (
+    <Button variant="secondary" onClick={() => { window.location.href = pathForRoute({ view: "agenda", appointmentId: row.id }); }}><CalendarDays aria-hidden="true" />Reprogramar</Button>
+  );
+  const visitUpcomingActions = (row: Appointment) => (
+    <div className="client-ficha__row-actions">{visitRescheduleAction(row)}{visitRowMenu(row)}</div>
+  );
+  /** The row menu's action: the thread's own absolute link, so it can be shared from the ficha. */
+  const copyConversationLink = async (conversationId: number) => {
+    try {
+      await navigator.clipboard?.writeText(new URL(pathForRoute({ view: "conversations", conversationId }), window.location.origin).href);
+      toast.show("Enlace copiado");
+    } catch {
+      toast.show("No pudimos copiar el enlace", "danger");
+    }
+  };
   const openMerge = async () => {
     if (fichaCustomerId === undefined) return;
     setMergeOpen(true);
@@ -598,7 +595,8 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     } finally { setResponsibleMutation(false); }
   };
   const openAmountEditor = (target: FichaCase) => {
-    setAmountEdit({ caseId: target.id, value: target.amount === null ? "" : String(target.amount) });
+    const stored = amountOverride?.caseId === target.id ? amountOverride.amount : target.amount;
+    setAmountEdit({ caseId: target.id, value: stored === null ? "" : String(stored) });
     setAmountFeedback(null);
   };
   /**
@@ -609,7 +607,10 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     if (amountMutation) return;
     const parsedAmount = parseCaseAmount(raw);
     if (parsedAmount === undefined) { setAmountFeedback({ tone: "danger", title: INVALID_AMOUNT_MESSAGE }); return; }
-    if (parsedAmount === (target.amount ?? null)) { setAmountEdit(null); setAmountFeedback(null); return; }
+    // Compare against the amount the card shows, not the payload: after a failed reload the card
+    // holds the value the write saved, and reverting to the stored one is a real edit.
+    const storedAmount = amountOverride?.caseId === target.id ? amountOverride.amount : target.amount ?? null;
+    if (parsedAmount === storedAmount) { setAmountEdit(null); setAmountFeedback(null); return; }
     setAmountFeedback(null);
     setAmountMutation(true);
     let written = false;
@@ -617,10 +618,15 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
       await updateCaseAmount(target.id, parsedAmount);
       written = true;
       // The field already holds what was saved, so it closes before the reload: a failed refetch
-      // must not look like a failed save.
+      // must not look like a failed save, and must not rewind the card either.
+      setAmountOverride({ caseId: target.id, amount: parsedAmount });
       setAmountEdit(null);
       await refresh();
-    } catch (error) { if (!written) setAmountFeedback({ tone: "danger", ...safeError(error, "caso") }); }
+    } catch (error) {
+      setAmountFeedback(written
+        ? { tone: "danger", title: "No pudimos actualizar la ficha", detail: "El monto se guardó." }
+        : { tone: "danger", ...safeError(error, "caso") });
+    }
     finally { setAmountMutation(false); }
   };
   /** S6 — prioridad had no editor: the chip writes the new value through the same partial update. */
@@ -629,11 +635,21 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     setPriorityFeedback(null);
     setPriorityOverride({ caseId, priority });
     setPriorityMutation(true);
+    let written = false;
     try {
       await postJson(`/panel/api/cases/${caseId}/update`, { priority });
+      written = true;
       await refresh();
-    } catch (error) { setPriorityFeedback({ tone: "danger", ...safeError(error, "caso") }); }
-    finally { setPriorityOverride(null); setPriorityMutation(false); }
+    } catch (error) {
+      setPriorityFeedback(written
+        ? { tone: "danger", title: "No pudimos actualizar la ficha", detail: "La prioridad se guardó." }
+        : { tone: "danger", ...safeError(error, "caso") });
+    }
+    finally {
+      // Only a rejected write rewinds the chip; a failed reload keeps what the write saved.
+      if (!written) setPriorityOverride(null);
+      setPriorityMutation(false);
+    }
   };
   /**
    * F2b (S5): writes exactly the captured values that differ, through the existing client `PATCH`.
@@ -791,11 +807,22 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     await resolveMemoryRelation(customerId, relationId, relation);
     await refresh();
   };
+  /**
+   * The columns the `Historial del cliente` dialog keeps, unchanged: its own surface, its own
+   * rendering. S10 (T10) draws the tab's two differing cells in `conversationTabColumns` below.
+   */
   const conversationColumns: Column<(typeof history.conversations)[number]>[] = [
     { key: "id", header: "Conversación", render: (row) => `#${row.id}` },
     { key: "state", header: "Estado", render: (row) => <Badge tone={CONVERSATION_TONES[row.state] ?? "neutral"}><Bot aria-hidden="true" />{conversationLabel(row.state)}</Badge> },
     // The stored summary may still carry the identity the old contract wrote into it; the ficha
     // never prints it a second time, so every table reads it through the shared strip first.
+    { key: "summary", header: "Resumen", render: (row) => row.summary ? plainSummary(withoutClientIdentity(row.summary)) : "—" },
+    { key: "created", header: "Creada", render: (row) => formatIdentityDate(row.created_at) },
+  ];
+  /** S10 (T10) — the tab prints the id as the row's own link and pairs the channel glyph with its chip. */
+  const conversationTabColumns: Column<(typeof history.conversations)[number]>[] = [
+    { key: "id", header: "Conversación", render: (row) => <a className="table__resource-name" href={pathForRoute({ view: "conversations", conversationId: row.id })}>#{row.id}</a> },
+    { key: "state", header: "Estado", render: (row) => <span className="client-ficha__conversation-state"><Bot aria-hidden="true" /><Badge tone={CONVERSATION_TONES[row.state] ?? "neutral"}>{conversationLabel(row.state)}</Badge></span> },
     { key: "summary", header: "Resumen", render: (row) => row.summary ? plainSummary(withoutClientIdentity(row.summary)) : "—" },
     { key: "created", header: "Creada", render: (row) => formatIdentityDate(row.created_at) },
   ];
@@ -818,17 +845,14 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     }
   };
   const archivedCaseColumns: Column<FichaCase>[] = [
-    { key: "id", header: "#", render: (row) => `#${row.id}` },
+    { key: "id", header: "Caso", render: (row) => <strong>#{row.id}</strong> },
     { key: "service", header: "Servicio", render: (row) => row.service },
     { key: "priority", header: "Prioridad", render: (row) => row.priority ? <Badge tone={priorityTone(row.priority)}>{priorityText(row.priority)}</Badge> : "—" },
-    { key: "status", header: "Estado", render: (row) => <Badge tone={caseScaleTone(row.status)}>{caseScaleLabel(row.status)}</Badge> },
+    { key: "status", header: "Estado", render: (row) => <span className="client-ficha__row-badges"><Badge tone={caseScaleTone(row.status)}>{caseScaleLabel(row.status)}</Badge>{row.archived_at ? <Badge tone="warning">Archivado</Badge> : null}</span> },
     { key: "responsible", header: "Responsable", render: (row) => data.users.find((user) => user.id === row.responsible_id)?.username ?? "Sin asignar" },
     { key: "amount", header: "Monto CLP", render: (row) => row.amount === null ? "Sin registrar" : CLP_FORMAT.format(row.amount) },
-    { key: "archive", header: "Archivo", render: (row) => <div className="client-ficha__case-archive-actions">{row.archived_at ? <><Badge tone="warning">Archivado</Badge><Button variant="secondary" onClick={() => void setCaseArchived(row)}>Desarchivar</Button></> : !row.is_open ? <Button variant="secondary" onClick={() => void setCaseArchived(row)}>Archivar</Button> : null}</div> },
   ];
   const messageColumns: Column<(typeof history.messages)[number]>[] = [
-    { key: "conversation", header: "Conversación", render: (row) => <a className="table__link" href={pathForRoute({ view: "conversations", conversationId: row.conversation_id })}>#{row.conversation_id}</a> },
-    { key: "id", header: "Turno", render: (row) => messageTurns.get(row.id) ?? 1 },
     { key: "direction", header: "Dirección", render: (row) => <Badge tone={row.direction === "inbound" ? "success" : "neutral"}>{row.direction === "inbound" ? <ArrowDownLeft aria-hidden="true" /> : <ArrowUpRight aria-hidden="true" />}{directionLabel(row.direction)}</Badge> },
     { key: "msg_type", header: "Tipo", render: (row) => messageTypeLabel(row.msg_type) },
     { key: "text", header: "Mensaje", render: (row) => `${row.text ?? "—"}${row.media_url ? " 📎" : ""}` },
@@ -843,6 +867,24 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const responsibleName = (id: number | null) => (data.users ?? []).find((user) => user.id === id)?.username ?? "Sin asignar";
   const activeCaseResponsible = responsibleName(activeResponsibleId);
   const activePriority = activeCase && priorityOverride?.caseId === activeCase.id ? priorityOverride.priority : activeCase?.priority ?? null;
+  // A saved amount outlives a failed reload; a successful one clears the override in `refresh`.
+  const activeCaseAmount = activeCase && amountOverride?.caseId === activeCase.id ? amountOverride.amount : activeCase?.amount ?? null;
+  // S6 / S14 — the priority is a chip that is also its own editor: the shared `Menu` renders the
+  // chip trigger (28px, badge presentation with its tone) and marks the option already stored.
+  const priorityChip = (caseId: number, value: string | null) => {
+    const current = PRIORITY_OPTIONS.some((option) => option.value === value) ? value : null;
+    const text = priorityText(value);
+    return <Menu
+      label={text}
+      ariaLabel={`Prioridad: ${text}`}
+      tone={priorityTone(value)}
+      trigger="chip"
+      align="start"
+      items={PRIORITY_OPTIONS.map((option) => ({ ...option, icon: option.value === current ? Check : undefined }))}
+      disabled={priorityMutation || customerId === undefined}
+      onSelect={(chosen) => void saveCasePriority(caseId, chosen)}
+    />;
+  };
   const activeAmountEdit = activeCase && amountEdit?.caseId === activeCase.id ? amountEdit : null;
   // S2 — the card draws the case, not the client: eyebrow with its status dot, `#id` plus one overflow
   // menu, the service title, the captioned state and priority chips, one sentence of narrative, and
@@ -850,7 +892,9 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   // CLP field and the priority is the chip — each one writes its own field in position.
   // Each fact is a caption plus ONE row of controls, so the state chip, the emergency chip and the
   // priority chip share a height and a baseline instead of landing at three different heights.
-  const activeCaseBody = activeCase ? <>
+  // `showEvaluation` is off where the reference draws one action only (the `Casos del cliente`
+  // card of the Casos tab); the Resumen card keeps the evaluation start it has always offered.
+  const renderActiveCaseBody = (showEvaluation: boolean) => activeCase ? <>
     <header className="client-ficha__case-head">
       <span className="client-ficha__status-dot" aria-hidden="true" />
       <span className="client-ficha__case-eyebrow">CASO ACTIVO</span>
@@ -869,15 +913,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
       <span className="client-ficha__case-scale">
         <small className="client-ficha__scale-label">Prioridad</small>
         <span className="client-ficha__case-scale-controls">
-          <ChipMenu
-            label="Prioridad"
-            value={priorityText(activePriority)}
-            tone={priorityTone(activePriority)}
-            current={PRIORITY_OPTIONS.some((option) => option.value === activePriority) ? activePriority : null}
-            options={PRIORITY_OPTIONS}
-            disabled={priorityMutation || customerId === undefined}
-            onSelect={(value) => void saveCasePriority(activeCase.id, value)}
-          />
+          {priorityChip(activeCase.id, activePriority)}
         </span>
         <LocalFeedback feedback={priorityFeedback} />
       </span>
@@ -934,15 +970,16 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
             }}
           />
           <span className="field__helper">Enter para guardar · Esc para cancelar</span>
-          <LocalFeedback feedback={amountFeedback} />
         </div> : <>
-          <strong>{activeCase.amount === null ? "Sin registrar" : CLP_FORMAT.format(activeCase.amount)}</strong>
-          <Button variant="tertiary" className="client-ficha__text-action" aria-label="Cambiar monto" disabled={customerId === undefined} onClick={() => openAmountEditor(activeCase)}>{activeCase.amount === null ? "Definir monto" : "Editar monto"}</Button>
+          <strong>{activeCaseAmount === null ? "Sin registrar" : CLP_FORMAT.format(activeCaseAmount)}</strong>
+          <Button variant="tertiary" className="client-ficha__text-action" aria-label="Cambiar monto" disabled={customerId === undefined} onClick={() => openAmountEditor(activeCase)}>{activeCaseAmount === null ? "Definir monto" : "Editar monto"}</Button>
         </>}
+        {/* Outside the editor branch: the message a saved-but-not-refreshed amount needs outlives it. */}
+        <LocalFeedback feedback={amountFeedback} />
       </div>
     </div>
     <div className="client-ficha__case-footer">
-      {activeCase.is_open && !activeCase.evaluation_started_at ? <Button variant="secondary" onClick={() => void startEvaluation(activeCase.id)} disabled={evaluationMutation}>{evaluationMutation ? "Iniciando…" : "Iniciar evaluación"}</Button> : null}
+      {showEvaluation && activeCase.is_open && !activeCase.evaluation_started_at ? <Button variant="secondary" onClick={() => void startEvaluation(activeCase.id)} disabled={evaluationMutation}>{evaluationMutation ? "Iniciando…" : "Iniciar evaluación"}</Button> : null}
       <Button variant="secondary" onClick={() => openCaseEditor(activeCase)}><Pencil aria-hidden="true" />Editar caso</Button>
     </div>
     {caseCapturedText || capturedDifference.length ? <details className="client-ficha__case-captured">
@@ -955,7 +992,23 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     <LocalFeedback feedback={caseEditTarget ? null : caseFeedback} />
   </> : <EmptyState title="Sin caso activo" />;
   const archivedCaseMenu = (row: FichaCase) => (
-    <Menu trigger="icon" label={`Acciones del caso #${row.id}`} items={[{ value: "edit", label: "Editar caso", icon: BriefcaseBusiness }]} onSelect={() => openCaseEditor(row)} />
+    <Menu trigger="icon" label={`Acciones del caso #${row.id}`} items={[
+      { value: "edit", label: "Editar caso", icon: BriefcaseBusiness },
+      ...(row.archived_at
+        ? [{ value: "archive", label: "Desarchivar", icon: Archive }]
+        : !row.is_open ? [{ value: "archive", label: "Archivar", icon: Archive }] : []),
+    ]} onSelect={(value) => { if (value === "edit") openCaseEditor(row); else void setCaseArchived(row); }} />
+  );
+  // S10 — the reference draws ONE `Acciones` column holding the row menu, so the archive control
+  // lives inside that menu and the archived state is a chip in `Estado`, not a second button.
+  const archivedCaseActions = (row: FichaCase) => <div className="client-ficha__row-actions">{archivedCaseMenu(row)}</div>;
+  // S10 — `Abrir conversación` beside the row menu. The menu carries the one action that does not
+  // duplicate the button: copying the thread's own link.
+  const conversationActions = (row: (typeof history.conversations)[number]) => (
+    <div className="client-ficha__row-actions">
+      <Button variant="secondary" onClick={() => { window.location.href = pathForRoute({ view: "conversations", conversationId: row.id }); }}>Abrir conversación</Button>
+      <Menu trigger="icon" label={`Acciones de la conversación #${row.id}`} items={[{ value: "copy", label: "Copiar enlace", icon: Copy }]} onSelect={() => void copyConversationLink(row.id)} />
+    </div>
   );
   const customerDataCard = (
     <Card className="client-ficha__data-card">
@@ -1062,6 +1115,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
       className="client-ficha-page"
       title={customer.name ?? customer.phone_e164 ?? "Ficha de cliente"}
       subtitle={`Cliente desde el ${formatIdentityDate(customer.created_at)}`}
+      leadingAdornment={<Avatar className="client-ficha__avatar" name={customer.name ?? customer.phone_e164 ?? "Cliente"} />}
       actions={<div className="client-ficha__header-actions">
         <Button variant="secondary" onClick={() => { window.location.href = pathForRoute({ view: "agenda" }); }}><CalendarDays aria-hidden="true" /> Agendar visita</Button>
         <Button onClick={() => { window.location.href = pathForRoute({ view: "conversations" }); }}><MessageSquare aria-hidden="true" /> Ver conversación</Button>
@@ -1074,7 +1128,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
       <div className="detail-region">
         <div className="detail-region__main client-ficha__column client-ficha__column--main">
           <Card className="client-ficha__case-card">
-            {activeCaseBody}
+            {renderActiveCaseBody(true)}
           </Card>
           <ClientMemories memories={memories} pendingRelations={pendingRelations} onResolveRelation={resolveRelation} compact onViewAll={() => setMemoriesOpen(true)} />
           <Dialog open={memoriesOpen} onClose={() => setMemoriesOpen(false)} title="Memorias del cliente" icon={MessageSquare} size="wide">
@@ -1106,7 +1160,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
           </Dialog>
           <Card className="client-ficha__upcoming-card">
             <header className="client-ficha__card-heading"><h2>Próximas visitas</h2><Button variant="secondary" onClick={() => { window.location.href = pathForRoute({ view: "agenda" }); }}>Ver agenda →</Button></header>
-            {upcomingAppointments.length ? <ul className="client-ficha__visits">{upcomingAppointments.map((appointment) => { const date = new Date(appointment.starts_at); return <li key={appointment.id}><a className="client-ficha__upcoming-row" href={pathForRoute({ view: "agenda", appointmentId: appointment.id })}><span className="client-ficha__date-tile"><strong>{date.getDate().toString().padStart(2, "0")}</strong><small>{new Intl.DateTimeFormat("es-CL", { month: "short" }).format(date).replace(".", "").toUpperCase()}</small></span><span>{appointment.service}</span><span><Clock3/>{new Intl.DateTimeFormat("es-CL",{hour:"2-digit",minute:"2-digit"}).format(date)}</span><Badge tone={appointmentStatusTone(appointment.status)}>{appointmentStatusLabel(appointment.status)}</Badge></a></li>; })}</ul> : <EmptyState title="No hay próximas visitas" />}
+            {upcomingAppointments.length ? <ul className="client-ficha__visits">{upcomingAppointments.map((appointment) => { const date = new Date(appointment.starts_at); return <li key={appointment.id}><a className="client-ficha__upcoming-row" href={pathForRoute({ view: "agenda", appointmentId: appointment.id })}><span className="client-ficha__date-tile"><strong>{date.getDate().toString().padStart(2, "0")}</strong><small>{new Intl.DateTimeFormat("es-CL", { month: "short" }).format(date).replace(".", "").toUpperCase()}</small></span><span>{appointment.service}</span><span><Clock3/>{TIME_FORMAT.format(date)}</span><Badge tone={appointmentStatusTone(appointment.status)}>{appointmentStatusLabel(appointment.status)}</Badge></a></li>; })}</ul> : <EmptyState title="No hay próximas visitas" />}
           </Card>
         </div>
         <div className="client-ficha__column client-ficha__column--side">
@@ -1200,42 +1254,51 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
         </div>
       </div>
       </> : null}
-        {activeTab === "cases" ? <div className="detail-region detail-region--cases">
-          <section className="client-ficha__case-card client-ficha__case-card--primary"><div className="client-ficha__case-panel">{activeCaseBody}</div></section>
-          {customerDataCard}
-          <section aria-label="Casos anteriores" className="client-ficha__history-block client-ficha__archived-cases"><Card title="Casos anteriores">
-            <Button variant="secondary" aria-pressed={showArchivedCases} onClick={() => { const next = !showArchivedCases; setShowArchivedCases(next); setArchivedCasePage(1); void refresh(next); }}>Ver archivados</Button>
+        {activeTab === "cases" ? <div className="client-ficha__cases-region">
+          {/* S10 (T8) — `Casos del cliente` beside `Datos del cliente`, then `Casos anteriores`
+              across both columns. The two card columns are independent tracks with no shared row, so
+              neither can stretch the other into a band of dead space at any desktop width; both
+              collapse into one column through the shared `.detail-region` breakpoint. */}
+          <div className="detail-region">
+            <div className="client-ficha__column client-ficha__column--main">
+              <Card className="client-ficha__case-card" title="Casos del cliente" description="Caso activo e historial de atención.">
+                <div className="client-ficha__case-panel">{renderActiveCaseBody(false)}</div>
+              </Card>
+            </div>
+            <div className="client-ficha__column client-ficha__column--side">{customerDataCard}</div>
+          </div>
+          <section aria-label="Casos anteriores" className="client-ficha__archived-cases"><Card title="Casos anteriores">
             {archivedCases.length ? <>
-              <div className="data-region table-card__desktop"><DataTable columns={archivedCaseColumns} rows={visibleArchivedCases} actions={archivedCaseMenu} rowKey={(row) => String(row.id)} /></div>
+              <div className="data-region table-card__desktop"><DataTable columns={archivedCaseColumns} rows={visibleArchivedCases} actions={archivedCaseActions} rowKey={(row) => String(row.id)} /></div>
               <ul className="table-cards table-cards--mobile client-ficha__archived-cards" aria-label="Lista de casos anteriores">
                 {visibleArchivedCases.map((row) => <li className="table-card__item client-ficha__archived-card" key={row.id}>
                   <div className="client-ficha__archived-card-head"><strong>#{row.id}</strong><span>{row.service}</span>{archivedCaseMenu(row)}</div>
-                  <div className="client-ficha__archived-card-badges">{row.priority ? <Badge tone={priorityTone(row.priority)}>{priorityText(row.priority)}</Badge> : null}<Badge tone={caseScaleTone(row.status)}>{caseScaleLabel(row.status)}</Badge></div>
-                  {row.archived_at ? <div className="client-ficha__case-archive-actions"><Badge tone="warning">Archivado</Badge><Button variant="secondary" onClick={() => void setCaseArchived(row)}>Desarchivar</Button></div> : !row.is_open ? <Button variant="secondary" onClick={() => void setCaseArchived(row)}>Archivar</Button> : null}
+                  <div className="client-ficha__archived-card-badges">{row.priority ? <Badge tone={priorityTone(row.priority)}>{priorityText(row.priority)}</Badge> : null}<Badge tone={caseScaleTone(row.status)}>{caseScaleLabel(row.status)}</Badge>{row.archived_at ? <Badge tone="warning">Archivado</Badge> : null}</div>
                   <div className="client-ficha__archived-card-facts"><div><small>Responsable</small><strong>{data.users.find((user) => user.id === row.responsible_id)?.username ?? "Sin asignar"}</strong></div><div><small>Monto CLP</small><strong>{row.amount === null ? "Sin registrar" : CLP_FORMAT.format(row.amount)}</strong></div></div>
                 </li>)}
               </ul>
             </> : <EmptyState title="No hay casos anteriores" />}
-            <footer className="table-footer"><span className="table-footer__count">Mostrando {archivedRangeStart}–{archivedRangeEnd} de {archivedCases.length} casos anteriores</span>{archivedCasePageCount > 1 ? <Pagination page={currentArchivedCasePage} pageCount={archivedCasePageCount} onPageChange={setArchivedCasePage} ariaLabel="Paginación de casos anteriores" /> : null}</footer>
+            {archivedCases.length ? <footer className="table-footer"><span className="table-footer__count">{referenceCount(archivedCases.length, archivedCasePageCount, `Mostrando ${archivedRangeStart}–${archivedRangeEnd} de ${archivedCases.length} casos anteriores`, "caso anterior", "casos anteriores")}</span>{archivedCasePageCount > 1 ? <Pagination page={currentArchivedCasePage} pageCount={archivedCasePageCount} onPageChange={setArchivedCasePage} ariaLabel="Paginación de casos anteriores" /> : null}</footer> : null}
           </Card></section>
         </div> : null}
       {activeTab === "visits" ? <div className="detail-region__main">
         <section aria-label="Próximas visitas" className="client-ficha__history-block"><Card title="Próximas visitas" description="Visitas pendientes de este cliente.">{upcomingAppointments.length ? <>
-          <div className="data-region table-card__desktop"><DataTable columns={VISIT_COLUMNS} rows={upcomingAppointments} actions={visitRowMenu} rowKey={(row)=>String(row.id)}/></div>
+          <div className="data-region table-card__desktop"><DataTable columns={VISIT_COLUMNS} rows={upcomingAppointments} actions={visitUpcomingActions} rowKey={(row)=>String(row.id)}/></div>
           <ul className="table-cards table-cards--mobile client-ficha__visit-cards" aria-label="Lista de próximas visitas">
-            {upcomingAppointments.map((row) => <li className="table-card__item client-ficha__visit-card" key={row.id}><div className="client-ficha__visit-card-main">{visitWhenCell(row)}{visitServiceCell(row)}<Badge tone={appointmentStatusTone(row.status)}>{appointmentStatusLabel(row.status)}</Badge></div><div className="client-ficha__visit-card-actions">{visitRowMenu(row)}</div></li>)}
+            {upcomingAppointments.map((row) => <li className="table-card__item client-ficha__visit-card" key={row.id}><div className="client-ficha__visit-card-main">{visitWhenCell(row)}{visitServiceCell(row)}<Badge tone={appointmentStatusTone(row.status)}>{appointmentStatusLabel(row.status)}</Badge></div><div className="client-ficha__visit-card-actions">{visitRescheduleAction(row)}{visitRowMenu(row)}</div></li>)}
           </ul>
-        </> : <EmptyState title="No hay próximas visitas"/>}</Card><Card title="Historial de visitas">{finishedAppointments.length ? <>
-          <div className="table-card__desktop"><DataTable columns={VISIT_COLUMNS} rows={finishedAppointments} rowKey={(row)=>String(row.id)} /></div>
+        </> : <EmptyState title="No hay próximas visitas"/>}</Card></section>
+        <section aria-label="Historial de visitas" className="client-ficha__history-block"><Card title="Historial de visitas">{finishedAppointments.length ? <>
+          <div className="table-card__desktop"><DataTable columns={VISIT_COLUMNS} rows={finishedAppointments} actions={visitRowMenu} rowKey={(row)=>String(row.id)} /></div>
           <ul className="table-cards table-cards--mobile client-ficha__visit-cards" aria-label="Lista del historial de visitas">
             {finishedAppointments.map((row) => <li className="table-card__item client-ficha__visit-card" key={row.id}><div className="client-ficha__visit-card-main">{visitWhenCell(row)}{visitServiceCell(row)}<Badge tone={appointmentStatusTone(row.status)}>{appointmentStatusLabel(row.status)}</Badge></div></li>)}
           </ul>
-        </> : <EmptyState title="No hay visitas en el historial" />}<footer className="table-footer"><span className="table-footer__count">Mostrando {appointmentsRangeStart}–{appointmentsRangeEnd} de {appointmentsTotal} visitas</span>{appointmentsPageCount > 1 ? <Pagination page={appointmentsPage} pageCount={appointmentsPageCount} onPageChange={setAppointmentsPage} ariaLabel="Paginación del historial de visitas" /> : null}</footer></Card>{appointments.some((appointment)=>appointment.calendar_error) ? appointments.filter((appointment)=>appointment.calendar_error).map((appointment)=><div key={appointment.id}><StateMessage tone="danger" role="alert" title="No se pudo sincronizar el calendario" detail={`${appointment.calendar_error} Reintenta la sincronización.`}/><Button variant="secondary" disabled={retryingCalendarId===appointment.id} onClick={()=>void retryCalendar(appointment.id)}>Reintentar calendario</Button></div>):null}</section>
+        </> : <EmptyState title="No hay visitas en el historial" />}{finishedAppointments.length ? <footer className="table-footer"><span className="table-footer__count">{referenceCount(appointmentsTotal, appointmentsPageCount, `Mostrando ${appointmentsRangeStart}–${appointmentsRangeEnd} de ${appointmentsTotal} visitas`, "visita del historial.", "visitas del historial.")}</span>{appointmentsPageCount > 1 ? <Pagination page={appointmentsPage} pageCount={appointmentsPageCount} onPageChange={setAppointmentsPage} ariaLabel="Paginación del historial de visitas" /> : null}</footer> : null}</Card>{appointments.some((appointment)=>appointment.calendar_error) ? appointments.filter((appointment)=>appointment.calendar_error).map((appointment)=><div key={appointment.id}><StateMessage tone="danger" role="alert" title="No se pudo sincronizar el calendario" detail={`${appointment.calendar_error} Reintenta la sincronización.`}/><Button variant="secondary" disabled={retryingCalendarId===appointment.id} onClick={()=>void retryCalendar(appointment.id)}>Reintentar calendario</Button></div>):null}</section>
       </div> : null}
       {activeTab === "conversations" ? <div className="detail-region__main">
         <section aria-label="Conversaciones" className="client-ficha__history-block"><Card title="Conversaciones del cliente">
           {history.conversations.length ? <>
-            <div className={surfaceClass(history.conversations.length)}><div className="table-card__desktop client-ficha__conversations-table"><DataTable columns={[...conversationColumns,{key:"actions",header:"Acciones",render:(row)=><Button variant="secondary" onClick={()=>{window.location.href=pathForRoute({view:"conversations",conversationId:row.id})}}>Abrir conversación</Button>}] as Column<(typeof history.conversations)[number]>[]} rows={history.conversations} rowKey={(row) => String(row.id)} /></div></div>
+            <div className={surfaceClass(history.conversations.length)}><div className="table-card__desktop client-ficha__conversations-table"><DataTable columns={conversationTabColumns} rows={history.conversations} actions={conversationActions} rowKey={(row) => String(row.id)} /></div></div>
             <ul className="table-cards table-cards--mobile client-ficha__conversation-cards" aria-label="Lista de conversaciones">
               {history.conversations.map((row) => <li className="table-card__item client-ficha__conversation-card" key={row.id}>
                 <div className="client-ficha__conversation-card-head"><strong>#{row.id}</strong><Badge tone={CONVERSATION_TONES[row.state] ?? "neutral"}><Bot aria-hidden="true" />{conversationLabel(row.state)}</Badge></div>
@@ -1244,7 +1307,9 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
               </li>)}
             </ul>
           </> : <EmptyState title="No hay conversaciones" />}
-          <footer className="table-footer"><span className="table-footer__count">Mostrando {conversationsRangeStart}–{conversationsRangeEnd} de {conversationsTotal} conversaciones</span>{conversationsPageCount > 1 ? <Pagination page={conversationsPage} pageCount={conversationsPageCount} onPageChange={setConversationsPage} ariaLabel="Paginación de conversaciones" /> : null}</footer>
+          {/* The reference closes this card with no count line, so the footer exists only when the
+              list actually pages — there it carries the range and the pagination control. */}
+          {conversationsPageCount > 1 ? <footer className="table-footer"><span className="table-footer__count">Mostrando {conversationsRangeStart}–{conversationsRangeEnd} de {conversationsTotal} conversaciones</span><Pagination page={conversationsPage} pageCount={conversationsPageCount} onPageChange={setConversationsPage} ariaLabel="Paginación de conversaciones" /></footer> : null}
         </Card></section>
         <section aria-label="Mensajes" className="client-ficha__history-block"><Card title={`Mensajes de la conversación #${activeConversationId ?? "—"}`} description="Historial de mensajes del hilo seleccionado.">
           {history.conversations.length > 1 ? <div className="client-ficha__messages-toolbar"><Select label="Conversación" value={activeConversationId === null ? "" : String(activeConversationId)} options={history.conversations.map((row) => ({ value: String(row.id), label: `#${row.id} · ${conversationLabel(row.state)}${row.summary ? ` · ${plainSummary(withoutClientIdentity(row.summary))}` : ""}` }))} onChange={(event) => setSelectedConversationId(Number(event.target.value))} /></div> : null}
@@ -1258,7 +1323,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
               </li>)}
             </ul>
           </> : <EmptyState title="No hay mensajes" />}
-          <p>Mostrando {conversationMessages.length} mensaje{conversationMessages.length === 1 ? "" : "s"}{conversationTotal > conversationMessages.length ? ` de ${conversationTotal}` : ""}</p>
+          {conversationMessages.length ? <footer className="table-footer"><span className="table-footer__count">Mostrando {conversationMessages.length} mensaje{conversationMessages.length === 1 ? "" : "s"}{conversationTotal > conversationMessages.length ? ` de ${conversationTotal}` : ""}</span></footer> : null}
         </Card></section>
       </div> : null}
         </>}
@@ -1276,7 +1341,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
       <Dialog open={historyOpen} onClose={() => setHistoryOpen(false)} title="Historial del cliente" icon={Clock3} description="Visitas, conversaciones y casos anteriores" size="wide">
         <div className="client-ficha__history-dialog">
           <Card title="Casos anteriores"><div className="client-ficha__history-table"><DataTable columns={caseColumns} rows={archivedCases} rowKey={(row) => String(row.id)} /></div></Card>
-          <Card title="Visitas"><div className="client-ficha__history-table"><DataTable columns={[{key:"service",header:"Servicio",render:(row: Appointment)=>row.service},{key:"date",header:"Fecha",render:(row: Appointment)=>formatDateTime(row.starts_at)},{key:"status",header:"Estado",render:(row: Appointment)=><Badge tone={appointmentStatusTone(row.status)}>{appointmentStatusLabel(row.status)}</Badge>}] as Column<Appointment>[]} rows={appointments} rowKey={(row)=>String(row.id)}/></div><footer className="table-footer"><span className="table-footer__count">Mostrando {appointmentsRangeStart}–{appointmentsRangeEnd} de {appointmentsTotal} visitas</span>{appointmentsPageCount > 1 ? <Pagination page={appointmentsPage} pageCount={appointmentsPageCount} onPageChange={setAppointmentsPage} ariaLabel="Paginación del historial de visitas" /> : null}</footer></Card>
+          <Card title="Visitas"><div className="client-ficha__history-table"><DataTable columns={[{key:"service",header:"Servicio",render:(row: Appointment)=>row.service},{key:"date",header:"Fecha",render:(row: Appointment)=>messageWhen(row.starts_at)},{key:"status",header:"Estado",render:(row: Appointment)=><Badge tone={appointmentStatusTone(row.status)}>{appointmentStatusLabel(row.status)}</Badge>}] as Column<Appointment>[]} rows={appointments} rowKey={(row)=>String(row.id)}/></div><footer className="table-footer"><span className="table-footer__count">Mostrando {appointmentsRangeStart}–{appointmentsRangeEnd} de {appointmentsTotal} visitas</span>{appointmentsPageCount > 1 ? <Pagination page={appointmentsPage} pageCount={appointmentsPageCount} onPageChange={setAppointmentsPage} ariaLabel="Paginación del historial de visitas" /> : null}</footer></Card>
           <Card title="Conversaciones"><div className="client-ficha__history-table"><DataTable columns={conversationColumns} rows={history.conversations} rowKey={(row)=>String(row.id)}/></div><footer className="table-footer"><span className="table-footer__count">Mostrando {conversationsRangeStart}–{conversationsRangeEnd} de {conversationsTotal} conversaciones</span>{conversationsPageCount > 1 ? <Pagination page={conversationsPage} pageCount={conversationsPageCount} onPageChange={setConversationsPage} ariaLabel="Paginación de conversaciones" /> : null}</footer></Card>
         </div>
       </Dialog>

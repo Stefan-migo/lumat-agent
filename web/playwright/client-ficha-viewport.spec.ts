@@ -41,7 +41,7 @@ const ficha = {
     conversations_total: 1,
   },
   users: [{ id: 9, username: "operador" }],
-  notes: [{ id: 4, customer_id: 7, note: "Confirmar por WhatsApp antes de la visita", author: "operador", created_at: null }],
+  notes: [{ id: 4, customer_id: 7, note: "Confirmar por WhatsApp antes de la visita", author: "operador", created_at: "2026-09-11T12:00:00Z" }],
   memo: "Prefiere contacto por la tarde.",
   states: ["nuevo", "contactado", "pendiente", "agendado", "en_evaluacion", "finalizado", "cancelado", "postventa"],
 };

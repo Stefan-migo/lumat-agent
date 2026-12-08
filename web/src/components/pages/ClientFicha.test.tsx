@@ -413,10 +413,13 @@ describe("ClientFicha page grammar", () => {
     const cluster = document.querySelector(".client-ficha__case-badges") as HTMLElement;
     expect(within(cluster).queryByRole("combobox")).toBeNull();
     const chip = within(cluster).getByRole("button", { name: "Prioridad: Alta" });
-    // The chip is the badge presentation plus the menu affordance: the same object as the state chip.
-    expect(chip).toHaveClass("badge", "client-ficha__chip");
+    // The chip IS the shared menu trigger now (S14): the same badge presentation as the state
+    // chip beside it, plus the menu affordance, with no local component in between.
+    expect(chip).toHaveClass("badge", "menu__trigger--chip");
     expect(chip).toHaveAttribute("aria-haspopup", "menu");
     expect(chip).toHaveTextContent("Alta");
+    // 28px chip inside a row of 28px chips, the documented exception to the 40px control floor.
+    expect(cssFor(".menu__trigger--chip")).toMatch(/min-height:\s*1\.75rem/);
 
     await user.click(chip);
     // The menu surface is the panel's own, not a bespoke popover.
@@ -490,10 +493,10 @@ describe("ClientFicha page grammar", () => {
     const archive = screen.getByRole("region", { name: "Casos anteriores" });
     expect(within(archive).queryByText("#2")).not.toBeInTheDocument();
     expect(within(archive).getAllByText("#1").length).toBeGreaterThan(0);
-    expect(within(archive).getByText("Mostrando 1–1 de 1 casos anteriores")).toBeInTheDocument();
+    expect(within(archive).getByText("Mostrando 1 caso anterior")).toBeInTheDocument();
   });
 
-  it("reveals archived cases and archives or restores closed cases", async () => {
+  it("archives and restores closed cases from the previous-cases card", async () => {
     const user = userEvent.setup();
     const archived = { ...ficha.history.cases[1], id: 3, archived_at: "2026-07-15T12:00:00Z" };
     vi.mocked(apiFetch).mockImplementation(async (path) => {
@@ -503,15 +506,18 @@ describe("ClientFicha page grammar", () => {
     });
     vi.mocked(archiveCase).mockResolvedValue({ ok: true, case: ficha.history.cases[1] as never });
     vi.mocked(unarchiveCase).mockResolvedValue({ ok: true, case: ficha.history.cases[1] as never });
-    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+    render(<ClientFicha customerId={7} data={{ ...ficha, history: { ...ficha.history, cases: [...ficha.history.cases, archived] } }} memories={memories} />);
     await user.click(screen.getByRole("tab", { name: "Casos" }));
     const archive = screen.getByRole("region", { name: "Casos anteriores" });
-    await user.click(within(archive).getByRole("button", { name: "Ver archivados" }));
+    // S10 — the reference lists archived previous cases directly, with no control that hides rows.
     expect(await within(archive).findAllByText("Archivado")).not.toHaveLength(0);
-    expect(await within(archive).findAllByRole("button", { name: "Desarchivar" })).not.toHaveLength(0);
-    await user.click(within(archive).getAllByRole("button", { name: "Archivar" })[0]);
+    // The row keeps ONE control: the archive action lives inside its menu, beside `Editar caso`.
+    expect(within(archive).queryByRole("button", { name: "Archivar" })).not.toBeInTheDocument();
+    await user.click(within(archive).getAllByRole("button", { name: "Acciones del caso #1" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "Archivar" }));
     expect(archiveCase).toHaveBeenCalledWith(1);
-    await user.click(within(archive).getAllByRole("button", { name: "Desarchivar" })[0]);
+    await user.click(within(archive).getAllByRole("button", { name: "Acciones del caso #3" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "Desarchivar" }));
     expect(unarchiveCase).toHaveBeenCalledWith(3);
     await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10&include_archived_cases=true"));
   });
@@ -539,7 +545,7 @@ describe("ClientFicha page grammar", () => {
     expect(within(archive).queryByRole("navigation", { name: "Paginación de casos anteriores" })).not.toBeInTheDocument();
     expect(desktopTable?.querySelectorAll("tr")).toHaveLength(1);
     expect(mobileCards?.querySelectorAll("li")).toHaveLength(1);
-    expect(within(archive).getByText("Mostrando 1–1 de 1 casos anteriores")).toBeInTheDocument();
+    expect(within(archive).getByText("Mostrando 1 caso anterior")).toBeInTheDocument();
   });
 
   it("keeps the captured extract behind a collapsed disclosure and conversation options plain", async () => {
@@ -705,7 +711,7 @@ describe("ClientFicha page grammar", () => {
     expect(screen.getByRole("button", { name: "Actualizando…" })).toBeDisabled();
 
     finish({ customer: ficha.customer });
-    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10&include_archived_cases=true"));
     expect(await screen.findByText("Ficha actualizada", { selector: ".toast__message" })).toBeInTheDocument();
   });
 
@@ -778,7 +784,7 @@ describe("ClientFicha page grammar", () => {
     await user.type(field, "200000{Enter}");
 
     expect(updateCaseAmount).toHaveBeenCalledWith(2, 200000);
-    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10&include_archived_cases=true"));
   });
 
   it("rejects a negative case amount before calling the API", async () => {
@@ -808,7 +814,7 @@ describe("ClientFicha page grammar", () => {
     await user.selectOptions(screen.getByLabelText("Responsable"), "");
     await user.click(screen.getByRole("button", { name: "Guardar cambios" }));
     expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/update", { status: "cerrado", responsible_id: null });
-    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10&include_archived_cases=true"));
     await user.click(screen.getByRole("tab", { name: "Casos" }));
     await clickCaseMenuItem(user, "Editar caso");
     await user.click(screen.getByRole("button", { name: "Reconocer" }));
@@ -824,7 +830,7 @@ describe("ClientFicha page grammar", () => {
     await user.click(screen.getByRole("button", { name: "Iniciar evaluación" }));
 
     expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/evaluation", {});
-    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10&include_archived_cases=true"));
   });
 
   it("shows the server's active-work reason when manual customer closure is rejected", async () => {
@@ -914,7 +920,7 @@ describe("ClientFicha page grammar", () => {
 
     expect(changeClientState).toHaveBeenCalledWith(7, "pendiente");
     expect(addClientNote).toHaveBeenCalledWith(7, "Llamar mañana");
-    expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10");
+    expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10&include_archived_cases=true");
     expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7/memories");
     expect(await screen.findByText("Nota agregada", { selector: ".toast__message" })).toBeInTheDocument();
   });
@@ -933,7 +939,7 @@ describe("ClientFicha page grammar", () => {
     await user.click(within(dialog).getByRole("button", { name: "Guardar cambios" }));
 
     expect(updateClientNote).toHaveBeenCalledWith(7, 4, "Nueva nota");
-    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10&include_archived_cases=true"));
   });
 
   it("confirms deletion of a customer note", async () => {
@@ -949,7 +955,7 @@ describe("ClientFicha page grammar", () => {
     await user.click(within(dialog).getByRole("button", { name: "Eliminar nota" }));
 
     expect(deleteClientNote).toHaveBeenCalledWith(7, 4);
-    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10&include_archived_cases=true"));
   });
 
   it("renders the ficha allowed transitions as an inline select and disables it for terminal states", () => {
@@ -1231,7 +1237,7 @@ describe("ClientFicha merge dialog", () => {
     await user.click(await within(dialog).findByRole("button", { name: "Confirmar fusión" }));
 
     expect(await screen.findByRole("heading", { level: 1, name: "José Soto" })).toBeInTheDocument();
-    expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/8?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10");
+    expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/8?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10&include_archived_cases=true");
   });
 
   it("surfaces the backend guard detail in the merge dialog", async () => {
@@ -1260,7 +1266,7 @@ describe("ClientFicha slice 2 — product register", () => {
 
     expect(container.querySelector(".combobox__input")).toHaveClass("field__control");
     expect(container.querySelector("textarea")).toHaveClass("field__control");
-    expect(container.querySelectorAll("button:not(.btn):not(.dialog__close):not(.menu__trigger):not(.tabs__tab):not(.client-ficha__history-entry):not(.client-ficha__chip):not(.client-ficha__case-responsible)")).toHaveLength(0);
+    expect(container.querySelectorAll("button:not(.btn):not(.dialog__close):not(.menu__trigger):not(.tabs__tab):not(.client-ficha__history-entry):not(.client-ficha__case-responsible)")).toHaveLength(0);
   });
 
   // T11 — no raw backend identifier on the surface.
@@ -1400,13 +1406,15 @@ describe("ClientFicha slice 2 — product register", () => {
     expect(apiFetch).toHaveBeenCalledWith("/panel/api/appointments/42/calendar/sync", { method: "POST" });
   });
 
-  it("moves the reschedule action into the visit row menu", async () => {
+  it("offers Reprogramar in the visit row and keeps it in the row menu too", async () => {
     const user = userEvent.setup();
     const visit = { id: 42, service: "Reparación", customer_id: 7, case_id: 2, technician_id: 3, local_start: "2099-07-15T12:00:00Z", timezone: "UTC", starts_at: "2099-07-15T12:00:00Z", ends_at: "2099-07-15T13:00:00Z", duration_minutes: 60, status: "booked" };
     render(<ClientFicha data={{ ...ficha, history: { ...ficha.history, appointments: [visit], appointments_total: 1, upcoming_appointments: [visit] } }} memories={memories} />);
 
     await user.click(screen.getByRole("tab", { name: "Visitas" }));
-    expect(screen.queryByRole("button", { name: "Reprogramar" })).not.toBeInTheDocument();
+    // S10 — the reference labels the action in `Acciones`, beside the row menu.
+    const rowAction = desktopOnly(screen.getAllByRole("button", { name: "Reprogramar" }))[0];
+    expect(rowAction.querySelector("svg")).not.toBeNull();
     await user.click(desktopOnly(screen.getAllByRole("button", { name: "Acciones de la visita #42" }))[0]);
     expect(await screen.findByRole("menuitem", { name: "Reprogramar" })).toBeInTheDocument();
   });
@@ -1462,7 +1470,7 @@ describe("ClientFicha slice 2 — product register", () => {
     expect(screen.getByRole("link", { name: "#1" })).toHaveAttribute("href", "/panel/app/conversations/1");
   });
 
-  it("links each message to its conversation and never offers inline expansion", async () => {
+  it("links each conversation row to its own thread and never offers inline expansion", async () => {
     const user = userEvent.setup();
     render(<ClientFicha data={ficha} memories={memories} />);
     await user.click(screen.getByRole("tab", { name: "Conversaciones" }));
@@ -1517,7 +1525,10 @@ describe("ClientFicha slice 2 — product register", () => {
     await user.click(screen.getByRole("tab", { name: "Conversaciones" }));
 
     expect(screen.getAllByRole("columnheader", { name: "Conversación" }).length).toBeGreaterThan(0);
-    expect(screen.getByRole("columnheader", { name: "Turno" })).toBeInTheDocument();
+    // S10 — the messages card carries the thread's own four columns; the turn number survives in
+    // the mobile card, where no desktop column exists.
+    expect(screen.getAllByRole("columnheader", { name: "Dirección" }).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("columnheader", { name: "Turno" })).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Mensajes de la conversación #1" })).toBeInTheDocument();
     expect(screen.getAllByText("Entrante").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Texto").length).toBeGreaterThan(0);
@@ -1581,7 +1592,7 @@ describe("ClientFicha in-place case controls", () => {
     finish({ ok: true });
     await waitFor(() => expect(within(caseFacts()).queryByRole("status")).not.toBeInTheDocument());
     expect(within(caseFacts()).getByRole("button", { name: "Cambiar responsable" })).toHaveTextContent("tecnico");
-    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10&include_archived_cases=true"));
   });
 
   it("clears the responsible from the dropdown with null", async () => {
@@ -1640,6 +1651,105 @@ describe("ClientFicha in-place case controls", () => {
 
     expect(updateCaseAmount).toHaveBeenCalledWith(2, 250000);
     await waitFor(() => expect(within(caseFacts()).queryByLabelText("Monto del servicio")).not.toBeInTheDocument());
+  });
+
+  // Audit finding: a successful write followed by a failed ficha reload closed the editor and showed
+  // the stored 125000 again, with no message at all. The saved value has to survive the failed
+  // refresh, and the message has to name the refresh instead of pretending the save failed.
+  it("keeps the saved amount when the ficha reload fails after the write", async () => {
+    const user = userEvent.setup();
+    const withAmount = { ...ficha, history: { ...ficha.history, cases: ficha.history.cases.map((row) => row.id === 2 ? { ...row, amount: 125000 } : row) } };
+    vi.mocked(updateCaseAmount).mockResolvedValue({ ok: true, case: { ...ficha.history.cases[0], amount: 250000, customer: ficha.customer } });
+    vi.mocked(apiFetch).mockRejectedValue(new ApiError(503, "reload down"));
+    render(<ClientFicha customerId={7} data={withAmount} memories={memories} />);
+
+    expect(caseFacts()).toHaveTextContent("125.000");
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar monto" }));
+    // The editor opens on the stored 125000, so the new amount replaces it.
+    const amountField = within(caseFacts()).getByLabelText("Monto del servicio");
+    expect(amountField).toHaveValue(125000);
+    await user.clear(amountField);
+    await user.type(amountField, "250000{Enter}");
+
+    expect(updateCaseAmount).toHaveBeenCalledWith(2, 250000);
+    await waitFor(() => expect(caseFacts()).toHaveTextContent("250.000"));
+    expect(caseFacts()).not.toHaveTextContent("125.000");
+    expect(within(caseFacts()).getByText("No pudimos actualizar la ficha")).toBeInTheDocument();
+    expect(within(caseFacts()).queryByText("No pudimos guardar el caso")).not.toBeInTheDocument();
+  });
+
+  // Audit follow-up: the "no change" guard compared the typed value against the stale payload, so
+  // reverting to the stored amount after a failed reload was silently dropped.
+  it("lets the saved amount be reverted to the stored one after a failed reload", async () => {
+    const user = userEvent.setup();
+    const withAmount = { ...ficha, history: { ...ficha.history, cases: ficha.history.cases.map((row) => row.id === 2 ? { ...row, amount: 125000 } : row) } };
+    vi.mocked(updateCaseAmount).mockResolvedValue({ ok: true, case: { ...ficha.history.cases[0], amount: 250000, customer: ficha.customer } });
+    vi.mocked(apiFetch).mockRejectedValueOnce(new ApiError(503, "reload down")).mockResolvedValue(withAmount);
+    render(<ClientFicha customerId={7} data={withAmount} memories={memories} />);
+
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar monto" }));
+    const field = within(caseFacts()).getByLabelText("Monto del servicio");
+    await user.clear(field);
+    await user.type(field, "250000{Enter}");
+    await waitFor(() => expect(caseFacts()).toHaveTextContent("250.000"));
+
+    // The card shows the saved 250000, so going back to 125000 is a real edit and must travel.
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar monto" }));
+    const again = within(caseFacts()).getByLabelText("Monto del servicio");
+    expect(again).toHaveValue(250000);
+    await user.clear(again);
+    await user.type(again, "125000{Enter}");
+
+    await waitFor(() => expect(updateCaseAmount).toHaveBeenCalledTimes(2));
+    expect(updateCaseAmount).toHaveBeenLastCalledWith(2, 125000);
+  });
+
+  it("reports a rejected amount write as a rejected write and keeps the editor on the typed value", async () => {
+    const user = userEvent.setup();
+    const withAmount = { ...ficha, history: { ...ficha.history, cases: ficha.history.cases.map((row) => row.id === 2 ? { ...row, amount: 125000 } : row) } };
+    vi.mocked(updateCaseAmount).mockRejectedValue(new ApiError(500, "private error"));
+    render(<ClientFicha customerId={7} data={withAmount} memories={memories} />);
+
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar monto" }));
+    const amountField = within(caseFacts()).getByLabelText("Monto del servicio");
+    await user.clear(amountField);
+    await user.type(amountField, "250000{Enter}");
+
+    expect(await within(caseFacts()).findByText("No pudimos guardar el caso")).toBeInTheDocument();
+    expect(within(caseFacts()).getByLabelText("Monto del servicio")).toHaveValue(250000);
+    expect(within(caseFacts()).queryByText("No pudimos actualizar la ficha")).not.toBeInTheDocument();
+  });
+
+  // The same shape on the priority path, which used to rewind the chip and report the reload failure
+  // as a rejected write.
+  it("keeps the saved priority when the ficha reload fails after the write", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockResolvedValue({ ok: true });
+    vi.mocked(apiFetch).mockRejectedValue(new ApiError(503, "reload down"));
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const chip = () => screen.getByRole("button", { name: /^Prioridad: / });
+    expect(chip()).toHaveAccessibleName("Prioridad: Alta");
+    await user.click(chip());
+    await user.click(await screen.findByRole("menuitem", { name: "Media" }));
+
+    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/update", { priority: "media" });
+    await waitFor(() => expect(chip()).toHaveAccessibleName("Prioridad: Media"));
+    expect(screen.getByText("No pudimos actualizar la ficha")).toBeInTheDocument();
+    expect(screen.queryByText("No pudimos guardar el caso")).not.toBeInTheDocument();
+  });
+
+  it("reports a rejected priority write as a rejected write and restores the stored chip", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockRejectedValue(new ApiError(500, "private error"));
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const chip = () => screen.getByRole("button", { name: /^Prioridad: / });
+    await user.click(chip());
+    await user.click(await screen.findByRole("menuitem", { name: "Media" }));
+
+    expect(await screen.findByText("No pudimos guardar el caso")).toBeInTheDocument();
+    expect(chip()).toHaveAccessibleName("Prioridad: Alta");
   });
 
   it("saves the amount on blur, so leaving the field commits it", async () => {
@@ -1738,7 +1848,10 @@ describe("ClientFicha in-place case controls", () => {
     render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
 
     await user.click(within(badges()).getByRole("button", { name: "Prioridad: Alta" }));
-    expect(await screen.findByRole("menuitem", { name: "Alta" })).toHaveAttribute("data-current", "true");
+    // S14 — the current option carries the check mark; the value it would write is unambiguous.
+    const current = await screen.findByRole("menuitem", { name: "Alta" });
+    expect(current.querySelector("svg")).not.toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Baja" }).querySelector("svg")).toBeNull();
     await user.click(screen.getByRole("menuitem", { name: "Baja" }));
 
     expect(await within(badges()).findByRole("alert")).toHaveTextContent("No pudimos guardar el caso");
@@ -1822,7 +1935,7 @@ describe("ClientFicha in-place customer controls", () => {
 
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(changeClientState).toHaveBeenCalledWith(7, "pendiente");
-    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10&include_archived_cases=true"));
   });
 
   // DESIGN_SYSTEM, Clientes — a blocking transition states its consequence and asks first.
@@ -1878,5 +1991,203 @@ describe("ClientFicha in-place customer controls", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(updateCustomerConsent).toHaveBeenCalledWith(7, false);
     await waitFor(() => expect(within(dataCard()).getByRole("radio", { name: "No" })).toHaveAttribute("aria-checked", "true"));
+  });
+});
+
+// S10 / S11 — the three ficha tabs against the reference screenshots
+// (`ClientFichaTabCases.png`, `ClientFichaTabVisits.png`, `ClientFichaTabConversaciones.png`).
+  it("draws the client's initials in the page header, before the title (S12)", async () => {
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+    const title = await screen.findByRole("heading", { level: 1 });
+    const header = title.closest(".page-header") as HTMLElement;
+    const avatar = header.querySelector(".client-ficha__avatar");
+    expect(avatar).toHaveTextContent("MF");
+    // The avatar leads the title, as the reference draws it: it precedes the h1 in document order.
+    expect(avatar!.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+describe("ClientFicha tabs against the reference", () => {
+  beforeEach(() => vi.clearAllMocks());
+  afterEach(() => vi.restoreAllMocks());
+
+  const previousCase = { ...ficha.history.cases[1], id: 4, service: "Visita de diagnóstico", priority: "alta", status: "escalado", responsible_id: null };
+  const withPreviousCase: ClientFichaResponse = {
+    ...ficha,
+    history: { ...ficha.history, cases: [ficha.history.cases[0], previousCase] },
+  };
+  // Local wall-clock instants, so the expected hour does not depend on the machine's zone.
+  const appointment = (id: number, startsAt: Date, status = "booked") => ({
+    id, service: "Mantención de calefón", customer_id: 7, case_id: 2, technician_id: 9,
+    local_start: startsAt.toISOString(), timezone: "America/Santiago",
+    starts_at: startsAt.toISOString(), ends_at: startsAt.toISOString(), duration_minutes: 60, status,
+  });
+  const upcomingVisit = appointment(42, new Date(2026, 8, 28, 9, 0));
+  const finishedVisit = appointment(43, new Date(2026, 8, 6, 11, 0), "no_show");
+  const visitsFicha: ClientFichaResponse = {
+    ...ficha,
+    history: { ...ficha.history, appointments: [finishedVisit], appointments_total: 1, upcoming_appointments: [upcomingVisit] },
+  };
+  const headers = (region: HTMLElement) => Array.from(region.querySelectorAll(".table thead th")).map((th) => th.textContent);
+
+  // T8 — `Casos del cliente` holding the case panel, then `Casos anteriores` under both columns.
+  it("draws the Casos tab as the reference: titled card, archived table and its count", async () => {
+    const user = userEvent.setup();
+    render(<ClientFicha data={withPreviousCase} memories={memories} />);
+    await user.click(screen.getByRole("tab", { name: "Casos" }));
+
+    const casesCard = document.querySelector(".client-ficha__case-card") as HTMLElement;
+    expect(within(casesCard).getByRole("heading", { name: "Casos del cliente" })).toBeInTheDocument();
+    expect(within(casesCard).getByText("Caso activo e historial de atención.")).toBeInTheDocument();
+    expect(within(casesCard).getByText("CASO ACTIVO")).toBeInTheDocument();
+    // The reference draws one action in this card; the evaluation start is not part of it.
+    expect(within(casesCard).getByRole("button", { name: "Editar caso" })).toBeInTheDocument();
+    expect(within(casesCard).queryByRole("button", { name: "Iniciar evaluación" })).not.toBeInTheDocument();
+    // The right column carries `Datos del cliente` alone.
+    expect(within(casesCard).queryByRole("heading", { name: "Datos del cliente" })).not.toBeInTheDocument();
+
+    const archive = screen.getByRole("region", { name: "Casos anteriores" });
+    // The reference lists the previous cases directly: no control that hides rows.
+    expect(within(archive).queryByRole("button", { name: "Ver archivados" })).not.toBeInTheDocument();
+    expect(headers(archive)).toEqual(["Caso", "Servicio", "Prioridad", "Estado", "Responsable", "Monto CLP", "Acciones"]);
+    expect(within(archive).getByText("Mostrando 1 caso anterior")).toBeInTheDocument();
+    expect(within(archive).queryByText(/0–0/)).not.toBeInTheDocument();
+  });
+
+  it("keeps the Casos tab's empty state without a placeholder count", async () => {
+    const user = userEvent.setup();
+    render(<ClientFicha data={{ ...ficha, history: { ...ficha.history, cases: ficha.history.cases.filter((row) => row.is_open) } }} memories={memories} />);
+    await user.click(screen.getByRole("tab", { name: "Casos" }));
+
+    const archive = screen.getByRole("region", { name: "Casos anteriores" });
+    expect(within(archive).getByText("No hay casos anteriores")).toBeInTheDocument();
+    expect(within(archive).queryByText(/Mostrando/)).not.toBeInTheDocument();
+  });
+
+  it("lays the Casos tab out without pinning any card to a shared row", () => {
+    const rules = [...primitivesCss.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .map(([, selector, body]) => ({ selector, body }));
+    const casesLayout = rules.filter((rule) => /--cases|__cases-region|__column|__case-card|__data-card/.test(rule.selector));
+    expect(casesLayout.length).toBeGreaterThan(0);
+    // A shared row is what stretched one card to the other's height and left the dead band.
+    expect(casesLayout.filter((rule) => /grid-row\s*:/.test(rule.body))).toEqual([]);
+    // The columns keep the reference widths, so the split does not silently invert.
+    expect(cssFor(".client-ficha-page .detail-region")).toContain("1.7fr");
+    // Mobile keeps one column: the two card columns and the archived card all stack.
+    expect(cssFor(".client-ficha-page .detail-region")).toContain("minmax(0, 1fr)");
+  });
+
+  it("keeps the tab's read states while it renders the reference layout", async () => {
+    const user = userEvent.setup();
+    render(<ClientFicha data={withPreviousCase} memories={memories} state="error" />);
+    await user.click(screen.getByRole("tab", { name: "Casos" }));
+
+    expect(screen.getByRole("alert")).toHaveTextContent("No pudimos cargar la ficha");
+    expect(within(document.querySelector(".client-ficha__case-card") as HTMLElement).getByText("CASO ACTIVO")).toBeInTheDocument();
+  });
+
+  // T9 — `Reprogramar` beside the row menu on upcoming visits, the menu alone on history rows.
+  it("draws the Visitas tab as the reference: Reprogramar beside the menu and the history count", async () => {
+    const user = userEvent.setup();
+    render(<ClientFicha data={visitsFicha} memories={memories} />);
+    await user.click(screen.getByRole("tab", { name: "Visitas" }));
+
+    const upcoming = screen.getByRole("region", { name: "Próximas visitas" });
+    const reschedule = desktopOnly(within(upcoming).getAllByRole("button", { name: "Reprogramar" }));
+    expect(reschedule).toHaveLength(1);
+    expect(reschedule[0].tagName).toBe("BUTTON");
+    expect(reschedule[0].querySelector("svg")).not.toBeNull();
+    expect(desktopOnly(within(upcoming).getAllByRole("button", { name: "Acciones de la visita #42" }))).toHaveLength(1);
+    // Bold date over a muted clock line.
+    const when = (upcoming.querySelector(".table-card__desktop .client-ficha__visit-when") as HTMLElement);
+    expect(when.querySelector("strong")?.textContent).toMatch(/^28 sep[a-z]*\.? 2026$/);
+    expect(when.querySelector("span")?.textContent).toBe("09:00");
+
+    const history = screen.getByRole("region", { name: "Historial de visitas" });
+    expect(headers(history)).toEqual(["Fecha y hora", "Servicio", "Estado", "Acciones"]);
+    // History rows carry the row menu alone, exactly as the reference draws them.
+    expect(within(history).queryByRole("button", { name: "Reprogramar" })).not.toBeInTheDocument();
+    expect(desktopOnly(within(history).getAllByRole("button", { name: "Acciones de la visita #43" }))).toHaveLength(1);
+    expect(within(history).getByText("Mostrando 1 visita del historial.")).toBeInTheDocument();
+  });
+
+  // S11 — every clock time is zero-padded 24-hour, through the one shared formatter.
+  it("renders the visit clock time as zero-padded 24-hour", async () => {
+    const user = userEvent.setup();
+    const afternoon = appointment(44, new Date(2026, 9, 5, 13, 0));
+    render(<ClientFicha data={{ ...ficha, history: { ...ficha.history, upcoming_appointments: [afternoon] } }} memories={memories} />);
+    await user.click(screen.getByRole("tab", { name: "Visitas" }));
+
+    const upcoming = screen.getByRole("region", { name: "Próximas visitas" });
+    const when = upcoming.querySelector(".table-card__desktop .client-ficha__visit-when") as HTMLElement;
+    expect(when.querySelector("span")?.textContent).toBe("13:00");
+    expect(upcoming.textContent).not.toMatch(/[ap]\.\s?m\./i);
+  });
+
+  it("uses the same 24-hour clock in the summary's Próximas visitas card", () => {
+    const afternoon = appointment(45, new Date(2026, 9, 5, 13, 0));
+    render(<ClientFicha data={{ ...ficha, history: { ...ficha.history, upcoming_appointments: [afternoon] } }} memories={memories} />);
+
+    const row = document.querySelector(".client-ficha__upcoming-row") as HTMLElement;
+    expect(row.textContent).toContain("13:00");
+    expect(row.textContent).not.toMatch(/[ap]\.\s?m\./i);
+  });
+
+  // T10 — channel icon paired with the state chip, `Abrir conversación` beside the row menu,
+  // and the selected thread's own messages card with its four columns and its count.
+  it("draws the Conversaciones tab as the reference: paired channel chip, row actions and the thread card", async () => {
+    const user = userEvent.setup();
+    const reply = { ...ficha.history.messages[0], id: 5, direction: "outbound", text: "¿Desde cuándo ocurre el problema?", created_at: "2026-07-15T12:01:00Z" };
+    vi.mocked(getConversation).mockResolvedValue({ conversation: ficha.history.conversations[0], messages: [ficha.history.messages[0], reply], messages_total: 2 } as unknown as ConversationThread);
+    render(<ClientFicha data={ficha} memories={memories} />);
+    await user.click(screen.getByRole("tab", { name: "Conversaciones" }));
+
+    const conversations = screen.getByRole("region", { name: "Conversaciones" });
+    expect(headers(conversations)).toEqual(["Conversación", "Estado", "Resumen", "Creada", "Acciones"]);
+    const stateCells = conversations.querySelectorAll(".table-card__desktop .client-ficha__conversation-state");
+    expect(stateCells).toHaveLength(1);
+    expect(stateCells[0].querySelector("svg")).not.toBeNull();
+    expect(within(stateCells[0] as HTMLElement).getByText("Atención humana")).toBeInTheDocument();
+    expect(desktopOnly(within(conversations).getAllByRole("button", { name: "Abrir conversación" }))).toHaveLength(1);
+    expect(desktopOnly(within(conversations).getAllByRole("button", { name: "Acciones de la conversación #1" }))).toHaveLength(1);
+    // The row's own link to the thread survives the column rewrite.
+    expect(within(conversations).getByRole("link", { name: "#1" })).toHaveAttribute("href", "/panel/app/conversations/1");
+
+    const messages = screen.getByRole("region", { name: "Mensajes" });
+    expect(within(messages).getByRole("heading", { name: "Mensajes de la conversación #1" })).toBeInTheDocument();
+    expect(within(messages).getByText("Historial de mensajes del hilo seleccionado.")).toBeInTheDocument();
+    expect(headers(messages)).toEqual(["Dirección", "Tipo", "Mensaje", "Fecha"]);
+    expect(within(messages).getByText("Mostrando 2 mensajes")).toBeInTheDocument();
+    // Each direction chip carries its own arrow.
+    const directions = messages.querySelectorAll(".table-card__desktop tbody .badge");
+    expect(directions).toHaveLength(2);
+    expect(directions[0].querySelector("svg")).not.toBeNull();
+    expect(directions[1].querySelector("svg")).not.toBeNull();
+  });
+
+  it("keeps every new tab control keyboard reachable", async () => {
+    const user = userEvent.setup();
+    render(<ClientFicha data={visitsFicha} memories={memories} />);
+    await user.click(screen.getByRole("tab", { name: "Visitas" }));
+
+    const controls = [
+      desktopOnly(screen.getAllByRole("button", { name: "Reprogramar" }))[0],
+      desktopOnly(screen.getAllByRole("button", { name: "Acciones de la visita #42" }))[0],
+      desktopOnly(screen.getAllByRole("button", { name: "Acciones de la visita #43" }))[0],
+    ];
+    for (const control of controls) {
+      expect(control.tagName).toBe("BUTTON");
+      control.focus();
+      expect(document.activeElement).toBe(control);
+    }
+
+    await user.click(screen.getByRole("tab", { name: "Conversaciones" }));
+    for (const control of [
+      desktopOnly(screen.getAllByRole("button", { name: "Abrir conversación" }))[0],
+      desktopOnly(screen.getAllByRole("button", { name: "Acciones de la conversación #1" }))[0],
+    ]) {
+      expect(control.tagName).toBe("BUTTON");
+      control.focus();
+      expect(document.activeElement).toBe(control);
+    }
   });
 });

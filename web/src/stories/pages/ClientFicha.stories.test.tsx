@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ClientFicha } from "../../components/pages/ClientFicha";
-import { ClientFichaView, NoMemo, ClientFichaCalendarFailure, ClientFichaLoading, ClientFichaError, ClientFichaDenied, UnansweredEmergency, ArchivedClientFicha } from "./ClientFicha.stories";
+import { ClientFichaView, NoMemo, ClientFichaCalendarFailure, ClientFichaLoading, ClientFichaError, ClientFichaDenied, UnansweredEmergency, ArchivedClientFicha, LegacyMemo } from "./ClientFicha.stories";
 import { clients } from "./_shared/mockData/clients";
 import type { ClientFichaResponse } from "../../types";
 
@@ -65,6 +65,21 @@ describe("ClientFicha page", () => {
     expect(screen.getByRole("heading", { name: "Memoria del cliente" })).toBeInTheDocument();
     expect(screen.getByText("Prefiere contacto por la tarde.")).toBeInTheDocument();
     expect(screen.queryByText("Acta de cierre de Marcela")).not.toBeInTheDocument();
+  });
+
+  // Audit finding: a memo stored before F2a still carries the identity, and the card used to print it.
+  it("drops the identity a legacy memo carries and keeps the report it holds", () => {
+    render(<LegacyMemo />);
+
+    const memo = document.querySelector(".client-memories__memo-text") as HTMLElement;
+    expect(memo).not.toBeNull();
+    expect(memo.textContent).not.toContain("Marcela Fuentes");
+    expect(memo.textContent).not.toContain("1111 1111");
+    expect(memo.textContent).toContain("revisar el calefon");
+    expect(memo.textContent).toContain("gasfiteria");
+    // An operational clause that opens with `Cliente:` is not identity and stays.
+    expect(memo.textContent).toContain("prefiere contacto por la tarde");
+    expect(memo.textContent).not.toContain("Conversacion 41");
   });
 
   it("renders the no-memo state without an error surface", async () => {
@@ -157,6 +172,23 @@ describe("ClientFicha state matrix stories", () => {
     render(<ClientFichaDenied />);
 
     expect(screen.getByRole("alert")).toHaveTextContent("No tienes permiso para ver este panel");
+  });
+
+  // T12 (S13) — the story fixture carries a real note timestamp, so the row's date line is proven
+  // instead of assumed; it lives here because a component test may not import the stories module.
+  it("renders the note date the story fixture carries under the author", async () => {
+    render(<ClientFichaView />);
+
+    const row = document.querySelector(".client-ficha__note-row") as HTMLElement;
+    const author = row.querySelector("strong") as HTMLElement;
+    const stamp = await waitFor(() => {
+      const found = row.querySelector(".client-ficha__note-date") as HTMLElement | null;
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    });
+    expect(author).toHaveTextContent("operador");
+    expect(stamp.parentElement).toBe(author.parentElement);
+    expect(stamp.textContent).toMatch(/\d{1,2}-\d{1,2}-\d{2,4}/);
   });
 
   it("composes the two regions and the shared data surfaces", () => {
