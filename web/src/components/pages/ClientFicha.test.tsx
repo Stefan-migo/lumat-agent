@@ -236,6 +236,14 @@ function desktopOnly<T extends HTMLElement>(elements: T[]): T[] {
 // The layout contract is CSS, so the test reads the page's own stylesheet rather than a mock.
 const primitivesCss = readFileSync(resolve(process.cwd(), "src/components/primitives/primitives.css"), "utf-8");
 
+/** Declarations of every rule whose selector list contains `selector`, in cascade order. */
+function cssFor(selector: string): string {
+  return [...primitivesCss.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, selectors]) => selectors.split(",").some((one) => one.trim() === selector))
+    .map(([, , body]) => body)
+    .join(" ");
+}
+
 describe("ClientFicha page grammar", () => {
   beforeEach(() => vi.clearAllMocks());
   afterEach(() => vi.restoreAllMocks());
@@ -368,6 +376,77 @@ describe("ClientFicha page grammar", () => {
     expect(within(chips).getByText("Emergencia sin reconocer")).toBeInTheDocument();
     const footer = document.querySelector(".client-ficha__case-footer") as HTMLElement;
     expect(footer.textContent).not.toContain("Emergencia");
+  });
+
+  // L14 — the three case facts sat at three different heights with their captions colliding, and the
+  // emergency chip dropped to a second line. Each fact is now a caption plus ONE row of controls.
+  it("captions the case facts and keeps their controls in one aligned row", () => {
+    render(<ClientFicha data={ficha} memories={memories} />);
+
+    const cluster = document.querySelector(".client-ficha__case-badges") as HTMLElement;
+    const scales = Array.from(cluster.querySelectorAll(":scope > .client-ficha__case-scale")) as HTMLElement[];
+    expect(scales).toHaveLength(2);
+    // Caption first, then exactly one controls row: a fact never stacks its chips.
+    for (const scale of scales) {
+      expect(scale.children[0]).toHaveClass("client-ficha__scale-label");
+      expect(scale.children[1]).toHaveClass("client-ficha__case-scale-controls");
+    }
+
+    const controls = scales.map((scale) => scale.querySelector(".client-ficha__case-scale-controls") as HTMLElement);
+    // The emergency chip is a control of the case state, in the same row as `Abierto`.
+    expect(within(controls[0]).getByText("Abierto", { selector: ".badge" })).toBeInTheDocument();
+    expect(within(controls[0]).getByText("Emergencia sin reconocer", { selector: ".badge" })).toBeInTheDocument();
+    expect(within(controls[1]).getByRole("button", { name: "Prioridad: Alta" })).toBeInTheDocument();
+
+    // The facts start on the same edge, so the captions line up; the controls share height and baseline.
+    expect(cssFor(".client-ficha__case-badges")).toMatch(/align-items:\s*flex-start/);
+    expect(cssFor(".client-ficha__case-scale-controls")).toMatch(/display:\s*flex/);
+    expect(cssFor(".client-ficha__case-scale-controls")).toMatch(/align-items:\s*center/);
+    expect(cssFor(".client-ficha__case-scale-controls .badge")).toMatch(/min-height:\s*1\.75rem/);
+  });
+
+  // L14 — the priority is a chip-dropdown on the panel's menu grammar, never a native select.
+  it("edits the priority from a chip trigger on the panel's menu grammar", async () => {
+    const user = userEvent.setup();
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const cluster = document.querySelector(".client-ficha__case-badges") as HTMLElement;
+    expect(within(cluster).queryByRole("combobox")).toBeNull();
+    const chip = within(cluster).getByRole("button", { name: "Prioridad: Alta" });
+    // The chip is the badge presentation plus the menu affordance: the same object as the state chip.
+    expect(chip).toHaveClass("badge", "client-ficha__chip");
+    expect(chip).toHaveAttribute("aria-haspopup", "menu");
+    expect(chip).toHaveTextContent("Alta");
+
+    await user.click(chip);
+    // The menu surface is the panel's own, not a bespoke popover.
+    await screen.findByRole("menuitem", { name: "Alta" });
+    const menu = document.querySelector(".menu__content") as HTMLElement;
+    expect(menu).not.toBeNull();
+    expect(within(menu).getAllByRole("menuitem")).toHaveLength(4);
+  });
+
+  // L14 — the note keeps the panel's short date under the author, and an untimestamped note leaves
+  // no stray glyph in its place.
+  it("prints the note timestamp under the author with the panel's short date", () => {
+    const noted = { ...ficha, notes: ficha.notes.map((entry) => ({ ...entry, created_at: "2026-09-11T14:30:00Z" })) };
+    render(<ClientFicha data={noted} memories={memories} />);
+
+    const row = document.querySelector(".client-ficha__note-row") as HTMLElement;
+    const author = row.querySelector("strong") as HTMLElement;
+    const stamp = row.querySelector(".client-ficha__note-date") as HTMLElement;
+    expect(author).toHaveTextContent("operador");
+    // One line for the author, the date on the line under it.
+    expect(stamp.parentElement).toBe(author.parentElement);
+    expect(stamp.textContent).toMatch(/\d{1,2}-\d{1,2}-\d{2,4}/);
+  });
+
+  it("renders no placeholder glyph in the note date slot when the note carries no timestamp", () => {
+    render(<ClientFicha data={ficha} memories={memories} />);
+
+    const row = document.querySelector(".client-ficha__note-row") as HTMLElement;
+    expect(row.querySelector(".client-ficha__note-date")).toBeNull();
+    expect(row.textContent).not.toContain("—");
   });
 
   // F2a (S5) stopped the summary contract from writing the identity at its origin; rows stored

@@ -70,13 +70,26 @@ describe('ClientMemories', () => {
     expect(memoText.textContent).toContain('Segunda linea con el acuerdo alcanzado.');
   });
 
+  // L14 — the affordance used to be a text arrow that rendered as an underscore-like glyph.
+  it('draws the view-all arrow with the panel icon instead of a text glyph', () => {
+    render(<ClientMemories memories={[memo]} compact onViewAll={() => {}} />);
+
+    const action = screen.getByRole('button', { name: 'Ver todo' });
+    expect(action.textContent).toBe('Ver todo');
+    expect(action.textContent).not.toContain('→');
+    const arrow = action.querySelector('svg.icon');
+    expect(arrow).not.toBeNull();
+    // Decorative: the accessible name stays the action's own text.
+    expect(arrow?.getAttribute('aria-hidden')).toBe('true');
+  });
+
   it('keeps the count, the view-all action and one state chip per row', () => {
     const second: Memory = { ...memo, id: 6, tipo: 'preference', topic_key: 'contacto', contenido: 'Prefiere la mañana.', pin: false };
     render(<ClientMemories memories={[memo, second]} compact onViewAll={() => {}} />);
 
     expect(screen.getByRole('heading', { name: 'Memoria del cliente' })).toBeInTheDocument();
     expect(screen.getByText('2')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Ver todo →' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Ver todo' })).toBeInTheDocument();
     const row = document.querySelector('.client-memories__memo') as HTMLElement;
     expect(row.querySelectorAll('.client-memories__memo-state .badge')).toHaveLength(1);
     expect(row.querySelectorAll('.client-memories__memo-source')).toHaveLength(1);

@@ -778,7 +778,7 @@
 .client-ficha__case-id { margin-left:auto; color:var(--text-muted); font-variant-numeric:tabular-nums; }
 .client-ficha__status-dot { width:.65rem; height:.65rem; border-radius:50%; background:var(--success); }
 .client-ficha__case-title { margin:0; font-family:var(--font-ui); font-size:var(--text-xl); font-weight:var(--weight-semibold); color:var(--corp-text); }
-.client-ficha__case-badges { display:flex; flex-wrap:wrap; gap:var(--space-2); }
+.client-ficha__case-badges { display:flex; flex-wrap:wrap; gap:var(--space-2) var(--space-4); }
 .client-ficha__case-narrative { margin:0; color:var(--corp-text); }
 /* Two facts side by side, split by a hairline, as the reference draws them. */
 .client-ficha__case-details { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:var(--space-4); border-top:1px solid var(--border); padding-top:var(--space-3); }
@@ -793,7 +793,8 @@
 /* The captured extract stays reachable, collapsed: nothing is lost, nothing is repeated inline. */
 .client-ficha__case-captured > summary { cursor:pointer; color:var(--text-muted); font-size:var(--text-sm); }
 .client-ficha__case-captured[open] > summary { margin-bottom:var(--space-2); }
-.client-ficha__text-action { padding:0; border:0; background:none; color:var(--corp-text); text-align:left; text-decoration:underline; cursor:pointer; }
+.client-ficha__text-action { display:inline-flex; align-items:center; gap:var(--space-1); padding:0; border:0; background:none; color:var(--corp-text); text-align:left; text-decoration:underline; cursor:pointer; }
+.client-ficha__text-action > svg { width:var(--icon-sm); height:var(--icon-sm); flex:0 0 auto; }
 .client-ficha__text-action:hover { background: none; color: var(--corp-primary); }
 .client-ficha__case-actions { display:flex; justify-content:flex-end; }
 .client-ficha__edit-case { margin-left:auto; }
@@ -802,8 +803,12 @@
 /* One labelled scale per entity (F3): the case state, the priority, the client state and the
    equipment verification each say which scale they belong to, and all four share the badge
    presentation and its tone mapping. */
-.client-ficha__case-badges { align-items:flex-end; }
-.client-ficha__case-scale { display:grid; gap:var(--space-1); justify-items:start; }
+.client-ficha__case-badges { align-items:flex-start; }
+.client-ficha__case-scale { display:grid; gap:var(--space-1); align-content:start; justify-items:start; }
+/* Each fact is a caption over ONE row of controls: the state chip, the emergency chip and the
+   priority chip keep one height and one baseline instead of stacking. */
+.client-ficha__case-scale-controls { display:flex; flex-wrap:wrap; align-items:center; gap:var(--space-2); }
+.client-ficha__case-scale-controls .badge { min-height:1.75rem; }
 .client-ficha__case-scale small,
 .client-ficha__scale-label { color:var(--text-muted); font-size:var(--text-xs); font-weight:var(--weight-semibold); }
 .client-ficha__scale-label { display:block; }

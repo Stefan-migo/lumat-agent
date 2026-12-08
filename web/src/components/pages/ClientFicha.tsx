@@ -216,8 +216,10 @@ const BLOCKING_CUSTOMER_STATES: Record<string, { title: string; consequence: str
 
 /**
  * A chip that is also its own editor (S6): the badge opens the values its scale accepts and writes
- * the chosen one. Composed on the shared menu primitive so keyboard semantics and the menu surface
- * stay the panel's, not a local re-invention.
+ * the chosen one. The trigger is the shared `Badge` presentation — the chip must stay the same
+ * object as the state chip beside it — and the surface underneath is the panel's menu grammar
+ * (`menu__content` / `menu__item`, Radix dropdown), so keyboard semantics and the popover look stay
+ * the panel's, not a local re-invention.
  */
 function ChipMenu({ label, value, tone, current, options, disabled, onSelect }: {
   label: string;
@@ -843,9 +845,11 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const activePriority = activeCase && priorityOverride?.caseId === activeCase.id ? priorityOverride.priority : activeCase?.priority ?? null;
   const activeAmountEdit = activeCase && amountEdit?.caseId === activeCase.id ? amountEdit : null;
   // S2 — the card draws the case, not the client: eyebrow with its status dot, `#id` plus one overflow
-  // menu, the service title, the labelled state and priority chips, one sentence of narrative, and
+  // menu, the service title, the captioned state and priority chips, one sentence of narrative, and
   // the responsable and monto controls. S6 (F3): the responsable IS the dropdown, the monto is the
   // CLP field and the priority is the chip — each one writes its own field in position.
+  // Each fact is a caption plus ONE row of controls, so the state chip, the emergency chip and the
+  // priority chip share a height and a baseline instead of landing at three different heights.
   const activeCaseBody = activeCase ? <>
     <header className="client-ficha__case-head">
       <span className="client-ficha__status-dot" aria-hidden="true" />
@@ -856,21 +860,25 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     <h2 className="client-ficha__case-title">{sentenceCase(activeCase.service)}</h2>
     <div className="client-ficha__case-badges">
       <span className="client-ficha__case-scale">
-        <small>Estado del caso</small>
-        {activeCase.status ? <Badge tone={caseScaleTone(activeCase.status)}>{caseScaleLabel(activeCase.status)}</Badge> : null}
-        {activeCase.emergency ? <Badge tone={activeCase.ack_by === null ? "danger" : "warning"}>{activeCase.ack_by === null ? "Emergencia sin reconocer" : `Emergencia reconocida por ${activeCase.ack_by}`}</Badge> : null}
+        <small className="client-ficha__scale-label">Estado del caso</small>
+        <span className="client-ficha__case-scale-controls">
+          {activeCase.status ? <Badge tone={caseScaleTone(activeCase.status)}>{caseScaleLabel(activeCase.status)}</Badge> : null}
+          {activeCase.emergency ? <Badge tone={activeCase.ack_by === null ? "danger" : "warning"}>{activeCase.ack_by === null ? "Emergencia sin reconocer" : `Emergencia reconocida por ${activeCase.ack_by}`}</Badge> : null}
+        </span>
       </span>
       <span className="client-ficha__case-scale">
-        <small>Prioridad</small>
-        <ChipMenu
-          label="Prioridad"
-          value={priorityText(activePriority)}
-          tone={priorityTone(activePriority)}
-          current={PRIORITY_OPTIONS.some((option) => option.value === activePriority) ? activePriority : null}
-          options={PRIORITY_OPTIONS}
-          disabled={priorityMutation || customerId === undefined}
-          onSelect={(value) => void saveCasePriority(activeCase.id, value)}
-        />
+        <small className="client-ficha__scale-label">Prioridad</small>
+        <span className="client-ficha__case-scale-controls">
+          <ChipMenu
+            label="Prioridad"
+            value={priorityText(activePriority)}
+            tone={priorityTone(activePriority)}
+            current={PRIORITY_OPTIONS.some((option) => option.value === activePriority) ? activePriority : null}
+            options={PRIORITY_OPTIONS}
+            disabled={priorityMutation || customerId === undefined}
+            onSelect={(value) => void saveCasePriority(activeCase.id, value)}
+          />
+        </span>
         <LocalFeedback feedback={priorityFeedback} />
       </span>
     </div>
@@ -1074,7 +1082,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
           </Dialog>
           <Card className="client-ficha__notes-card">
             <header className="client-ficha__card-heading"><h2>Notas</h2><Button variant="secondary" aria-expanded={noteComposerOpen} disabled={customerId === undefined || mutation !== null} onClick={() => setNoteComposerOpen(true)}>⊕ Agregar nota</Button></header>
-            {data.notes.length ? data.notes.map((entry) => <article className="client-ficha__note-row" key={entry.id}><Avatar name={entry.author ?? "Operador"}/><div><strong>{entry.author ?? "—"}</strong><small>{formatDate(entry.created_at)}</small></div><p>{entry.note}</p><span className="client-ficha__note-actions"><Menu trigger="icon" label="Acciones de nota" items={[{value:"edit",label:"Editar",icon:Pencil},{value:"delete",label:"Eliminar",icon:Trash2,tone:"danger"},{value:"copy",label:"Copiar nota",icon:Copy}]} onSelect={(value)=>{ if(value==="copy") { void navigator.clipboard?.writeText(entry.note); setCopiedNoteId(entry.id); window.setTimeout(() => setCopiedNoteId((current) => current === entry.id ? null : current), 1500); } if(value==="edit") { setEditingNote({ id: entry.id, note: entry.note }); setNoteFeedback(null); } if(value==="delete") { setDeletingNote(entry.id); setNoteFeedback(null); } }}/>{copiedNoteId === entry.id ? <span className="client-ficha__copy-hint" role="status">Copiado</span> : null}</span></article>) : <EmptyState title="No hay notas" />}
+            {data.notes.length ? data.notes.map((entry) => <article className="client-ficha__note-row" key={entry.id}><Avatar name={entry.author ?? "Operador"}/><div><strong>{entry.author ?? "—"}</strong>{entry.created_at ? <small className="client-ficha__note-date">{formatDate(entry.created_at)}</small> : null}</div><p>{entry.note}</p><span className="client-ficha__note-actions"><Menu trigger="icon" label="Acciones de nota" items={[{value:"edit",label:"Editar",icon:Pencil},{value:"delete",label:"Eliminar",icon:Trash2,tone:"danger"},{value:"copy",label:"Copiar nota",icon:Copy}]} onSelect={(value)=>{ if(value==="copy") { void navigator.clipboard?.writeText(entry.note); setCopiedNoteId(entry.id); window.setTimeout(() => setCopiedNoteId((current) => current === entry.id ? null : current), 1500); } if(value==="edit") { setEditingNote({ id: entry.id, note: entry.note }); setNoteFeedback(null); } if(value==="delete") { setDeletingNote(entry.id); setNoteFeedback(null); } }}/>{copiedNoteId === entry.id ? <span className="client-ficha__copy-hint" role="status">Copiado</span> : null}</span></article>) : <EmptyState title="No hay notas" />}
           </Card>
           <Dialog open={noteComposerOpen} onClose={() => setNoteComposerOpen(false)} title="Agregar nota" icon={NotebookPen} description="Registra una nota asociada al cliente.">
             <form className="client-ficha-dialog" onSubmit={(event) => { event.preventDefault(); void saveNote(); }}>

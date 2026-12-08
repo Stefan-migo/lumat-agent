@@ -169,3 +169,19 @@ different heights; the reference draws the priority as a chip, so the control sh
 the notes row lost its date and renders a stray glyph under `operador`; and `Ver todo` renders its arrow as
 an underscore-like glyph instead of a real arrow.
 
+**L15** — Polish unit landed. The state cluster is now two captioned facts whose chips share one row,
+one height (28 px) and one baseline, with the emergency chip inside the state's control row; the priority
+chip-dropdown (already a `ChipMenu` since `626f896ca`, not a native select) keeps the chevron so it reads
+as a control; `Ver todo` uses the Lucide `ArrowRight` through `Icon`; and the note row prints the panel's
+short date under the author. Root cause of the "lost date": every fixture in the repo — story, Playwright
+spec and unit fixture — sets the note `created_at` to `null`, and the API always sends it
+(`app/panel/api/serializers.py:74-82`, non-null column), so the stray `—` was fixture debt; a null
+timestamp now renders nothing. Measured at 1440: captions aligned, chips 28 px, no element crossing the
+viewport; at 390 the cluster wraps to caption-plus-chips pairs with no overflow.
+
+**L16** — Reported gap, not fixed here: `web/src/components/primitives/Menu.tsx` exposes only
+`trigger: "label" | "icon"`, so a true `Menu` chip trigger needs `trigger="chip"` plus a
+`.menu__trigger--chip` rule. The priority control reaches the same visual result with the shared `Badge`
+over the panel's own menu grammar, which is what the existing tests pin. Worth a shared-primitive unit if
+another surface needs a chip trigger.
+
