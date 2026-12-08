@@ -149,3 +149,39 @@ disclosure labelled only `Datos capturados en la conversación` — the label no
 chip was orphaned under the action footer instead of sitting with the state and priority chips; and the
 one-sentence narrative started lowercase because it took the raw motive. The narrative fix was observed
 RED (`expected 'el calefón…' to be 'El calefón…'`) before being restored green.
+
+**L12** — F3 was cut short by a worker crash (`process cleanup unconfirmed`, capacity quarantined) after 143
+turns, with the work left uncommitted in the tree. The parent verified and kept it rather than redoing it:
+`tests/unit/test_case_update_priority.py` 6 passed, the ficha suite 101 passed, `npm run build` green, and
+a rendered 1440 screenshot confirms the three controls in position — responsable as a dropdown with the
+assignee and a chevron, `Sin registrar` with `Definir monto`, client state as a select and consent as a
+two-state control, priority editable, no dialogs left for single fields, and every `plainSummary` call
+routed through `withoutClientIdentity`.
+
+**L13** — `priority` needed a backend change: `CaseUpdateBody` accepted `status`, `responsible_id` and
+`amount` only, so the route gained `priority` with an audited `_set_priority`, following the handler's own
+partial-update contract, plus a handler-level test proving a priority-only request leaves the other three
+fields untouched.
+
+**L14** — Visual defects the parent found in the rendered result, carried into the polish unit: the
+`Estado del caso` / emergency / `Prioridad` cluster mixes a chip, another chip and a native select at
+different heights; the reference draws the priority as a chip, so the control should be a chip-dropdown;
+the notes row lost its date and renders a stray glyph under `operador`; and `Ver todo` renders its arrow as
+an underscore-like glyph instead of a real arrow.
+
+**L15** — Polish unit landed. The state cluster is now two captioned facts whose chips share one row,
+one height (28 px) and one baseline, with the emergency chip inside the state's control row; the priority
+chip-dropdown (already a `ChipMenu` since `626f896ca`, not a native select) keeps the chevron so it reads
+as a control; `Ver todo` uses the Lucide `ArrowRight` through `Icon`; and the note row prints the panel's
+short date under the author. Root cause of the "lost date": every fixture in the repo — story, Playwright
+spec and unit fixture — sets the note `created_at` to `null`, and the API always sends it
+(`app/panel/api/serializers.py:74-82`, non-null column), so the stray `—` was fixture debt; a null
+timestamp now renders nothing. Measured at 1440: captions aligned, chips 28 px, no element crossing the
+viewport; at 390 the cluster wraps to caption-plus-chips pairs with no overflow.
+
+**L16** — Reported gap, not fixed here: `web/src/components/primitives/Menu.tsx` exposes only
+`trigger: "label" | "icon"`, so a true `Menu` chip trigger needs `trigger="chip"` plus a
+`.menu__trigger--chip` rule. The priority control reaches the same visual result with the shared `Badge`
+over the panel's own menu grammar, which is what the existing tests pin. Worth a shared-primitive unit if
+another surface needs a chip trigger.
+

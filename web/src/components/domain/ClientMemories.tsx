@@ -1,7 +1,9 @@
 import { useState } from "react";
+import { ArrowRight } from "lucide-react";
 import { Badge } from "../primitives/Badge";
 import { Button } from "../primitives/Button";
 import { Card } from "../primitives/Card";
+import { Icon } from "../primitives/Icon";
 import { Textarea } from "../primitives/Textarea";
 import type { Column } from "../shared/DataTable";
 import { DataTable } from "../shared/DataTable";
@@ -94,7 +96,7 @@ export function ClientMemories({
   ];
 
   const content = <>
-      {compact ? <header className="client-ficha__card-heading"><div className="client-ficha__memory-title"><h2>Memoria del cliente</h2><Badge>{memories.length}</Badge></div><Button className="client-ficha__text-action" onClick={onViewAll}>Ver todo →</Button></header> : null}
+      {compact ? <header className="client-ficha__card-heading"><div className="client-ficha__memory-title"><h2>Memoria del cliente</h2><Badge>{memories.length}</Badge></div><Button className="client-ficha__text-action" onClick={onViewAll}>Ver todo<Icon icon={ArrowRight} /></Button></header> : null}
       {featuredMemo && compact ? (
         // One row, one line (S4): the source eyebrow, the rendered extract, its state chip.
         <article className="client-memories__memo">

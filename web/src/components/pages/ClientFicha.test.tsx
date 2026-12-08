@@ -236,6 +236,14 @@ function desktopOnly<T extends HTMLElement>(elements: T[]): T[] {
 // The layout contract is CSS, so the test reads the page's own stylesheet rather than a mock.
 const primitivesCss = readFileSync(resolve(process.cwd(), "src/components/primitives/primitives.css"), "utf-8");
 
+/** Declarations of every rule whose selector list contains `selector`, in cascade order. */
+function cssFor(selector: string): string {
+  return [...primitivesCss.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, selectors]) => selectors.split(",").some((one) => one.trim() === selector))
+    .map(([, , body]) => body)
+    .join(" ");
+}
+
 describe("ClientFicha page grammar", () => {
   beforeEach(() => vi.clearAllMocks());
   afterEach(() => vi.restoreAllMocks());
@@ -368,6 +376,77 @@ describe("ClientFicha page grammar", () => {
     expect(within(chips).getByText("Emergencia sin reconocer")).toBeInTheDocument();
     const footer = document.querySelector(".client-ficha__case-footer") as HTMLElement;
     expect(footer.textContent).not.toContain("Emergencia");
+  });
+
+  // L14 — the three case facts sat at three different heights with their captions colliding, and the
+  // emergency chip dropped to a second line. Each fact is now a caption plus ONE row of controls.
+  it("captions the case facts and keeps their controls in one aligned row", () => {
+    render(<ClientFicha data={ficha} memories={memories} />);
+
+    const cluster = document.querySelector(".client-ficha__case-badges") as HTMLElement;
+    const scales = Array.from(cluster.querySelectorAll(":scope > .client-ficha__case-scale")) as HTMLElement[];
+    expect(scales).toHaveLength(2);
+    // Caption first, then exactly one controls row: a fact never stacks its chips.
+    for (const scale of scales) {
+      expect(scale.children[0]).toHaveClass("client-ficha__scale-label");
+      expect(scale.children[1]).toHaveClass("client-ficha__case-scale-controls");
+    }
+
+    const controls = scales.map((scale) => scale.querySelector(".client-ficha__case-scale-controls") as HTMLElement);
+    // The emergency chip is a control of the case state, in the same row as `Abierto`.
+    expect(within(controls[0]).getByText("Abierto", { selector: ".badge" })).toBeInTheDocument();
+    expect(within(controls[0]).getByText("Emergencia sin reconocer", { selector: ".badge" })).toBeInTheDocument();
+    expect(within(controls[1]).getByRole("button", { name: "Prioridad: Alta" })).toBeInTheDocument();
+
+    // The facts start on the same edge, so the captions line up; the controls share height and baseline.
+    expect(cssFor(".client-ficha__case-badges")).toMatch(/align-items:\s*flex-start/);
+    expect(cssFor(".client-ficha__case-scale-controls")).toMatch(/display:\s*flex/);
+    expect(cssFor(".client-ficha__case-scale-controls")).toMatch(/align-items:\s*center/);
+    expect(cssFor(".client-ficha__case-scale-controls .badge")).toMatch(/min-height:\s*1\.75rem/);
+  });
+
+  // L14 — the priority is a chip-dropdown on the panel's menu grammar, never a native select.
+  it("edits the priority from a chip trigger on the panel's menu grammar", async () => {
+    const user = userEvent.setup();
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const cluster = document.querySelector(".client-ficha__case-badges") as HTMLElement;
+    expect(within(cluster).queryByRole("combobox")).toBeNull();
+    const chip = within(cluster).getByRole("button", { name: "Prioridad: Alta" });
+    // The chip is the badge presentation plus the menu affordance: the same object as the state chip.
+    expect(chip).toHaveClass("badge", "client-ficha__chip");
+    expect(chip).toHaveAttribute("aria-haspopup", "menu");
+    expect(chip).toHaveTextContent("Alta");
+
+    await user.click(chip);
+    // The menu surface is the panel's own, not a bespoke popover.
+    await screen.findByRole("menuitem", { name: "Alta" });
+    const menu = document.querySelector(".menu__content") as HTMLElement;
+    expect(menu).not.toBeNull();
+    expect(within(menu).getAllByRole("menuitem")).toHaveLength(4);
+  });
+
+  // L14 — the note keeps the panel's short date under the author, and an untimestamped note leaves
+  // no stray glyph in its place.
+  it("prints the note timestamp under the author with the panel's short date", () => {
+    const noted = { ...ficha, notes: ficha.notes.map((entry) => ({ ...entry, created_at: "2026-09-11T14:30:00Z" })) };
+    render(<ClientFicha data={noted} memories={memories} />);
+
+    const row = document.querySelector(".client-ficha__note-row") as HTMLElement;
+    const author = row.querySelector("strong") as HTMLElement;
+    const stamp = row.querySelector(".client-ficha__note-date") as HTMLElement;
+    expect(author).toHaveTextContent("operador");
+    // One line for the author, the date on the line under it.
+    expect(stamp.parentElement).toBe(author.parentElement);
+    expect(stamp.textContent).toMatch(/\d{1,2}-\d{1,2}-\d{2,4}/);
+  });
+
+  it("renders no placeholder glyph in the note date slot when the note carries no timestamp", () => {
+    render(<ClientFicha data={ficha} memories={memories} />);
+
+    const row = document.querySelector(".client-ficha__note-row") as HTMLElement;
+    expect(row.querySelector(".client-ficha__note-date")).toBeNull();
+    expect(row.textContent).not.toContain("—");
   });
 
   // F2a (S5) stopped the summary contract from writing the identity at its origin; rows stored
@@ -693,11 +772,10 @@ describe("ClientFicha page grammar", () => {
     await user.click(screen.getByRole("tab", { name: "Casos" }));
     expect(within(screen.getByRole("region", { name: "Casos anteriores" })).getAllByText("Sin registrar").length).toBeGreaterThan(0);
     await user.click(screen.getByRole("tab", { name: "Resumen" }));
-    await clickCaseMenuItem(user, "Definir monto");
-    const dialog = screen.getByRole("dialog");
-    await user.clear(within(dialog).getByLabelText("Monto del servicio"));
-    await user.type(within(dialog).getByLabelText("Monto del servicio"), "200000");
-    await user.click(within(dialog).getByRole("button", { name: "Guardar monto" }));
+    await user.click(screen.getByRole("button", { name: "Cambiar monto" }));
+    const field = screen.getByLabelText("Monto del servicio");
+    await user.clear(field);
+    await user.type(field, "200000{Enter}");
 
     expect(updateCaseAmount).toHaveBeenCalledWith(2, 200000);
     await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
@@ -707,18 +785,17 @@ describe("ClientFicha page grammar", () => {
     const user = userEvent.setup();
     render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
 
-    await clickCaseMenuItem(user, "Definir monto");
-    const dialog = screen.getByRole("dialog");
-    const input = within(dialog).getByLabelText("Monto del servicio");
+    await user.click(screen.getByRole("button", { name: "Cambiar monto" }));
+    const input = screen.getByLabelText("Monto del servicio");
     // fireEvent bypasses native constraint validation, mirroring the advisory's
     // "submitted outside the HTML form UI" case for a `type="number"` field.
     // A malformed/non-finite value is not representable here: the number input
     // sanitizes it to "" (the documented "clear" input), so there is no NaN path.
     fireEvent.change(input, { target: { value: "-1" } });
-    fireEvent.submit(input.closest("form")!);
+    fireEvent.keyDown(input, { key: "Enter" });
 
     expect(updateCaseAmount).not.toHaveBeenCalled();
-    expect(within(dialog).getByRole("alert")).toHaveTextContent("Ingresa un monto CLP válido y no negativo");
+    expect(within(document.querySelector(".client-ficha__case-details") as HTMLElement).getByRole("alert")).toHaveTextContent("Ingresa un monto CLP válido y no negativo");
   });
 
   it("updates and acknowledges an active case, then refetches the ficha", async () => {
@@ -756,9 +833,8 @@ describe("ClientFicha page grammar", () => {
     vi.mocked(changeClientState).mockRejectedValue(new ApiError(400, reason));
     render(<ClientFicha customerId={7} data={{ ...ficha, customer: { ...ficha.customer, allowed_transitions: ["pendiente", "finalizado"] } }} memories={memories} />);
 
-    await clickCustomerMenuItem(user, "Cambiar estado");
-    await user.click(screen.getByRole("radio", { name: "Finalizado" }));
-    await user.click(screen.getByRole("button", { name: "Guardar estado" }));
+    await user.selectOptions(within(document.querySelector(".client-ficha__data-card") as HTMLElement).getByLabelText("Estado del cliente"), "finalizado");
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Confirmar cambio" }));
 
     expect(await screen.findByText(reason)).toBeInTheDocument();
     expect(changeClientState).toHaveBeenCalledWith(7, "finalizado");
@@ -782,21 +858,21 @@ describe("ClientFicha page grammar", () => {
     expect(postJson).toHaveBeenCalledWith("/panel/api/cases/1/update", { status: "cerrado", responsible_id: null });
   });
 
-  it("defines the amount of an archived case from its row menu on the Casos tab", async () => {
+  it("defines the amount of an archived case in its whole-record dialog", async () => {
     const user = userEvent.setup();
-    vi.mocked(updateCaseAmount).mockResolvedValue({ ok: true, case: { ...ficha.history.cases[1], amount: 90000, customer: ficha.customer } });
+    vi.mocked(postJson).mockResolvedValue({ ok: true });
     vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : ficha);
     render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
 
     await user.click(screen.getByRole("tab", { name: "Casos" }));
     await user.click(archivedRowMenu(1));
-    await user.click(await screen.findByRole("menuitem", { name: "Definir monto" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Editar caso" }));
 
     const dialog = screen.getByRole("dialog");
-    await user.type(within(dialog).getByLabelText("Monto del servicio"), "90000");
-    await user.click(within(dialog).getByRole("button", { name: "Guardar monto" }));
+    await user.type(within(dialog).getByLabelText("Monto del servicio (CLP)"), "90000");
+    await user.click(within(dialog).getByRole("button", { name: "Guardar cambios" }));
 
-    expect(updateCaseAmount).toHaveBeenCalledWith(1, 90000);
+    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/1/update", { status: "cerrado", responsible_id: null, amount: 90000 });
   });
 
   it("renders an archived case with a null priority without crashing", async () => {
@@ -830,9 +906,7 @@ describe("ClientFicha page grammar", () => {
     vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : ficha);
     render(<ToastProvider><ClientFicha customerId={7} data={ficha} memories={memories} /></ToastProvider>);
 
-    await clickCustomerMenuItem(user, "Cambiar estado");
-    await user.click(screen.getByRole("radio", { name: "Pendiente" }));
-    await user.click(screen.getByRole("button", { name: "Guardar estado" }));
+    await user.selectOptions(within(document.querySelector(".client-ficha__data-card") as HTMLElement).getByLabelText("Estado del cliente"), "pendiente");
     await user.click(screen.getByRole("button", { name: "⊕ Agregar nota" }));
     const noteDialog = screen.getByRole("dialog", { name: "Agregar nota" });
     await user.type(within(noteDialog).getByLabelText("Nota"), "Llamar mañana");
@@ -878,23 +952,19 @@ describe("ClientFicha page grammar", () => {
     await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
   });
 
-  it("renders the ficha allowed transitions as selectable radio cards and hides save for terminal states", async () => {
-    const user = userEvent.setup();
+  it("renders the ficha allowed transitions as an inline select and disables it for terminal states", () => {
+    const dataCard = () => document.querySelector(".client-ficha__data-card") as HTMLElement;
     const { rerender } = render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
 
-    await clickCustomerMenuItem(user, "Cambiar estado");
-    const group = screen.getByRole("radiogroup", { name: "Nuevo estado" });
-    expect(within(group).getAllByRole("radio")).toHaveLength(2);
-    expect(within(group).getByRole("radio", { name: "Pendiente" })).toHaveAttribute("aria-checked", "true");
-    await user.click(within(group).getByRole("radio", { name: "Agendado" }));
-    expect(within(group).getByRole("radio", { name: "Agendado" })).toHaveAttribute("aria-checked", "true");
-    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancelar" }));
+    const select = within(dataCard()).getByLabelText("Estado del cliente");
+    // The current state plus the transitions the server allows, and nothing else.
+    expect(Array.from((select as HTMLSelectElement).options).map((option) => option.value)).toEqual(["contactado", "pendiente", "agendado"]);
+    expect(select).toHaveValue("contactado");
 
     rerender(<ClientFicha customerId={7} data={{ ...ficha, customer: { ...ficha.customer, state: "cancelado", allowed_transitions: [] } }} memories={memories} />);
-    await clickCustomerMenuItem(user, "Cambiar estado");
-    const terminalDialog = screen.getByRole("dialog");
-    expect(within(terminalDialog).queryByRole("radio")).not.toBeInTheDocument();
-    expect(within(terminalDialog).queryByRole("button", { name: "Guardar estado" })).not.toBeInTheDocument();
+    expect(within(dataCard()).getByLabelText("Estado del cliente")).toBeDisabled();
+    expect(within(dataCard()).getByText("Este cliente no tiene transiciones de estado disponibles.")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("shows a pending relation and resolves it through the panel API", async () => {
@@ -937,11 +1007,9 @@ describe("ClientFicha page grammar", () => {
     vi.mocked(changeClientState).mockReturnValue(new Promise((_, nextReject) => { reject = nextReject; }));
     render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
 
-    await clickCustomerMenuItem(user, "Cambiar estado");
-    await user.click(screen.getByRole("radio", { name: "Pendiente" }));
-    const save = screen.getByRole("button", { name: "Guardar estado" });
-    await user.click(save);
-    expect(save).toBeDisabled();
+    const select = within(document.querySelector(".client-ficha__data-card") as HTMLElement).getByLabelText("Estado del cliente");
+    await user.selectOptions(select, "pendiente");
+    await waitFor(() => expect(select).toBeDisabled());
     reject(new ApiError(500, "database password leaked"));
 
     expect(await screen.findByRole("heading", { name: "No pudimos guardar el estado" })).toBeInTheDocument();
@@ -975,7 +1043,8 @@ describe("ClientFicha customer controls", () => {
     expect(within(rail).queryByRole("heading", { name: "Estado" })).not.toBeInTheDocument();
     expect(within(rail).getByText("Teléfono", { selector: "dt" })).toBeInTheDocument();
     expect(within(rail).getByText("+56912345678", { selector: "dd" })).toBeInTheDocument();
-    expect(within(rail).getAllByText("Contactado", { selector: ".badge" }).length).toBeGreaterThan(0);
+    expect(within(rail).getAllByText("+56912345678", { selector: "dd" }).length).toBeGreaterThan(0);
+    expect(within(rail).getByLabelText("Estado del cliente")).toHaveValue("contactado");
 
     const actions = rail.querySelector(".client-ficha__customer-controls") as HTMLElement;
     expect(within(actions).queryByRole("button", { name: "Editar identidad" })).not.toBeInTheDocument();
@@ -989,7 +1058,9 @@ describe("ClientFicha customer controls", () => {
     const menu = await screen.findByRole("menu");
     // Editing moved to the visible control; the menu keeps the multi-decision flows.
     expect(within(menu).queryByRole("menuitem", { name: "Editar" })).not.toBeInTheDocument();
-    expect(within(menu).getByRole("menuitem", { name: "Cambiar consentimiento" })).toBeInTheDocument();
+    // S6 — state and consent edit in place, so the menu keeps only the multi-decision flows.
+    expect(within(menu).queryByRole("menuitem", { name: "Cambiar consentimiento" })).not.toBeInTheDocument();
+    expect(within(menu).queryByRole("menuitem", { name: "Cambiar estado" })).not.toBeInTheDocument();
     expect(within(menu).getByRole("menuitem", { name: "Fusionar con otro cliente" })).toHaveClass("menu__item--danger");
     expect(within(menu).getByRole("menuitem", { name: "Archivar" })).toHaveClass("menu__item--danger");
   });
@@ -1022,20 +1093,20 @@ describe("ClientFicha customer controls", () => {
     expect(within(dialog).getByRole("alert")).toHaveTextContent("No puedes dejar vacío un campo editado");
   });
 
-  it("opens the consent dialog, saves the chosen value, and surfaces failures in the dialog", async () => {
+  it("saves consent from the in-place two-state control and surfaces failures beside it", async () => {
     const user = userEvent.setup();
+    const dataCard = () => document.querySelector(".client-ficha__data-card") as HTMLElement;
     vi.mocked(updateCustomerConsent).mockRejectedValue(new ApiError(500, "private"));
     render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
-    await clickCustomerMenuItem(user, "Cambiar consentimiento");
-    const dialog = screen.getByRole("dialog");
-    expect(updateCustomerConsent).not.toHaveBeenCalled();
-    const group = within(dialog).getByRole("radiogroup", { name: "Nuevo consentimiento" });
-    expect(within(group).getByRole("radio", { name: /Sí El cliente acepta/ })).toHaveAttribute("aria-checked", "true");
-    await user.click(within(group).getByRole("radio", { name: /No El cliente prefiere/ }));
-    expect(within(group).getByRole("radio", { name: /No El cliente prefiere/ })).toHaveAttribute("aria-checked", "true");
-    await user.click(within(dialog).getByRole("button", { name: "Guardar consentimiento" }));
+
+    const group = within(dataCard()).getByRole("radiogroup", { name: "Consentimiento" });
+    expect(within(group).getByRole("radio", { name: "Sí" })).toHaveAttribute("aria-checked", "true");
+    await user.click(within(group).getByRole("radio", { name: "No" }));
+
+    // No dialog stands between the operator and the single field.
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(updateCustomerConsent).toHaveBeenCalledWith(7, false);
-    expect(await within(dialog).findByRole("heading", { name: "No pudimos guardar el consentimiento" })).toBeInTheDocument();
+    expect(await within(dataCard()).findByRole("heading", { name: "No pudimos guardar el consentimiento" })).toBeInTheDocument();
   });
 
   it("warns with loaded open-case and future-appointment counts before archiving", async () => {
@@ -1189,7 +1260,7 @@ describe("ClientFicha slice 2 — product register", () => {
 
     expect(container.querySelector(".combobox__input")).toHaveClass("field__control");
     expect(container.querySelector("textarea")).toHaveClass("field__control");
-    expect(container.querySelectorAll("button:not(.btn):not(.dialog__close):not(.menu__trigger):not(.tabs__tab):not(.client-ficha__history-entry)")).toHaveLength(0);
+    expect(container.querySelectorAll("button:not(.btn):not(.dialog__close):not(.menu__trigger):not(.tabs__tab):not(.client-ficha__history-entry):not(.client-ficha__chip):not(.client-ficha__case-responsible)")).toHaveLength(0);
   });
 
   // T11 — no raw backend identifier on the surface.
@@ -1208,7 +1279,9 @@ describe("ClientFicha slice 2 — product register", () => {
     expect(within(summary).getByText("+56912345678", { selector: "dd" })).toBeInTheDocument();
     expect(within(summary).getByText("Dirección", { selector: "dt" })).toBeInTheDocument();
     expect(within(summary).getByText("Dirección", { selector: "dt" }).parentElement).toHaveTextContent(/Av\. Italia 123\s*Ñuñoa/);
-    expect(within(summary).getByText("Consentimiento", { selector: "dt" })).toBeInTheDocument();
+    // S6 — estado and consentimiento are labelled controls inside the card, not facts behind a dialog.
+    expect(within(summary).getByLabelText("Estado del cliente")).toBeInTheDocument();
+    expect(within(summary).getByRole("radiogroup", { name: "Consentimiento" })).toBeInTheDocument();
   });
 
   // T13 — feedback at the locus of the action.
@@ -1218,9 +1291,7 @@ describe("ClientFicha slice 2 — product register", () => {
     vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : ficha);
     const { container } = render(<ToastProvider><ClientFicha customerId={7} data={ficha} memories={memories} /></ToastProvider>);
 
-    await clickCustomerMenuItem(user, "Cambiar estado");
-    await user.click(screen.getByRole("radio", { name: "Pendiente" }));
-    await user.click(screen.getByRole("button", { name: "Guardar estado" }));
+    await user.selectOptions(within(document.querySelector(".client-ficha__data-card") as HTMLElement).getByLabelText("Estado del cliente"), "pendiente");
 
     expect(container.querySelector(".client-ficha__state-control")).toBeNull();
     expect(await screen.findByText("Estado guardado", { selector: ".toast__message" })).toBeInTheDocument();
@@ -1469,89 +1540,343 @@ describe("ClientFicha slice 2 — product register", () => {
     expect(screen.queryByRole("button", { name: "Iniciar evaluación" })).not.toBeInTheDocument();
   });
 
-describe("ClientFicha inline case editing", () => {
+describe("ClientFicha in-place case controls", () => {
   beforeEach(() => vi.clearAllMocks());
   afterEach(() => vi.restoreAllMocks());
 
   const twoUsers = { ...ficha, users: [{ id: 9, username: "operador" }, { id: 10, username: "tecnico" }] };
   const caseFacts = () => document.querySelector(".client-ficha__case-details") as HTMLElement;
-
-  it("edits the responsible person inline and sends only that field", async () => {
-    const user = userEvent.setup();
-    vi.mocked(postJson).mockResolvedValue({ ok: true });
-    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : twoUsers);
-    render(<ClientFicha customerId={7} data={twoUsers} memories={memories} />);
-
-    await user.click(screen.getByRole("button", { name: "Cambiar responsable" }));
-    await user.selectOptions(within(caseFacts()).getByLabelText("Responsable"), "10");
-    await user.click(within(caseFacts()).getByRole("button", { name: "Guardar responsable" }));
-
-    // Only the edited field travels: a stale status in this view can never overwrite the server's.
-    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/update", { responsible_id: 10 });
-    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
-    expect(screen.queryByRole("button", { name: "Guardar responsable" })).not.toBeInTheDocument();
+  const withResponsible = (responsibleId: number | null): ClientFichaResponse => ({
+    ...twoUsers,
+    history: { ...twoUsers.history, cases: twoUsers.history.cases.map((row) => row.id === 2 ? { ...row, responsible_id: responsibleId } : row) },
+  });
+  const withCaseAmount = (amount: number | null): ClientFichaResponse => ({
+    ...ficha,
+    history: { ...ficha.history, cases: ficha.history.cases.map((row) => row.id === 2 ? { ...row, amount } : row) },
   });
 
-  it("clears the responsible person inline with null", async () => {
+  // S6 — `Responsable` is the dropdown itself: one click assigns, in position, and the value shows
+  // before the server answers. No reveal-an-Editar step and no dialog stand between the two.
+  it("assigns the responsible from the dropdown in position, optimistically and with a visible pending state", async () => {
     const user = userEvent.setup();
-    vi.mocked(postJson).mockResolvedValue({ ok: true });
+    let finish!: (value: { ok: boolean }) => void;
+    vi.mocked(postJson).mockReturnValue(new Promise((resolve) => { finish = resolve; }) as never);
+    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : withResponsible(10));
     render(<ClientFicha customerId={7} data={twoUsers} memories={memories} />);
 
-    await user.click(screen.getByRole("button", { name: "Cambiar responsable" }));
-    await user.selectOptions(within(caseFacts()).getByLabelText("Responsable"), "");
-    await user.click(within(caseFacts()).getByRole("button", { name: "Guardar responsable" }));
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar responsable" }));
+    // Radix names the menu after its trigger, so the dropdown announces the action it performs.
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+    await user.click(screen.getByRole("menuitem", { name: "tecnico" }));
+
+    // One field travels, and no dialog or second save step appears.
+    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/update", { responsible_id: 10 });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(within(caseFacts()).queryByRole("button", { name: "Guardar responsable" })).not.toBeInTheDocument();
+    const trigger = within(caseFacts()).getByRole("button", { name: "Cambiar responsable" });
+    expect(trigger).toHaveTextContent("tecnico");
+    expect(trigger).toBeDisabled();
+    expect(within(caseFacts()).getByRole("status")).toHaveTextContent("Asignando…");
+
+    finish({ ok: true });
+    await waitFor(() => expect(within(caseFacts()).queryByRole("status")).not.toBeInTheDocument());
+    expect(within(caseFacts()).getByRole("button", { name: "Cambiar responsable" })).toHaveTextContent("tecnico");
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
+  });
+
+  it("clears the responsible from the dropdown with null", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockResolvedValue({ ok: true });
+    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : withResponsible(null));
+    render(<ClientFicha customerId={7} data={twoUsers} memories={memories} />);
+
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar responsable" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Sin asignar" }));
 
     expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/update", { responsible_id: null });
+    await waitFor(() => expect(within(caseFacts()).getByRole("button", { name: "Cambiar responsable" })).toHaveTextContent("Sin asignar"));
   });
 
-  it("edits the amount inline through the existing amount API", async () => {
+  it("restores the previous responsible and keeps the failure beside the control", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockRejectedValue(new ApiError(500, "private error"));
+    render(<ClientFicha customerId={7} data={twoUsers} memories={memories} />);
+
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar responsable" }));
+    await user.click(await screen.findByRole("menuitem", { name: "tecnico" }));
+
+    expect(await within(caseFacts()).findByRole("alert")).toHaveTextContent("No pudimos guardar el caso");
+    // Recovery: the optimistic value is discarded and the stored assignment comes back.
+    const trigger = within(caseFacts()).getByRole("button", { name: "Cambiar responsable" });
+    expect(trigger).toHaveTextContent("operador");
+    expect(trigger).toBeEnabled();
+    expect(within(caseFacts()).queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("offers an undo that re-applies the previous responsible", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockResolvedValue({ ok: true });
+    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : withResponsible(10));
+    render(<ClientFicha customerId={7} data={twoUsers} memories={memories} />);
+
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar responsable" }));
+    await user.click(await screen.findByRole("menuitem", { name: "tecnico" }));
+    await user.click(await within(caseFacts()).findByRole("button", { name: "Deshacer" }));
+
+    // The undo writes the value the case had before, through the same partial update.
+    expect(postJson).toHaveBeenLastCalledWith("/panel/api/cases/2/update", { responsible_id: 9 });
+  });
+
+  // S6 — monto is the control itself: click the affordance and the value becomes a CLP field in
+  // place. Enter and blur save, Escape cancels, and an unchanged value never travels.
+  it("saves the amount in place on Enter without a dialog", async () => {
     const user = userEvent.setup();
     vi.mocked(updateCaseAmount).mockResolvedValue({ ok: true, case: { ...ficha.history.cases[0], amount: 250000, customer: ficha.customer } });
     render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
 
-    await user.click(screen.getByRole("button", { name: "Cambiar monto" }));
-    await user.type(within(caseFacts()).getByLabelText("Monto del servicio"), "250000");
-    await user.click(within(caseFacts()).getByRole("button", { name: "Guardar monto" }));
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar monto" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.type(within(caseFacts()).getByLabelText("Monto del servicio"), "250000{Enter}");
 
     expect(updateCaseAmount).toHaveBeenCalledWith(2, 250000);
+    await waitFor(() => expect(within(caseFacts()).queryByLabelText("Monto del servicio")).not.toBeInTheDocument());
+  });
+
+  it("saves the amount on blur, so leaving the field commits it", async () => {
+    const user = userEvent.setup();
+    vi.mocked(updateCaseAmount).mockResolvedValue({ ok: true, case: { ...ficha.history.cases[0], amount: 90000, customer: ficha.customer } });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar monto" }));
+    const field = within(caseFacts()).getByLabelText("Monto del servicio");
+    await user.type(field, "90000");
+    fireEvent.blur(field);
+
+    expect(updateCaseAmount).toHaveBeenCalledWith(2, 90000);
+  });
+
+  it("cancels the amount on Escape without calling the API", async () => {
+    const user = userEvent.setup();
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar monto" }));
+    await user.type(within(caseFacts()).getByLabelText("Monto del servicio"), "777{Escape}");
+
+    expect(updateCaseAmount).not.toHaveBeenCalled();
+    expect(within(caseFacts()).getByRole("button", { name: "Cambiar monto" })).toBeInTheDocument();
+  });
+
+  it("never sends an amount that did not change", async () => {
+    const user = userEvent.setup();
+    render(<ClientFicha customerId={7} data={withCaseAmount(125000)} memories={memories} />);
+
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar monto" }));
+    fireEvent.blur(within(caseFacts()).getByLabelText("Monto del servicio"));
+
+    expect(updateCaseAmount).not.toHaveBeenCalled();
+    await waitFor(() => expect(within(caseFacts()).queryByLabelText("Monto del servicio")).not.toBeInTheDocument());
+  });
+
+  it("clears the stored amount when the inline field is emptied", async () => {
+    const user = userEvent.setup();
+    vi.mocked(updateCaseAmount).mockResolvedValue({ ok: true, case: { ...ficha.history.cases[0], amount: null, customer: ficha.customer } });
+    render(<ClientFicha customerId={7} data={withCaseAmount(125000)} memories={memories} />);
+
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar monto" }));
+    const field = within(caseFacts()).getByLabelText("Monto del servicio");
+    await user.clear(field);
+    await user.type(field, "{Enter}");
+
+    expect(updateCaseAmount).toHaveBeenCalledWith(2, null);
   });
 
   it("rejects an out-of-range inline amount without calling the API", async () => {
     const user = userEvent.setup();
     render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
 
-    await user.click(screen.getByRole("button", { name: "Cambiar monto" }));
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar monto" }));
     const field = within(caseFacts()).getByLabelText("Monto del servicio");
     // fireEvent bypasses native constraint validation, mirroring a value submitted outside the number UI.
     fireEvent.change(field, { target: { value: "-1" } });
-    await user.click(within(caseFacts()).getByRole("button", { name: "Guardar monto" }));
+    fireEvent.blur(field);
 
     expect(updateCaseAmount).not.toHaveBeenCalled();
     expect(within(caseFacts()).getByRole("alert")).toHaveTextContent("Ingresa un monto CLP válido y no negativo");
   });
 
-  it("cancels an inline edit without calling the API", async () => {
+  it("keeps the amount editor open with feedback when the save fails", async () => {
     const user = userEvent.setup();
+    vi.mocked(updateCaseAmount).mockRejectedValue(new ApiError(500, "private error"));
     render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
 
-    await user.click(screen.getByRole("button", { name: "Cambiar responsable" }));
-    await user.click(within(caseFacts()).getByRole("button", { name: "Cancelar" }));
-
-    expect(postJson).not.toHaveBeenCalled();
-    expect(updateCaseAmount).not.toHaveBeenCalled();
-    expect(within(caseFacts()).getByRole("button", { name: "Cambiar responsable" })).toBeInTheDocument();
-  });
-
-  it("keeps the inline editor open with feedback when the save fails", async () => {
-    const user = userEvent.setup();
-    vi.mocked(postJson).mockRejectedValue(new ApiError(500, "private error"));
-    render(<ClientFicha customerId={7} data={twoUsers} memories={memories} />);
-
-    await user.click(screen.getByRole("button", { name: "Cambiar responsable" }));
-    await user.selectOptions(within(caseFacts()).getByLabelText("Responsable"), "10");
-    await user.click(within(caseFacts()).getByRole("button", { name: "Guardar responsable" }));
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar monto" }));
+    await user.type(within(caseFacts()).getByLabelText("Monto del servicio"), "250000{Enter}");
 
     expect(await within(caseFacts()).findByRole("heading", { name: "No pudimos guardar el caso" })).toBeInTheDocument();
-    expect(within(caseFacts()).getByRole("button", { name: "Guardar responsable" })).toBeInTheDocument();
+    expect(within(caseFacts()).getByLabelText("Monto del servicio")).toBeInTheDocument();
+  });
+
+  // S6 — prioridad had no editor anywhere; the chip is now the dropdown that writes it.
+  it("writes the priority from the chip-dropdown and sends only that field", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockResolvedValue({ ok: true });
+    const badges = () => document.querySelector(".client-ficha__case-badges") as HTMLElement;
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const chip = within(badges()).getByRole("button", { name: "Prioridad: Alta" });
+    await user.click(chip);
+    await user.click(await screen.findByRole("menuitem", { name: "Urgente" }));
+
+    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/update", { priority: "urgente" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("marks the current priority in the chip-dropdown and reports a failed write beside it", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockRejectedValue(new ApiError(500, "private error"));
+    const badges = () => document.querySelector(".client-ficha__case-badges") as HTMLElement;
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await user.click(within(badges()).getByRole("button", { name: "Prioridad: Alta" }));
+    expect(await screen.findByRole("menuitem", { name: "Alta" })).toHaveAttribute("data-current", "true");
+    await user.click(screen.getByRole("menuitem", { name: "Baja" }));
+
+    expect(await within(badges()).findByRole("alert")).toHaveTextContent("No pudimos guardar el caso");
+    expect(within(badges()).getByRole("button", { name: "Prioridad: Alta" })).toBeInTheDocument();
+  });
+
+  // Item 5 — three entities, three labelled scales, one badge presentation and one tone mapping.
+  it("labels the case, client and equipment status scales instead of leaving three bare chips", async () => {
+    vi.mocked(listClientEquipment).mockResolvedValue({ equipment: [{ id: 11, customer_id: 7, equipment_type: "calefont", brand: "Bosch", model: null, age: null, details: null, source_conversation_id: null, identification_status: "confirmed" as const, merged_into_id: null, merged_by: null, created_at: null, updated_at: null }] });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const badges = document.querySelector(".client-ficha__case-badges") as HTMLElement;
+    // The case status is a labelled scale, rendered through the shared badge primitive.
+    expect(within(badges).getByText("Estado del caso")).toBeInTheDocument();
+    expect(within(badges).getByText("Abierto", { selector: ".badge" })).toHaveAttribute("data-tone", "neutral");
+    expect(within(badges).getByText("Prioridad")).toBeInTheDocument();
+    // The client state is labelled by its own control.
+    const card = document.querySelector(".client-ficha__data-card") as HTMLElement;
+    expect(within(card).getByLabelText("Estado del cliente")).toBeInTheDocument();
+    // Equipment verification carries its own scale name and the same badge presentation.
+    const equipment = await screen.findByRole("region", { name: "Equipos" });
+    expect(within(equipment).getByText("Verificación del equipo")).toBeInTheDocument();
+    expect(within(equipment).getByText("Confirmado", { selector: ".badge" })).toHaveAttribute("data-tone", "success");
+  });
+
+  it("never prints the stored summary's client identity in the conversation table", async () => {
+    const user = userEvent.setup();
+    const legacySummary = "Cliente: Marcela Fuentes (telefono +56912345678)\nMotivo: Llave de paso.";
+    const legacy: ClientFichaResponse = {
+      ...ficha,
+      history: { ...ficha.history, conversations: [{ ...ficha.history.conversations[0], summary: legacySummary }] },
+    };
+    render(<ClientFicha customerId={7} data={legacy} memories={memories} />);
+
+    await user.click(screen.getByRole("tab", { name: "Conversaciones" }));
+    const table = document.querySelector(".client-ficha__conversations-table") as HTMLElement;
+
+    expect(table.textContent).toContain("Llave de paso");
+    expect(table.textContent).not.toContain("Marcela Fuentes");
+    expect(table.textContent).not.toContain("+56912345678");
+  });
+
+  it("never prints the stored summary's client identity in the history dialog tables", async () => {
+    const user = userEvent.setup();
+    const legacySummary = "Cliente: Marcela Fuentes (telefono +56912345678)\nMotivo: Llave de paso.";
+    const legacy: ClientFichaResponse = {
+      ...ficha,
+      history: {
+        ...ficha.history,
+        cases: ficha.history.cases.map((row) => ({ ...row, summary: legacySummary })),
+        conversations: [{ ...ficha.history.conversations[0], summary: legacySummary }],
+      },
+    };
+    render(<ClientFicha customerId={7} data={legacy} memories={memories} />);
+
+    await user.click(screen.getByRole("button", { name: /Historial del cliente/ }));
+    const dialog = screen.getByRole("dialog", { name: "Historial del cliente" });
+
+    expect(dialog.textContent).toContain("Llave de paso");
+    expect(dialog.textContent).not.toContain("Marcela Fuentes");
+    expect(dialog.textContent).not.toContain("+56912345678");
+  });
+});
+
+describe("ClientFicha in-place customer controls", () => {
+  beforeEach(() => vi.clearAllMocks());
+  afterEach(() => vi.restoreAllMocks());
+
+  const dataCard = () => document.querySelector(".client-ficha__data-card") as HTMLElement;
+  const closable: ClientFichaResponse = { ...ficha, customer: { ...ficha.customer, allowed_transitions: ["pendiente", "finalizado"] } };
+  const mockFicha = (payload: ClientFichaResponse) => vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : payload);
+
+  // S6 — a plain state change is one field and one action: the select saves it, no dialog.
+  it("saves a plain client state change from the inline select with no dialog", async () => {
+    const user = userEvent.setup();
+    vi.mocked(changeClientState).mockResolvedValue({ ok: true, state: "pendiente" });
+    mockFicha({ ...ficha, customer: { ...ficha.customer, state: "pendiente", allowed_transitions: ["agendado"] } });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await user.selectOptions(within(dataCard()).getByLabelText("Estado del cliente"), "pendiente");
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(changeClientState).toHaveBeenCalledWith(7, "pendiente");
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
+  });
+
+  // DESIGN_SYSTEM, Clientes — a blocking transition states its consequence and asks first.
+  it("asks for confirmation before a blocking state change and names its consequence", async () => {
+    const user = userEvent.setup();
+    vi.mocked(changeClientState).mockResolvedValue({ ok: true, state: "finalizado" });
+    mockFicha({ ...ficha, customer: { ...ficha.customer, state: "finalizado", allowed_transitions: [] } });
+    render(<ClientFicha customerId={7} data={closable} memories={memories} />);
+
+    await user.selectOptions(within(dataCard()).getByLabelText("Estado del cliente"), "finalizado");
+
+    expect(changeClientState).not.toHaveBeenCalled();
+    const dialog = screen.getByRole("dialog", { name: "Finalizar cliente" });
+    expect(within(dialog).getByText(/dejará de aparecer como trabajo en curso/)).toBeInTheDocument();
+    expect(within(dialog).getByText("Contactado", { selector: ".badge" })).toBeInTheDocument();
+    expect(within(dialog).getByText("Finalizado", { selector: ".badge" })).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Confirmar cambio" }));
+    expect(changeClientState).toHaveBeenCalledWith(7, "finalizado");
+  });
+
+  it("cancelling the confirmation sends nothing and keeps the stored state", async () => {
+    const user = userEvent.setup();
+    render(<ClientFicha customerId={7} data={closable} memories={memories} />);
+
+    await user.selectOptions(within(dataCard()).getByLabelText("Estado del cliente"), "finalizado");
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancelar" }));
+
+    expect(changeClientState).not.toHaveBeenCalled();
+    expect(within(dataCard()).getByLabelText("Estado del cliente")).toHaveValue("contactado");
+  });
+
+  it("keeps the select on the stored state when a plain change fails, with the reason beside it", async () => {
+    const user = userEvent.setup();
+    vi.mocked(changeClientState).mockRejectedValue(new ApiError(500, "private"));
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await user.selectOptions(within(dataCard()).getByLabelText("Estado del cliente"), "pendiente");
+
+    expect(await within(dataCard()).findByRole("heading", { name: "No pudimos guardar el estado" })).toBeInTheDocument();
+    expect(within(dataCard()).getByLabelText("Estado del cliente")).toHaveValue("contactado");
+  });
+
+  it("saves consent from the two-state control without a dialog", async () => {
+    const user = userEvent.setup();
+    vi.mocked(updateCustomerConsent).mockResolvedValue({ customer: ficha.customer });
+    mockFicha({ ...ficha, customer: { ...ficha.customer, consent_status: false } });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const group = within(dataCard()).getByRole("radiogroup", { name: "Consentimiento" });
+    await user.click(within(group).getByRole("radio", { name: "No" }));
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(updateCustomerConsent).toHaveBeenCalledWith(7, false);
+    await waitFor(() => expect(within(dataCard()).getByRole("radio", { name: "No" })).toHaveAttribute("aria-checked", "true"));
   });
 });
