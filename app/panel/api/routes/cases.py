@@ -6,7 +6,7 @@ Thin JSON wrappers over `app/services/cases.py` + `app/services/notify.py`:
                            open cases (HH-4, escalated first) with the
                            customer embedded per case (D8)
 - POST /cases/{id}/update -> {"ok", "case"} (AP-5 status + nullable
-                           responsible + amount, audited with the actor)
+                           responsible + amount + priority, audited with the actor)
 - POST /cases/{id}/ack   -> {"ok", "case"} (EM-4 emergency ack, audited)
 
 No new business logic; the mutation audits are the existing service calls
@@ -29,6 +29,7 @@ from app.panel.api.deps import require_operator_json
 from app.panel.api.serializers import to_case_dict, to_customer_dict, to_user_dict
 from app.panel.deps import get_db
 from app.services import cases as cases_service
+from app.services.audit import record_audit
 from app.services.notify import acknowledge_case
 
 router = APIRouter(tags=["panel-api-cases"])
@@ -44,6 +45,7 @@ class CaseUpdateBody(BaseModel):
     status: str | None = None
     responsible_id: int | None | object = _UNSET
     amount: float | None | object = _UNSET
+    priority: str | None | object = _UNSET
 
 
 class ManualCaseBody(BaseModel):
@@ -57,6 +59,28 @@ def _case_or_404(session: Session, case_id: int) -> cases_service.Case:
     if case is None:
         raise HTTPException(status_code=404, detail="case not found")
     return case
+
+
+def _set_priority(session: Session, case: cases_service.Case, priority: str | None, *, actor: str) -> None:
+    """Write the case priority under the same audited contract `update_case` uses (SH-5).
+
+    `update_case` owns status/responsible/amount only, and its snapshot would not name a priority
+    change, so the field gets its own `case.updated` entry instead of a silent write.
+    """
+    if case.priority == priority:
+        return
+    before = case.priority
+    case.priority = priority
+    record_audit(
+        session,
+        actor=actor,
+        action="case.updated",
+        entity="case",
+        entity_id=str(case.id),
+        before={"priority": before},
+        after={"priority": priority},
+    )
+    session.flush()
 
 
 @router.get("/cases")
@@ -99,16 +123,26 @@ def case_update(
     session: Session = Depends(get_db),
     current: User = Depends(require_operator_json),
 ) -> dict:
-    """AP-5: update case status, responsible, or amount; omitted amount keeps and null clears."""
+    """AP-5: update case status, responsible, amount or priority; omitted fields keep their value.
+
+    Every field is independent. `status=None` keeps the current status; an omitted
+    `responsible_id` / `amount` keeps the stored value while an explicit `null` clears it (the
+    service's `_UNSET` sentinel); an omitted `priority` keeps it and an explicit `null` clears it.
+    A request that carries one field therefore writes one field and leaves the rest untouched —
+    the ficha's in-place controls rely on exactly that.
+    """
     case = _case_or_404(session, case_id)
-    cases_service.update_case(
-        session,
-        case,
-        status=body.status,
-        responsible_id=body.responsible_id,
-        amount=body.amount,
-        actor=current.username,
-    )
+    if body.status is not None or body.responsible_id is not _UNSET or body.amount is not _UNSET:
+        cases_service.update_case(
+            session,
+            case,
+            status=body.status,
+            responsible_id=body.responsible_id,
+            amount=body.amount,
+            actor=current.username,
+        )
+    if body.priority is not _UNSET:
+        _set_priority(session, case, body.priority, actor=current.username)
     session.commit()
     return {"ok": True, "case": to_case_dict(case)}
 

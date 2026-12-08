@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { Archive, ArrowLeftRight, BriefcaseBusiness, CalendarDays, CalendarX, CircleAlert, Clock3, Copy, Check, ChevronDown, ChevronRight, FileText, Home, Mail, MapPin, MessageSquare, NotebookPen, Pencil, Phone, RefreshCw, ShieldCheck, Smartphone, Thermometer, UserRound, CircleDollarSign, Trash2, X, Bot, ArrowDownLeft, ArrowUpRight } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import { Archive, ArrowLeftRight, BriefcaseBusiness, CalendarDays, CalendarX, CircleAlert, Clock3, Copy, Check, ChevronDown, ChevronRight, FileText, Home, Mail, MapPin, MessageSquare, NotebookPen, Pencil, Phone, ShieldCheck, Smartphone, Thermometer, UserRound, Trash2, X, Bot, ArrowDownLeft, ArrowUpRight } from "lucide-react";
 import { addClientNote, ApiError, apiFetch, archiveCase, archiveCustomer, cancelAppointment, changeClientState, closeAppointment, createClientEquipment, confirmClientEquipment, deleteClientNote, fetchClients, getConversation, listClientEquipment, listLinkedEquipmentMentions, linkClientEquipment, mergeClient, postJson, previewClientMerge, resolveMemoryRelation, unarchiveCase, unarchiveCustomer, updateCaseAmount, updateClientEquipment, updateClientNote, updateCustomerConsent, updateCustomerProfile, type CustomerEquipmentUpdate } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
 import type { Appointment, ClientFichaResponse, ClientMergePreview, Customer, CustomerEquipment, CustomerProfileUpdateRequest, CustomerState, Memory, MemoryRelation, MemoryRelationKind, MemoriesResponse, PendingMemoryRelationsResponse } from "../../types";
@@ -27,7 +28,6 @@ import { Markdown } from "../shared/Markdown";
 import { ConversationSummary, parseSummary, withoutClientIdentity } from "../shared/ConversationSummary";
 import { capturedDifferenceRows, capturedUpdatePayload, type CapturedDifferenceRow } from "../shared/capturedFields";
 import { plainSummary } from "../shared/markdownText";
-import { ChangeCustomerStateDialog } from "../shared/ChangeCustomerStateDialog";
 import { AppointmentClosureDialog, type AppointmentClosureOutcome } from "../shared/AppointmentClosureDialog";
 import {
   appointmentStatusLabel,
@@ -181,6 +181,69 @@ function surfaceClass(rowCount: number) {
   return rowCount > 0 ? "data-region" : undefined;
 }
 const priorityLabel = (priority: string | null) => priority ? priority.charAt(0).toUpperCase() + priority.slice(1) : "—";
+/**
+ * F3 (S6) — one status vocabulary across three entities, one badge presentation and one tone
+ * mapping: warning = needs attention now, danger = escalated, success = confirmed outcome,
+ * neutral = routine. `open` / `closed` are the raw values classification still stores, so the
+ * scale reads them through the same words as `abierto` / `cerrado` instead of leaking the enum.
+ */
+const CASE_STATUS_ALIASES: Record<string, string> = { open: "abierto", closed: "cerrado" };
+const caseScaleLabel = (status: string) => caseStatusLabel(CASE_STATUS_ALIASES[status] ?? status);
+const caseScaleTone = (status: string) => caseStatusTone(CASE_STATUS_ALIASES[status] ?? status);
+/** The case priority scale, in the words the classification contract already writes. */
+const PRIORITY_OPTIONS = [{ value: "urgente", label: "Urgente" }, { value: "alta", label: "Alta" }, { value: "media", label: "Media" }, { value: "baja", label: "Baja" }];
+const PRIORITY_LABELS: Record<string, string> = { urgente: "Urgente", alta: "Alta", media: "Media", normal: "Normal", baja: "Baja" };
+const PRIORITY_TONES: Record<string, BadgeTone> = { urgente: "danger", alta: "warning", media: "neutral", normal: "neutral", baja: "neutral" };
+const priorityText = (priority: string | null) => priority ? PRIORITY_LABELS[priority.trim().toLowerCase()] ?? priorityLabel(priority) : "Sin definir";
+const priorityTone = (priority: string | null): BadgeTone => priority ? PRIORITY_TONES[priority.trim().toLowerCase()] ?? "neutral" : "neutral";
+/** Terminal states close the customer and can be rejected while open work exists (DESIGN_SYSTEM,
+ *  Clientes: “blocking customer-state changes”): only they ask for confirmation, and each names its
+ *  own consequence instead of one generic warning. */
+const BLOCKING_CUSTOMER_STATES: Record<string, { title: string; consequence: string }> = {
+  finalizado: {
+    title: "Finalizar cliente",
+    consequence: "El cliente dejará de aparecer como trabajo en curso; el panel no vuelve a abrir la ficha sola y el historial queda como referencia.",
+  },
+  cancelado: {
+    title: "Cancelar cliente",
+    consequence: "La atención se cierra como cancelada: el cliente dejará de aparecer como trabajo en curso y sus casos abiertos y visitas reservadas bloquean el cambio.",
+  },
+  postventa: {
+    title: "Pasar a postventa",
+    consequence: "La atención activa se cierra y el trabajo queda como garantía o cobertura posterior.",
+  },
+};
+
+/**
+ * A chip that is also its own editor (S6): the badge opens the values its scale accepts and writes
+ * the chosen one. Composed on the shared menu primitive so keyboard semantics and the menu surface
+ * stay the panel's, not a local re-invention.
+ */
+function ChipMenu({ label, value, tone, current, options, disabled, onSelect }: {
+  label: string;
+  value: string;
+  tone: BadgeTone;
+  current: string | null;
+  options: { value: string; label: string }[];
+  disabled?: boolean;
+  onSelect: (value: string) => void;
+}) {
+  return <DropdownMenu.Root>
+    <DropdownMenu.Trigger asChild disabled={disabled}>
+      <button type="button" className={`badge badge--${tone} client-ficha__chip`} data-tone={tone} aria-label={`${label}: ${value}`} aria-haspopup="menu">
+        {value}<ChevronDown aria-hidden="true" />
+      </button>
+    </DropdownMenu.Trigger>
+    <DropdownMenu.Portal>
+      <DropdownMenu.Content className="menu__content" aria-label={label} align="start">
+        {options.map((option) => <DropdownMenu.Item key={option.value} className="menu__item" data-current={option.value === current ? "true" : undefined} onSelect={() => onSelect(option.value)}>
+          {option.value === current ? <Check aria-hidden="true" /> : null}{option.label}
+        </DropdownMenu.Item>)}
+      </DropdownMenu.Content>
+    </DropdownMenu.Portal>
+  </DropdownMenu.Root>;
+}
+
 
 /**
  * The reference prints the case title in sentence case. Only the first letter is raised so an
@@ -222,10 +285,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [caseEditTarget, setCaseEditTarget] = useState<FichaCase | null>(null);
   const [retryingCalendarId, setRetryingCalendarId] = useState<number | null>(null);
   const [refreshed, setRefreshed] = useState<{ ficha: ClientFichaResponse; memories: Memory[]; pendingRelations: MemoryRelation[] } | null>(null);
-  const [selectedState, setSelectedState] = useState<CustomerState | null>(null);
-  const [stateDialogOpen, setStateDialogOpen] = useState(false);
-  const [consentDialogOpen, setConsentDialogOpen] = useState(false);
-  const [selectedConsent, setSelectedConsent] = useState<boolean | null>(null);
+  const [pendingCustomerState, setPendingCustomerState] = useState<CustomerState | null>(null);
   const [note, setNote] = useState("");
   const [noteComposerOpen, setNoteComposerOpen] = useState(false);
   const [editingNote, setEditingNote] = useState<{ id: number; note: string } | null>(null);
@@ -239,7 +299,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [profileOpen, setProfileOpen] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [profile, setProfile] = useState({ name: "", email: "", comuna: "", address: "" });
-  const [caseEdit, setCaseEdit] = useState({ status: "", responsibleId: "" });
+  const [caseEdit, setCaseEdit] = useState({ status: "", responsibleId: "", amount: "" });
   const [profileFeedback, setProfileFeedback] = useState<Feedback | null>(null);
   const [consentFeedback, setConsentFeedback] = useState<Feedback | null>(null);
   const [archiveFeedback, setArchiveFeedback] = useState<Feedback | null>(null);
@@ -264,13 +324,21 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [mergeLoading, setMergeLoading] = useState(false);
   const [mergedCustomerId, setMergedCustomerId] = useState<number | null>(null);
   const fichaCustomerId = mergedCustomerId ?? customerId;
-  const [amountTarget, setAmountTarget] = useState<FichaCase | null>(null);
-  const [amountInput, setAmountInput] = useState("");
+  // S6 (F3) — the case card edits one field at a time, in position: the responsible is the
+  // dropdown, the monto is the CLP field and the priority is the chip. Each control owns its
+  // pending flag and its own feedback, so a slow save never freezes the other two.
+  const [responsibleOverride, setResponsibleOverride] = useState<{ caseId: number; userId: number | null } | null>(null);
+  const [responsibleMutation, setResponsibleMutation] = useState(false);
+  const [responsibleFeedback, setResponsibleFeedback] = useState<Feedback | null>(null);
+  const [responsibleUndo, setResponsibleUndo] = useState<{ caseId: number; userId: number | null } | null>(null);
+  const [amountEdit, setAmountEdit] = useState<{ caseId: number; value: string } | null>(null);
   const [amountMutation, setAmountMutation] = useState(false);
-  // One inline field edits at a time, so a single pending field keeps the card's saves serial.
-  const [inlineCaseEdit, setInlineCaseEdit] = useState<{ field: "responsible" | "amount"; caseId: number; value: string } | null>(null);
-  const [inlineCaseMutation, setInlineCaseMutation] = useState<"responsible" | "amount" | null>(null);
-  const [inlineCaseFeedback, setInlineCaseFeedback] = useState<Feedback | null>(null);
+  const [amountFeedback, setAmountFeedback] = useState<Feedback | null>(null);
+  // Enter and Escape already decided the field, so the blur they cause must not save twice.
+  const amountBlurSkip = useRef(false);
+  const [priorityOverride, setPriorityOverride] = useState<{ caseId: number; priority: string } | null>(null);
+  const [priorityMutation, setPriorityMutation] = useState(false);
+  const [priorityFeedback, setPriorityFeedback] = useState<Feedback | null>(null);
   // F2b (S5): one pending write for the captured difference view, kept apart from the profile
   // dialog's own mutation so neither control freezes the other.
   const [capturedMutation, setCapturedMutation] = useState(false);
@@ -485,81 +553,85 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     } catch (error) { setEquipmentFeedback({ tone: "danger", ...safeError(error, "equipo") }); }
     finally { setEquipmentMutation(false); }
   };
-  const saveCaseAmount = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (customerId === undefined || !amountTarget || amountMutation) return;
-    const parsedAmount = parseCaseAmount(amountInput);
-    if (parsedAmount === undefined) {
-      setCaseFeedback({ tone: "danger", title: INVALID_AMOUNT_MESSAGE });
-      return;
-    }
-    setAmountMutation(true);
+  const updateCase = async (caseId: number, body: Record<string, unknown>) => {
     setCaseFeedback(null);
-    try {
-      await updateCaseAmount(amountTarget.id, parsedAmount);
-      await refresh();
-      setAmountTarget(null);
-    } catch (error) { setCaseFeedback({ tone: "danger", ...safeError(error, "caso") }); }
-    finally { setAmountMutation(false); }
-  };
-  const updateCase = async (caseId: number, status: string, responsibleId: number | null) => {
-    setCaseFeedback(null);
-    try { await postJson(`/panel/api/cases/${caseId}/update`, { status, responsible_id: responsibleId }); await refresh(); return true; }
+    try { await postJson(`/panel/api/cases/${caseId}/update`, body); await refresh(); return true; }
     catch (error) { setCaseFeedback({ tone: "danger", ...safeError(error, "caso") }); return false; }
   };
   const openCaseEditor = (target: FichaCase | null = activeCase) => {
     if (!target) return;
     setCaseEditTarget(target);
-    setCaseEdit({ status: target.status, responsibleId: target.responsible_id === null ? "" : String(target.responsible_id) });
+    setCaseEdit({ status: target.status, responsibleId: target.responsible_id === null ? "" : String(target.responsible_id), amount: target.amount === null ? "" : String(target.amount) });
     setCaseFeedback(null);
+  };
+  /** The amount the card currently shows for a case, including an assignment still in flight. */
+  const currentResponsibleId = (caseId: number) => responsibleOverride && responsibleOverride.caseId === caseId
+    ? responsibleOverride.userId
+    : activeCase?.id === caseId ? activeCase.responsible_id : null;
+  /**
+   * S6 — assigning is one action, taken in position: the dropdown writes the responsible through the
+   * existing partial update, shows the chosen name while the request is in flight (the optimistic
+   * value), and any rejection discards it so the stored assignment comes back.
+   */
+  const assignCaseResponsible = async (caseId: number, userId: number | null) => {
+    if (responsibleMutation) return;
+    const previousId = currentResponsibleId(caseId);
+    setResponsibleFeedback(null);
+    setResponsibleUndo(null);
+    setResponsibleOverride({ caseId, userId });
+    setResponsibleMutation(true);
+    let written = false;
+    try {
+      await postJson(`/panel/api/cases/${caseId}/update`, { responsible_id: userId });
+      written = true;
+      setResponsibleUndo({ caseId, userId: previousId });
+      await refresh();
+      setResponsibleOverride(null);
+    } catch (error) {
+      // Recovery: only a rejected write rewinds the value; a failed reload keeps what was saved.
+      if (!written) {
+        setResponsibleOverride(null);
+        setResponsibleFeedback({ tone: "danger", ...safeError(error, "caso") });
+      }
+    } finally { setResponsibleMutation(false); }
   };
   const openAmountEditor = (target: FichaCase) => {
-    setAmountInput(target.amount === null ? "" : String(target.amount));
-    setAmountTarget(target);
-    setCaseFeedback(null);
-  };
-  const openInlineCaseEdit = (target: FichaCase, field: "responsible" | "amount") => {
-    setInlineCaseFeedback(null);
-    setInlineCaseEdit({
-      field,
-      caseId: target.id,
-      value: field === "responsible"
-        ? (target.responsible_id === null ? "" : String(target.responsible_id))
-        : (target.amount === null ? "" : String(target.amount)),
-    });
-  };
-  const cancelInlineCaseEdit = () => {
-    if (inlineCaseMutation) return;
-    setInlineCaseEdit(null);
-    setInlineCaseFeedback(null);
+    setAmountEdit({ caseId: target.id, value: target.amount === null ? "" : String(target.amount) });
+    setAmountFeedback(null);
   };
   /**
-   * Inline saves send only the edited field: the card never echoes a status the server may have
-   * moved on, and an omitted field keeps its stored value (`update_case`'s `_UNSET` contract).
+   * S6 — the monto saves from the field itself: Enter or leaving it commits, Escape cancels, and a
+   * value that did not change is never sent (the partial update only carries real edits).
    */
-  const saveInlineCaseEdit = async () => {
-    if (!inlineCaseEdit || inlineCaseMutation) return;
-    const edit = inlineCaseEdit;
-    setInlineCaseFeedback(null);
-    if (edit.field === "amount") {
-      const parsedAmount = parseCaseAmount(edit.value);
-      if (parsedAmount === undefined) { setInlineCaseFeedback({ tone: "danger", title: INVALID_AMOUNT_MESSAGE }); return; }
-      setInlineCaseMutation("amount");
-      try {
-        await updateCaseAmount(edit.caseId, parsedAmount);
-        await refresh();
-        setInlineCaseEdit(null);
-      } catch (error) { setInlineCaseFeedback({ tone: "danger", ...safeError(error, "caso") }); }
-      finally { setInlineCaseMutation(null); }
-      return;
-    }
-    setInlineCaseMutation("responsible");
+  const commitCaseAmount = async (target: FichaCase, raw: string) => {
+    if (amountMutation) return;
+    const parsedAmount = parseCaseAmount(raw);
+    if (parsedAmount === undefined) { setAmountFeedback({ tone: "danger", title: INVALID_AMOUNT_MESSAGE }); return; }
+    if (parsedAmount === (target.amount ?? null)) { setAmountEdit(null); setAmountFeedback(null); return; }
+    setAmountFeedback(null);
+    setAmountMutation(true);
+    let written = false;
     try {
-      await postJson(`/panel/api/cases/${edit.caseId}/update`, { responsible_id: edit.value === "" ? null : Number(edit.value) });
+      await updateCaseAmount(target.id, parsedAmount);
+      written = true;
+      // The field already holds what was saved, so it closes before the reload: a failed refetch
+      // must not look like a failed save.
+      setAmountEdit(null);
       await refresh();
-      setInlineCaseEdit(null);
-    } catch (error) { setInlineCaseFeedback({ tone: "danger", ...safeError(error, "caso") }); }
-    finally { setInlineCaseMutation(null); }
+    } catch (error) { if (!written) setAmountFeedback({ tone: "danger", ...safeError(error, "caso") }); }
+    finally { setAmountMutation(false); }
+  };
+  /** S6 — prioridad had no editor: the chip writes the new value through the same partial update. */
+  const saveCasePriority = async (caseId: number, priority: string) => {
+    if (priorityMutation) return;
+    setPriorityFeedback(null);
+    setPriorityOverride({ caseId, priority });
+    setPriorityMutation(true);
+    try {
+      await postJson(`/panel/api/cases/${caseId}/update`, { priority });
+      await refresh();
+    } catch (error) { setPriorityFeedback({ tone: "danger", ...safeError(error, "caso") }); }
+    finally { setPriorityOverride(null); setPriorityMutation(false); }
   };
   /**
    * F2b (S5): writes exactly the captured values that differ, through the existing client `PATCH`.
@@ -581,7 +653,18 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   };
   const saveCaseEdit = async () => {
     if (!caseEditTarget || !caseEdit.status) return;
-    if (await updateCase(caseEditTarget.id, caseEdit.status, caseEdit.responsibleId ? Number(caseEdit.responsibleId) : null)) setCaseEditTarget(null);
+    const storedAmount = caseEditTarget.amount === null ? "" : String(caseEditTarget.amount);
+    const body: { status: string; responsible_id: number | null; amount?: number | null } = {
+      status: caseEdit.status,
+      responsible_id: caseEdit.responsibleId ? Number(caseEdit.responsibleId) : null,
+    };
+    // The whole-record dialog is the archived rows' route: an untouched monto never travels.
+    if (caseEdit.amount.trim() !== storedAmount) {
+      const parsedAmount = parseCaseAmount(caseEdit.amount);
+      if (parsedAmount === undefined) { setCaseFeedback({ tone: "danger", title: INVALID_AMOUNT_MESSAGE }); return; }
+      body.amount = parsedAmount;
+    }
+    if (await updateCase(caseEditTarget.id, body)) setCaseEditTarget(null);
   };
   const startEvaluation = async (caseId: number) => {
     if (evaluationMutation) return;
@@ -596,11 +679,29 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     try { await postJson(`/panel/api/cases/${caseId}/ack`); await refresh(); }
     catch (error) { setCaseFeedback({ tone: "danger", ...safeError(error, "caso") }); }
   };
-  const saveState = async () => {
-    if (customerId === undefined || !selectedState || selectedState === customer.state || mutation) return;
+  /**
+   * S6 — the state is a field in `Datos del cliente`, not a dialog. A plain transition saves
+   * immediately; a blocking one (it closes the customer and the server may refuse it while open work
+   * exists) states its consequence and asks first, with the same control as the recovery path.
+   */
+  const requestCustomerState = (next: CustomerState) => {
+    if (customer.state === next) return;
+    setStateFeedback(null);
+    if (BLOCKING_CUSTOMER_STATES[next]) { setPendingCustomerState(next); return; }
+    void saveCustomerState(next);
+  };
+  const saveCustomerState = async (next: CustomerState) => {
+    if (customerId === undefined || mutation) return;
     setMutation("state"); setStateFeedback(null);
-    try { await changeClientState(customerId, selectedState); await refresh(); setStateDialogOpen(false); toast.show("Estado guardado"); }
-    catch (error) { setStateFeedback({ tone: "danger", title: error instanceof ApiError && error.status === 400 ? error.detail : safeError(error, "estado").title, ...(error instanceof ApiError && error.status !== 400 ? { detail: undefined } : {}) }); }
+    try {
+      await changeClientState(customerId, next);
+      setPendingCustomerState(null);
+      await refresh();
+      toast.show("Estado guardado");
+    } catch (error) {
+      // The select is controlled by the stored state, so a rejected change simply snaps back.
+      setStateFeedback({ tone: "danger", title: error instanceof ApiError && error.status === 400 ? error.detail : safeError(error, "estado").title });
+    }
     finally { setMutation(null); }
   };
   const saveNote = async () => {
@@ -655,14 +756,13 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     } catch (error) { setProfileFeedback({ tone: "danger", ...safeError(error, "identidad") }); }
     finally { setCustomerMutation(null); }
   };
-  const saveConsent = async () => {
-    if (customerId === undefined || selectedConsent === null || customerMutation) return;
+  const saveConsent = async (next: boolean) => {
+    if (customerId === undefined || customerMutation !== null) return;
     setConsentFeedback(null);
     setCustomerMutation("consent");
     try {
-      await updateCustomerConsent(customerId, selectedConsent);
+      await updateCustomerConsent(customerId, next);
       await refresh();
-      setConsentDialogOpen(false);
       toast.show("Consentimiento actualizado");
     } catch (error) { setConsentFeedback({ tone: "danger", ...safeError(error, "consentimiento") }); }
     finally { setCustomerMutation(null); }
@@ -692,16 +792,18 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const conversationColumns: Column<(typeof history.conversations)[number]>[] = [
     { key: "id", header: "Conversación", render: (row) => `#${row.id}` },
     { key: "state", header: "Estado", render: (row) => <Badge tone={CONVERSATION_TONES[row.state] ?? "neutral"}><Bot aria-hidden="true" />{conversationLabel(row.state)}</Badge> },
-    { key: "summary", header: "Resumen", render: (row) => row.summary ? plainSummary(row.summary) : "—" },
+    // The stored summary may still carry the identity the old contract wrote into it; the ficha
+    // never prints it a second time, so every table reads it through the shared strip first.
+    { key: "summary", header: "Resumen", render: (row) => row.summary ? plainSummary(withoutClientIdentity(row.summary)) : "—" },
     { key: "created", header: "Creada", render: (row) => formatIdentityDate(row.created_at) },
   ];
   const caseColumns: Column<(typeof history.cases)[number]>[] = [
     { key: "id", header: "#", render: (row) => `#${row.id}` },
     { key: "service", header: "Servicio", render: (row) => row.service },
-    { key: "priority", header: "Prioridad", render: (row) => row.priority },
-    { key: "status", header: "Estado", render: (row) => <Badge tone={caseStatusTone(row.status)}>{caseStatusLabel(row.status)}</Badge> },
+    { key: "priority", header: "Prioridad", render: (row) => row.priority ? <Badge tone={priorityTone(row.priority)}>{priorityText(row.priority)}</Badge> : "—" },
+    { key: "status", header: "Estado", render: (row) => <Badge tone={caseScaleTone(row.status)}>{caseScaleLabel(row.status)}</Badge> },
     { key: "amount", header: "Monto CLP", render: (row) => row.amount === null ? "Sin monto registrado" : CLP_FORMAT.format(row.amount) },
-    { key: "summary", header: "Resumen", render: (row) => row.summary ? plainSummary(row.summary) : "—" },
+    { key: "summary", header: "Resumen", render: (row) => row.summary ? plainSummary(withoutClientIdentity(row.summary)) : "—" },
   ];
   const setCaseArchived = async (row: FichaCase) => {
     if (customerId === undefined) return;
@@ -716,8 +818,8 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const archivedCaseColumns: Column<FichaCase>[] = [
     { key: "id", header: "#", render: (row) => `#${row.id}` },
     { key: "service", header: "Servicio", render: (row) => row.service },
-    { key: "priority", header: "Prioridad", render: (row) => row.priority ? <Badge tone="warning">{priorityLabel(row.priority)}</Badge> : "—" },
-    { key: "status", header: "Estado", render: (row) => <Badge tone={caseStatusTone(row.status)}>{caseStatusLabel(row.status)}</Badge> },
+    { key: "priority", header: "Prioridad", render: (row) => row.priority ? <Badge tone={priorityTone(row.priority)}>{priorityText(row.priority)}</Badge> : "—" },
+    { key: "status", header: "Estado", render: (row) => <Badge tone={caseScaleTone(row.status)}>{caseScaleLabel(row.status)}</Badge> },
     { key: "responsible", header: "Responsable", render: (row) => data.users.find((user) => user.id === row.responsible_id)?.username ?? "Sin asignar" },
     { key: "amount", header: "Monto CLP", render: (row) => row.amount === null ? "Sin registrar" : CLP_FORMAT.format(row.amount) },
     { key: "archive", header: "Archivo", render: (row) => <div className="client-ficha__case-archive-actions">{row.archived_at ? <><Badge tone="warning">Archivado</Badge><Button variant="secondary" onClick={() => void setCaseArchived(row)}>Desarchivar</Button></> : !row.is_open ? <Button variant="secondary" onClick={() => void setCaseArchived(row)}>Archivar</Button> : null}</div> },
@@ -735,51 +837,99 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const caseNarrativeText = caseNarrative(caseSummaryText);
   const capturedDifference = capturedDifferenceRows(activeCase?.captured, customer);
   const capturedConversation = capturedOrigin(activeCase?.conversation_id);
-  const activeCaseResponsible = data.users?.find((user) => user.id === activeCase?.responsible_id)?.username ?? "Sin asignar";
-  const activeInlineEdit = activeCase && inlineCaseEdit?.caseId === activeCase.id ? inlineCaseEdit : null;
-  const inlineResponsibleOptions = [{ value: "", label: "Sin asignar" }, ...(data.users ?? []).map((user) => ({ value: String(user.id), label: user.username }))];
+  const activeResponsibleId = activeCase && responsibleOverride?.caseId === activeCase.id ? responsibleOverride.userId : activeCase?.responsible_id ?? null;
+  const responsibleName = (id: number | null) => (data.users ?? []).find((user) => user.id === id)?.username ?? "Sin asignar";
+  const activeCaseResponsible = responsibleName(activeResponsibleId);
+  const activePriority = activeCase && priorityOverride?.caseId === activeCase.id ? priorityOverride.priority : activeCase?.priority ?? null;
+  const activeAmountEdit = activeCase && amountEdit?.caseId === activeCase.id ? amountEdit : null;
   // S2 — the card draws the case, not the client: eyebrow with its status dot, `#id` plus one overflow
-  // menu, the service title, the state and priority chips, one sentence of narrative, and the
-  // responsable and monto facts, both editing in place. What the conversation captured stays
-  // reachable in a collapsed disclosure instead of being printed inline.
+  // menu, the service title, the labelled state and priority chips, one sentence of narrative, and
+  // the responsable and monto controls. S6 (F3): the responsable IS the dropdown, the monto is the
+  // CLP field and the priority is the chip — each one writes its own field in position.
   const activeCaseBody = activeCase ? <>
     <header className="client-ficha__case-head">
       <span className="client-ficha__status-dot" aria-hidden="true" />
       <span className="client-ficha__case-eyebrow">CASO ACTIVO</span>
       <span className="client-ficha__case-id">#{activeCase.id}</span>
-      <Menu trigger="icon" label="Acciones del caso" items={[{ value: "edit", label: "Editar caso", icon: BriefcaseBusiness }, { value: "amount", label: "Definir monto", icon: CircleDollarSign }]} onSelect={(value) => value === "amount" ? openAmountEditor(activeCase) : openCaseEditor(activeCase)} />
+      <Menu trigger="icon" label="Acciones del caso" items={[{ value: "edit", label: "Editar caso", icon: BriefcaseBusiness }]} onSelect={() => openCaseEditor(activeCase)} />
     </header>
     <h2 className="client-ficha__case-title">{sentenceCase(activeCase.service)}</h2>
-    <div className="client-ficha__case-badges">{activeCase.status ? <Badge tone={caseStatusTone(activeCase.status)}>{caseStatusLabel(activeCase.status)}</Badge> : null}{activeCase.priority ? <Badge tone="warning">Prioridad {activeCase.priority}</Badge> : null}{activeCase.emergency ? <Badge tone={activeCase.ack_by === null ? "danger" : "warning"}>{activeCase.ack_by === null ? "Emergencia sin reconocer" : `Emergencia reconocida por ${activeCase.ack_by}`}</Badge> : null}</div>
+    <div className="client-ficha__case-badges">
+      <span className="client-ficha__case-scale">
+        <small>Estado del caso</small>
+        {activeCase.status ? <Badge tone={caseScaleTone(activeCase.status)}>{caseScaleLabel(activeCase.status)}</Badge> : null}
+        {activeCase.emergency ? <Badge tone={activeCase.ack_by === null ? "danger" : "warning"}>{activeCase.ack_by === null ? "Emergencia sin reconocer" : `Emergencia reconocida por ${activeCase.ack_by}`}</Badge> : null}
+      </span>
+      <span className="client-ficha__case-scale">
+        <small>Prioridad</small>
+        <ChipMenu
+          label="Prioridad"
+          value={priorityText(activePriority)}
+          tone={priorityTone(activePriority)}
+          current={PRIORITY_OPTIONS.some((option) => option.value === activePriority) ? activePriority : null}
+          options={PRIORITY_OPTIONS}
+          disabled={priorityMutation || customerId === undefined}
+          onSelect={(value) => void saveCasePriority(activeCase.id, value)}
+        />
+        <LocalFeedback feedback={priorityFeedback} />
+      </span>
+    </div>
     <p className="client-ficha__case-narrative">{caseNarrativeText ? sentenceCase(caseNarrativeText) : "Sin resumen de la conversación"}</p>
     <div className="client-ficha__case-details">
-      <div className={activeInlineEdit?.field === "responsible" ? "client-ficha__case-fact is-editing" : "client-ficha__case-fact"}>
-        {activeInlineEdit?.field === "responsible" ? <div className="client-ficha__case-inline">
-          <Select label="Responsable" size="sm" value={activeInlineEdit.value} disabled={inlineCaseMutation !== null} onChange={(event) => setInlineCaseEdit({ ...activeInlineEdit, value: event.target.value })} options={inlineResponsibleOptions} />
-          <div className="client-ficha__case-inline-actions">
-            <Button variant="tertiary" onClick={cancelInlineCaseEdit} disabled={inlineCaseMutation !== null}>Cancelar</Button>
-            <Button onClick={() => void saveInlineCaseEdit()} disabled={inlineCaseMutation !== null}>{inlineCaseMutation === "responsible" ? "Guardando…" : "Guardar responsable"}</Button>
-          </div>
-          <LocalFeedback feedback={inlineCaseFeedback} />
-        </div> : <>
-          <small>Responsable</small>
-          <Button variant="tertiary" className="client-ficha__case-responsible" aria-label="Cambiar responsable" onClick={() => openInlineCaseEdit(activeCase, "responsible")}>
-            <Avatar name={activeCaseResponsible} /><strong>{activeCaseResponsible}</strong><ChevronDown aria-hidden="true" />
-          </Button>
-        </>}
+      <div className="client-ficha__case-fact">
+        <small>Responsable</small>
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger asChild disabled={responsibleMutation || customerId === undefined}>
+            <button type="button" className="client-ficha__case-responsible" aria-label="Cambiar responsable" aria-haspopup="menu">
+              <Avatar name={activeCaseResponsible} /><strong>{activeCaseResponsible}</strong><ChevronDown aria-hidden="true" />
+            </button>
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content className="menu__content" aria-label="Responsable" align="start">
+              <DropdownMenu.Item className="menu__item" data-current={activeResponsibleId === null ? "true" : undefined} onSelect={() => void assignCaseResponsible(activeCase.id, null)}>
+                {activeResponsibleId === null ? <Check aria-hidden="true" /> : null}Sin asignar
+              </DropdownMenu.Item>
+              {(data.users ?? []).map((user) => <DropdownMenu.Item key={user.id} className="menu__item" data-current={activeResponsibleId === user.id ? "true" : undefined} onSelect={() => void assignCaseResponsible(activeCase.id, user.id)}>
+                {activeResponsibleId === user.id ? <Check aria-hidden="true" /> : null}{user.username}
+              </DropdownMenu.Item>)}
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
+        {responsibleMutation ? <span className="field__helper" role="status">Asignando…</span> : null}
+        {responsibleUndo && !responsibleMutation ? <div className="client-ficha__case-undo">
+          <span className="field__helper">Asignado a {responsibleName(responsibleUndo.userId)}</span>
+          <Button variant="tertiary" className="client-ficha__text-action" onClick={() => void assignCaseResponsible(responsibleUndo.caseId, responsibleUndo.userId)}>Deshacer</Button>
+        </div> : null}
+        <LocalFeedback feedback={responsibleFeedback} />
       </div>
-      <div className={activeInlineEdit?.field === "amount" ? "client-ficha__case-fact is-editing" : "client-ficha__case-fact"}>
-        {activeInlineEdit?.field === "amount" ? <div className="client-ficha__case-inline">
-          <Input label="Monto del servicio" size="sm" type="number" min={0} step={1} suffix="CLP" value={activeInlineEdit.value} disabled={inlineCaseMutation !== null} onChange={(event) => setInlineCaseEdit({ ...activeInlineEdit, value: event.target.value })} />
-          <div className="client-ficha__case-inline-actions">
-            <Button variant="tertiary" onClick={cancelInlineCaseEdit} disabled={inlineCaseMutation !== null}>Cancelar</Button>
-            <Button onClick={() => void saveInlineCaseEdit()} disabled={inlineCaseMutation !== null}>{inlineCaseMutation === "amount" ? "Guardando…" : "Guardar monto"}</Button>
-          </div>
-          <LocalFeedback feedback={inlineCaseFeedback} />
+      <div className="client-ficha__case-fact">
+        <small>Monto del servicio</small>
+        {activeAmountEdit ? <div className="client-ficha__case-inline">
+          <Input
+            label="Monto del servicio"
+            size="sm"
+            type="number"
+            min={0}
+            step={1}
+            suffix="CLP"
+            value={activeAmountEdit.value}
+            disabled={amountMutation}
+            onChange={(event) => setAmountEdit({ ...activeAmountEdit, value: event.target.value })}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") { event.preventDefault(); amountBlurSkip.current = true; void commitCaseAmount(activeCase, activeAmountEdit.value); }
+              if (event.key === "Escape") { event.preventDefault(); amountBlurSkip.current = true; setAmountEdit(null); setAmountFeedback(null); }
+            }}
+            onBlur={() => {
+              if (amountBlurSkip.current) { amountBlurSkip.current = false; return; }
+              if (amountMutation) return;
+              void commitCaseAmount(activeCase, activeAmountEdit.value);
+            }}
+          />
+          <span className="field__helper">Enter para guardar · Esc para cancelar</span>
+          <LocalFeedback feedback={amountFeedback} />
         </div> : <>
-          <small>Monto del servicio</small>
           <strong>{activeCase.amount === null ? "Sin registrar" : CLP_FORMAT.format(activeCase.amount)}</strong>
-          <Button variant="tertiary" className="client-ficha__text-action" aria-label="Cambiar monto" onClick={() => openInlineCaseEdit(activeCase, "amount")}>{activeCase.amount === null ? "Definir monto" : "Editar monto"}</Button>
+          <Button variant="tertiary" className="client-ficha__text-action" aria-label="Cambiar monto" disabled={customerId === undefined} onClick={() => openAmountEditor(activeCase)}>{activeCase.amount === null ? "Definir monto" : "Editar monto"}</Button>
         </>}
       </div>
     </div>
@@ -794,10 +944,10 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
         {capturedDifference.length ? <CapturedDifference rows={capturedDifference} origin={capturedConversation} pending={capturedMutation} feedback={capturedFeedback} onApply={() => void applyCapturedDifference()} /> : null}
       </div>
     </details> : null}
-    <LocalFeedback feedback={caseEditTarget || amountTarget ? null : caseFeedback} />
+    <LocalFeedback feedback={caseEditTarget ? null : caseFeedback} />
   </> : <EmptyState title="Sin caso activo" />;
   const archivedCaseMenu = (row: FichaCase) => (
-    <Menu trigger="icon" label={`Acciones del caso #${row.id}`} items={[{ value: "edit", label: "Editar caso", icon: BriefcaseBusiness }, { value: "amount", label: "Definir monto", icon: CircleDollarSign }]} onSelect={(value) => value === "amount" ? openAmountEditor(row) : openCaseEditor(row)} />
+    <Menu trigger="icon" label={`Acciones del caso #${row.id}`} items={[{ value: "edit", label: "Editar caso", icon: BriefcaseBusiness }]} onSelect={() => openCaseEditor(row)} />
   );
   const customerDataCard = (
     <Card className="client-ficha__data-card">
@@ -808,14 +958,10 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
           trigger="icon"
           label={`Acciones para ${customer.name ?? customer.phone_e164 ?? "cliente"}`}
           items={[
-            { value: "state", label: "Cambiar estado", icon: RefreshCw, disabled: customerId === undefined || customerMutation !== null },
-            { value: "consent", label: "Cambiar consentimiento", icon: ShieldCheck, disabled: customerId === undefined || customerMutation !== null },
             { value: "merge", label: "Fusionar con otro cliente", icon: ArrowLeftRight, tone: "danger", disabled: customerId === undefined || customerMutation !== null },
             { value: "archive", label: customer.archived_at ? "Restaurar" : "Archivar", icon: Archive, tone: "danger", disabled: customerId === undefined || customerMutation !== null },
           ]}
           onSelect={(value) => {
-            if (value === "state") { setSelectedState((customer.allowed_transitions ?? [])[0] ?? null); setStateFeedback(null); setStateDialogOpen(true); }
-            if (value === "consent") { setSelectedConsent(customer.consent_status); setConsentFeedback(null); setConsentDialogOpen(true); }
             if (value === "merge") void openMerge();
             if (value === "archive") customer.archived_at ? void saveArchive() : setArchiveOpen(true);
           }}
@@ -825,19 +971,41 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
         <div><dt>Teléfono</dt><dd>{customer.phone_e164 ?? "—"}<CopyButton value={customer.phone_e164 ?? ""} label="Copiar teléfono" /></dd></div>
         <div><dt>Correo</dt><dd>{customer.email ?? "—"}<CopyButton value={customer.email ?? ""} label="Copiar correo" /></dd></div>
         <div><dt>Dirección</dt><dd>{customer.address ?? "—"}{customer.comuna ? <><br/>{customer.comuna}</> : null}<CopyButton value={[customer.address, customer.comuna].filter(Boolean).join(", ")} label="Copiar dirección" /></dd></div>
-        <div className="client-ficha__customer-state"><dt>Estado del cliente</dt><dd><Badge tone={customerStateTone(customer.state)}>{customerStateLabel(customer.state)}</Badge>{customer.possible_new_cycle ? <Badge tone="warning">Posible nuevo ciclo</Badge> : null}</dd></div>
-        <div><dt>Consentimiento</dt><dd>{customer.consent_status ? "Sí" : "No"}</dd></div>
       </dl>
+      {/* S6 (F3) — estado y consentimiento edit in place: one field each, saved on the spot, no dialog
+          except the confirmation a blocking transition requires. */}
+      <div className="client-ficha__customer-scale">
+        <Select
+          label="Estado del cliente"
+          size="sm"
+          value={customer.state}
+          disabled={customerId === undefined || mutation !== null || (customer.allowed_transitions ?? []).length === 0}
+          onChange={(event) => requestCustomerState(event.target.value as CustomerState)}
+          options={[customer.state, ...(customer.allowed_transitions ?? [])].filter((state, index, all) => all.indexOf(state) === index).map((state) => ({ value: state, label: customerStateLabel(state) }))}
+        />
+        {(customer.allowed_transitions ?? []).length === 0 ? <p className="field__helper">Este cliente no tiene transiciones de estado disponibles.</p> : null}
+        {customer.possible_new_cycle ? <Badge tone="warning">Posible nuevo ciclo</Badge> : null}
+        {pendingCustomerState === null ? <LocalFeedback feedback={stateFeedback} /> : null}
+      </div>
+      <div className="client-ficha__customer-scale">
+        <span className="field__label" id="client-consent-label">Consentimiento</span>
+        <div className="client-ficha__consent" role="radiogroup" aria-labelledby="client-consent-label">
+          <Button type="button" role="radio" aria-checked={customer.consent_status} variant="secondary" className={customer.consent_status ? "client-ficha__consent-option is-selected" : "client-ficha__consent-option"} disabled={customerId === undefined || customerMutation !== null} onClick={() => void saveConsent(true)}>Sí</Button>
+          <Button type="button" role="radio" aria-checked={!customer.consent_status} variant="secondary" className={customer.consent_status ? "client-ficha__consent-option" : "client-ficha__consent-option is-selected"} disabled={customerId === undefined || customerMutation !== null} onClick={() => void saveConsent(false)}>No</Button>
+        </div>
+        <LocalFeedback feedback={consentFeedback} />
+      </div>
     </Card>
   );
   const customerDialogs = <>
-    <ChangeCustomerStateDialog open={stateDialogOpen} onClose={() => setStateDialogOpen(false)} customer={customer} subtitle={`Cliente desde el ${formatIdentityDate(customer.created_at)}`} selectedState={selectedState} onSelect={setSelectedState} onSave={() => void saveState()} busy={mutation !== null || customerId === undefined || selectedState === customer.state} feedback={<LocalFeedback feedback={stateFeedback} />} />
-    <Dialog open={consentDialogOpen} onClose={() => setConsentDialogOpen(false)} title="Cambiar consentimiento" icon={ShieldCheck} description="Registra la elección expresada por el cliente.">
+    <Dialog open={pendingCustomerState !== null} onClose={() => { if (mutation === null) setPendingCustomerState(null); }} title={pendingCustomerState ? BLOCKING_CUSTOMER_STATES[pendingCustomerState].title : "Cambiar estado"} icon={ShieldCheck} description="Este cambio cierra la atención del cliente.">
       <div className="client-ficha-dialog">
-        <div className="client-ficha-dialog__context"><Avatar name={customer.name ?? customer.phone_e164 ?? "Cliente"} /><div><strong>{customer.name ?? customer.phone_e164 ?? "Cliente"}</strong><span>Cliente desde el {formatIdentityDate(customer.created_at)}</span></div><div className="client-ficha-dialog__current"><span>Consentimiento actual</span><Badge tone={customer.consent_status ? "success" : "neutral"}>{customer.consent_status ? "Sí" : "No"}</Badge></div></div>
-        <div className="client-ficha-dialog__options"><strong>Nuevo consentimiento</strong><div role="radiogroup" aria-label="Nuevo consentimiento">{[[true, "Sí", "El cliente acepta ser contactado por la tarde."], [false, "No", "El cliente prefiere no ser contactado."]].map(([value, label, detail]) => <Button key={String(value)} type="button" role="radio" aria-checked={selectedConsent === value} variant="secondary" className={selectedConsent === value ? "client-ficha-dialog__option is-selected" : "client-ficha-dialog__option"} disabled={customerMutation !== null} onClick={() => setSelectedConsent(value as boolean)}><span className="client-ficha-dialog__option-copy"><strong>{label}</strong><span>{detail}</span></span><span className="client-ficha-dialog__radio" aria-hidden="true" /></Button>)}</div></div>
-        <LocalFeedback feedback={consentFeedback} />
-        <footer><Button variant="secondary" onClick={() => setConsentDialogOpen(false)}>Cancelar</Button><Button disabled={customerMutation !== null || customerId === undefined || selectedConsent === null} onClick={() => void saveConsent()}>{customerMutation === "consent" ? "Guardando…" : "Guardar consentimiento"}</Button></footer>
+        <div className="client-ficha-dialog__context"><Avatar name={customer.name ?? customer.phone_e164 ?? "Cliente"} /><div><strong>{customer.name ?? customer.phone_e164 ?? "Cliente"}</strong><span>Cliente desde el {formatIdentityDate(customer.created_at)}</span></div></div>
+        <div className="client-ficha-dialog__current"><span>Estado del cliente</span><Badge tone={customerStateTone(customer.state)}>{customerStateLabel(customer.state)}</Badge><span aria-hidden="true">→</span><Badge tone={customerStateTone(pendingCustomerState ?? customer.state)}>{customerStateLabel(pendingCustomerState ?? customer.state)}</Badge></div>
+        <p className="client-ficha-dialog__warning"><CircleAlert aria-hidden="true" />{pendingCustomerState ? BLOCKING_CUSTOMER_STATES[pendingCustomerState].consequence : null}</p>
+        <p className="field__helper">Puedes volver a cambiarlo desde el mismo control mientras el cliente no tenga casos abiertos ni visitas reservadas.</p>
+        <LocalFeedback feedback={stateFeedback} />
+        <footer><Button variant="secondary" disabled={mutation !== null} onClick={() => setPendingCustomerState(null)}>Cancelar</Button><Button variant="danger" disabled={mutation !== null || customerId === undefined || pendingCustomerState === null} onClick={() => pendingCustomerState ? void saveCustomerState(pendingCustomerState) : undefined}>{mutation === "state" ? "Guardando…" : "Confirmar cambio"}</Button></footer>
       </div>
     </Dialog>
     <Dialog open={profileOpen} onClose={() => setProfileOpen(false)} title="Editar datos del cliente" icon={UserRound} description="Actualiza su información de contacto.">
@@ -875,16 +1043,9 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
         <div className="client-ficha-dialog__case-context"><Avatar name={customer.name ?? customer.phone_e164 ?? "Cliente"}/><div><strong>{customer.name ?? customer.phone_e164 ?? "Cliente"}</strong><span>#{caseEditTarget.id} · {caseEditTarget.service}</span></div></div>
         <Select label="Estado" value={caseEdit.status} onChange={(event) => setCaseEdit({ ...caseEdit, status: event.target.value })} options={[{value:"abierto",label:"Abierto"},{value:"en_evaluacion",label:"En evaluación"},{value:"escalado",label:"Escalado"},{value:"cerrado",label:"Cerrado"}]}/>
         <Select label="Responsable" value={caseEdit.responsibleId} onChange={(event) => setCaseEdit({ ...caseEdit, responsibleId: event.target.value })} options={[{value:"",label:"Sin asignar"},...data.users.map((user) => ({value:String(user.id),label:user.username}))]}/>
+        <Input label="Monto del servicio (CLP)" size="sm" type="number" min={0} step={1} suffix="CLP" value={caseEdit.amount} onChange={(event) => setCaseEdit({ ...caseEdit, amount: event.target.value })} helper="Déjalo en blanco para dejar el caso sin monto registrado." />
         <LocalFeedback feedback={caseFeedback}/><footer><Button variant="secondary" onClick={() => setCaseEditTarget(null)}>Cancelar</Button>{caseEditTarget.emergency && caseEditTarget.ack_by === null ? <Button variant="secondary" onClick={() => void acknowledgeCase(caseEditTarget.id)}>Reconocer</Button> : null}<Button onClick={() => void saveCaseEdit()}>Guardar cambios</Button></footer>
       </div> : null}
-    </Dialog>
-    <Dialog open={amountTarget !== null} onClose={() => setAmountTarget(null)} title="Definir monto del caso" icon={CircleDollarSign} description="Registra el monto del servicio asociado al caso.">
-      <form className="client-ficha-dialog client-ficha-dialog__amount-form" onSubmit={(event) => void saveCaseAmount(event)}>
-        {amountTarget ? <div className="client-ficha-dialog__case-context"><Avatar name={customer.name ?? customer.phone_e164 ?? "Cliente"}/><div><strong>{customer.name ?? customer.phone_e164 ?? "Cliente"}</strong><span>#{amountTarget.id} · {amountTarget.service}</span></div><div className="client-ficha-dialog__current"><span>Monto actual:</span><strong>{amountTarget.amount === null ? "Sin registrar" : CLP_FORMAT.format(amountTarget.amount)}</strong></div></div> : null}
-        <div className="client-ficha-dialog__amount-field"><label htmlFor="case-amount">Monto del servicio</label><div className="client-ficha-dialog__amount"><span aria-hidden="true">$</span><input id="case-amount" type="number" min="0" step="1" value={amountInput} placeholder="0" onChange={(event) => setAmountInput(event.target.value)} /><span aria-hidden="true">CLP</span></div><p className="client-ficha-dialog__helper">Ingresa el monto en pesos chilenos.</p></div>
-        <LocalFeedback feedback={caseFeedback} />
-        <footer><Button type="button" variant="secondary" onClick={() => setAmountTarget(null)}>Cancelar</Button><Button type="submit" disabled={amountMutation}>{amountMutation ? "Guardando…" : "Guardar monto"}</Button></footer>
-      </form>
     </Dialog>
   </>;
 
@@ -950,6 +1111,9 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
               {equipmentData.state === "loading" ? <p role="status">Cargando equipos…</p> : null}
               {equipmentData.state === "error" || equipmentData.state === "denied" ? <StateMessage tone="danger" role="alert" title="No pudimos cargar los equipos" /> : null}
               {equipmentRows.filter((entry) => entry.merged_into_id === null).length ? <>
+                {/* One labelled scale for equipment, so its verification chips are not a third
+                    unlabelled colour scale beside the case state and the client state. */}
+                <span className="client-ficha__scale-label">Verificación del equipo</span>
                 <ul className="client-ficha__equipment-list">
                   {(equipmentExpanded ? equipmentRows : equipmentRows.slice(0, EQUIPMENT_PREVIEW_LIMIT)).map((entry) => <li className="client-ficha__equipment-row" key={entry.id}>
                     <div className="client-ficha__equipment-eyebrow">
@@ -1038,7 +1202,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
               <ul className="table-cards table-cards--mobile client-ficha__archived-cards" aria-label="Lista de casos anteriores">
                 {visibleArchivedCases.map((row) => <li className="table-card__item client-ficha__archived-card" key={row.id}>
                   <div className="client-ficha__archived-card-head"><strong>#{row.id}</strong><span>{row.service}</span>{archivedCaseMenu(row)}</div>
-                  <div className="client-ficha__archived-card-badges">{row.priority ? <Badge tone="warning">{priorityLabel(row.priority)}</Badge> : null}<Badge tone={caseStatusTone(row.status)}>{caseStatusLabel(row.status)}</Badge></div>
+                  <div className="client-ficha__archived-card-badges">{row.priority ? <Badge tone={priorityTone(row.priority)}>{priorityText(row.priority)}</Badge> : null}<Badge tone={caseScaleTone(row.status)}>{caseScaleLabel(row.status)}</Badge></div>
                   {row.archived_at ? <div className="client-ficha__case-archive-actions"><Badge tone="warning">Archivado</Badge><Button variant="secondary" onClick={() => void setCaseArchived(row)}>Desarchivar</Button></div> : !row.is_open ? <Button variant="secondary" onClick={() => void setCaseArchived(row)}>Archivar</Button> : null}
                   <div className="client-ficha__archived-card-facts"><div><small>Responsable</small><strong>{data.users.find((user) => user.id === row.responsible_id)?.username ?? "Sin asignar"}</strong></div><div><small>Monto CLP</small><strong>{row.amount === null ? "Sin registrar" : CLP_FORMAT.format(row.amount)}</strong></div></div>
                 </li>)}

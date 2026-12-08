@@ -149,3 +149,23 @@ disclosure labelled only `Datos capturados en la conversación` — the label no
 chip was orphaned under the action footer instead of sitting with the state and priority chips; and the
 one-sentence narrative started lowercase because it took the raw motive. The narrative fix was observed
 RED (`expected 'el calefón…' to be 'El calefón…'`) before being restored green.
+
+**L12** — F3 was cut short by a worker crash (`process cleanup unconfirmed`, capacity quarantined) after 143
+turns, with the work left uncommitted in the tree. The parent verified and kept it rather than redoing it:
+`tests/unit/test_case_update_priority.py` 6 passed, the ficha suite 101 passed, `npm run build` green, and
+a rendered 1440 screenshot confirms the three controls in position — responsable as a dropdown with the
+assignee and a chevron, `Sin registrar` with `Definir monto`, client state as a select and consent as a
+two-state control, priority editable, no dialogs left for single fields, and every `plainSummary` call
+routed through `withoutClientIdentity`.
+
+**L13** — `priority` needed a backend change: `CaseUpdateBody` accepted `status`, `responsible_id` and
+`amount` only, so the route gained `priority` with an audited `_set_priority`, following the handler's own
+partial-update contract, plus a handler-level test proving a priority-only request leaves the other three
+fields untouched.
+
+**L14** — Visual defects the parent found in the rendered result, carried into the polish unit: the
+`Estado del caso` / emergency / `Prioridad` cluster mixes a chip, another chip and a native select at
+different heights; the reference draws the priority as a chip, so the control should be a chip-dropdown;
+the notes row lost its date and renders a stray glyph under `operador`; and `Ver todo` renders its arrow as
+an underscore-like glyph instead of a real arrow.
+
