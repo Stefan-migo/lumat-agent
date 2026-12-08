@@ -49,6 +49,42 @@ page has one primary action overall.
 record the duplication, the dead gap and the raw-markdown memory. `DESIGN_SYSTEM.md` §client ficha is
 amended in the same change as the layout.
 
+**S10 — Each tab, as the reference draws it.** `ClientFichaTabCases.png`, `ClientFichaTabVisits.png` and
+`ClientFichaTabConversaciones.png` are the authority; the tab strip keeps its four labels and the active
+underline.
+
+- *Casos:* the card `Casos del cliente` with the description `Caso activo e historial de atención.`,
+  holding the S2 case panel; then a separate `Casos anteriores` card, full width under both columns, with
+  the columns `Caso`, `Servicio`, `Prioridad`, `Estado`, `Responsable`, `Monto CLP`, `Acciones` and the
+  footer `Mostrando 1 caso anterior`. The right column carries `Datos del cliente` alone.
+- *Visitas:* `Próximas visitas` (`Visitas pendientes de este cliente.`) and `Historial de visitas`,
+  both with the columns `Fecha y hora`, `Servicio`, `Estado`, `Acciones`; the date cell is the bold
+  `28 sep 2026` line over a muted clock line, `Acciones` is `Reprogramar` with its calendar icon beside
+  the row menu, and the history card closes with `Mostrando 1 visita del historial.`
+- *Conversaciones:* `Conversaciones del cliente` with the columns `Conversación`, `Estado`, `Resumen`,
+  `Creada`, `Acciones` — the state cell pairs the channel icon with its chip, and `Acciones` is
+  `Abrir conversación` beside the row menu; then `Mensajes de la conversación #<id>`
+  (`Historial de mensajes del hilo seleccionado.`) with the columns `Dirección`, `Tipo`, `Mensaje`,
+  `Fecha`, the direction cell a chip carrying its arrow icon, and the footer `Mostrando 2 mensajes`.
+- Every tab renders its loading, empty and error state, and every control in it is reachable by keyboard
+  through the panel's focus ring.
+
+**S11 — Times are 24-hour.** Every clock time on the ficha renders zero-padded 24-hour (`09:00`,
+`13:00`), never `01:00 p. m.`, through one shared formatter; the summary's `Próximas visitas` card uses
+the same one.
+
+**S12 — The header carries the avatar.** The ficha header renders the client's initials in a circle
+before the title, so `PageHeader` gains a leading adornment alongside the existing `titleAdornment`;
+every existing consumer keeps today's rendering.
+
+**S13 — The note row shows its date.** A note with a timestamp renders the panel's short date under its
+author, and the story and Playwright fixtures carry a real `created_at` instead of `null` so that line is
+actually exercised.
+
+**S14 — The chip trigger belongs to the shared `Menu`.** `Menu` gains `trigger="chip"` with a
+`.menu__trigger--chip` rule, and the priority chip uses it instead of composing `Badge` over the menu
+grammar.
+
 ## Phases
 
 **F0** — S9: reconcile the ledger, reverse `-027` / `-028`, record the new findings.
@@ -76,6 +112,24 @@ serializer exposes `origin_thread_id` so the memoria eyebrow names its conversat
 T5 — F2b — S5: `Datos capturados` becomes the difference against the ficha, with its capture date and
 an `Actualizar ficha` action that writes the differing values through the existing client PATCH.
 Commit C6.
+T6 — F3 (delivered) — S6: responsable assigned from a dropdown in position, inline CLP monto with
+`Definir monto`, the priority chip-menu, client state and consent edited inside `Datos del cliente`, and
+`priority` added to `CaseUpdateBody` with the audited `_set_priority` plus the AP-5 no-op guard.
+Commits `626f896ca`, `600aeb2ff`, `c7b13434d`.
+T7 — F4 — this document: S10–S14 and the F4 tasks. Commit C7.
+T8 — F4a — S10 *Casos*: the tab's cards against the reference, its states, and its CSS
+(`.client-ficha-*` selectors only) plus tests. Starts with the shared grid rows those three cards are
+still pinned to. Commit C8.
+T9 — F4b — S10 *Visitas* and S11: the two visit cards against the reference and one shared 24-hour
+formatter, used by the summary's card too, plus tests. Commit C9.
+T10 — F4c — S10 *Conversaciones*: the conversation list and the selected thread's messages against the
+reference, plus tests. Commit C10.
+T11 — F4d — S12: the leading header adornment in `PageHeader` and the ficha's initials circle, with the
+existing consumers pinned unchanged. Commit C11.
+T12 — F4e — S13: note fixtures with a real `created_at` in the story and the Playwright spec.
+Commit C12.
+T13 — F4f — S14: `Menu`'s chip trigger, its CSS rule, and the priority chip migrated onto it. Commit
+C13.
 
 ## Log
 
@@ -184,4 +238,12 @@ viewport; at 390 the cluster wraps to caption-plus-chips pairs with no overflow.
 `.menu__trigger--chip` rule. The priority control reaches the same visual result with the shared `Badge`
 over the panel's own menu grammar, which is what the existing tests pin. Worth a shared-primitive unit if
 another surface needs a chip trigger.
+
+**L17** — Owner's delivery decision for F4, verbatim: «Todo F4 en un worktree, commits por unidad».
+Worktree `../lumat-agent-odd-clientes-ficha-f4` on `odd/clientes-ficha-f4`, one commit per task; whether
+it ships as one PR or two is decided by the diff size at the end. The three tab references were read at
+1440 and transcribed into S10 so a worker does not have to interpret them: the Casos tab keeps the case
+panel beside `Datos del cliente` with `Casos anteriores` spanning both columns, both visit tables put a
+bold date over a clock line with `Reprogramar` as the row action, and the conversations tab pairs the
+channel icon with the state chip and gives the selected thread its own messages card.
 
