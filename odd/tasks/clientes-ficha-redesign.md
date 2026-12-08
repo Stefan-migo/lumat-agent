@@ -247,3 +247,26 @@ panel beside `Datos del cliente` with `Casos anteriores` spanning both columns, 
 bold date over a clock line with `Reprogramar` as the row action, and the conversations tab pairs the
 channel icon with the state chip and gives the selected thread its own messages card.
 
+
+**L18** — T8–T11 landed as `315f2b862` (410 authored lines): the three tabs to S10, S11 completed, and
+S12. Verified by the parent on the rendered page at 1440 through the worktree's Storybook, one tab at a
+time against its reference: `Casos del cliente` with its description and `Casos anteriores` across both
+columns with the seven reference columns and `Mostrando 1 caso anterior`; `Reprogramar` plus the row menu
+on the upcoming visits and the `Acciones` column on the history with `Mostrando 1 visita del historial.`;
+the conversations list with the channel glyph and its chip, and the thread's own card with
+`Dirección | Tipo | Mensaje | Fecha` and `Mostrando 2 mensajes`, rendered by intercepting the thread
+request so the messages table was actually exercised. `npm run build` exit 0 and the whole `vitest` suite
+125 files / 1592 tests green on the committed tree.
+
+Two parent corrections over the worker's delivery, both against the reference: `Archivar` / `Desarchivar`
+were a second visible button inside `Acciones`, so they moved into the row menu and the archived state
+became a chip in `Estado` — one control per row, as the reference draws it; and the last twelve-hour path
+on the ficha, the `Historial del cliente` dialog's visit `Fecha`, now formats through `messageWhen`, which
+let `formatDateTime` and its `dateStyle/timeStyle: short` formatter go. S11 stays a test rather than a
+fix for the visit cards, which already rendered 24-hour.
+
+Accepted deviations, recorded: the conversation row's menu carries `Copiar enlace` (the reference draws
+a menu with no items, and opening the thread is already the row button); `Estado` tones keep the panel's
+own vocabulary (`Atención humana` neutral, `Saliente` neutral) instead of the reference's uniform green;
+and the ficha now always requests `include_archived_cases=true`, so every read is a little heavier than
+the previous opt-in call — the reference lists the archived cases without a control that hides them.
