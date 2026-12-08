@@ -1,0 +1,111 @@
+# ODD: clientes-ficha-redesign
+
+Goal: bring the client ficha (`/panel/app/clients/<id>`) to the reference design
+(`refs/Diseño Lumat/Clientes/ClientFicha.png`), removing the four-fold duplication of client data and
+the broken desktop layout. Branch `odd/clientes-ficha-redesign`; worktree
+`../lumat-agent-odd-clientes-ficha-redesign`.
+
+## Specs
+
+**S1 — Reference layout.** Left column (`1.7fr`): `Caso activo`, `Memoria del cliente`, `Notas`,
+`Próximas visitas`. Right column (`1fr`): `Datos del cliente`, `Equipos`, `Historial del cliente`. The
+current page has the columns inverted. Both columns are independent: no card is pinned to a shared grid
+row, so no band of dead space may appear between the last card of one column and the next.
+
+**S2 — Caso activo, as the reference draws it.** Eyebrow `CASO ACTIVO` with a status dot, `#<id>` and a
+single overflow menu on the right; the case title is the service or motive in sentence case; the state
+and priority chips sit under it; the narrative is ONE sentence. Below it, in two columns: `Responsable`
+(avatar + name + chevron) and `Monto del servicio` (the value, or `Sin registrar` with a `Definir monto`
+action), then `Editar caso` with a pencil. The card does not render the client identity and does not
+render a `Datos capturados` table.
+
+**S3 — One place for contact data.** `Datos del cliente` is the only surface showing phone, email and
+address (each copyable), plus the divider and `Estado del cliente` / `Consentimiento`. It carries ONE
+`Editar` with a pencil in its own header — not one edit affordance per row.
+
+**S4 — Memoria as an extract.** The card keeps its count and `Ver todo →`. Each row is one line: an
+eyebrow naming the source (`CONVERSACIÓN #<id>`), the short text, and a state chip. Markdown is
+rendered through the existing `shared/Markdown.tsx`, never printed as raw text with literal `**`.
+
+**S5 — Captured data is a difference, not a copy.** What the conversation captured surfaces only where
+it differs from the ficha, with the date it was captured and an `Actualizar ficha` action; identical
+values are not repeated. (The reference shows no captured table at all.)
+
+**S6 — Single fields edit in place.** Responsable assigns from a dropdown in position; monto edits
+inline with CLP; prioridad is a chip-dropdown; estado and consentimiento edit inside `Datos del
+cliente`. Dialogs remain only for merge, archive and schedule flows. The backend already accepts
+partial updates (`app/panel/api/routes/cases.py:43-46`), so a dialog for one field is UI cost only.
+
+**S7 — One primary per surface.** The equipment card's action cluster (`Editar equipo`, `Confirmar
+identificación`, `Vincular mención`) collapses to the reference's shape: one primary plus a menu. The
+page has one primary action overall.
+
+**S8 — Shared header.** The page renders through `PageFrame`: title = customer name, subtitle =
+`Cliente desde <date>`, per `DESIGN_SYSTEM.md:394,398-399`. No hand-rolled identity block.
+
+**S9 — Ledger and doc.** `odd/analysis/clientes/findings.md` is reconciled: the rows already shipped
+(`clientes-011`, `-012`, `-014`, `-017`) are recorded as such, and `clientes-027` / `clientes-028`
+(which asked for the dialogs the owner now rejects) are explicitly reversed with the reason. New rows
+record the duplication, the dead gap and the raw-markdown memory. `DESIGN_SYSTEM.md` §client ficha is
+amended in the same change as the layout.
+
+## Phases
+
+**F0** — S9: reconcile the ledger, reverse `-027` / `-028`, record the new findings.
+**F1** — S1, S2, S3, S4, S7, S8: layout and card composition to the reference, web only.
+**F2** — S5: deduplication in origin. Touches `agent/prompts/*` (shape surface: full backend suite) and
+must keep the parser tolerant to summaries already stored with the identity inside.
+**F3** — S6: the whole in-place editing model and one status vocabulary.
+**F4** — The remaining tabs (`Casos`, `Visitas`, `Conversaciones`) against `ClientFichaTabCases.png`,
+`ClientFichaTabVisits.png`, `ClientFichaTabConversaciones.png`, plus loading, empty, error and keyboard
+states. F4 also carries the consistency items F1 left measured: the visit time renders as `01:00 p. m.`
+while the reference and the rest of the panel use 24-hour `13:00`; the header still has no avatar circle;
+and `Ver todo` renders its arrow glyph awkwardly.
+
+## Tasks
+
+T1 — F0 — `odd/analysis/clientes/findings.md`: reconciliation section plus new rows. Commit C1.
+T2 — F1 — `ClientFicha.tsx` / `ClientMemories.tsx` / `primitives.css` (`.client-ficha-*` selectors only)
+plus their tests: two independent columns in the reference order; caso activo card per S2 (without the
+captured table); `Datos del cliente` with a single `Editar`; memoria as an extract; equipment card
+collapsed. Commit C2.
+T3 — F1 — `web/DESIGN_SYSTEM.md` §client ficha amendment. Commit C3.
+
+## Log
+
+**L1** — user, verbatim: «necesito trabajar en todo lo que es la utilización, perdón, el UI/UX del panel
+del cliente, o sea la página, la ficha del cliente, perdón. Si bien no está del todo mal, tiene muchos
+errores sobre todo en la versión desktop. […] hay que mejorar esa UI/UX. Todavía sigue medio primitivo.
+¿Podrías ayudarme a llevarlo a una versión UI/UX user-friendly, fácil de manejar y que tenga la
+consistencia? […] al editar, al asignar un responsable y apretar en el botón editar, se abre todo un
+embrollo en vez de simplemente tener un dropdown button ahí y asignar a alguien directamente y de forma
+dinámica y no tener que abrir una especie de modal para registrar al responsable o al monto de servicio.
+[…] en el caso activo […] está el resumen de la conversación, están los datos del cliente, después
+están los datos capturados. Y además una ficha del cliente con los datos. Entonces los datos se están
+repitiendo tres veces. Es absurdo. Y además en la versión desktop está ese espacio entre los datos del
+cliente y la memoria que rompe completamente el layout.»
+
+**L2** — Decision: «El rediseño completo por fases» (F0→F4), one PR per phase.
+
+**L3** — Evidence for the four-fold duplication: the case summary string is composed server-side with
+the client identity inside it (`agent/prompts/summary.md`, `app/chat/nodes/summary.py:132`), the ficha
+re-parses it (`ConversationSummary.tsx:19`), and the memo card prints the same `conversation.summary`
+verbatim (`app/services/tukulpan.py:846-862` → `ClientMemories.tsx:85`).
+
+**L4** — Evidence for the dead gap: `primitives.css:738-740` pins the data card to grid row 1 and starts
+the left column in row 2 while the right column spans rows 1–2, so row 1 stretches and the leftover band
+sits between `Datos del cliente` and `Memoria del cliente`.
+
+**L5** — The reference contradicts two of the parent's first impressions and wins: it keeps client state
+and consent inside `Datos del cliente` (not as header chips), and it has no captured-data table. The
+specs above follow the reference.
+
+**L6** — F1 delivered by a worker, reviewed by the parent against the reference screenshot. The two
+columns now follow the reference and the dead band is gone: `primitives.css:738-740` pinning was removed
+and both columns are independent. Accepted deviations, all recorded: the memoria eyebrow falls back to
+`MEMO DEL CLIENTE` because `app/panel/api/serializers.py:641` does not expose `origin_thread_id` (a
+one-line F2 change makes `CONVERSACIÓN #<id>` real); the page header has no avatar circle because
+`PageHeader.titleAdornment` renders after the title; `Datos del cliente` keeps the customer-actions menu
+beside `Editar` because state, consent, merge and archive have no home in the reference and capability
+may not be removed. The Casos tab still pins its cards to shared rows — F4 scope, excluded on purpose
+from the no-pinning contract test.
