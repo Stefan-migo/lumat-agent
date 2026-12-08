@@ -24,7 +24,7 @@ import { EmptyState } from "../shared/EmptyState";
 import { PageFrame } from "../shared/PageFrame";
 import { StateMessage } from "../shared/StateMessage";
 import { Markdown } from "../shared/Markdown";
-import { ConversationSummary } from "../shared/ConversationSummary";
+import { ConversationSummary, parseSummary, withoutClientIdentity } from "../shared/ConversationSummary";
 import { capturedFieldRows } from "../shared/capturedFields";
 import { plainSummary } from "../shared/markdownText";
 import { ChangeCustomerStateDialog } from "../shared/ChangeCustomerStateDialog";
@@ -150,32 +150,22 @@ const sentenceCase = (value: string) => {
   const text = value.trim();
   return text ? text.charAt(0).toLocaleUpperCase("es-CL") + text.slice(1) : text;
 };
-/** The identity clause the summary contract writes first: `Cliente: <name>.` (`agent/prompts/summary.md`). */
-const IDENTITY_CLAUSE = /^cliente\s*:\s*[^.;]*(?:[.;]\s*|$)/i;
 /** Where the motive sentence ends and another labelled section starts. */
 const SUMMARY_SECTION_TAIL = /[\s,;.!?](?:clasificaci[oó]n|siguiente paso|datos capturados|escalada|intenci[oó]n|conversaci[oó]n)\s*:/iu;
 /** A leading section label that is not part of the sentence itself. */
 const SUMMARY_SECTION_HEAD = /^(?:datos capturados|clasificaci[oó]n(?: del caso)?|siguiente paso|conversaci[oó]n|escalada|intenci[oó]n)\s*:\s*/iu;
 /**
- * One sentence of narrative for the case card (S2). The stored summary is composed server-side with
- * the client identity inside it, so the identity clause is dropped and the motive is read from its
- * own segment; F2 removes the duplication at its origin. Everything the parse drops stays reachable
- * in the captured-data disclosure, so nothing is lost.
+ * One sentence of narrative for the case card (S2). The motive is read from its own segment, so the
+ * narrative reads the same whether the summary was stored before F2a (identity block first) or after
+ * it: the card prints the client in `Datos del cliente`, never a second time inside the case.
+ * Everything the parse drops stays reachable in the captured-data disclosure, so nothing is lost.
  */
-/**
- * The summary without the identity clause the contract writes first: the card prints the client in
- * `Datos del cliente`, never a second time inside the case.
- */
-const withoutIdentity = (summary: string) => summary.replace(IDENTITY_CLAUSE, "").trim();
 const caseNarrative = (summary: string | null | undefined): string | null => {
   if (!summary) return null;
-  let text = plainSummary(summary).replace(IDENTITY_CLAUSE, "");
-  const motive = text.match(/^motivo\s*:\s*/iu);
-  if (motive) {
-    text = text.slice(motive[0].length);
-    const tail = text.search(SUMMARY_SECTION_TAIL);
-    if (tail !== -1) text = text.slice(0, tail);
-  }
+  const motive = parseSummary(summary).find((segment) => segment.label === "Motivo");
+  let text = motive ? motive.value : plainSummary(withoutClientIdentity(summary));
+  const tail = text.search(SUMMARY_SECTION_TAIL);
+  if (tail !== -1) text = text.slice(0, tail);
   const sentence = (text.split(/(?<=[.!?])\s+/u)[0] ?? "").replace(SUMMARY_SECTION_HEAD, "");
   return sentence.trim().replace(/[.;,:\s]+$/u, "") || null;
 };
@@ -679,7 +669,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     { key: "created", header: "Fecha", render: (row) => messageWhen(row.created_at) },
   ];
   const caseSummaryText = activeCase?.summary?.trim() ?? "";
-  const caseCapturedText = withoutIdentity(caseSummaryText);
+  const caseCapturedText = withoutClientIdentity(caseSummaryText);
   const caseNarrativeText = caseNarrative(caseSummaryText);
   const hasCapturedRows = capturedFieldRows(activeCase?.captured).length > 0;
   const activeCaseResponsible = data.users?.find((user) => user.id === activeCase?.responsible_id)?.username ?? "Sin asignar";

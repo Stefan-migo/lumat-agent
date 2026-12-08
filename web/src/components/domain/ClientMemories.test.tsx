@@ -36,6 +36,22 @@ describe('ClientMemories', () => {
     expect(screen.getByText('CONVERSACIÓN #4')).toBeInTheDocument();
   });
 
+  it('names the conversation the row was captured from', () => {
+    // The panel serializer exposes `origin_thread_id`, so the eyebrow names the real source
+    // instead of falling back to the memory type.
+    render(<ClientMemories memories={[{ ...memo, origin_thread_id: '42' }]} compact />);
+
+    expect(screen.getByText('CONVERSACIÓN #42')).toBeInTheDocument();
+    expect(screen.queryByText('MEMO DEL CLIENTE')).not.toBeInTheDocument();
+  });
+
+  it('keeps the type eyebrow for a memory captured outside a conversation', () => {
+    render(<ClientMemories memories={[{ ...memo, origin_thread_id: null }]} compact />);
+
+    expect(screen.getByText('MEMO DEL CLIENTE')).toBeInTheDocument();
+    expect(screen.queryByText(/CONVERSACIÓN/)).not.toBeInTheDocument();
+  });
+
   it('renders emphasis instead of literal asterisks', () => {
     const marked = { ...memo, contenido: 'El cliente **prefiere** contacto por la tarde.' };
     render(<ClientMemories memories={[marked]} compact />);

@@ -338,6 +338,30 @@ describe("ClientFicha page grammar", () => {
     expect(card.textContent).not.toContain("Marcela Fuentes");
   });
 
+  // F2a (S5) stopped the summary contract from writing the identity at its origin; rows stored
+  // before that still carry it, so the ficha must read both shapes the same way.
+  it.each([
+    ["pre-F2a", "Cliente: Marcela Fuentes (telefono +56911112222)\nConversacion 101, turno 3\nIntencion: Calefón no enciende desde ayer.\nClasificacion del caso: urgente\nSiguiente paso: coordinar visita"],
+    ["current", "Conversacion 101, turno 3\nIntencion: Calefón no enciende desde ayer.\nClasificacion del caso: urgente\nSiguiente paso: coordinar visita"],
+  ])("reads the %s summary shape as one motive sentence without the identity", (_shape, summary) => {
+    const shaped = {
+      ...ficha,
+      history: { ...ficha.history, cases: ficha.history.cases.map((row) => row.id === 2 ? { ...row, summary } : row) },
+    };
+    render(<ClientFicha data={shaped} memories={memories} />);
+
+    expect(document.querySelector(".client-ficha__case-narrative")?.textContent).toBe("Calefón no enciende desde ayer");
+    const card = document.querySelector(".client-ficha__case-card") as HTMLElement;
+    expect(card.textContent).not.toContain("Marcela Fuentes");
+    expect(card.textContent).not.toContain("+56911112222");
+    // The extract segments the same fields in both shapes, and the identity never becomes a row.
+    const extract = document.querySelector(".client-ficha__case-summary") as HTMLElement;
+    expect(within(extract).queryByText("Cliente", { selector: "dt" })).not.toBeInTheDocument();
+    expect(extract.textContent).not.toContain("Marcela Fuentes");
+    expect(extract.textContent).not.toMatch(/intenci[oó]n\s*:/iu);
+    expect(within(extract).getByText("Motivo", { selector: "dt" })).toBeInTheDocument();
+  });
+
   it("renders active case facts and keeps it out of the archive", async () => {
     const user = userEvent.setup();
     render(<ClientFicha data={ficha} memories={memories} />);
