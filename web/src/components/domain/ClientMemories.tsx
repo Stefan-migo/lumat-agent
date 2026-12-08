@@ -6,6 +6,7 @@ import { Textarea } from "../primitives/Textarea";
 import type { Column } from "../shared/DataTable";
 import { DataTable } from "../shared/DataTable";
 import { EmptyState } from "../shared/EmptyState";
+import { Markdown } from "../shared/Markdown";
 import { memoryStatusLabel, memoryStatusTone, memoryTypeLabel, memoryTypeTone } from "../shared/toneMaps";
 import type { Memory, MemoryRelation, MemoryRelationKind } from "../../types";
 
@@ -24,7 +25,17 @@ export interface ClientMemoriesProps {
   compact?: boolean;
   onViewAll?: () => void;
   bare?: boolean;
+  /** Conversation the extract was captured from, when the API can name it. A memory row carries no
+   *  source thread of its own (`to_memory_dict` omits `origin_thread_id`), so this stays optional:
+   *  without it the eyebrow names the memory type instead of guessing a conversation. */
+  sourceConversationId?: number | null;
 }
+
+/** Eyebrow naming where the extract came from; never a conversation id the row does not carry. */
+const sourceEyebrow = (memory: Memory, sourceConversationId?: number | null) =>
+  sourceConversationId != null
+    ? `CONVERSACIÓN #${sourceConversationId}`
+    : memoryTypeLabel(memory.tipo).toLocaleUpperCase("es-CL");
 
 /** Ficha memories panel (MEM-6): list + edit + delete + mark(pin) over the
  *  customer's `scope='customer'` memories. Reuses primitives (Card,
@@ -40,6 +51,7 @@ export function ClientMemories({
   compact = false,
   onViewAll,
   bare = false,
+  sourceConversationId,
 }: ClientMemoriesProps) {
   const [draft, setDraft] = useState("");
   const [resolvingId, setResolvingId] = useState<number | null>(null);
@@ -80,7 +92,15 @@ export function ClientMemories({
 
   const content = <>
       {compact ? <header className="client-ficha__card-heading"><div className="client-ficha__memory-title"><h2>Memoria del cliente</h2><Badge>{memories.length}</Badge></div><Button className="client-ficha__text-action" onClick={onViewAll}>Ver todo →</Button></header> : null}
-      {featuredMemo ? (
+      {featuredMemo && compact ? (
+        // One row, one line (S4): the source eyebrow, the rendered extract, its state chip.
+        <article className="client-memories__memo">
+          <p className="client-memories__memo-source">{sourceEyebrow(featuredMemo, sourceConversationId)}</p>
+          <div className="client-memories__memo-text"><Markdown content={featuredMemo.contenido} /></div>
+          <span className="client-memories__memo-state"><Badge tone={memoryStatusTone(featuredMemo.status)}>{memoryStatusLabel(featuredMemo.status)}</Badge></span>
+        </article>
+      ) : null}
+      {featuredMemo && !compact ? (
         <div className="client-memories__memo">
           <p className="client-memories__memo-text">{featuredMemo.contenido}</p>
           <div>{!compact ? <Badge tone={memoryTypeTone(featuredMemo.tipo)}>{memoryTypeLabel(featuredMemo.tipo)}</Badge> : null}<Badge tone={memoryStatusTone(featuredMemo.status)}>{memoryStatusLabel(featuredMemo.status)}</Badge></div>

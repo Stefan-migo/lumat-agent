@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ApiError, apiFetch, addClientNote, archiveCase, cancelAppointment, changeClientState, closeAppointment, deleteClientNote, postJson, resolveMemoryRelation, unarchiveCase, updateCaseAmount, updateCustomerProfile, updateCustomerConsent, archiveCustomer, unarchiveCustomer, createClientEquipment, updateClientEquipment, updateClientNote, listClientEquipment, confirmClientEquipment, linkClientEquipment, listLinkedEquipmentMentions, fetchClients, getConversation, previewClientMerge, mergeClient } from "../../api";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { ClientFicha } from "./ClientFicha";
 import { ToastProvider } from "../primitives/Toast";
 import type { ClientFichaResponse, ConversationThread, Memory } from "../../types";
@@ -76,13 +78,33 @@ describe("ClientFicha equipment", () => {
     vi.mocked(listClientEquipment).mockResolvedValue({ equipment: [equipment[0]] });
     render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
 
-    await user.click(await screen.findByRole("button", { name: "Editar equipo" }));
+    await user.click(await screen.findByRole("button", { name: "Acciones del equipo #11" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Editar equipo" }));
     const dialog = screen.getByRole("dialog");
     await user.clear(within(dialog).getByLabelText("Marca (opcional)"));
     await user.type(within(dialog).getByLabelText("Marca (opcional)"), "Bosch renovado");
     await user.click(within(dialog).getByRole("button", { name: "Guardar equipo" }));
 
     expect(updateClientEquipment).toHaveBeenCalledWith(7, 11, { equipment_type: "calefont", brand: "Bosch renovado", model: "Therm 5600", age: "5 años", details: "Calefont Bosch, instalado hace cinco años" });
+  });
+
+  it("keeps one primary row action and moves the rest into the row menu", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listClientEquipment).mockResolvedValue({ equipment });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const section = await screen.findByRole("region", { name: "Equipos" });
+    const pendingRow = section.querySelectorAll(".client-ficha__equipment-row")[1] as HTMLElement;
+    const cluster = pendingRow.querySelector(".client-ficha__equipment-actions") as HTMLElement;
+    // One visible action plus one overflow trigger — never a toolbar per row.
+    expect(cluster.querySelectorAll("button")).toHaveLength(2);
+    expect(cluster.querySelectorAll("button.btn")).toHaveLength(1);
+    expect(within(cluster).getByRole("button", { name: "Confirmar identificación" })).toBeInTheDocument();
+    expect(within(cluster).queryByRole("button", { name: "Editar equipo" })).not.toBeInTheDocument();
+
+    await user.click(within(cluster).getByRole("button", { name: "Acciones del equipo #12" }));
+    expect(await screen.findByRole("menuitem", { name: "Editar equipo" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Vincular mención" })).toBeInTheDocument();
   });
 
   it("bounds equipment to five rows and reveals every item on request", async () => {
@@ -118,7 +140,9 @@ describe("ClientFicha equipment", () => {
     expect(within(section).getByText("Sin verificar")).toBeInTheDocument();
     await user.click(within(section).getAllByRole("button", { name: "Confirmar identificación" })[0]);
     expect(confirmClientEquipment).toHaveBeenCalledWith(7, 12);
-    await user.click(within(section).getAllByRole("button", { name: "Vincular mención" })[0]);
+    // `Vincular mención` left the row for the menu: the row keeps one primary action (S7).
+    await user.click(within(section).getByRole("button", { name: "Acciones del equipo #12" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Vincular mención" }));
     const dialog = screen.getByRole("dialog", { name: "Vincular mención" });
     expect(within(dialog).getByRole("option", { name: /Bosch/ })).toBeInTheDocument();
     expect(within(dialog).queryByRole("option", { name: /Tiene una caldera/ })).not.toBeInTheDocument();
@@ -135,7 +159,8 @@ describe("ClientFicha equipment", () => {
     render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
 
     const section = await screen.findByRole("region", { name: "Equipos" });
-    await user.click(within(section).getByRole("button", { name: "Ver menciones vinculadas" }));
+    await user.click(within(section).getByRole("button", { name: "Acciones del equipo #11" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Ver menciones vinculadas" }));
     expect(await within(section).findByText(/Conversación #5.*Vinculada por oper/)).toBeInTheDocument();
     expect(within(section).getByText("Tiene una caldera antigua")).toBeInTheDocument();
   });
@@ -208,6 +233,9 @@ function desktopOnly<T extends HTMLElement>(elements: T[]): T[] {
   return elements.filter((element) => element.closest(".table-card__desktop"));
 }
 
+// The layout contract is CSS, so the test reads the page's own stylesheet rather than a mock.
+const primitivesCss = readFileSync(resolve(process.cwd(), "src/components/primitives/primitives.css"), "utf-8");
+
 describe("ClientFicha page grammar", () => {
   beforeEach(() => vi.clearAllMocks());
   afterEach(() => vi.restoreAllMocks());
@@ -238,6 +266,76 @@ describe("ClientFicha page grammar", () => {
     expect(screen.queryByRole("heading", { name: "Casos anteriores" })).not.toBeInTheDocument();
     expect(screen.getByRole("tablist", { name: "Secciones de la ficha del cliente" })).toBeInTheDocument();
     expect(container.querySelector('ol[aria-label="Ciclo de vida de visitas"]')).toBeNull();
+  });
+
+  it("orders the two independent columns as the reference draws them", () => {
+    const { container } = render(<ClientFicha data={ficha} memories={memories} />);
+
+    const left = container.querySelector(".client-ficha__column--main") as HTMLElement;
+    const right = container.querySelector(".client-ficha__column--side") as HTMLElement;
+    expect(left).not.toBeNull();
+    expect(right).not.toBeNull();
+
+    // Left column, reference order: caso activo → memoria → notas → próximas visitas.
+    expect(Array.from(left.querySelectorAll(":scope > .card")).map((card) => card.className)).toEqual([
+      "card client-ficha__case-card",
+      "card client-ficha__memory-card",
+      "card client-ficha__notes-card",
+      "card client-ficha__upcoming-card",
+    ]);
+    // Right column, reference order: datos del cliente → equipos → historial del cliente.
+    const rightCards = Array.from(right.children).map((child) => (child.className ?? "").toString());
+    expect(rightCards[0]).toContain("detail-region__rail");
+    expect(rightCards[1]).toBe("client-ficha__equipment-slot");
+    expect(right.querySelector(".client-ficha__data-card")).not.toBeNull();
+    expect(right.querySelector(".client-ficha__equipment-card")).not.toBeNull();
+    expect(right.querySelector(".client-ficha__history-entry")).not.toBeNull();
+
+    // Each card lives in exactly one column, and the data card only in the right one.
+    expect(left.querySelector(".client-ficha__data-card")).toBeNull();
+    expect(right.querySelector(".client-ficha__case-card")).toBeNull();
+  });
+
+  it("never pins a summary card to a shared grid row", () => {
+    const rules = [...primitivesCss.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, selector, body]) => ({ selector, body }));
+    const summaryLayout = rules.filter((rule) => !rule.selector.includes("--cases")
+      && /\.detail-region|\.client-ficha__column|\.client-ficha__case-card|\.client-ficha__data-card|\.client-ficha__summary-column/.test(rule.selector));
+    // The contract exists and pins nothing: pinning a card to a shared row is what produced the band
+    // of dead space between `Datos del cliente` and `Memoria del cliente`.
+    expect(summaryLayout.length).toBeGreaterThan(0);
+    expect(summaryLayout.filter((rule) => /grid-row\s*:/.test(rule.body))).toEqual([]);
+  });
+
+  it("carries exactly one Editar control inside Datos del cliente", () => {
+    render(<ClientFicha data={ficha} memories={memories} />);
+
+    const card = document.querySelector(".client-ficha__data-card") as HTMLElement;
+    expect(within(card).getAllByRole("button", { name: "Editar" })).toHaveLength(1);
+    expect(within(card).getAllByRole("button", { name: /^Editar\b/ })).toHaveLength(1);
+  });
+
+  it("draws the case card as the reference does: eyebrow, sentence narrative, no client identity", () => {
+    const structured = {
+      ...ficha,
+      history: {
+        ...ficha.history,
+        cases: ficha.history.cases.map((row) => row.id === 2
+          ? { ...row, summary: "Cliente: Marcela Fuentes. Motivo: Calefón no enciende desde ayer. Datos capturados: modelo antiguo. Clasificación del caso: urgente. Siguiente paso: coordinar visita." }
+          : row),
+      },
+    };
+    render(<ClientFicha data={structured} memories={memories} />);
+
+    const card = document.querySelector(".client-ficha__case-card") as HTMLElement;
+    expect(within(card).getByText("CASO ACTIVO")).toBeInTheDocument();
+    expect(card.querySelector(".client-ficha__status-dot")).not.toBeNull();
+    expect(within(card).getByText("#2")).toBeInTheDocument();
+    expect(card.querySelectorAll(".menu__trigger--icon")).toHaveLength(1);
+    // ONE sentence, taken from the motive.
+    const narrative = card.querySelector(".client-ficha__case-narrative") as HTMLElement;
+    expect(narrative.textContent).toBe("Calefón no enciende desde ayer");
+    // The card never prints the client identity: that is `Datos del cliente`'s job.
+    expect(card.textContent).not.toContain("Marcela Fuentes");
   });
 
   it("renders active case facts and keeps it out of the archive", async () => {
@@ -309,7 +407,7 @@ describe("ClientFicha page grammar", () => {
     expect(within(archive).getByText("Mostrando 1–1 de 1 casos anteriores")).toBeInTheDocument();
   });
 
-  it("renders the active case summary as markdown and keeps conversation options plain", async () => {
+  it("keeps the captured extract behind a collapsed disclosure and conversation options plain", async () => {
     const withMarkdown = {
       ...ficha,
       history: {
@@ -325,6 +423,11 @@ describe("ClientFicha page grammar", () => {
     const user = userEvent.setup();
     render(<ClientFicha data={withMarkdown} memories={memories} />);
 
+    // Nothing is lost: the captured extract is reachable, collapsed, under its own name (S2/S3).
+    const disclosure = document.querySelector('.client-ficha__case-captured') as HTMLDetailsElement;
+    expect(disclosure).not.toBeNull();
+    expect(disclosure.open).toBe(false);
+    expect(within(disclosure).getByText('Datos capturados en la conversación')).toBeInTheDocument();
     const summary = document.querySelector('.client-ficha__case-summary') as HTMLElement;
     // The prose keeps its markdown rendering; the captured block may repeat a value, so target the
     // emphasized text instead of relying on a document-wide unique match.
@@ -336,7 +439,7 @@ describe("ClientFicha page grammar", () => {
     expect(screen.queryByRole('option', { name: /\*\*/ })).not.toBeInTheDocument();
   });
 
-  it('shows the captured rows without a placeholder dash when the case has no summary', () => {
+  it('shows the captured rows when the case has no summary, without a placeholder dash', () => {
     const withoutSummary = {
       ...ficha,
       history: {
@@ -351,9 +454,11 @@ describe("ClientFicha page grammar", () => {
     expect(within(summary).getByText('Ana', { selector: 'dd' })).toBeInTheDocument();
     // The dash is the placeholder for "nothing to show"; beside real fields it would be noise.
     expect(summary.textContent).not.toContain('—');
+    // Without prose the card says so in words instead of printing a dash.
+    expect(document.querySelector('.client-ficha__case-narrative')?.textContent).toBe('Sin resumen de la conversación');
   });
 
-  it("segments known fields in an active case summary", () => {
+  it("segments known fields in the case extract without printing the client again", () => {
     const structured = {
       ...ficha,
       history: {
@@ -364,11 +469,14 @@ describe("ClientFicha page grammar", () => {
     render(<ClientFicha data={structured} memories={memories} />);
 
     const summary = document.querySelector(".client-ficha__case-summary") as HTMLElement;
-    expect(within(summary).getByText("Cliente", { selector: "dt" })).toBeInTheDocument();
+    // The client identity belongs to `Datos del cliente`; the case card drops it from the extract.
+    expect(within(summary).queryByText("Cliente", { selector: "dt" })).not.toBeInTheDocument();
     expect(within(summary).getByText("Motivo", { selector: "dt" })).toBeInTheDocument();
     expect(within(summary).getByText("Calefón no enciende")).toBeInTheDocument();
     expect(within(summary).getByText("Clasificación", { selector: "dt" })).toBeInTheDocument();
     expect(within(summary).getByText("coordinar visita")).toBeInTheDocument();
+    // S2 — one sentence of narrative, drawn from the motive.
+    expect(document.querySelector(".client-ficha__case-narrative")?.textContent).toBe("Calefón no enciende");
   });
 
   it("renders captured fields from the active case", () => {
@@ -684,10 +792,11 @@ describe("ClientFicha page grammar", () => {
 describe("ClientFicha customer controls", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it("groups the customer summary into one card with one primary action and a named actions menu", async () => {
+  it("groups the customer summary into one rail card with a single Editar control and a named actions menu", async () => {
     const user = userEvent.setup();
     render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
 
+    // The rail holds exactly one card (`Datos del cliente`) and it is the only place with contact data.
     const rail = screen.getByRole("region", { name: "Resumen del cliente" });
     expect(rail.querySelectorAll(":scope > .card")).toHaveLength(1);
     expect(within(rail).getByRole("heading", { name: "Datos del cliente" })).toBeInTheDocument();
@@ -702,10 +811,13 @@ describe("ClientFicha customer controls", () => {
     expect(actions.querySelectorAll(".menu__trigger--icon")).toHaveLength(1);
     expect(within(actions).getByRole("button", { name: "Acciones para Marcela Fuentes" })).toBeInTheDocument();
     expect(within(actions).getAllByRole("button").every((button) => !button.textContent?.includes("Marcela Fuentes"))).toBe(true);
+    // S3 — one edit affordance in the header, not one per row.
+    expect(within(actions).getAllByRole("button", { name: "Editar" })).toHaveLength(1);
 
     await user.click(within(actions).getByRole("button", { name: "Acciones para Marcela Fuentes" }));
     const menu = await screen.findByRole("menu");
-    expect(within(menu).getByRole("menuitem", { name: "Editar" })).toBeInTheDocument();
+    // Editing moved to the visible control; the menu keeps the multi-decision flows.
+    expect(within(menu).queryByRole("menuitem", { name: "Editar" })).not.toBeInTheDocument();
     expect(within(menu).getByRole("menuitem", { name: "Cambiar consentimiento" })).toBeInTheDocument();
     expect(within(menu).getByRole("menuitem", { name: "Fusionar con otro cliente" })).toHaveClass("menu__item--danger");
     expect(within(menu).getByRole("menuitem", { name: "Archivar" })).toHaveClass("menu__item--danger");
@@ -717,7 +829,7 @@ describe("ClientFicha customer controls", () => {
     vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : ficha);
     render(<ToastProvider><ClientFicha customerId={7} data={ficha} memories={memories} /></ToastProvider>);
 
-    await clickCustomerMenuItem(user, "Editar");
+    await user.click(screen.getByRole("button", { name: "Editar" }));
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByLabelText("Teléfono *")).toHaveAttribute("readonly");
     await user.clear(within(dialog).getByLabelText("Nombre"));
@@ -731,7 +843,7 @@ describe("ClientFicha customer controls", () => {
   it("shows a local message rather than silently dropping a blank changed field", async () => {
     const user = userEvent.setup();
     render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
-    await clickCustomerMenuItem(user, "Editar");
+    await user.click(screen.getByRole("button", { name: "Editar" }));
     const dialog = screen.getByRole("dialog");
     await user.clear(within(dialog).getByLabelText("Nombre"));
     await user.click(within(dialog).getByRole("button", { name: "Guardar cambios" }));
