@@ -762,3 +762,118 @@
 .assistant-project-resources__skill small { grid-column: 2 / -1; color: var(--text-muted); overflow-wrap: anywhere; }
 .assistant-project-resources__dialog-form { display: grid; gap: var(--space-3); }
 .assistant-project-resources__dialog-actions { display: flex; justify-content: flex-end; gap: var(--space-2); }
+
+/* Assistant simple mode (S1, S3): the navigation pane plus the conversation. The
+   project rail and the thread detail pane do not exist in this mode, so the grid
+   is two columns and the pane owns its own block classes. The `:not()` pair
+   repeats the specificity the classic templates use (0,3,0/0,4,0), because a
+   bare `.assistant-workspace--simple` would otherwise lose to them. */
+.assistant-workspace.assistant-workspace--simple:not(.assistant-workspace--projects-visible):not(.assistant-workspace--context-visible) {
+  display: grid;
+  grid-template-columns: minmax(15rem, 20rem) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  width: 100%;
+  height: 100%;
+}
+
+.assistant-workspace__simple-nav {
+  display: grid;
+  grid-column: 1;
+  align-content: start;
+  gap: var(--space-4);
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-4);
+  border-right: 1px solid var(--corp-border);
+  background: var(--brand-bg-elevated);
+}
+
+.assistant-workspace__simple-header { display: grid; gap: var(--space-3); }
+.assistant-workspace__simple-header h2 { margin: 0; font-size: var(--text-md); }
+.assistant-workspace__simple-header .btn { justify-content: flex-start; width: 100%; }
+
+.assistant-workspace__simple-thread-section {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--corp-border);
+}
+
+.assistant-workspace__simple-thread-section h3 {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.assistant-workspace__simple-threads { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.assistant-workspace__simple-threads .assistant-workspace__thread-row-open[aria-current="page"] { background: var(--brand-bg); color: var(--corp-text); font-weight: var(--weight-semibold); }
+
+.assistant-workspace__simple-link {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: calc(var(--space-8) + var(--space-2));
+  padding: var(--space-2);
+  border: 1px solid var(--corp-border);
+  border-radius: var(--radius-md);
+  color: var(--corp-text);
+  background: var(--corp-surface);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.assistant-workspace__simple-link span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.assistant-workspace__simple-link:hover,
+.assistant-workspace__simple-link:focus-visible { background: var(--brand-bg); }
+.assistant-workspace__simple-link:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+.assistant-workspace__simple-toggle { display: none; }
+
+@media (max-width: 64rem) {
+  .assistant-workspace.assistant-workspace--simple:not(.assistant-workspace--projects-visible):not(.assistant-workspace--context-visible) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .assistant-workspace--simple .assistant-workspace__thread { grid-column: 1; }
+
+  .assistant-workspace__simple-toggle {
+    display: inline-flex;
+    grid-column: 1;
+    align-items: center;
+    gap: var(--space-2);
+    justify-self: start;
+    min-height: calc(var(--space-8) + var(--space-2));
+    margin: var(--space-2) var(--space-2) 0;
+    padding: var(--space-1) var(--space-2);
+    border: 1px solid var(--corp-border);
+    border-radius: var(--radius-md);
+    color: var(--corp-text);
+    background: var(--corp-surface);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .assistant-workspace__simple-toggle:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+  .assistant-workspace--simple .assistant-workspace__simple-nav {
+    position: absolute;
+    z-index: 2;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    display: none;
+    width: min(20rem, calc(100vw - 4.5rem));
+    box-shadow: var(--shadow-3);
+  }
+
+  .assistant-workspace--simple[data-simple-nav="open"] .assistant-workspace__simple-nav { display: grid; }
+  .assistant-workspace--simple[data-simple-nav="open"] .assistant-workspace__scrim { display: block; }
+}

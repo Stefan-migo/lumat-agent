@@ -1,3 +1,21 @@
+import type { Role } from "../../types";
+
+/** Presentation-only switch between the assisted and the classic assistant. It
+ *  never changes what the assistant can do: the same thread resolves the same
+ *  tools in both modes (S2). */
+export type AssistantMode = "simple" | "classic";
+
+/** The single source of the mode (S1, S8): the operator gets the simple
+ *  experience unless the URL says otherwise, and `?modo=clasico` restores the
+ *  classic one for everybody. An unknown value falls back to the role default,
+ *  so a hand-edited URL never breaks the surface. */
+export function resolveAssistantMode(role: Role | undefined, search: string = globalThis.location?.search ?? ""): AssistantMode {
+  const override = new URLSearchParams(search).get("modo");
+  if (override === "clasico") return "classic";
+  if (override === "simple") return "simple";
+  return role === "operador" ? "simple" : "classic";
+}
+
 export type WorkspaceTab =
   | { kind: "thread"; threadId: number }
   | { kind: "context"; projectSlug: string }

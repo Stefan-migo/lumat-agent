@@ -786,6 +786,8 @@ describe("AssistantWorkspace", () => {
     expect(window.location.search).toContain("thread_id=71");
 
     unmount();
+    // `operador` opens in the assistant's simple mode (S1), so this case asks for the classic view explicitly.
+    window.history.replaceState({}, "", "/panel/app/chat?modo=clasico");
     const operator = render(<AgentChat role="operador" />);
     expect(await screen.findByRole("button", { name: "Nueva conversación" })).toBeInTheDocument();
     expect(within(screen.getByRole("complementary", { name: "Proyectos" })).getByRole("button", { name: "Historial de conversaciones" })).toBeInTheDocument();

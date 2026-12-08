@@ -60,6 +60,7 @@ import { SearchInput } from "../primitives/SearchInput";
 import { AssistantWorkspace } from "./AssistantWorkspace";
 import { assistantFileIcon } from "./assistantFileIcon";
 import { useStickToBottom } from "../domain/useStickToBottom";
+import { resolveAssistantMode } from "../domain/assistantTabs";
 import "./AgentChat.css";
 
 export const COMMAND_CENTER_BREAKPOINTS = {
@@ -327,6 +328,8 @@ export interface AgentChatProps {
 type ReferenceKind = "attachment" | "artifact" | "project";
 
 export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: AgentChatProps) {
+  const assistantMode = resolveAssistantMode(role);
+  const simpleMode = assistantMode === "simple";
   const requestedProject = new URLSearchParams(globalThis.location.search).get("proyecto") || undefined;
   const requestedId =
     threadId ??
@@ -383,6 +386,16 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   const watchedRunRef = useRef<string | null>(null);
   const streamGenerationRef = useRef(0);
   const streamKeyRef = useRef<string | null>(null);
+  // S6: a thread that stores its own tool selection is never run from the simple
+  // experience. The policy is still fetched — the mode never changes what the
+  // backend resolves — but the surface points to the classic view instead of
+  // sending a message the operator cannot inspect.
+  const blockedByStoredTools = simpleMode && toolPolicy !== null && toolPolicy.inherited === false;
+  const classicViewHref = (() => {
+    const params = new URLSearchParams(globalThis.location.search);
+    params.set("modo", "clasico");
+    return `${globalThis.location.pathname}?${params.toString()}`;
+  })();
 
   const loadThread = (result: InternalChatResponse, preserveArtifacts = false) => {
     const state = result.thread.assistant_state;
@@ -657,6 +670,12 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
 
   const newChat = async () => {
     setError(null);
+    // S4: in the simple experience a new thread has no previous step at all; it
+    // is born in the default space through the path that already existed.
+    if (simpleMode) {
+      await createDefaultChat();
+      return;
+    }
     let project = thread?.proyecto || requestedProject;
     if (!project && (role === "admin" || role === "operador")) {
       project = "default";
@@ -688,6 +707,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   };
 
   const createProjectChat = async (project: string) => {
+    if (simpleMode) return;
     setProjectPickerOpen(false);
     setLoading(true);
     try {
@@ -727,7 +747,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
     setReferences((current) => current.some((item) => item.kind === kind && item.id === id) ? current : [...current, { kind, id, filename }]);
   };
   const send = async (value = content, preserveDraft = false, sdbRequested = false) => {
-    if (!thread || !value.trim() || processing) return;
+    if (!thread || !value.trim() || processing || blockedByStoredTools) return;
     const referenceLine = references.length ? `Referencia: ${references.map((item) => item.filename).join(", ")}\n\n` : "";
     const submitted = `${referenceLine}${value.trim()}`;
     if (references.length) setReferences([]);
@@ -862,7 +882,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   };
 
   const changeProject = async (slug: string) => {
-    if (!thread) return;
+    if (!thread || simpleMode) return;
     setProjectActionLoading(true);
     setProjectActionError(null);
     try {
@@ -875,6 +895,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   };
 
   const openProjectPicker = async () => {
+    if (simpleMode) return;
     setProjectActionLoading(true);
     setProjectActionError(null);
     try {
@@ -889,7 +910,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   };
 
   const attachProjectFile = async (fileId: number) => {
-    if (!thread) return;
+    if (!thread || simpleMode) return;
     setProjectActionLoading(true);
     setProjectActionError(null);
     try {
@@ -927,6 +948,9 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   const activeConversation = messages.length > 0;
   const stickToBottom = useStickToBottom(threadId, messages, stream, settledStream, processing, handoff, messagesExpanded);
   const isRunActive = processing || messages.some((message) => message?.status === "processing") || approval?.status === "pending";
+  // A thread the simple mode refuses to run keeps its composer as a disabled
+  // hint, never as a stop control: stopping is an action on the same run (S6).
+  const runControlsActive = isRunActive && !blockedByStoredTools;
   const toolControlsDisabled = isRunActive || toolPolicySaving;
   const webToolsAvailable = toolPolicy?.available.includes("web.search") && toolPolicy.available.includes("web.fetch");
   const webToolsEnabled = webToolsAvailable && toolPolicy?.opt_in_enabled.includes("web.search") && toolPolicy.opt_in_enabled.includes("web.fetch");
@@ -970,22 +994,23 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
       state={state}
       className="assistant-chat"
     >
-      <Dialog open={projectPickerOpen} onClose={() => setProjectPickerOpen(false)} title="Elegir proyecto">
+      {simpleMode ? null : <Dialog open={projectPickerOpen} onClose={() => setProjectPickerOpen(false)} title="Elegir proyecto">
         <div className="assistant-chat__project-picker">
           <p>Elige el proyecto para este chat.</p>
           {projectChoices.map((project) => <Button key={project.slug} variant="secondary" disabled={projectActionLoading} onClick={() => void (thread ? changeProject(project.slug) : createProjectChat(project.slug))}><Icon icon={Folder} size="sm" />{project.name}</Button>)}
           {projectActionError ? <p role="alert">{projectActionError}</p> : null}
         </div>
-      </Dialog>
+      </Dialog>}
       <div className={`assistant-chat__surface${!processing && !stream && messages.length === 0 ? " assistant-chat__surface--empty" : ""}`} data-tier={commandCenterTier(globalThis.innerWidth || 1024)}>
         <section className="assistant-chat__conversation" aria-label="Conversación"
-          onDragOver={(event) => { const types = Array.from(event.dataTransfer.types); if (types.includes("Files") || types.includes("application/x-lumat-project-file") || types.includes("application/x-lumat-thread-reference")) event.preventDefault(); }}
+          onDragOver={(event) => { const types = Array.from(event.dataTransfer.types); if (types.includes("Files") || (!simpleMode && types.includes("application/x-lumat-project-file")) || types.includes("application/x-lumat-thread-reference")) event.preventDefault(); }}
           onDrop={(event) => {
             const types = Array.from(event.dataTransfer.types);
             // The project resources panel drags a project file in with a private
             // type; it becomes a thread attachment, the same as the composer's
-            // "Agregar del proyecto" action.
-            if (types.includes("application/x-lumat-project-file")) {
+            // "Agregar del proyecto" action. The simple experience has no project
+            // source at all, so that drop target does not exist there.
+            if (!simpleMode && types.includes("application/x-lumat-project-file")) {
               event.preventDefault();
               if (!thread || isRunActive) return;
               try {
@@ -1024,7 +1049,9 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
             {thread && messages.length === 0 && !loading ? (
               <div className="assistant-chat__hero">
                 <h2>¿En qué trabajamos hoy?</h2>
-                <p>Consulta o trabaja en tus proyectos con el asistente Lumat.</p>
+                {/* S3: the simple experience never names the internal concepts,
+                    so its empty state speaks about the work, not about them. */}
+                <p>{simpleMode ? "Pide lo que necesites al asistente Lumat." : "Consulta o trabaja en tus proyectos con el asistente Lumat."}</p>
               </div>
             ) : null}
             <CollapsibleMessages total={messages.length} previewCount={10} expanded={messagesExpanded} onToggle={() => setMessagesExpanded((value) => !value)}>
@@ -1067,7 +1094,10 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
               // rejected plan is a terminal outcome the operator must still be
               // able to read back. Every other turn is a plain answer whose
               // trail belongs in the collapsed activity block, not in a card.
+              // A thread the simple mode refuses to run shows no approval card at
+              // all: approving it would execute exactly what S6 keeps out of reach.
               const showsPlanCard =
+                !blockedByStoredTools &&
                 messagePlan !== null &&
                 (ownsLiveApproval || messagePlan.status === "rejected");
               return (
@@ -1089,7 +1119,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
                         content={artifactReferences.content}
                       />
                     )}
-                    {artifactReferences.artifacts.length > 0 ? (
+                    {artifactReferences.artifacts.length > 0 && !blockedByStoredTools ? (
                       <div className="assistant-chat__message-actions assistant-chat__artifact-downloads">
                         {artifactReferences.artifacts.map((artifact) => (
                           <div key={artifact.id}>
@@ -1150,7 +1180,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
                           Copiado
                         </span>
                       ) : null}
-                      {message.status === "failed" ? (
+                      {message.status === "failed" && !blockedByStoredTools ? (
                         <button
                           type="button"
                           className="assistant-chat__icon-button"
@@ -1181,7 +1211,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
               );
             })}
             </CollapsibleMessages>
-            {handoff && role === "admin" && !processing ? (
+            {handoff && role === "admin" && !processing && !blockedByStoredTools ? (
               <Card title="Llevar a ejecución" className="assistant-chat__handoff-card">
                 <p>El cierre propuso una acción concreta. Confirmala para ejecutarla con verificación.</p>
                 <ul>
@@ -1237,30 +1267,36 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
               </p>
             ) : null}
           </div>
+          {blockedByStoredTools ? (
+            <p className="assistant-chat__simple-block" role="status">
+              Este hilo tiene ajustes propios y no se abre en el modo simple.{" "}
+              <a className="assistant-chat__simple-block-link" href={classicViewHref}>Ver la vista clásica</a>
+            </p>
+          ) : null}
           {thread ? <div className={`assistant-chat__composer-stack${activeConversation ? " assistant-chat__composer-stack--active" : ""}`}>
             {selectedAttachments.length > 0 || uploading ? <div className="assistant-chat__attachment-tray" aria-label="Archivos para el próximo mensaje">
               {selectedAttachments.map((item) => <div className="assistant-chat__attachment" key={item.id}><Icon icon={assistantFileIcon(item.filename, item.content_type)} size="sm" /><span className="assistant-chat__filename" title={item.filename}>{item.filename}</span><button type="button" className="assistant-chat__attachment-remove" aria-label={`Quitar ${item.filename} del próximo mensaje`} onClick={() => toggleAttachmentSelection(item.id)}><Icon icon={X} size="sm" /></button></div>)}
               {uploading ? <span role="status">Subiendo archivo…</span> : null}
             </div> : null}
-            {!activeConversation ? <div className="assistant-chat__composer-tray">
+            {!activeConversation && !blockedByStoredTools ? <div className="assistant-chat__composer-tray">
                 <div className="assistant-chat__composer-bottom-row assistant-chat__composer-bottom-row--grouped">
-                <div className="assistant-chat__project-popover" onClick={(event) => { if (!(event.target as HTMLElement).closest(".popover__trigger")) return; setProjectActionLoading(true); setProjectActionError(null); void listProjects().then((result) => setProjectChoices(result.projects.map(({ slug, name }) => ({ slug, name })))).catch((reason: unknown) => setProjectActionError(reason instanceof ApiError ? reason.detail : "No pudimos cargar los proyectos.")).finally(() => setProjectActionLoading(false)); }}><Popover title="Proyecto" triggerLabel={thread.proyecto === "default" ? "General" : projectChoices.find((project) => project.slug === thread.proyecto)?.name ?? thread.proyecto ?? "General"} trigger={<><Icon icon={Folder} size="sm" />{thread.proyecto === "default" ? "General" : projectChoices.find((project) => project.slug === thread.proyecto)?.name ?? thread.proyecto ?? "General"}<Icon icon={ChevronDown} size="sm" /></>} state={isRunActive ? "disabled" : "default"}>
+                {simpleMode ? null : <div className="assistant-chat__project-popover" onClick={(event) => { if (!(event.target as HTMLElement).closest(".popover__trigger")) return; setProjectActionLoading(true); setProjectActionError(null); void listProjects().then((result) => setProjectChoices(result.projects.map(({ slug, name }) => ({ slug, name })))).catch((reason: unknown) => setProjectActionError(reason instanceof ApiError ? reason.detail : "No pudimos cargar los proyectos.")).finally(() => setProjectActionLoading(false)); }}><Popover title="Proyecto" triggerLabel={thread.proyecto === "default" ? "General" : projectChoices.find((project) => project.slug === thread.proyecto)?.name ?? thread.proyecto ?? "General"} trigger={<><Icon icon={Folder} size="sm" />{thread.proyecto === "default" ? "General" : projectChoices.find((project) => project.slug === thread.proyecto)?.name ?? thread.proyecto ?? "General"}<Icon icon={ChevronDown} size="sm" /></>} state={isRunActive ? "disabled" : "default"}>
                   {projectActionLoading ? <p role="status">Cargando proyectos…</p> : null}
                   {projectActionError ? <p role="alert">{projectActionError}</p> : null}
                   <SearchInput aria-label="Buscar proyecto" placeholder="Buscar proyecto…" onSearch={setProjectSearch} />
                   <button type="button" className="assistant-chat__project-option" disabled={isRunActive || projectActionLoading} aria-current={thread.proyecto === "default" ? "true" : undefined} onClick={() => void changeProject("default")}><Icon icon={Folder} size="sm" /><span className="assistant-chat__menu-label">General / Sin proyecto</span>{thread.proyecto === "default" ? "✓" : ""}</button>
                   {projectChoices.filter((project) => project.slug !== "default" && `${project.name} ${project.slug}`.toLocaleLowerCase("es-CL").includes(projectSearch.toLocaleLowerCase("es-CL"))).map((project) => <button type="button" className="assistant-chat__project-option" key={project.slug} disabled={isRunActive || projectActionLoading} aria-current={thread.proyecto === project.slug ? "true" : undefined} onClick={() => void changeProject(project.slug)}><Icon icon={Folder} size="sm" /><span className="assistant-chat__menu-label">{project.name}</span>{thread.proyecto === project.slug ? "✓" : ""}</button>)}
                   <p className="assistant-chat__popover-footer">El proyecto define el contexto de este hilo.</p>
-                </Popover></div>
+                </Popover></div>}
                 <Popover title="Archivos de este hilo" triggerLabel={`Archivos ${attachments.length}`} trigger={<><Icon icon={Paperclip} size="sm" />Archivos <span>{attachments.length}</span></>}>
                   <SearchInput aria-label="Buscar archivo" placeholder="Buscar archivo…" onSearch={setFileSearch} />
                   {attachmentDeleteError ? <p role="alert">{attachmentDeleteError}</p> : null}
                   {attachments.filter((item) => item.filename.toLocaleLowerCase("es-CL").includes(fileSearch.toLocaleLowerCase("es-CL"))).map((item) => <div className="assistant-chat__file-row" key={item.id}><Icon icon={assistantFileIcon(item.filename, item.content_type)} size="sm" />{item.kind === "image" ? <button type="button" className="assistant-chat__file-preview" onClick={() => { setPreviewFailed(false); setPreviewAttachment(item); }}><span className="assistant-chat__menu-label"><span className="assistant-chat__filename" title={item.filename}>{item.filename}</span><small>{item.kind.toLocaleUpperCase("es-CL")} · Adjuntado</small></span></button> : <span className="assistant-chat__menu-label"><span className="assistant-chat__filename" title={item.filename}>{item.filename}</span><small>{item.kind.toLocaleUpperCase("es-CL")} · Adjuntado</small></span>}<button type="button" className="assistant-chat__attachment-select" aria-label={selectedAttachmentIds.includes(item.id) ? `Quitar ${item.filename} de la selección` : `Seleccionar ${item.filename} para el próximo mensaje`} onClick={() => toggleAttachmentSelection(item.id)}><Icon icon={selectedAttachmentIds.includes(item.id) ? Check : Plus} size="sm" /></button><button type="button" className="assistant-chat__attachment-remove" aria-label={`Eliminar ${item.filename}`} disabled={attachmentDeletingId !== null} onClick={() => void removeAttachment(item)}><Icon icon={X} size="sm" /></button></div>)}
                   {attachments.length === 0 ? <p role="status">Este hilo aún no tiene archivos adjuntos.</p> : null}
                   <div className="assistant-chat__file-actions"><label className="assistant-chat__tool-option" htmlFor="assistant-chat-file-picker"><strong>+ Adjuntar archivo</strong></label>
-                  {thread.proyecto && thread.proyecto !== "default" ? <div className="assistant-chat__project-files-popover" onClick={(event) => { if (!(event.target as HTMLElement).closest(".popover__trigger")) return; setProjectFilesLoading(true); setProjectFilesError(null); void listProjectFiles(thread.proyecto!).then((result) => setProjectFiles(Array.isArray(result.files) ? result.files : [])).catch((reason: unknown) => setProjectFilesError(reason instanceof ApiError ? reason.detail : "No pudimos cargar los archivos del proyecto.")).finally(() => setProjectFilesLoading(false)); }}><Popover title="Archivos del proyecto" triggerLabel="Agregar del proyecto">{projectFilesLoading ? <p role="status">Cargando archivos…</p> : null}{projectFilesError ? <p role="alert">{projectFilesError}</p> : null}{projectFiles.filter((file) => file.filename.toLocaleLowerCase("es-CL").includes(fileSearch.toLocaleLowerCase("es-CL"))).map((file) => <button type="button" className="assistant-chat__project-option" key={file.id} disabled={projectActionLoading || isRunActive} onClick={() => void attachProjectFile(file.id)}><Icon icon={assistantFileIcon(file.filename, file.content_type)} size="sm" /><span className="assistant-chat__menu-label"><span className="assistant-chat__filename" title={file.filename}>{file.filename}</span><small>{file.content_type}</small></span></button>)}{!projectFilesLoading && !projectFilesError && projectFiles.length === 0 ? <p role="status">Este proyecto no tiene archivos disponibles.</p> : null}</Popover></div> : null}</div>
+                  {!simpleMode && thread.proyecto && thread.proyecto !== "default" ? <div className="assistant-chat__project-files-popover" onClick={(event) => { if (!(event.target as HTMLElement).closest(".popover__trigger")) return; setProjectFilesLoading(true); setProjectFilesError(null); void listProjectFiles(thread.proyecto!).then((result) => setProjectFiles(Array.isArray(result.files) ? result.files : [])).catch((reason: unknown) => setProjectFilesError(reason instanceof ApiError ? reason.detail : "No pudimos cargar los archivos del proyecto.")).finally(() => setProjectFilesLoading(false)); }}><Popover title="Archivos del proyecto" triggerLabel="Agregar del proyecto">{projectFilesLoading ? <p role="status">Cargando archivos…</p> : null}{projectFilesError ? <p role="alert">{projectFilesError}</p> : null}{projectFiles.filter((file) => file.filename.toLocaleLowerCase("es-CL").includes(fileSearch.toLocaleLowerCase("es-CL"))).map((file) => <button type="button" className="assistant-chat__project-option" key={file.id} disabled={projectActionLoading || isRunActive} onClick={() => void attachProjectFile(file.id)}><Icon icon={assistantFileIcon(file.filename, file.content_type)} size="sm" /><span className="assistant-chat__menu-label"><span className="assistant-chat__filename" title={file.filename}>{file.filename}</span><small>{file.content_type}</small></span></button>)}{!projectFilesLoading && !projectFilesError && projectFiles.length === 0 ? <p role="status">Este proyecto no tiene archivos disponibles.</p> : null}</Popover></div> : null}</div>
                 </Popover>
-                <span className="assistant-chat__tools-summary"><Icon icon={Wrench} size="sm" />Herramientas <span>{toolPolicy?.opt_in_enabled.length ?? 0}</span></span>
+                {simpleMode ? null : <span className="assistant-chat__tools-summary"><Icon icon={Wrench} size="sm" />Herramientas <span>{toolPolicy?.opt_in_enabled.length ?? 0}</span></span>}
                 {projectActionLoading ? <span role="status">Actualizando…</span> : null}
               </div>
             </div> : null}
@@ -1277,12 +1313,12 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
                   resize(event.currentTarget);
                 }}
                 onKeyDown={keyDown}
-                disabled={!thread || processing}
+                disabled={!thread || processing || blockedByStoredTools}
                 placeholder="Escribe un mensaje al asistente…"
                 className="assistant-chat__textarea"
               />
               <div className="assistant-chat__composer-controls">
-                <div className="assistant-chat__add-popover"><Popover title="Herramientas del hilo" triggerLabel="+" hideTitle>
+                {simpleMode ? null : <div className="assistant-chat__add-popover"><Popover title="Herramientas del hilo" triggerLabel="+" hideTitle>
                   <label className="assistant-chat__tool-option" htmlFor="assistant-chat-file-picker">
                     <Icon icon={Paperclip} size="sm" />
                     <span><strong>Adjuntar archivo</strong><small>Sube un documento o una imagen</small></span>
@@ -1308,14 +1344,14 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
                     {isRunActive ? <p role="status">Las herramientas están bloqueadas durante la ejecución.</p> : null}
                     <p className="assistant-chat__popover-footer">La selección se aplica a este hilo.</p>
                   </div>
-                </Popover></div>
+                </Popover></div>}
                 <button
                   type="button"
                   className="assistant-chat__send"
-                  aria-label={isRunActive ? stopping ? "Deteniendo…" : "Detener ejecución" : "Enviar"}
-                  title={isRunActive ? stopping ? "Deteniendo…" : "Detener ejecución" : "Enviar"}
-                  onClick={() => isRunActive ? void stopRun() : void send()}
-                  disabled={isRunActive ? stopping : !content.trim()}
+                  aria-label={runControlsActive ? stopping ? "Deteniendo…" : "Detener ejecución" : "Enviar"}
+                  title={runControlsActive ? stopping ? "Deteniendo…" : "Detener ejecución" : "Enviar"}
+                  onClick={() => runControlsActive ? void stopRun() : void send()}
+                  disabled={runControlsActive ? stopping : !content.trim() || blockedByStoredTools}
                 >
                   <Icon icon={isRunActive ? Square : ArrowUp} size="md" />
                 </button>

@@ -389,6 +389,29 @@ The left pane is navigation; project actions live in menus.
 - A project write requires an explicit project decision as part of approval: the first gate is informed consent to create or reuse a project, and a detected purpose conflict is shown as a second gate for the owner to resolve.
 - Keep the project choice limited to the options and candidates returned with the pending approval. Never infer consent or choose a project on the owner's behalf.
 
+#### Asistente Lumat · modo simple
+
+`operador` opens the assistant in the simple mode, `admin` and `tecnico` keep the classic view, and
+`?modo=clasico` restores it for anyone while `?modo=simple` previews the simple one. The mode is
+presentation only: it never changes the tools a thread resolves, it writes no project or assistant
+state, and an unknown value falls back to the role default.
+
+- Keep the conversation and the thread list, and drop every concept the operator does not administer:
+  no project selector, no context or history tabs, no skills panel, no tool-selection control. The
+  words `proyecto`, `contexto`, `skill` and `política` do not reach the surface, including its dialogs,
+  titles and empty states.
+- The pane is one navigation block: `Nueva conversación`, the default space's threads, and `Qué sabe
+  de mí`. A new thread is born in the default space with no previous step, and the list asks for that
+  space only.
+- A thread that stores its own tool selection (`inherited === false`) is not run here: show one notice
+  line and a link to the classic view, and leave no actionable control of that thread — no approval
+  card, no artifact download, no retry, no send or stop. That thread is inspected and adjusted in the
+  classic view.
+- Keep the work inside a thread: messages, composer, plan approval while the thread inherits its tools,
+  and artifact download. Creating a conversation and reading it must never sit behind a project step.
+- The mode is reversible and removes nothing: the classic view keeps resolving projects, skills and
+  thread policy exactly as it does today.
+
 ### Page header
 
 Every page — top-level section, drill-down view, and compatibility route — renders one shared header through `PageFrame`/`PageHeader`. Do not restyle a header per page or add an opt-in class for it.
@@ -765,6 +788,7 @@ Known convergence work:
 ### Product fit
 
 - [ ] Navigation matches the shipped information architecture and role access.
+- [ ] The assistant's simple mode (`operador`) names no project, context, skill or policy and offers no project, skills or tool-selection control; `?modo=clasico` restores the classic view.
 - [ ] Dashboard metrics come from verified product data.
 - [ ] Emergency, handoff, reply-window, spend-limit, and permission states are explicit.
 - [ ] Raw backend state names are translated for users.
