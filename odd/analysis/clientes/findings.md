@@ -1,3 +1,24 @@
+## Reconciliation — 2026-12-07
+
+State of the client-ficha rows after the reference pass and the owner's review of that date.
+
+- **Shipped:** `clientes-011` (identity header), `clientes-012` (Resumen/Casos/Visitas/Conversaciones
+  tabs), `clientes-014` (`Memoria del cliente` card with its count and `Ver todo →`) and `clientes-017`
+  (the distinct `Datos del cliente` card). The ficha renders all four today, so these rows stay in the
+  table as history, not as open findings.
+- **Reversed — `clientes-027` and `clientes-028`.** Both rows asked for a dialog (`Editar caso`,
+  `Definir monto del caso`) where the owner now requires the opposite, verbatim: «al asignar un
+  responsable y apretar en el botón editar, se abre todo un embrollo en vez de simplemente tener un
+  dropdown button ahí y asignar a alguien directamente y de forma dinámica y no tener que abrir una
+  especie de modal para registrar al responsable o al monto de servicio». Single-field edits belong in
+  place — a responsable dropdown in position and an inline CLP monto — not behind a dialog. The backend
+  already accepts partial case updates (`app/panel/api/routes/cases.py:43-46`), so a dialog for one
+  field is UI cost only. Dialogs remain for the merge, archive and schedule flows, the ones that carry
+  more than one decision.
+- **New rows** `clientes-033`…`clientes-035` record the three defects this redesign exists to fix: the
+  four-fold duplication of client data, the dead band between `Datos del cliente` and `Memoria del
+  cliente`, and the raw markdown in the memoria card.
+
 | ID | Section | Class | Severity | Finding | Reference evidence | Code anchor | Owner note | Fix scope |
 |---|---|---|---|---|---|---|---|---|
 | clientes-001 | Clientes list | local | major | List header lacks the reference count badge/accent bar and subtitle composition; the title meta is only a plain record count and no subtitle is supplied. | `refs/Diseño Lumat/Clientes/Clients.png` — title, count badge, accent bar, and subtitle. | `web/src/components/pages/ClientesList.tsx:204` | owner deferred to reference (visual pass at implementation) | Compose the reference title/count/subtitle in ClientesList using the existing PageFrame/PageHeader props; no shared component contract change is needed. |
@@ -32,6 +53,9 @@
 | clientes-030 | Add-note dialog | local | major | Note entry is inline and omits the dialog’s client/phone context, “Nota” textarea heading, supporting helper, and “Guardar nota” action. | `refs/Diseño Lumat/Clientes/ClientFichaDialogs2.png` — Agregar nota form; mobile `refs/Diseño Lumat/mobileTablet/Clientes/LUMAT team and note dialog board-9.png`. | `web/src/components/pages/ClientFicha.tsx:486` | owner deferred to reference (visual pass at implementation) | Present note creation as the referenced dialog while retaining the existing note mutation. |
 | clientes-031 | Merge dialog | local | major | Merge dialog offers a selector and textual moved-count/conflict summary but lacks the reference two-client comparison and responsive single-column mobile composition. | `refs/Diseño Lumat/Clientes/ClientFichaCustomerMerge.png` — merge modal comparison/preview; mobile refs `refs/Diseño Lumat/mobileTablet/Clientes/LUMAT client merge modal, mobile and tablet-10.png`, `Single-column mobile fusion dialog redesign-13.png`. | `web/src/components/pages/ClientFicha.tsx:417` | owner deferred to reference (visual pass at implementation) | Align merge comparison/preview composition responsively; preserve existing preview/merge API flow. |
 | clientes-032 | Archive dialog | local | minor | Archive confirmation actions read “Confirmar archivo” rather than the reference danger action “Archivar cliente”, on both the list and ficha entry points. | `refs/Diseño Lumat/Clientes/ClientFichaDialogs.png` — ficha archive action; `refs/Diseño Lumat/Clientes/Clients.png` — list archive action. | `web/src/components/pages/ClientesList.tsx:271`; `web/src/components/pages/ClientFicha.tsx:415` | owner deferred to reference (visual pass at implementation) | Align the archive confirmation action label and danger tone across both clientes entry points. |
+| clientes-033 | Client ficha | local | blocker | Client data is printed four times on one surface: the page's own identity header, the `Datos del cliente` card, the case summary — composed server-side with the client identity inside the string — and the memoria card, which prints the same summary verbatim. | `refs/Diseño Lumat/Clientes/ClientFicha.png` — one `Datos del cliente` card, no identity inside `Caso activo`, memoria as a one-line extract. | `web/src/components/pages/ClientFicha.tsx:781`; `agent/prompts/summary.md`; `app/chat/nodes/summary.py:132`; `web/src/components/shared/ConversationSummary.tsx:19`; `web/src/components/domain/ClientMemories.tsx:85` | owner, verbatim: «los datos se están repitiendo tres veces. Es absurdo.» | F1 stops the case card printing the identity and the captured table inline (kept reachable behind a collapsed disclosure); F2 removes the duplication at its origin and turns captured data into a difference view. |
+| clientes-034 | Client ficha | local | blocker | A band of dead space opens between `Datos del cliente` and `Memoria del cliente` at desktop widths: the data card is pinned to shared grid row 1 and the left column starts in row 2 while the right column spans rows 1–2, so row 1 stretches to the taller column and the leftover sits between the two cards. | `refs/Diseño Lumat/Clientes/ClientFicha.png` — two independent columns, `1.7fr` left and `1fr` right. | `web/src/components/primitives/primitives.css:738-740` | owner, verbatim: «en la versión desktop está ese espacio entre los datos del cliente y la memoria que rompe completamente el layout.» | Two independent columns in the reference order; no card pinned to a shared row and no dead band at any desktop width. |
+| clientes-035 | Client ficha | local | major | The memoria card prints the stored memory text as raw text, so markdown emphasis reaches the screen as literal `**`. | `refs/Diseño Lumat/Clientes/ClientFicha.png` — the memoria row reads as prose. | `web/src/components/domain/ClientMemories.tsx:85` | owner, verbatim: «Todavía sigue medio primitivo.» | Render the memoria extract through the existing `web/src/components/shared/Markdown.tsx`. |
 
 ## Shared-primitive roll-up
 
