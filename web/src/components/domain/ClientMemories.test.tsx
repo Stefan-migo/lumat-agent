@@ -23,19 +23,46 @@ describe('ClientMemories', () => {
     render(<ClientMemories memories={[memo]} compact />);
 
     expect(screen.getByText(/acta del cierre/)).toBeInTheDocument();
-    // The memo can span several conversations, so naming one of them would be a guess.
+    // The memo can span several conversations, so naming one of them would be a guess. The eyebrow
+    // names the source it does have: the memory type.
     expect(screen.queryByText(/CONVERSACIÓN/i)).not.toBeInTheDocument();
+    expect(screen.getByText('MEMO DEL CLIENTE')).toBeInTheDocument();
     expect(document.querySelector('.client-memories__memo small')).toBeNull();
   });
 
-  it('renders the memo as readable text instead of one bold block', () => {
+  it('names the conversation in the eyebrow when the row can name it', () => {
+    render(<ClientMemories memories={[memo]} compact sourceConversationId={4} />);
+
+    expect(screen.getByText('CONVERSACIÓN #4')).toBeInTheDocument();
+  });
+
+  it('renders emphasis instead of literal asterisks', () => {
+    const marked = { ...memo, contenido: 'El cliente **prefiere** contacto por la tarde.' };
+    render(<ClientMemories memories={[marked]} compact />);
+
+    const memoText = document.querySelector('.client-memories__memo-text') as HTMLElement;
+    expect(memoText.querySelector('strong')).toHaveTextContent('prefiere');
+    expect(memoText.textContent).not.toContain('**');
+  });
+
+  it('renders the memo as prose instead of one bold block', () => {
     render(<ClientMemories memories={[memo]} compact />);
 
-    const memoText = document.querySelector('.client-memories__memo-text');
-    expect(memoText?.tagName).toBe('P');
+    const memoText = document.querySelector('.client-memories__memo-text') as HTMLElement;
     expect(document.querySelector('.client-memories__memo > strong')).toBeNull();
-    // Paragraph breaks survive: the text keeps its newline instead of being collapsed.
-    expect(memoText?.textContent).toBe(memo.contenido);
-    expect(memoText?.textContent).toContain('\n');
+    expect(memoText.textContent).toContain('acta del cierre');
+    expect(memoText.textContent).toContain('Segunda linea con el acuerdo alcanzado.');
+  });
+
+  it('keeps the count, the view-all action and one state chip per row', () => {
+    const second: Memory = { ...memo, id: 6, tipo: 'preference', topic_key: 'contacto', contenido: 'Prefiere la mañana.', pin: false };
+    render(<ClientMemories memories={[memo, second]} compact onViewAll={() => {}} />);
+
+    expect(screen.getByRole('heading', { name: 'Memoria del cliente' })).toBeInTheDocument();
+    expect(screen.getByText('2')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Ver todo →' })).toBeInTheDocument();
+    const row = document.querySelector('.client-memories__memo') as HTMLElement;
+    expect(row.querySelectorAll('.client-memories__memo-state .badge')).toHaveLength(1);
+    expect(row.querySelectorAll('.client-memories__memo-source')).toHaveLength(1);
   });
 });

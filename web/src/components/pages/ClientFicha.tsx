@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { Archive, ArrowLeftRight, BriefcaseBusiness, CalendarDays, CalendarX, CircleAlert, Clock3, Copy, Check, ChevronRight, FileText, Home, Mail, MapPin, MessageSquare, NotebookPen, Pencil, Phone, RefreshCw, ShieldCheck, Smartphone, Thermometer, UserRound, CircleDollarSign, Trash2, X, Bot, ArrowDownLeft, ArrowUpRight } from "lucide-react";
+import { Archive, ArrowLeftRight, BriefcaseBusiness, CalendarDays, CalendarX, CircleAlert, Clock3, Copy, Check, ChevronDown, ChevronRight, FileText, Home, Mail, MapPin, MessageSquare, NotebookPen, Pencil, Phone, RefreshCw, ShieldCheck, Smartphone, Thermometer, UserRound, CircleDollarSign, Trash2, X, Bot, ArrowDownLeft, ArrowUpRight } from "lucide-react";
 import { addClientNote, ApiError, apiFetch, archiveCase, archiveCustomer, cancelAppointment, changeClientState, closeAppointment, createClientEquipment, confirmClientEquipment, deleteClientNote, fetchClients, getConversation, listClientEquipment, listLinkedEquipmentMentions, linkClientEquipment, mergeClient, postJson, previewClientMerge, resolveMemoryRelation, unarchiveCase, unarchiveCustomer, updateCaseAmount, updateClientEquipment, updateClientNote, updateCustomerConsent, updateCustomerProfile, type CustomerEquipmentUpdate } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
 import type { Appointment, ClientFichaResponse, ClientMergePreview, Customer, CustomerEquipment, CustomerProfileUpdateRequest, CustomerState, Memory, MemoryRelation, MemoryRelationKind, MemoriesResponse, PendingMemoryRelationsResponse } from "../../types";
@@ -142,6 +142,44 @@ function surfaceClass(rowCount: number) {
 }
 const priorityLabel = (priority: string | null) => priority ? priority.charAt(0).toUpperCase() + priority.slice(1) : "—";
 
+/**
+ * The reference prints the case title in sentence case. Only the first letter is raised so an
+ * operator's own wording and capitals ("Reparación de calefón") are never rewritten.
+ */
+const sentenceCase = (value: string) => {
+  const text = value.trim();
+  return text ? text.charAt(0).toLocaleUpperCase("es-CL") + text.slice(1) : text;
+};
+/** The identity clause the summary contract writes first: `Cliente: <name>.` (`agent/prompts/summary.md`). */
+const IDENTITY_CLAUSE = /^cliente\s*:\s*[^.;]*(?:[.;]\s*|$)/i;
+/** Where the motive sentence ends and another labelled section starts. */
+const SUMMARY_SECTION_TAIL = /[\s,;.!?](?:clasificaci[oó]n|siguiente paso|datos capturados|escalada|intenci[oó]n|conversaci[oó]n)\s*:/iu;
+/** A leading section label that is not part of the sentence itself. */
+const SUMMARY_SECTION_HEAD = /^(?:datos capturados|clasificaci[oó]n(?: del caso)?|siguiente paso|conversaci[oó]n|escalada|intenci[oó]n)\s*:\s*/iu;
+/**
+ * One sentence of narrative for the case card (S2). The stored summary is composed server-side with
+ * the client identity inside it, so the identity clause is dropped and the motive is read from its
+ * own segment; F2 removes the duplication at its origin. Everything the parse drops stays reachable
+ * in the captured-data disclosure, so nothing is lost.
+ */
+/**
+ * The summary without the identity clause the contract writes first: the card prints the client in
+ * `Datos del cliente`, never a second time inside the case.
+ */
+const withoutIdentity = (summary: string) => summary.replace(IDENTITY_CLAUSE, "").trim();
+const caseNarrative = (summary: string | null | undefined): string | null => {
+  if (!summary) return null;
+  let text = plainSummary(summary).replace(IDENTITY_CLAUSE, "");
+  const motive = text.match(/^motivo\s*:\s*/iu);
+  if (motive) {
+    text = text.slice(motive[0].length);
+    const tail = text.search(SUMMARY_SECTION_TAIL);
+    if (tail !== -1) text = text.slice(0, tail);
+  }
+  const sentence = (text.split(/(?<=[.!?])\s+/u)[0] ?? "").replace(SUMMARY_SECTION_HEAD, "");
+  return sentence.trim().replace(/[.;,:\s]+$/u, "") || null;
+};
+
 export function ClientFicha({ customerId, initialTab, data: controlledData, memories: controlledMemories, onRetryCalendar, state: controlledState }: ClientFichaProps) {
   const [activeTab, setActiveTab] = useState(initialTab ?? "summary");
   const toast = useToast();
@@ -250,7 +288,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   );
 
   if (!data) {
-    return <PageFrame title="Ficha de cliente" meta="Datos del cliente" state={stateMessage(state)}><EmptyState title="Cargando ficha" /></PageFrame>;
+    return <PageFrame className="client-ficha-page" title="Ficha de cliente" subtitle="Datos, memoria y actividad del cliente" state={stateMessage(state)}><EmptyState title="Cargando ficha" /></PageFrame>;
   }
 
   const { customer, history } = data;
@@ -640,17 +678,27 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     { key: "text", header: "Mensaje", render: (row) => `${row.text ?? "—"}${row.media_url ? " 📎" : ""}` },
     { key: "created", header: "Fecha", render: (row) => messageWhen(row.created_at) },
   ];
-  const caseSummaryText = activeCase?.summary?.trim() || null;
-  // Without a summary the placeholder dash would sit beside the captured rows as noise; the rows
-  // already say what we know, so the dash only survives when there is nothing at all.
-  const caseSummaryFallback = activeCase && capturedFieldRows(activeCase.captured).length ? "" : "—";
+  const caseSummaryText = activeCase?.summary?.trim() ?? "";
+  const caseCapturedText = withoutIdentity(caseSummaryText);
+  const caseNarrativeText = caseNarrative(caseSummaryText);
+  const hasCapturedRows = capturedFieldRows(activeCase?.captured).length > 0;
   const activeCaseResponsible = data.users?.find((user) => user.id === activeCase?.responsible_id)?.username ?? "Sin asignar";
   const activeInlineEdit = activeCase && inlineCaseEdit?.caseId === activeCase.id ? inlineCaseEdit : null;
   const inlineResponsibleOptions = [{ value: "", label: "Sin asignar" }, ...(data.users ?? []).map((user) => ({ value: String(user.id), label: user.username }))];
+  // S2 — the card draws the case, not the client: eyebrow with its status dot, `#id` plus one overflow
+  // menu, the service title, the state and priority chips, one sentence of narrative, and the
+  // responsable and monto facts, both editing in place. What the conversation captured stays
+  // reachable in a collapsed disclosure instead of being printed inline.
   const activeCaseBody = activeCase ? <>
-    <div className="client-ficha__case-eyebrow"><span className="client-ficha__status-dot"/> CASO ACTIVO <span>#{activeCase.id}</span><Menu trigger="icon" label="Acciones del caso" items={[{ value: "edit", label: "Editar caso", icon: BriefcaseBusiness }, { value: "amount", label: "Definir monto", icon: CircleDollarSign }]} onSelect={(value) => value === "amount" ? openAmountEditor(activeCase) : openCaseEditor(activeCase)} /></div>
-    <h2 className="client-ficha__case-title">{activeCase.service}</h2><div className="client-ficha__case-badges"><Badge tone={caseStatusTone(activeCase.status)}>{caseStatusLabel(activeCase.status)}</Badge><Badge tone="warning">Prioridad {activeCase.priority}</Badge></div>
-    {activeCase.is_open && !activeCase.evaluation_started_at ? <Button onClick={() => void startEvaluation(activeCase.id)} disabled={evaluationMutation}>{evaluationMutation ? "Iniciando…" : "Iniciar evaluación"}</Button> : null}<div className="client-ficha__case-summary"><ConversationSummary summary={caseSummaryText ?? caseSummaryFallback} captured={activeCase.captured} fallback={<Markdown content={caseSummaryText ?? caseSummaryFallback} />} /></div>
+    <header className="client-ficha__case-head">
+      <span className="client-ficha__status-dot" aria-hidden="true" />
+      <span className="client-ficha__case-eyebrow">CASO ACTIVO</span>
+      <span className="client-ficha__case-id">#{activeCase.id}</span>
+      <Menu trigger="icon" label="Acciones del caso" items={[{ value: "edit", label: "Editar caso", icon: BriefcaseBusiness }, { value: "amount", label: "Definir monto", icon: CircleDollarSign }]} onSelect={(value) => value === "amount" ? openAmountEditor(activeCase) : openCaseEditor(activeCase)} />
+    </header>
+    <h2 className="client-ficha__case-title">{sentenceCase(activeCase.service)}</h2>
+    <div className="client-ficha__case-badges">{activeCase.status ? <Badge tone={caseStatusTone(activeCase.status)}>{caseStatusLabel(activeCase.status)}</Badge> : null}{activeCase.priority ? <Badge tone="warning">Prioridad {activeCase.priority}</Badge> : null}</div>
+    <p className="client-ficha__case-narrative">{caseNarrativeText ?? "Sin resumen de la conversación"}</p>
     <div className="client-ficha__case-details">
       <div className={activeInlineEdit?.field === "responsible" ? "client-ficha__case-fact is-editing" : "client-ficha__case-fact"}>
         {activeInlineEdit?.field === "responsible" ? <div className="client-ficha__case-inline">
@@ -662,8 +710,9 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
           <LocalFeedback feedback={inlineCaseFeedback} />
         </div> : <>
           <small>Responsable</small>
-          <strong><Avatar name={activeCaseResponsible} /> {activeCaseResponsible}</strong>
-          <Button variant="tertiary" aria-label="Cambiar responsable" onClick={() => openInlineCaseEdit(activeCase, "responsible")}>Editar</Button>
+          <Button variant="tertiary" className="client-ficha__case-responsible" aria-label="Cambiar responsable" onClick={() => openInlineCaseEdit(activeCase, "responsible")}>
+            <Avatar name={activeCaseResponsible} /><strong>{activeCaseResponsible}</strong><ChevronDown aria-hidden="true" />
+          </Button>
         </>}
       </div>
       <div className={activeInlineEdit?.field === "amount" ? "client-ficha__case-fact is-editing" : "client-ficha__case-fact"}>
@@ -677,11 +726,20 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
         </div> : <>
           <small>Monto del servicio</small>
           <strong>{activeCase.amount === null ? "Sin registrar" : CLP_FORMAT.format(activeCase.amount)}</strong>
-          <Button variant="tertiary" aria-label="Cambiar monto" onClick={() => openInlineCaseEdit(activeCase, "amount")}>Editar</Button>
+          <Button variant="tertiary" className="client-ficha__text-action" aria-label="Cambiar monto" onClick={() => openInlineCaseEdit(activeCase, "amount")}>{activeCase.amount === null ? "Definir monto" : "Editar monto"}</Button>
         </>}
       </div>
     </div>
-    {activeCase.emergency ? <Badge tone={activeCase.ack_by === null ? "danger" : "warning"}>{activeCase.ack_by === null ? "Emergencia sin reconocer" : `Emergencia reconocida por ${activeCase.ack_by}`}</Badge> : null}<LocalFeedback feedback={caseEditTarget || amountTarget ? null : caseFeedback} />
+    <div className="client-ficha__case-footer">
+      {activeCase.is_open && !activeCase.evaluation_started_at ? <Button variant="secondary" onClick={() => void startEvaluation(activeCase.id)} disabled={evaluationMutation}>{evaluationMutation ? "Iniciando…" : "Iniciar evaluación"}</Button> : null}
+      <Button variant="secondary" onClick={() => openCaseEditor(activeCase)}><Pencil aria-hidden="true" />Editar caso</Button>
+    </div>
+    {activeCase.emergency ? <Badge tone={activeCase.ack_by === null ? "danger" : "warning"}>{activeCase.ack_by === null ? "Emergencia sin reconocer" : `Emergencia reconocida por ${activeCase.ack_by}`}</Badge> : null}
+    {caseCapturedText || hasCapturedRows ? <details className="client-ficha__case-captured">
+      <summary>Datos capturados en la conversación</summary>
+      <div className="client-ficha__case-summary"><ConversationSummary summary={caseCapturedText} captured={activeCase.captured} fallback={caseCapturedText ? <Markdown content={caseCapturedText} /> : null} /></div>
+    </details> : null}
+    <LocalFeedback feedback={caseEditTarget || amountTarget ? null : caseFeedback} />
   </> : <EmptyState title="Sin caso activo" />;
   const archivedCaseMenu = (row: FichaCase) => (
     <Menu trigger="icon" label={`Acciones del caso #${row.id}`} items={[{ value: "edit", label: "Editar caso", icon: BriefcaseBusiness }, { value: "amount", label: "Definir monto", icon: CircleDollarSign }]} onSelect={(value) => value === "amount" ? openAmountEditor(row) : openCaseEditor(row)} />
@@ -690,18 +748,17 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     <Card className="client-ficha__data-card">
       <header className="client-ficha__card-heading"><h2>Datos del cliente</h2><div className="client-ficha__customer-controls">
         {customer.archived_at ? <Badge tone="warning">Cliente archivado</Badge> : null}
+        <Button variant="secondary" className="client-ficha__data-edit" disabled={customerId === undefined || customerMutation !== null} onClick={openProfile}><Pencil aria-hidden="true" />Editar</Button>
         <Menu
           trigger="icon"
           label={`Acciones para ${customer.name ?? customer.phone_e164 ?? "cliente"}`}
           items={[
-            { value: "edit", label: "Editar", icon: Pencil, disabled: customerId === undefined || customerMutation !== null },
             { value: "state", label: "Cambiar estado", icon: RefreshCw, disabled: customerId === undefined || customerMutation !== null },
             { value: "consent", label: "Cambiar consentimiento", icon: ShieldCheck, disabled: customerId === undefined || customerMutation !== null },
             { value: "merge", label: "Fusionar con otro cliente", icon: ArrowLeftRight, tone: "danger", disabled: customerId === undefined || customerMutation !== null },
             { value: "archive", label: customer.archived_at ? "Restaurar" : "Archivar", icon: Archive, tone: "danger", disabled: customerId === undefined || customerMutation !== null },
           ]}
           onSelect={(value) => {
-            if (value === "edit") openProfile();
             if (value === "state") { setSelectedState((customer.allowed_transitions ?? [])[0] ?? null); setStateFeedback(null); setStateDialogOpen(true); }
             if (value === "consent") { setSelectedConsent(customer.consent_status); setConsentFeedback(null); setConsentDialogOpen(true); }
             if (value === "merge") void openMerge();
@@ -777,30 +834,24 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   </>;
 
   return (
-    <PageFrame title="" className="client-ficha-page" state={stateMessage(state)}>
-      <header className="client-ficha__identity">
-        <div className="client-ficha__identity-person">
-          <Avatar className="client-ficha__hero-avatar" name={customer.name ?? customer.phone_e164 ?? "Cliente"} />
-          <div>
-            <h1>{customer.name ?? customer.phone_e164 ?? "—"}</h1>
-            <p>Cliente desde el {formatIdentityDate(customer.created_at)}</p>
-          </div>
-        </div>
-        <div className="client-ficha__identity-actions">
-          <Button variant="secondary" onClick={() => { window.location.href = pathForRoute({ view: "agenda" }); }}><CalendarDays /> Agendar visita</Button>
-          <Button onClick={() => { window.location.href = pathForRoute({ view: "conversations" }); }}><MessageSquare /> Ver conversación</Button>
-        </div>
-      </header>
+    <PageFrame
+      className="client-ficha-page"
+      title={customer.name ?? customer.phone_e164 ?? "Ficha de cliente"}
+      subtitle={`Cliente desde el ${formatIdentityDate(customer.created_at)}`}
+      actions={<div className="client-ficha__header-actions">
+        <Button variant="secondary" onClick={() => { window.location.href = pathForRoute({ view: "agenda" }); }}><CalendarDays aria-hidden="true" /> Agendar visita</Button>
+        <Button onClick={() => { window.location.href = pathForRoute({ view: "conversations" }); }}><MessageSquare aria-hidden="true" /> Ver conversación</Button>
+      </div>}
+      state={stateMessage(state)}
+    >
       <Tabs tabs={FICHA_TABS} activeTab={activeTab} onTabChange={setActiveTab} ariaLabel="Secciones de la ficha del cliente">
         {(activeTab) => <>
       {activeTab === "summary" ? <>
       <div className="detail-region">
-        <section className="detail-region__rail" aria-label="Resumen del cliente">
-          {customerDataCard}
-        </section>
-
-        <div className="detail-region__main">
-          <div className="client-ficha__summary-column client-ficha__summary-column--left">
+        <div className="detail-region__main client-ficha__column client-ficha__column--main">
+          <Card className="client-ficha__case-card">
+            {activeCaseBody}
+          </Card>
           <ClientMemories memories={memories} pendingRelations={pendingRelations} onResolveRelation={resolveRelation} compact onViewAll={() => setMemoriesOpen(true)} />
           <Dialog open={memoriesOpen} onClose={() => setMemoriesOpen(false)} title="Memorias del cliente" icon={MessageSquare} size="wide">
             {memoriesOpen ? <div className="client-ficha__memories-dialog"><ClientMemories bare memories={memories} pendingRelations={pendingRelations} onResolveRelation={resolveRelation} /></div> : null}
@@ -833,11 +884,11 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
             <header className="client-ficha__card-heading"><h2>Próximas visitas</h2><Button variant="secondary" onClick={() => { window.location.href = pathForRoute({ view: "agenda" }); }}>Ver agenda →</Button></header>
             {upcomingAppointments.length ? <ul className="client-ficha__visits">{upcomingAppointments.map((appointment) => { const date = new Date(appointment.starts_at); return <li key={appointment.id}><a className="client-ficha__upcoming-row" href={pathForRoute({ view: "agenda", appointmentId: appointment.id })}><span className="client-ficha__date-tile"><strong>{date.getDate().toString().padStart(2, "0")}</strong><small>{new Intl.DateTimeFormat("es-CL", { month: "short" }).format(date).replace(".", "").toUpperCase()}</small></span><span>{appointment.service}</span><span><Clock3/>{new Intl.DateTimeFormat("es-CL",{hour:"2-digit",minute:"2-digit"}).format(date)}</span><Badge tone={appointmentStatusTone(appointment.status)}>{appointmentStatusLabel(appointment.status)}</Badge></a></li>; })}</ul> : <EmptyState title="No hay próximas visitas" />}
           </Card>
-          </div>
-          <div className="client-ficha__summary-column client-ficha__summary-column--right">
-          <Card className="client-ficha__case-card">
-            {activeCaseBody}
-          </Card>
+        </div>
+        <div className="client-ficha__column client-ficha__column--side">
+          <section className="detail-region__rail" aria-label="Resumen del cliente">
+            {customerDataCard}
+          </section>
           <section aria-label="Equipos" className="client-ficha__equipment-slot">
              <Card className="client-ficha__equipment-card">
                <header className="client-ficha__card-heading"><h2>Equipos</h2><Button variant="secondary" disabled={customerId === undefined || equipmentMutation} onClick={() => openEquipment()}>＋ Agregar equipo</Button></header>
@@ -853,12 +904,25 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
                     <strong>{[entry.brand, entry.model, entry.age].filter(Boolean).join(" · ") || "Sin datos estructurados"}</strong>
                     {entry.details ? <p>{entry.details}</p> : null}
                     {entry.source_conversation_id !== null ? <small>Conversación #{entry.source_conversation_id} · {formatIdentityDate(entry.created_at)}</small> : null}
+                    {/* S7 — one primary plus a menu: the identification confirmation is the row's only
+                        emphasis; editing, linking a mention and the mention history live in the menu. */}
                     <div className="client-ficha__equipment-actions">
-                      <Button variant="secondary" disabled={equipmentMutation} onClick={() => openEquipment(entry)}>Editar equipo</Button>
-                      {entry.identification_status !== "confirmed" ? <>
-                        <Button variant="secondary" disabled={equipmentLinkMutation || customerId === undefined} onClick={() => void confirmEquipment(entry)}>Confirmar identificación</Button>
-                        <Button variant="secondary" disabled={equipmentLinkMutation || customerId === undefined || !equipmentRows.some((row) => row.identification_status === "confirmed" && row.merged_into_id === null)} onClick={() => { setEquipmentLinkTarget(entry); setEquipmentLinkSelection(""); setEquipmentFeedback(null); }}>Vincular mención</Button>
-                      </> : <Button variant="secondary" disabled={customerId === undefined} onClick={() => void toggleEquipmentHistory(entry)}>{equipmentHistoryTarget === entry.id ? "Ocultar menciones" : "Ver menciones vinculadas"}</Button>}
+                      {entry.identification_status !== "confirmed" ? <Button variant="secondary" disabled={equipmentLinkMutation || customerId === undefined} onClick={() => void confirmEquipment(entry)}>Confirmar identificación</Button> : null}
+                      <Menu
+                        trigger="icon"
+                        align="end"
+                        label={`Acciones del equipo #${entry.id}`}
+                        items={[
+                          { value: "edit", label: "Editar equipo", icon: Smartphone, disabled: equipmentMutation },
+                          ...(entry.identification_status !== "confirmed" ? [{ value: "link", label: "Vincular mención", icon: ArrowLeftRight, disabled: equipmentLinkMutation || customerId === undefined || !equipmentRows.some((row) => row.identification_status === "confirmed" && row.merged_into_id === null) }] : []),
+                          { value: "mentions", label: equipmentHistoryTarget === entry.id ? "Ocultar menciones" : "Ver menciones vinculadas", icon: MessageSquare, disabled: customerId === undefined },
+                        ]}
+                        onSelect={(value) => {
+                          if (value === "edit") openEquipment(entry);
+                          if (value === "link") { setEquipmentLinkTarget(entry); setEquipmentLinkSelection(""); setEquipmentFeedback(null); }
+                          if (value === "mentions") void toggleEquipmentHistory(entry);
+                        }}
+                      />
                     </div>
                     {equipmentHistoryTarget === entry.id ? <div className="client-ficha__equipment-history" aria-label="Historial de menciones vinculadas">
                       {equipmentMentionHistory.length ? equipmentMentionHistory.map((mention) => <article className="client-ficha__equipment-history-row" key={mention.id}>
@@ -906,7 +970,6 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
           <button type="button" className="client-ficha__history-entry" onClick={() => setHistoryOpen(true)}>
             <Clock3 aria-hidden="true"/><span><strong>Historial del cliente</strong><small>Visitas, conversaciones y casos anteriores</small></span><ChevronRight aria-hidden="true" />
           </button>
-          </div>
         </div>
       </div>
       </> : null}
