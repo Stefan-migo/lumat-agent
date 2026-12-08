@@ -270,3 +270,25 @@ a menu with no items, and opening the thread is already the row button); `Estado
 own vocabulary (`Atención humana` neutral, `Saliente` neutral) instead of the reference's uniform green;
 and the ficha now always requests `include_archived_cases=true`, so every read is a little heavier than
 the previous opt-in call — the reference lists the archived cases without a control that hides them.
+
+**L19** — T12 and T13 landed as `36b76db58`: both ficha note fixtures
+carry a real `created_at` (story and Playwright), and `Menu` owns `trigger="chip"` with an optional
+`BadgeTone`, styled through the badge's own `--badge-*` channel so no tone token is restated. The local
+`ChipMenu` is gone; the priority control is the shared primitive with its tone, chevron, `Prioridad:
+<value>` name, the check mark on the stored option and its pending-disabled state. `.menu__trigger--chip`
+is the documented exception to the 40px control floor: a chip sits in a row of 28px chips.
+
+The worker's first pass put a story-level note assertion inside `ClientFicha.test.tsx` by importing the
+stories module, which the component ownership boundary rejects; the parent moved that assertion into
+`ClientFicha.stories.test.tsx` and the boundary test is green again with the whole suite at 125 files /
+1596 tests and `npm run build` exit 0. Rendered at 1440 the note row prints `11-09-26` under `operador`
+and the priority chip reads as a chip with its chevron; at 390 every tab reports no horizontal overflow.
+
+Recorded follow-ups, not fixed here: the chip's menu content is labelled with the current value rather
+than `Prioridad`; the Playwright viewport spec could not run in this worktree (no backend) so its fixture
+change rides on CI; and the `Historial del cliente` dialog's own `Acciones`-free visit table keeps the
+panel's older row grammar, untouched on purpose.
+
+**L20** — Slice boundary for publishing: `315f2b862` (T8–T11, 410 authored lines) and `36b76db58`
+(T12–T13) are the two review slices, 839 authored lines together on top of the spec commit. One PR read
+in two passes, or two stacked PRs — the owner's call when publishing; nothing is pushed from here.
