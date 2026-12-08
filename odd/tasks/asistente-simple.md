@@ -72,3 +72,17 @@ L6 — «ok procede. comparacion completa.» → autoriza la comparación comple
 
 L7 — Proveedor verificado en el stack local de desarrollo (`infra/docker-compose.yml`): clave DeepSeek válida
 (HTTP 200), catálogo `deepseek-flash` / `deepseek-v4-pro`, `deepseek-flash` presente y `deepseek-chat` ausente.
+
+L8 — Verificación independiente (Risk: item 3) APROBADA con paridad de DOM byte a byte en cuatro estados
+(admin con datos, admin vacío, técnico, operador clásico). Encontró un hueco real: en un hilo con política
+guardada todavía se podía adjuntar un archivo. Corregido con tres guardas y dos tests (uno bloqueado, uno de
+control con el drop vivo).
+
+L9 — Diseño corregido tras revisión del owner con capturas: el título del hilo desbordaba el rail porque las
+reglas base de la fila clásica están scopeadas a los contenedores de historial, de modo que la fila del rail
+simple caía en el estilo nativo del navegador y su título no podía encoger. La fila simple ahora tiene estilos
+propios con `min-width: 0` y elipsis; el clásico no se tocó. La entrada de memoria pasa a «Memoria».
+
+L10 — Corte de la unidad: 695 líneas de autoría en dos commits (`00d69935f` modo simple, `e46041a3c` diseño
+del rail) más un tercero con el cierre del hueco de adjuntos. Excede el slice de ~400 líneas: la entrega se
+parte en esos commits revisables, con los tests y la ficha en el primero.

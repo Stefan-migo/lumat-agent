@@ -861,7 +861,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   };
 
   const attach = async (file: File | undefined) => {
-    if (!file || !thread) return;
+    if (!file || !thread || blockedByStoredTools) return;
     setError(null);
     setUploading(true);
     try {
@@ -1035,7 +1035,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
             }
             if (!types.includes("Files")) return;
             event.preventDefault();
-            if (!thread || isRunActive || uploading) return;
+            if (!thread || isRunActive || uploading || blockedByStoredTools) return;
             for (const file of Array.from(event.dataTransfer.files)) void attach(file);
           }}>
           <div ref={stickToBottom.scrollRef} onScroll={stickToBottom.onScroll} className="assistant-chat__messages" aria-live="polite">
@@ -1304,7 +1304,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
             {stopMessage ? <p role="status">{stopMessage}</p> : null}
             <div className="assistant-chat__composer">
               {references.length ? <ul className="assistant-chat__references" aria-label="Referencias del mensaje">{references.map((item) => <li key={`${item.kind}-${item.id}`} className="assistant-chat__reference"><Icon icon={item.kind === "artifact" ? Download : item.kind === "project" ? Folder : Paperclip} size="sm" /><span>{item.filename}</span><button type="button" aria-label={`Quitar referencia ${item.filename}`} onClick={() => setReferences((current) => current.filter((ref) => !(ref.kind === item.kind && ref.id === item.id)))}><Icon icon={X} size="sm" /></button></li>)}</ul> : null}
-              <input className="assistant-chat__file-picker" id="assistant-chat-file-picker" aria-label="Adjuntar archivo" type="file" accept="image/*,.pdf,.csv,.txt,.docx,.xlsx,.md" onChange={handleAttachmentChange} disabled={!thread || isRunActive || uploading} />
+              <input className="assistant-chat__file-picker" id="assistant-chat-file-picker" aria-label="Adjuntar archivo" type="file" accept="image/*,.pdf,.csv,.txt,.docx,.xlsx,.md" onChange={handleAttachmentChange} disabled={!thread || isRunActive || uploading || blockedByStoredTools} />
               <Textarea
                 label="Mensaje"
                 value={content}

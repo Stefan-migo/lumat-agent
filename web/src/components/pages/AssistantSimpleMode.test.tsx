@@ -194,6 +194,65 @@ describe("assistant simple mode (operator)", () => {
     );
   });
 
+  it("S6 — a blocked thread leaves no upload path", async () => {
+    // A thread with stored tools is not run from the simple experience, so it is
+    // not written either: dropping a file, the hidden picker and the attach path
+    // stay shut, exactly like the composer tray and the send guard.
+    const posts: string[] = [];
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy({ inherited: false }));
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url.endsWith("/attachments") && init?.method === "POST") {
+        posts.push(url);
+        return jsonResponse({ attachment: { id: 11, filename: "extra.pdf", kind: "document", content_type: "application/pdf" } });
+      }
+      return jsonResponse(threadResponse());
+    });
+
+    const { container } = render(<AgentChat role="operador" threadId={4} />);
+    expect(await screen.findByRole("link", { name: /vista clásica/i })).toBeInTheDocument();
+
+    fireEvent.drop(container.querySelector(".assistant-chat__conversation")!, {
+      dataTransfer: { types: ["Files"], files: [new File(["%PDF"], "extra.pdf", { type: "application/pdf" })] },
+    });
+    // Let the async attach chain settle before asserting the absence.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(posts).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      "/panel/api/chat/threads/4/attachments",
+      expect.anything(),
+    );
+    expect((document.querySelector("#assistant-chat-file-picker") as HTMLInputElement).disabled).toBe(true);
+  });
+
+  it("S6 — the same drop does upload on a thread without stored tools", async () => {
+    // Control twin for the test above: the drop zone is alive here, so its
+    // silence in the blocked case is a real guard and not a dead fixture.
+    const posts: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url.endsWith("/attachments") && init?.method === "POST") {
+        posts.push(url);
+        return jsonResponse({ attachment: { id: 11, filename: "extra.pdf", kind: "document", content_type: "application/pdf" } });
+      }
+      return jsonResponse(threadResponse());
+    });
+
+    const { container } = render(<AgentChat role="operador" threadId={4} />);
+    expect(await screen.findByRole("textbox", { name: "Mensaje" })).toBeEnabled();
+
+    fireEvent.drop(container.querySelector(".assistant-chat__conversation")!, {
+      dataTransfer: { types: ["Files"], files: [new File(["%PDF"], "extra.pdf", { type: "application/pdf" })] },
+    });
+
+    await waitFor(() => expect(posts).toEqual(["/panel/api/chat/threads/4/attachments"]));
+    expect((document.querySelector("#assistant-chat-file-picker") as HTMLInputElement).disabled).toBe(false);
+  });
+
   it("P6 — ?modo=clasico restores the current experience for the same role", async () => {
     window.history.pushState({}, "", "/panel/app/chat?modo=clasico");
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
