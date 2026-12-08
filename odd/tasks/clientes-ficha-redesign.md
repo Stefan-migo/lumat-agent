@@ -339,3 +339,21 @@ timestamp to print.
 round, +8); `npx playwright test playwright/client-ficha-viewport.spec.ts --workers=1` 5 passed;
 `src/deployment.test.ts` green, so `infra/nginx` is still read from outside `web/`. No backend check ran
 because no backend file changed.
+
+**L22** — Two cases the owner found in `00c24bfff`, both confirmed against the code and fixed with RED
+first.
+
+*Amount cannot be reverted after a failed reload.* `commitCaseAmount` compared the typed value against
+`target.amount` — the stale payload — while the card shows `amountOverride`. After a failed reload the
+card read 250000 and the stored payload still said 125000, so typing 125000 back was dismissed as "no
+change" and the second write never left. RED: `updateCaseAmount` called once instead of twice. The guard
+now compares against the amount the card shows, so reverting to the stored value is a real edit.
+
+*The memo filter hid operational numbers.* `IDENTITY_EVIDENCE` accepted any run of seven or more digits,
+so `Cliente: autoriza un presupuesto de 1500000 CLP.` was read as identity and the whole clause — the
+agreement itself — disappeared from the card. RED observed. The evidence is now tied to the shape the
+prompt actually wrote: the word `teléfono`, an email, or a `+`-prefixed number. A bare long number is
+operational and stays.
+
+*Checks:* `npm run build` exit 0; `npx vitest run` 125 files / 1606 tests green (+2); `npx playwright
+test playwright/client-ficha-viewport.spec.ts --workers=1` 5 passed. No backend file changed.

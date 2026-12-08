@@ -607,7 +607,10 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     if (amountMutation) return;
     const parsedAmount = parseCaseAmount(raw);
     if (parsedAmount === undefined) { setAmountFeedback({ tone: "danger", title: INVALID_AMOUNT_MESSAGE }); return; }
-    if (parsedAmount === (target.amount ?? null)) { setAmountEdit(null); setAmountFeedback(null); return; }
+    // Compare against the amount the card shows, not the payload: after a failed reload the card
+    // holds the value the write saved, and reverting to the stored one is a real edit.
+    const storedAmount = amountOverride?.caseId === target.id ? amountOverride.amount : target.amount ?? null;
+    if (parsedAmount === storedAmount) { setAmountEdit(null); setAmountFeedback(null); return; }
     setAmountFeedback(null);
     setAmountMutation(true);
     let written = false;

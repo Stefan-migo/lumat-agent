@@ -111,6 +111,15 @@ describe('ClientMemories', () => {
     expect(screen.getByText(/prefiere contacto por la tarde/)).toBeInTheDocument();
   });
 
+  // Audit follow-up: a long operational number is not identity evidence; the amount in this note
+  // used to take the whole clause down with it.
+  it('keeps an operational clause whose amount looks like a long number', () => {
+    const note: Memory = { ...memo, id: 8, tipo: 'preference', topic_key: 'presupuesto', contenido: 'Cliente: autoriza un presupuesto de 1500000 CLP.' };
+    render(<ClientMemories memories={[note]} compact />);
+
+    expect(screen.getByText(/autoriza un presupuesto de 1500000 CLP/)).toBeInTheDocument();
+  });
+
   it('keeps the count, the view-all action and one state chip per row', () => {
     const second: Memory = { ...memo, id: 6, tipo: 'preference', topic_key: 'contacto', contenido: 'Prefiere la mañana.', pin: false };
     render(<ClientMemories memories={[memo, second]} compact onViewAll={() => {}} />);

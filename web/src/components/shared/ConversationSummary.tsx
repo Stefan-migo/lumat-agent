@@ -71,8 +71,11 @@ export function withoutClientIdentity(summary: string): string {
   return stripped.replace(IDENTITY_CLAUSE, " ").replace(/[^\S\n]{2,}/gu, " ").trim();
 }
 
-/** The evidence that makes a `Cliente:` clause an identity clause rather than an operational note. */
-const IDENTITY_EVIDENCE = /\(\s*tel[eé]fono|@|\+?\d[\d\s().-]{6,}/iu;
+/** The evidence that makes a `Cliente:` clause an identity clause rather than an operational note.
+ *  It is the shape the prompt wrote (`(telefono <phone>)`), an email, or a `+`-prefixed number — a
+ *  bare long number is not identity evidence: `Cliente: autoriza un presupuesto de 1500000 CLP` is
+ *  an operational agreement and must stay. */
+const IDENTITY_EVIDENCE = /\btel[eé]fonos?\b|@|\+\d[\d\s().-]{5,}/iu;
 
 /**
  * The stored text without the identity a legacy memo still carries.

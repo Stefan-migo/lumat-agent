@@ -1678,6 +1678,32 @@ describe("ClientFicha in-place case controls", () => {
     expect(within(caseFacts()).queryByText("No pudimos guardar el caso")).not.toBeInTheDocument();
   });
 
+  // Audit follow-up: the "no change" guard compared the typed value against the stale payload, so
+  // reverting to the stored amount after a failed reload was silently dropped.
+  it("lets the saved amount be reverted to the stored one after a failed reload", async () => {
+    const user = userEvent.setup();
+    const withAmount = { ...ficha, history: { ...ficha.history, cases: ficha.history.cases.map((row) => row.id === 2 ? { ...row, amount: 125000 } : row) } };
+    vi.mocked(updateCaseAmount).mockResolvedValue({ ok: true, case: { ...ficha.history.cases[0], amount: 250000, customer: ficha.customer } });
+    vi.mocked(apiFetch).mockRejectedValueOnce(new ApiError(503, "reload down")).mockResolvedValue(withAmount);
+    render(<ClientFicha customerId={7} data={withAmount} memories={memories} />);
+
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar monto" }));
+    const field = within(caseFacts()).getByLabelText("Monto del servicio");
+    await user.clear(field);
+    await user.type(field, "250000{Enter}");
+    await waitFor(() => expect(caseFacts()).toHaveTextContent("250.000"));
+
+    // The card shows the saved 250000, so going back to 125000 is a real edit and must travel.
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar monto" }));
+    const again = within(caseFacts()).getByLabelText("Monto del servicio");
+    expect(again).toHaveValue(250000);
+    await user.clear(again);
+    await user.type(again, "125000{Enter}");
+
+    await waitFor(() => expect(updateCaseAmount).toHaveBeenCalledTimes(2));
+    expect(updateCaseAmount).toHaveBeenLastCalledWith(2, 125000);
+  });
+
   it("reports a rejected amount write as a rejected write and keeps the editor on the typed value", async () => {
     const user = userEvent.setup();
     const withAmount = { ...ficha, history: { ...ficha.history, cases: ficha.history.cases.map((row) => row.id === 2 ? { ...row, amount: 125000 } : row) } };
