@@ -220,39 +220,6 @@ const BLOCKING_CUSTOMER_STATES: Record<string, { title: string; consequence: str
 };
 
 /**
- * A chip that is also its own editor (S6): the badge opens the values its scale accepts and writes
- * the chosen one. The trigger is the shared `Badge` presentation — the chip must stay the same
- * object as the state chip beside it — and the surface underneath is the panel's menu grammar
- * (`menu__content` / `menu__item`, Radix dropdown), so keyboard semantics and the popover look stay
- * the panel's, not a local re-invention.
- */
-function ChipMenu({ label, value, tone, current, options, disabled, onSelect }: {
-  label: string;
-  value: string;
-  tone: BadgeTone;
-  current: string | null;
-  options: { value: string; label: string }[];
-  disabled?: boolean;
-  onSelect: (value: string) => void;
-}) {
-  return <DropdownMenu.Root>
-    <DropdownMenu.Trigger asChild disabled={disabled}>
-      <button type="button" className={`badge badge--${tone} client-ficha__chip`} data-tone={tone} aria-label={`${label}: ${value}`} aria-haspopup="menu">
-        {value}<ChevronDown aria-hidden="true" />
-      </button>
-    </DropdownMenu.Trigger>
-    <DropdownMenu.Portal>
-      <DropdownMenu.Content className="menu__content" aria-label={label} align="start">
-        {options.map((option) => <DropdownMenu.Item key={option.value} className="menu__item" data-current={option.value === current ? "true" : undefined} onSelect={() => onSelect(option.value)}>
-          {option.value === current ? <Check aria-hidden="true" /> : null}{option.label}
-        </DropdownMenu.Item>)}
-      </DropdownMenu.Content>
-    </DropdownMenu.Portal>
-  </DropdownMenu.Root>;
-}
-
-
-/**
  * The reference prints the case title in sentence case. Only the first letter is raised so an
  * operator's own wording and capitals ("Reparación de calefón") are never rewritten.
  */
@@ -875,6 +842,22 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const responsibleName = (id: number | null) => (data.users ?? []).find((user) => user.id === id)?.username ?? "Sin asignar";
   const activeCaseResponsible = responsibleName(activeResponsibleId);
   const activePriority = activeCase && priorityOverride?.caseId === activeCase.id ? priorityOverride.priority : activeCase?.priority ?? null;
+  // S6 / S14 — the priority is a chip that is also its own editor: the shared `Menu` renders the
+  // chip trigger (28px, badge presentation with its tone) and marks the option already stored.
+  const priorityChip = (caseId: number, value: string | null) => {
+    const current = PRIORITY_OPTIONS.some((option) => option.value === value) ? value : null;
+    const text = priorityText(value);
+    return <Menu
+      label={text}
+      ariaLabel={`Prioridad: ${text}`}
+      tone={priorityTone(value)}
+      trigger="chip"
+      align="start"
+      items={PRIORITY_OPTIONS.map((option) => ({ ...option, icon: option.value === current ? Check : undefined }))}
+      disabled={priorityMutation || customerId === undefined}
+      onSelect={(chosen) => void saveCasePriority(caseId, chosen)}
+    />;
+  };
   const activeAmountEdit = activeCase && amountEdit?.caseId === activeCase.id ? amountEdit : null;
   // S2 — the card draws the case, not the client: eyebrow with its status dot, `#id` plus one overflow
   // menu, the service title, the captioned state and priority chips, one sentence of narrative, and
@@ -903,15 +886,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
       <span className="client-ficha__case-scale">
         <small className="client-ficha__scale-label">Prioridad</small>
         <span className="client-ficha__case-scale-controls">
-          <ChipMenu
-            label="Prioridad"
-            value={priorityText(activePriority)}
-            tone={priorityTone(activePriority)}
-            current={PRIORITY_OPTIONS.some((option) => option.value === activePriority) ? activePriority : null}
-            options={PRIORITY_OPTIONS}
-            disabled={priorityMutation || customerId === undefined}
-            onSelect={(value) => void saveCasePriority(activeCase.id, value)}
-          />
+          {priorityChip(activeCase.id, activePriority)}
         </span>
         <LocalFeedback feedback={priorityFeedback} />
       </span>

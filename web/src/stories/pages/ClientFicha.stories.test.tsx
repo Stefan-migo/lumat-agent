@@ -159,6 +159,23 @@ describe("ClientFicha state matrix stories", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("No tienes permiso para ver este panel");
   });
 
+  // T12 (S13) — the story fixture carries a real note timestamp, so the row's date line is proven
+  // instead of assumed; it lives here because a component test may not import the stories module.
+  it("renders the note date the story fixture carries under the author", async () => {
+    render(<ClientFichaView />);
+
+    const row = document.querySelector(".client-ficha__note-row") as HTMLElement;
+    const author = row.querySelector("strong") as HTMLElement;
+    const stamp = await waitFor(() => {
+      const found = row.querySelector(".client-ficha__note-date") as HTMLElement | null;
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    });
+    expect(author).toHaveTextContent("operador");
+    expect(stamp.parentElement).toBe(author.parentElement);
+    expect(stamp.textContent).toMatch(/\d{1,2}-\d{1,2}-\d{2,4}/);
+  });
+
   it("composes the two regions and the shared data surfaces", () => {
     const { container } = render(<ClientFichaView />);
 

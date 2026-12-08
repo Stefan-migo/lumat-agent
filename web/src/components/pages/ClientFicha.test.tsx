@@ -413,10 +413,13 @@ describe("ClientFicha page grammar", () => {
     const cluster = document.querySelector(".client-ficha__case-badges") as HTMLElement;
     expect(within(cluster).queryByRole("combobox")).toBeNull();
     const chip = within(cluster).getByRole("button", { name: "Prioridad: Alta" });
-    // The chip is the badge presentation plus the menu affordance: the same object as the state chip.
-    expect(chip).toHaveClass("badge", "client-ficha__chip");
+    // The chip IS the shared menu trigger now (S14): the same badge presentation as the state
+    // chip beside it, plus the menu affordance, with no local component in between.
+    expect(chip).toHaveClass("badge", "menu__trigger--chip");
     expect(chip).toHaveAttribute("aria-haspopup", "menu");
     expect(chip).toHaveTextContent("Alta");
+    // 28px chip inside a row of 28px chips, the documented exception to the 40px control floor.
+    expect(cssFor(".menu__trigger--chip")).toMatch(/min-height:\s*1\.75rem/);
 
     await user.click(chip);
     // The menu surface is the panel's own, not a bespoke popover.
@@ -1263,7 +1266,7 @@ describe("ClientFicha slice 2 — product register", () => {
 
     expect(container.querySelector(".combobox__input")).toHaveClass("field__control");
     expect(container.querySelector("textarea")).toHaveClass("field__control");
-    expect(container.querySelectorAll("button:not(.btn):not(.dialog__close):not(.menu__trigger):not(.tabs__tab):not(.client-ficha__history-entry):not(.client-ficha__chip):not(.client-ficha__case-responsible)")).toHaveLength(0);
+    expect(container.querySelectorAll("button:not(.btn):not(.dialog__close):not(.menu__trigger):not(.tabs__tab):not(.client-ficha__history-entry):not(.client-ficha__case-responsible)")).toHaveLength(0);
   });
 
   // T11 — no raw backend identifier on the surface.
@@ -1746,7 +1749,10 @@ describe("ClientFicha in-place case controls", () => {
     render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
 
     await user.click(within(badges()).getByRole("button", { name: "Prioridad: Alta" }));
-    expect(await screen.findByRole("menuitem", { name: "Alta" })).toHaveAttribute("data-current", "true");
+    // S14 — the current option carries the check mark; the value it would write is unambiguous.
+    const current = await screen.findByRole("menuitem", { name: "Alta" });
+    expect(current.querySelector("svg")).not.toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Baja" }).querySelector("svg")).toBeNull();
     await user.click(screen.getByRole("menuitem", { name: "Baja" }));
 
     expect(await within(badges()).findByRole("alert")).toHaveTextContent("No pudimos guardar el caso");

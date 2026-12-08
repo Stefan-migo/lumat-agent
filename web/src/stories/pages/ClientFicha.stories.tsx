@@ -34,7 +34,7 @@ const ficha: ClientFichaResponse = {
     upcoming_appointments: [appointment],
     conversations_total: 1,
   },
-  notes: [{ id: 3, customer_id: customer.id, note: "Confirmar por WhatsApp antes de la visita.", author: "operador", created_at: null }],
+  notes: [{ id: 3, customer_id: customer.id, note: "Confirmar por WhatsApp antes de la visita.", author: "operador", created_at: "2026-09-11T12:00:00Z" }],
   memo: "",
   states: ["nuevo", "contactado", "pendiente", "agendado", "en_evaluacion", "finalizado", "cancelado", "postventa"],
   users: [{ id: 3, username: "operador" }],

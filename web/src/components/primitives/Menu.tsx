@@ -1,6 +1,7 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import type { LucideIcon } from "lucide-react";
-import { EllipsisVertical } from "lucide-react";
+import { ChevronDown, EllipsisVertical } from "lucide-react";
+import type { BadgeTone } from "./Badge";
 import { Icon } from "./Icon";
 import "./primitives.css";
 
@@ -25,8 +26,16 @@ export interface MenuProps {
    * `icon` renders a compact icon-only trigger whose accessible name is `label`, so a
    * table row can carry one action control without repeating the row's own name
    * (DESIGN_SYSTEM.md:475).
+   * `chip` renders the label as the panel's chip, with the badge presentation and its own
+   * chevron, so a chip-shaped control is the menu rather than `Badge` markup composed over
+   * the menu grammar by hand (S14).
    */
-  trigger?: "label" | "icon";
+  trigger?: "label" | "icon" | "chip";
+  /**
+   * The chip trigger's tone, applied as the shared badge tone classes so the chip keeps the
+   * exact colour of the badge it replaces. Other triggers ignore it.
+   */
+  tone?: BadgeTone;
   /** Radix content alignment. `end` opens leftwards — use it for a trigger near the right edge. */
   align?: "start" | "center" | "end";
   /** Radix collision padding in px, keeping the panel off the viewport edge. */
@@ -43,18 +52,34 @@ export function Menu({
   onSelect,
   disabled = false,
   trigger = "label",
+  tone = "neutral",
   align,
   collisionPadding,
 }: MenuProps) {
   const iconTrigger = trigger === "icon";
+  const chipTrigger = trigger === "chip";
+  const triggerClassName = [
+    "menu__trigger",
+    iconTrigger ? "menu__trigger--icon" : null,
+    chipTrigger ? "menu__trigger--chip" : null,
+    !iconTrigger && !chipTrigger && showChevron ? "menu__trigger--chevron" : null,
+    chipTrigger ? `badge badge--${tone}` : null,
+  ].filter(Boolean).join(" ");
   return (
     <DropdownMenu.Root>
       <DropdownMenu.Trigger
-        className={`${iconTrigger ? "menu__trigger menu__trigger--icon" : "menu__trigger"}${showChevron ? " menu__trigger--chevron" : ""}`}
+        className={triggerClassName}
+        data-tone={chipTrigger ? tone : undefined}
         disabled={disabled}
         aria-label={ariaLabel ?? (iconTrigger ? label : undefined)}
       >
-        {iconTrigger ? <Icon icon={EllipsisVertical} /> : <>{label}{showChevron ? <span className="menu__chevron" aria-hidden="true" /> : null}</>}
+        {iconTrigger ? (
+          <Icon icon={EllipsisVertical} />
+        ) : chipTrigger ? (
+          <>{label}<Icon icon={ChevronDown} size="sm" /></>
+        ) : (
+          <>{label}{showChevron ? <span className="menu__chevron" aria-hidden="true" /> : null}</>
+        )}
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
         <DropdownMenu.Content className="menu__content" aria-label={label} align={align} collisionPadding={collisionPadding}>
