@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { preserveAssistantModeParam } from "../domain/assistantTabs";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { AgentChat } from "./AgentChat";
 
@@ -95,6 +96,19 @@ describe("assistant simple mode (operator)", () => {
 
     expect(await screen.findByRole("heading", { name: "¿En qué trabajamos hoy?" })).toBeInTheDocument();
     expect(document.body.textContent ?? "").not.toMatch(FORBIDDEN_CONCEPTS);
+  });
+
+  it("S8 — the classic override survives the shell's canonical URL rewrite", () => {
+    const canonical = "/panel/app/chat";
+
+    window.history.replaceState({}, "", canonical);
+    expect(preserveAssistantModeParam(canonical)).toBe(canonical);
+
+    window.history.replaceState({}, "", "/panel/app/chat?modo=clasico");
+    expect(preserveAssistantModeParam(canonical)).toBe("/panel/app/chat?modo=clasico");
+
+    window.history.replaceState({}, "", "/panel/app/chat?thread_id=126&modo=clasico");
+    expect(preserveAssistantModeParam("/panel/app/chat?thread_id=126")).toBe("/panel/app/chat?thread_id=126&modo=clasico");
   });
 
   it("U1 — the mobile rail can be closed with its own control and with Escape", async () => {

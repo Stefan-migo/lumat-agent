@@ -6,6 +6,7 @@ import type { User } from '../../types';
 import type { PanelView } from './PanelShell';
 import { PanelShell, isAdminOnlyView } from './PanelShell';
 import { isDetailRoute, notificationDestination, parsePanelPath, pathForRoute, type PanelRoute } from './panelRoutes';
+import { preserveAssistantModeParam } from './assistantTabs';
 import { canOpen, defaultViewForRole } from './panelAccess';
 import { Dashboard } from '../pages/Dashboard';
 import { ClientesList, type ClientesListContext } from '../pages/ClientesList';
@@ -156,7 +157,7 @@ export function AppShell({ user, onLogout, inspector }: AppShellProps) {
 
   useEffect(() => {
     const parsed = routeForRole(parsePanelPath(`${window.location.pathname}${window.location.search}`), user.role);
-    const canonicalPath = pathForRoute(parsed);
+    const canonicalPath = preserveAssistantModeParam(pathForRoute(parsed));
     if (`${window.location.pathname}${window.location.search}` !== canonicalPath) {
       window.history.replaceState({}, '', canonicalPath);
       setRoute(parsed);
@@ -164,7 +165,7 @@ export function AppShell({ user, onLogout, inspector }: AppShellProps) {
 
     const handlePopState = () => {
       const nextRoute = routeForRole(parsePanelPath(`${window.location.pathname}${window.location.search}`), user.role);
-      const nextPath = pathForRoute(nextRoute);
+      const nextPath = preserveAssistantModeParam(pathForRoute(nextRoute));
       if (`${window.location.pathname}${window.location.search}` !== nextPath) window.history.replaceState({}, '', nextPath);
       setRoute(nextRoute);
     };

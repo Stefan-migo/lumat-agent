@@ -16,6 +16,20 @@ export function resolveAssistantMode(role: Role | undefined, search: string = gl
   return role === "operador" ? "simple" : "classic";
 }
 
+/** The shell canonicalizes the URL with `pathForRoute()` on mount and on `popstate`,
+ *  which drops every query param it does not model. Carrying `modo` across that rewrite
+ *  is what makes `?modo=clasico` survive a real navigation instead of only surviving in
+ *  a rendered component: without it, the classic escape offered to an operator whose
+ *  thread stores its own tool selection is a dead end. Nothing else is carried over. */
+export function preserveAssistantModeParam(path: string): string {
+  const requested = new URLSearchParams(globalThis.location?.search ?? "").get("modo");
+  if (requested === null) return path;
+  const [base, query = ""] = path.split("?");
+  const next = new URLSearchParams(query);
+  next.set("modo", requested);
+  return `${base}?${next.toString()}`;
+}
+
 export type WorkspaceTab =
   | { kind: "thread"; threadId: number }
   | { kind: "context"; projectSlug: string }
