@@ -109,3 +109,8 @@ one-line F2 change makes `CONVERSACIÓN #<id>` real); the page header has no ava
 beside `Editar` because state, consent, merge and archive have no home in the reference and capability
 may not be removed. The Casos tab still pins its cards to shared rows — F4 scope, excluded on purpose
 from the no-pinning contract test.
+
+**L7** — F0+F1 landed as three commits on the branch: `c694ecd85` (ledger), `da3e61cf6` (layout and
+cards + tests), `2c1214ebf` (design system and this doc). 581 authored lines since `origin/main`, past
+one 400-line review slice, so the delivery shape is one PR for this phase and one more per phase, or a
+single stacked PR read in three passes — the owner's call when publishing.
