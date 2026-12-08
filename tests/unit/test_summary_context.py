@@ -73,7 +73,7 @@ def test_no_booked_appointment_reads_as_no_visit():
 
 def test_the_prompt_carries_the_booked_visit():
     """S1, S2: the template renders the visit, so the model never infers it."""
-    context = summary_node._summary_context(_state(), SimpleNamespace(name="Stefan"), "07/12 a las 09:00")
+    context = summary_node._summary_context(_state(), "07/12 a las 09:00")
 
     rendered = prompts.render("prompts/summary.md", **context)
 
@@ -81,16 +81,19 @@ def test_the_prompt_carries_the_booked_visit():
 
 
 def test_the_prompt_states_no_visit_without_inventing_one():
-    """S2, S4: the empty form is the default, and a captured preference is not a booking."""
+    """S2, S4: the empty form is the default, and a captured preference is not a booking.
+
+    F2a (S5): the captured preference is not rendered either — the summary states the
+    agenda fact, and the captured data surfaces where it differs from the ficha (F2b).
+    """
     context = summary_node._summary_context(
         _state(captured={"availability": "sábado en la mañana"}),
-        SimpleNamespace(name="Stefan"),
     )
 
     rendered = prompts.render("prompts/summary.md", **context)
 
     assert "Visita en la agenda: ninguna" in rendered
-    assert "sábado en la mañana" in rendered  # still a captured datum, not a visit
+    assert "sábado en la mañana" not in rendered
 
 
 def test_the_fallback_summary_names_the_visit_and_omits_it_when_there_is_none():

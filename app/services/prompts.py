@@ -123,9 +123,8 @@ FALLBACKS = {
     ),
     "personas/summary.md": (
         "Eres el asistente de Lumat. Genera un resumen breve y conciso de la "
-        "conversación con el cliente, en español: cliente (nombre o teléfono), "
-        "motivo/equipo, datos capturados, clasificación del caso y siguiente "
-        "paso. Responde SOLO con el resumen, sin preámbulo."
+        "conversación con el cliente, en español: motivo/equipo, clasificación "
+        "del caso y siguiente paso. Responde SOLO con el resumen, sin preámbulo."
     ),
     "prompts/respond.md": (
         "{{ficha}}<conversation>{{conversation}}</conversation>\n\n"
@@ -141,11 +140,9 @@ FALLBACKS = {
         "<user_input>{{user_input}}</user_input>\n"
     ),
     "prompts/summary.md": (
-        "Cliente: {{name}} (telefono {{phone}})\n"
         "Conversacion {{conversation_id}}, turno {{turn}}\n"
         "Intencion: {{intent}}\n"
         "Clasificacion del caso: {{case}}\n"
-        "Datos capturados: {{captured}}\n"
         "Visita en la agenda: {{booked_visit}}\n"
         "Escalada: {{escalate}} ({{escalate_reason}})"
     ),
