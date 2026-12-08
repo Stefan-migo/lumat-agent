@@ -201,6 +201,27 @@ describe("Menu — chip trigger", () => {
     expect(trigger).toHaveAttribute("data-tone", "neutral");
   });
 
+  // Audit follow-up: the chip's visible label is the value (`Alta`), so a popup labelled with the
+  // raw label leaves the menu named `Alta` instead of `Prioridad: Alta`.
+  it("names the open menu with the caller's label, not with the bare value the chip shows", async () => {
+    const user = userEvent.setup();
+    render(
+      <Menu
+        label="Alta"
+        ariaLabel="Prioridad: Alta"
+        tone="warning"
+        trigger="chip"
+        items={priorities}
+        onSelect={() => {}}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Prioridad: Alta" }));
+
+    expect(await screen.findByRole("menu", { name: "Prioridad: Alta" })).toBeInTheDocument();
+    expect(screen.queryByRole("menu", { name: "Alta" })).not.toBeInTheDocument();
+  });
+
   it("does not open while the chip is disabled, and keeps the chip visible", () => {
     const onSelect = vi.fn();
     render(

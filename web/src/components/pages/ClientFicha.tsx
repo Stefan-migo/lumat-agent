@@ -307,6 +307,9 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [amountEdit, setAmountEdit] = useState<{ caseId: number; value: string } | null>(null);
   const [amountMutation, setAmountMutation] = useState(false);
   const [amountFeedback, setAmountFeedback] = useState<Feedback | null>(null);
+  // The value the write already saved, kept until a successful read confirms it, so a failed ficha
+  // reload cannot rewind the card to the stored amount (audit finding, F4 follow-up).
+  const [amountOverride, setAmountOverride] = useState<{ caseId: number; amount: number | null } | null>(null);
   // Enter and Escape already decided the field, so the blur they cause must not save twice.
   const amountBlurSkip = useRef(false);
   const [priorityOverride, setPriorityOverride] = useState<{ caseId: number; priority: string } | null>(null);
@@ -408,6 +411,9 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     if (fichaCustomerId === undefined) return;
     const next = await fetchFicha();
     setRefreshed(next);
+    // A successful read is the authority again: the values the writes saved have landed.
+    setAmountOverride(null);
+    setPriorityOverride(null);
   };
   const cancelVisit = async () => {
     if (!visitCancelTarget || visitMutation) return;
@@ -589,7 +595,8 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     } finally { setResponsibleMutation(false); }
   };
   const openAmountEditor = (target: FichaCase) => {
-    setAmountEdit({ caseId: target.id, value: target.amount === null ? "" : String(target.amount) });
+    const stored = amountOverride?.caseId === target.id ? amountOverride.amount : target.amount;
+    setAmountEdit({ caseId: target.id, value: stored === null ? "" : String(stored) });
     setAmountFeedback(null);
   };
   /**
@@ -608,10 +615,15 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
       await updateCaseAmount(target.id, parsedAmount);
       written = true;
       // The field already holds what was saved, so it closes before the reload: a failed refetch
-      // must not look like a failed save.
+      // must not look like a failed save, and must not rewind the card either.
+      setAmountOverride({ caseId: target.id, amount: parsedAmount });
       setAmountEdit(null);
       await refresh();
-    } catch (error) { if (!written) setAmountFeedback({ tone: "danger", ...safeError(error, "caso") }); }
+    } catch (error) {
+      setAmountFeedback(written
+        ? { tone: "danger", title: "No pudimos actualizar la ficha", detail: "El monto se guardó." }
+        : { tone: "danger", ...safeError(error, "caso") });
+    }
     finally { setAmountMutation(false); }
   };
   /** S6 — prioridad had no editor: the chip writes the new value through the same partial update. */
@@ -620,11 +632,21 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     setPriorityFeedback(null);
     setPriorityOverride({ caseId, priority });
     setPriorityMutation(true);
+    let written = false;
     try {
       await postJson(`/panel/api/cases/${caseId}/update`, { priority });
+      written = true;
       await refresh();
-    } catch (error) { setPriorityFeedback({ tone: "danger", ...safeError(error, "caso") }); }
-    finally { setPriorityOverride(null); setPriorityMutation(false); }
+    } catch (error) {
+      setPriorityFeedback(written
+        ? { tone: "danger", title: "No pudimos actualizar la ficha", detail: "La prioridad se guardó." }
+        : { tone: "danger", ...safeError(error, "caso") });
+    }
+    finally {
+      // Only a rejected write rewinds the chip; a failed reload keeps what the write saved.
+      if (!written) setPriorityOverride(null);
+      setPriorityMutation(false);
+    }
   };
   /**
    * F2b (S5): writes exactly the captured values that differ, through the existing client `PATCH`.
@@ -842,6 +864,8 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const responsibleName = (id: number | null) => (data.users ?? []).find((user) => user.id === id)?.username ?? "Sin asignar";
   const activeCaseResponsible = responsibleName(activeResponsibleId);
   const activePriority = activeCase && priorityOverride?.caseId === activeCase.id ? priorityOverride.priority : activeCase?.priority ?? null;
+  // A saved amount outlives a failed reload; a successful one clears the override in `refresh`.
+  const activeCaseAmount = activeCase && amountOverride?.caseId === activeCase.id ? amountOverride.amount : activeCase?.amount ?? null;
   // S6 / S14 — the priority is a chip that is also its own editor: the shared `Menu` renders the
   // chip trigger (28px, badge presentation with its tone) and marks the option already stored.
   const priorityChip = (caseId: number, value: string | null) => {
@@ -943,11 +967,12 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
             }}
           />
           <span className="field__helper">Enter para guardar · Esc para cancelar</span>
-          <LocalFeedback feedback={amountFeedback} />
         </div> : <>
-          <strong>{activeCase.amount === null ? "Sin registrar" : CLP_FORMAT.format(activeCase.amount)}</strong>
-          <Button variant="tertiary" className="client-ficha__text-action" aria-label="Cambiar monto" disabled={customerId === undefined} onClick={() => openAmountEditor(activeCase)}>{activeCase.amount === null ? "Definir monto" : "Editar monto"}</Button>
+          <strong>{activeCaseAmount === null ? "Sin registrar" : CLP_FORMAT.format(activeCaseAmount)}</strong>
+          <Button variant="tertiary" className="client-ficha__text-action" aria-label="Cambiar monto" disabled={customerId === undefined} onClick={() => openAmountEditor(activeCase)}>{activeCaseAmount === null ? "Definir monto" : "Editar monto"}</Button>
         </>}
+        {/* Outside the editor branch: the message a saved-but-not-refreshed amount needs outlives it. */}
+        <LocalFeedback feedback={amountFeedback} />
       </div>
     </div>
     <div className="client-ficha__case-footer">

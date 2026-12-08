@@ -9,6 +9,7 @@ import type { Column } from "../shared/DataTable";
 import { DataTable } from "../shared/DataTable";
 import { EmptyState } from "../shared/EmptyState";
 import { Markdown } from "../shared/Markdown";
+import { withoutStoredIdentity } from "../shared/ConversationSummary";
 import { memoryStatusLabel, memoryStatusTone, memoryTypeLabel, memoryTypeTone } from "../shared/toneMaps";
 import type { Memory, MemoryRelation, MemoryRelationKind } from "../../types";
 
@@ -86,7 +87,7 @@ export function ClientMemories({
       render: (m) => <Badge tone={memoryTypeTone(m.tipo)}>{memoryTypeLabel(m.tipo)}</Badge>,
     },
     { key: "titulo", header: "Titulo", render: (m) => m.titulo ?? "—" },
-    { key: "contenido", header: "Contenido", render: (m) => m.contenido ?? "—" },
+    { key: "contenido", header: "Contenido", render: (m) => (m.contenido ? withoutStoredIdentity(m.contenido) : "—") },
     {
       key: "status",
       header: "Estado",
@@ -101,13 +102,13 @@ export function ClientMemories({
         // One row, one line (S4): the source eyebrow, the rendered extract, its state chip.
         <article className="client-memories__memo">
           <p className="client-memories__memo-source">{sourceEyebrow(featuredMemo, sourceConversationId)}</p>
-          <div className="client-memories__memo-text"><Markdown content={featuredMemo.contenido} /></div>
+          <div className="client-memories__memo-text"><Markdown content={withoutStoredIdentity(featuredMemo.contenido ?? "")} /></div>
           <span className="client-memories__memo-state"><Badge tone={memoryStatusTone(featuredMemo.status)}>{memoryStatusLabel(featuredMemo.status)}</Badge></span>
         </article>
       ) : null}
       {featuredMemo && !compact ? (
         <div className="client-memories__memo">
-          <p className="client-memories__memo-text">{featuredMemo.contenido}</p>
+          <p className="client-memories__memo-text">{withoutStoredIdentity(featuredMemo.contenido ?? "")}</p>
           <div>{!compact ? <Badge tone={memoryTypeTone(featuredMemo.tipo)}>{memoryTypeLabel(featuredMemo.tipo)}</Badge> : null}<Badge tone={memoryStatusTone(featuredMemo.status)}>{memoryStatusLabel(featuredMemo.status)}</Badge></div>
           {renderActions(featuredMemo)}
         </div>

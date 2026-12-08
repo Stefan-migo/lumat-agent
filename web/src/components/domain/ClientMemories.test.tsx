@@ -83,6 +83,34 @@ describe('ClientMemories', () => {
     expect(arrow?.getAttribute('aria-hidden')).toBe('true');
   });
 
+  // Audit finding: the memo stores the case summary verbatim, so a memo written before F2a still
+  // carries `Cliente: <name> (telefono <phone>)` and re-prints the identity the ficha already owns.
+  it('drops the identity a legacy memo still carries and keeps its operational text', () => {
+    const legacy: Memory = {
+      ...memo,
+      contenido:
+        'Cliente: Marcela Fuentes (telefono +56 9 1111 1111)\nConversacion 41, turno 1\nIntencion: revisar el calefon\nClasificacion del caso: gasfiteria\nDatos capturados: comuna Nunoa',
+    };
+    render(<ClientMemories memories={[legacy]} compact />);
+
+    expect(screen.queryByText(/Marcela Fuentes/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/1111 1111/)).not.toBeInTheDocument();
+    // The operational content stays: the motive, the classification and what was captured.
+    expect(screen.getByText(/revisar el calefon/)).toBeInTheDocument();
+    expect(screen.getByText(/gasfiteria/)).toBeInTheDocument();
+    expect(screen.getByText(/comuna Nunoa/)).toBeInTheDocument();
+    // The prompt's own `Conversacion <id>, turno <n>` line is not operator prose either.
+    expect(screen.queryByText(/Conversacion 41/)).not.toBeInTheDocument();
+  });
+
+  // A filter that dropped every `Cliente:` clause would eat operational notes like this one.
+  it('keeps an operational clause that opens with Cliente: and carries no identity', () => {
+    const note: Memory = { ...memo, id: 7, tipo: 'preference', topic_key: 'contacto', contenido: 'Cliente: prefiere contacto por la tarde.' };
+    render(<ClientMemories memories={[note]} compact />);
+
+    expect(screen.getByText(/prefiere contacto por la tarde/)).toBeInTheDocument();
+  });
+
   it('keeps the count, the view-all action and one state chip per row', () => {
     const second: Memory = { ...memo, id: 6, tipo: 'preference', topic_key: 'contacto', contenido: 'Prefiere la mañana.', pin: false };
     render(<ClientMemories memories={[memo, second]} compact onViewAll={() => {}} />);

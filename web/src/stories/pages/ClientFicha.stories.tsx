@@ -154,6 +154,17 @@ export function CapturedData() {
   );
 }
 
+/** A memo stored before F2a (S5) still opens with `Cliente: <name> (telefono <phone>)` and a raw
+ *  captured dump: the card has to drop the identity at presentation and keep the report. */
+export function LegacyMemo() {
+  const legacy = {
+    ...memories.find((memory) => memory.topic_key === "customer_memo")!,
+    contenido:
+      "Cliente: Marcela Fuentes (telefono +56 9 1111 1111)\nConversacion 41, turno 1\nIntencion: revisar el calefon\nClasificacion del caso: gasfiteria\nDatos capturados: comuna Nunoa\nCliente: prefiere contacto por la tarde.",
+  };
+  return <ClientFicha data={ficha} memories={[legacy, ...memories.filter((memory) => memory.topic_key !== "customer_memo")]} />;
+}
+
 export function NoMemo() {
   return <ClientFicha data={ficha} memories={memories.filter((memory) => memory.topic_key !== "customer_memo")} />;
 }
@@ -201,7 +212,7 @@ const meta = {
       },
     },
   },
-  excludeStories: ["ClientFichaView", "NoMemo", "ClientFichaCalendarFailure", "ClientFichaLoading", "ClientFichaError", "ClientFichaDenied", "UnansweredEmergency", "ArchivedClientFicha", "PagedHistory", "CasesTab", "VisitsTab"],
+  excludeStories: ["ClientFichaView", "NoMemo", "ClientFichaCalendarFailure", "ClientFichaLoading", "ClientFichaError", "ClientFichaDenied", "UnansweredEmergency", "ArchivedClientFicha", "PagedHistory", "CasesTab", "VisitsTab", "LegacyMemo"],
 } satisfies Meta;
 
 export default meta;
@@ -210,6 +221,7 @@ type Story = StoryObj<typeof meta>;
 export const Default: Story = { render: () => <ClientFichaView /> };
 export const ActiveUnansweredEmergency: Story = { render: () => <UnansweredEmergency /> };
 export const NoMemoState: Story = { render: () => <NoMemo /> };
+export const LegacyMemoState: Story = { render: () => <LegacyMemo /> };
 export const CalendarSyncFailure: Story = { render: () => <ClientFichaCalendarFailure /> };
 export const Loading: Story = { render: () => <ClientFichaLoading /> };
 export const ErrorState: Story = { render: () => <ClientFichaError /> };

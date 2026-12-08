@@ -28,8 +28,9 @@ eyebrow naming the source (`CONVERSACIÓN #<id>`), the short text, and a state c
 rendered through the existing `shared/Markdown.tsx`, never printed as raw text with literal `**`.
 
 **S5 — Captured data is a difference, not a copy.** What the conversation captured surfaces only where
-it differs from the ficha, with the date it was captured and an `Actualizar ficha` action; identical
-values are not repeated. (The reference shows no captured table at all.)
+it differs from the ficha, naming the conversation it came from — the payload carries no per-field
+capture timestamp (L10), so no date is invented — and an `Actualizar ficha` action writes the differing
+values; identical values are not repeated. (The reference shows no captured table at all.)
 
 **S6 — Single fields edit in place.** Responsable assigns from a dropdown in position; monto edits
 inline with CLP; prioridad is a chip-dropdown; estado and consentimiento edit inside `Datos del
@@ -284,11 +285,57 @@ stories module, which the component ownership boundary rejects; the parent moved
 1596 tests and `npm run build` exit 0. Rendered at 1440 the note row prints `11-09-26` under `operador`
 and the priority chip reads as a chip with its chevron; at 390 every tab reports no horizontal overflow.
 
-Recorded follow-ups, not fixed here: the chip's menu content is labelled with the current value rather
-than `Prioridad`; the Playwright viewport spec could not run in this worktree (no backend) so its fixture
-change rides on CI; and the `Historial del cliente` dialog's own `Acciones`-free visit table keeps the
-panel's older row grammar, untouched on purpose.
+Recorded follow-ups, corrected in L21: the chip's menu was said to be labelled with the current value
+rather than `Prioridad`, which is not what the browser computes; the Playwright viewport spec was said to
+need a backend and to ride on CI, and both halves were wrong — it mocks `**/panel/api/**` and starts its
+own dev server, and CI runs `npm ci`, `npm run build` and `npm test` only. The `Historial del cliente`
+dialog's `Acciones`-free visit table keeps the panel's older row grammar, untouched on purpose.
 
-**L20** — Slice boundary for publishing: `315f2b862` (T8–T11, 410 authored lines) and `36b76db58`
-(T12–T13) are the two review slices, 839 authored lines together on top of the spec commit. One PR read
-in two passes, or two stacked PRs — the owner's call when publishing; nothing is pushed from here.
+**L20** — Slice boundary for publishing: `315f2b862` (T8–T11, 410 authored lines), `36b76db58`
+(T12–T13) and the audit round (L21) are the three review slices, 1113 authored lines together on top of
+the spec commit. One PR read in three passes, or stacked PRs — the owner's call when publishing; nothing
+is pushed from here.
+
+**L21** — Independent audit round over `b94ccde02`. Every finding was checked against the code before
+anything was changed.
+
+*Confirmed — amount.* `commitCaseAmount` closed the editor and kept no value of its own, and `refresh()`
+had nothing to fall back on, so a successful `updateCaseAmount` followed by a rejected ficha read showed
+the stored amount again with no message. RED observed first: stored 125000, save 250000, reload rejects →
+the card read 125000 and rendered no feedback. Fixed with an `amountOverride` that survives a failed read
+and is cleared by the next successful one, plus `LocalFeedback` moved out of the editor branch — it sat
+inside the branch that closes on success, so the message had nowhere to render. A failed reload now says
+`No pudimos actualizar la ficha` / `El monto se guardó.`; a rejected write keeps the editor open on the
+typed value with `No pudimos guardar el caso`.
+
+*Confirmed — priority, the analogous path.* `saveCasePriority` cleared `priorityOverride` in `finally`, so
+a failed reload rewound the chip to the stored priority and reported the read failure as a rejected write.
+Fixed with the `written` flag the responsible control already used: only a rejected write rewinds, a
+failed reload keeps the saved chip and names the refresh. `refresh()` clears both overrides when a read
+succeeds.
+
+*Confirmed — legacy memory.* `ClientMemories` printed `contenido` verbatim, and the pre-F2a prompt
+(`db5bea85b`'s parent) wrote `Cliente: <name> (telefono <phone>)` as the summary's first line, which the
+memo stores, so every legacy memo re-printed the identity the ficha already owns. Fixed at presentation
+only in `withoutStoredIdentity`: it drops the prompt's `Conversacion <id>, turno <n>` line and a
+`Cliente:` clause only when that clause carries identity evidence (a phone, an email, a long digit run),
+so an operational `Cliente: prefiere contacto por la tarde` survives. Nothing is migrated, rewritten or
+deleted. Rendered proof at 1440 through the new `LegacyMemoState` story: the card reads `Intencion:
+revisar el calefon / Clasificacion del caso: gasfiteria / Datos capturados: comuna Nunoa / Cliente:
+prefiere contacto por la tarde.`
+
+*Rejected — priority menu label.* The popup is already named from its trigger, so the menu's accessible
+name is `Prioridad: <value>`; the L19 note that recorded it as an open follow-up was wrong. A `Menu` test
+pins it.
+
+*Corrected — verification record.* `client-ficha-viewport.spec.ts` mocks `**/panel/api/**` and starts its
+own dev server, so it needs no backend: it ran here, 5 passed. The panel job in
+`.github/workflows/tests.yml` runs `npm ci`, `npm run build` and `npm test` and never Playwright, so
+"its fixture change rides on CI" was false on both counts. S5 is reconciled with L10: the captured
+difference names the conversation it came from, because the payload carries no per-field capture
+timestamp to print.
+
+*Checks observed:* `npm run build` exit 0; `npx vitest run` 125 files / 1604 tests green (1596 before this
+round, +8); `npx playwright test playwright/client-ficha-viewport.spec.ts --workers=1` 5 passed;
+`src/deployment.test.ts` green, so `infra/nginx` is still read from outside `web/`. No backend check ran
+because no backend file changed.

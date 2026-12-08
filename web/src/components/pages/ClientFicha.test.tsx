@@ -1653,6 +1653,79 @@ describe("ClientFicha in-place case controls", () => {
     await waitFor(() => expect(within(caseFacts()).queryByLabelText("Monto del servicio")).not.toBeInTheDocument());
   });
 
+  // Audit finding: a successful write followed by a failed ficha reload closed the editor and showed
+  // the stored 125000 again, with no message at all. The saved value has to survive the failed
+  // refresh, and the message has to name the refresh instead of pretending the save failed.
+  it("keeps the saved amount when the ficha reload fails after the write", async () => {
+    const user = userEvent.setup();
+    const withAmount = { ...ficha, history: { ...ficha.history, cases: ficha.history.cases.map((row) => row.id === 2 ? { ...row, amount: 125000 } : row) } };
+    vi.mocked(updateCaseAmount).mockResolvedValue({ ok: true, case: { ...ficha.history.cases[0], amount: 250000, customer: ficha.customer } });
+    vi.mocked(apiFetch).mockRejectedValue(new ApiError(503, "reload down"));
+    render(<ClientFicha customerId={7} data={withAmount} memories={memories} />);
+
+    expect(caseFacts()).toHaveTextContent("125.000");
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar monto" }));
+    // The editor opens on the stored 125000, so the new amount replaces it.
+    const amountField = within(caseFacts()).getByLabelText("Monto del servicio");
+    expect(amountField).toHaveValue(125000);
+    await user.clear(amountField);
+    await user.type(amountField, "250000{Enter}");
+
+    expect(updateCaseAmount).toHaveBeenCalledWith(2, 250000);
+    await waitFor(() => expect(caseFacts()).toHaveTextContent("250.000"));
+    expect(caseFacts()).not.toHaveTextContent("125.000");
+    expect(within(caseFacts()).getByText("No pudimos actualizar la ficha")).toBeInTheDocument();
+    expect(within(caseFacts()).queryByText("No pudimos guardar el caso")).not.toBeInTheDocument();
+  });
+
+  it("reports a rejected amount write as a rejected write and keeps the editor on the typed value", async () => {
+    const user = userEvent.setup();
+    const withAmount = { ...ficha, history: { ...ficha.history, cases: ficha.history.cases.map((row) => row.id === 2 ? { ...row, amount: 125000 } : row) } };
+    vi.mocked(updateCaseAmount).mockRejectedValue(new ApiError(500, "private error"));
+    render(<ClientFicha customerId={7} data={withAmount} memories={memories} />);
+
+    await user.click(within(caseFacts()).getByRole("button", { name: "Cambiar monto" }));
+    const amountField = within(caseFacts()).getByLabelText("Monto del servicio");
+    await user.clear(amountField);
+    await user.type(amountField, "250000{Enter}");
+
+    expect(await within(caseFacts()).findByText("No pudimos guardar el caso")).toBeInTheDocument();
+    expect(within(caseFacts()).getByLabelText("Monto del servicio")).toHaveValue(250000);
+    expect(within(caseFacts()).queryByText("No pudimos actualizar la ficha")).not.toBeInTheDocument();
+  });
+
+  // The same shape on the priority path, which used to rewind the chip and report the reload failure
+  // as a rejected write.
+  it("keeps the saved priority when the ficha reload fails after the write", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockResolvedValue({ ok: true });
+    vi.mocked(apiFetch).mockRejectedValue(new ApiError(503, "reload down"));
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const chip = () => screen.getByRole("button", { name: /^Prioridad: / });
+    expect(chip()).toHaveAccessibleName("Prioridad: Alta");
+    await user.click(chip());
+    await user.click(await screen.findByRole("menuitem", { name: "Media" }));
+
+    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/update", { priority: "media" });
+    await waitFor(() => expect(chip()).toHaveAccessibleName("Prioridad: Media"));
+    expect(screen.getByText("No pudimos actualizar la ficha")).toBeInTheDocument();
+    expect(screen.queryByText("No pudimos guardar el caso")).not.toBeInTheDocument();
+  });
+
+  it("reports a rejected priority write as a rejected write and restores the stored chip", async () => {
+    const user = userEvent.setup();
+    vi.mocked(postJson).mockRejectedValue(new ApiError(500, "private error"));
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const chip = () => screen.getByRole("button", { name: /^Prioridad: / });
+    await user.click(chip());
+    await user.click(await screen.findByRole("menuitem", { name: "Media" }));
+
+    expect(await screen.findByText("No pudimos guardar el caso")).toBeInTheDocument();
+    expect(chip()).toHaveAccessibleName("Prioridad: Alta");
+  });
+
   it("saves the amount on blur, so leaving the field commits it", async () => {
     const user = userEvent.setup();
     vi.mocked(updateCaseAmount).mockResolvedValue({ ok: true, case: { ...ficha.history.cases[0], amount: 90000, customer: ficha.customer } });
