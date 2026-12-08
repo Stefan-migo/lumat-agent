@@ -72,17 +72,19 @@ def test_prompt_classify_template(repo_root):
 def test_prompt_summary_template_has_all_slots(repo_root):
     content = _read(repo_root, "prompts/summary.md")
     for slot in (
-        "name",
-        "phone",
         "conversation_id",
         "turn",
         "intent",
         "case",
-        "captured",
+        "booked_visit",
         "escalate",
         "escalate_reason",
     ):
         assert "{{%s}}" % slot in content, f"missing {{{{{slot}}}}} slot in summary template"
+    # F2a (S5): the client identity and the raw captured dump are not the summary's
+    # job — `Datos del cliente` owns the first, the captured difference (F2b) the second.
+    for gone in ("name", "phone", "captured"):
+        assert "{{%s}}" % gone not in content, f"{{{gone}}} must not be a summary slot"
 
 
 def test_persona_files_have_no_slots(repo_root):
@@ -625,37 +627,43 @@ def _dummy_state(**overrides):
 
 
 def test_summary_context_computes_slot_values():
-    # Task 3.3: _summary_context returns the exact slot-value dict that render
-    # feeds (name falls back to phone when customer has no name).
-    customer = SimpleNamespace(name="Juan Perez")
-    ctx = _sm._summary_context(_dummy_state(), customer)
-    assert ctx["name"] == "Juan Perez"
-    assert ctx["phone"] == "+56911112222"
+    # Task 3.3: _summary_context returns the exact slot-value dict that render feeds.
+    ctx = _sm._summary_context(_dummy_state())
     assert ctx["conversation_id"] == 101
     assert ctx["turn"] == 3
     assert ctx["intent"] == "calefont"
     assert ctx["case"] == {"id": 9, "service": "calefont"}
-    assert ctx["captured"] == {"marca": "Splendid"}
     assert ctx["escalate"] is True
     assert ctx["escalate_reason"] == "kb_miss"
+    # F2a (S5): the identity and the captured dump are no longer slots at all.
+    assert not {"name", "phone", "captured"} & set(ctx)
 
 
-def test_summary_context_nameless_falls_back_to_phone():
-    # Triangle: customer present but nameless → name uses the phone.
-    ctx = _sm._summary_context(_dummy_state(), SimpleNamespace(name=None))
-    assert ctx["name"] == "+56911112222"
+def test_generate_summary_sends_no_customer_identity_to_the_model(summary_client, monkeypatch):
+    # F2a (S5): the model never receives the identity, so it cannot write it back into
+    # the summary that `Datos del cliente` already shows.
+    monkeypatch.setattr(_sm, "_booked_visit", lambda *_args: None)
+
+    _sm.generate_summary(_dummy_state(), SimpleNamespace(name="Juan Perez"))
+
+    content = summary_client.captured[-1]["messages"][1]["content"]
+    assert "Juan Perez" not in content
+    assert "+56911112222" not in content
+    assert "Splendid" not in content
+    assert "telefono" not in content.casefold()
+    assert "Cliente:" not in content
+    assert "Datos capturados" not in content
 
 
 def test_summary_context_roundtrips_through_template():
     # AC-3 template identical: render(prompts/summary.md, **_summary_context)
-    # reproduces the pre-change f-string exactly.
-    ctx = _sm._summary_context(_dummy_state(), SimpleNamespace(name="Juan Perez"))
+    # reproduces the pre-change f-string, minus the identity and the captured dump
+    # that F2a (S5) removed from the origin.
+    ctx = _sm._summary_context(_dummy_state())
     expected = (
-        "Cliente: Juan Perez (telefono +56911112222)\n"
         "Conversacion 101, turno 3\n"
         "Intencion: calefont\n"
         "Clasificacion del caso: {'id': 9, 'service': 'calefont'}\n"
-        "Datos capturados: {'marca': 'Splendid'}\n"
         # summary-booked-visit S2: the agenda fact the prompt never had.
         "Visita en la agenda: ninguna\n"
         "Escalada: True (kb_miss)"
@@ -663,9 +671,29 @@ def test_summary_context_roundtrips_through_template():
     assert prompts.render("prompts/summary.md", **ctx) == expected
 
 
-def test_compose_fallback_summary_uses_fixed_field_order():
+def test_summary_prompt_states_no_customer_identity_and_no_captured_dump():
+    # F2a (S5): motive, classification and next step only. The identity belongs to
+    # `Datos del cliente` and the captured dump to the difference view (F2b), so
+    # neither may be rendered into the prompt the model writes the summary from.
+    rendered = prompts.render("prompts/summary.md", **_sm._summary_context(_dummy_state()))
+
+    assert "+56911112222" not in rendered
+    assert "Splendid" not in rendered
+    assert "cliente" not in rendered.casefold()
+    assert "telefono" not in rendered.casefold()
+    assert "Datos capturados" not in rendered
+    # The classification and the agenda fact stay: they are what the summary states.
+    assert "Intencion: calefont" in rendered
+    assert "Clasificacion del caso: {'id': 9, 'service': 'calefont'}" in rendered
+    assert "Visita en la agenda: ninguna" in rendered
+
+
+def test_compose_fallback_summary_follows_the_summary_contract_order():
+    # F2a/F2b (S5): motive, classification and next step — in that order — and never the captured
+    # dump. The equipment and the problem are not lost: the ficha's captured difference view owns
+    # them from now on, so restating them in the summary is the duplication this phase removes.
     state = _dummy_state(
-        case={"service": "calefont"},
+        case={"service": "calefont", "priority": "alta", "status": "open"},
         captured={
             "equipment": "Splendid  tiro natural",
             "failure": "no enciende",
@@ -675,14 +703,17 @@ def test_compose_fallback_summary_uses_fixed_field_order():
     )
 
     assert _sm.compose_fallback_summary(state) == (
-        "Servicio: calefont. Equipo: Splendid  tiro natural. Problema: no enciende. "
-        "Evidencia: video enviado. Disponibilidad: manana en la tarde."
+        "Motivo: calefont. Clasificación: prioridad alta, estado open."
+    )
+    assert all(
+        value not in _sm.compose_fallback_summary(state)
+        for value in ("Splendid", "no enciende", "video enviado", "manana en la tarde")
     )
 
 
 def test_compose_fallback_summary_omits_unknown_and_internal_fields():
     state = _dummy_state(
-        case={"service": "unknown"},
+        case={"service": "unknown", "priority": "alta", "status": "_pending"},
         captured={
             "equipment": "unknown",
             "failure": "fuga de agua",
@@ -699,14 +730,22 @@ def test_compose_fallback_summary_omits_unknown_and_internal_fields():
 
     result = _sm.compose_fallback_summary(state)
 
-    assert result == "Problema: fuga de agua."
+    # Only the usable classification survives: an unusable service and status are dropped, and the
+    # captured fields the ficha now owns never reach the text.
+    assert result == "Clasificación: prioridad alta."
     assert "RAW-MESSAGE-MUST-NOT-APPEAR" not in result
     assert "unknown" not in result
-    assert all(value not in result for value in ("Ana", "Santiago", "Calle 1"))
+    assert all(
+        value not in result
+        for value in ("Ana", "Santiago", "Calle 1", "fuga de agua", "_pending")
+    )
 
 
 def test_compose_fallback_summary_returns_literal_without_usable_fields():
-    state = _dummy_state(case={}, captured={"failure": "unknown", "_pending": "failure"})
+    state = _dummy_state(
+        case={"service": "unknown", "priority": "_pending"},
+        captured={"failure": "unknown", "_pending": "failure"},
+    )
 
     assert _sm.compose_fallback_summary(state) == "Solicitud registrada sin detalle del problema."
 
@@ -732,7 +771,7 @@ def test_summary_generate_summary_persona_and_template(summary_client, monkeypat
     call = summary_client.captured[-1]
     assert call["messages"][0]["content"] == prompts.load("personas/summary.md")
     assert call["messages"][1]["content"] == prompts.render(
-        "prompts/summary.md", **_sm._summary_context(state, SimpleNamespace(name="Juan Perez"))
+        "prompts/summary.md", **_sm._summary_context(state)
     )
     assert text == "resumen del caso"
 
@@ -746,9 +785,12 @@ def test_generate_summary_empty_model_content_uses_fallback(monkeypatch):
 
     state = _dummy_state(case={"service": "calefont"}, captured={"failure": "no enciende"})
 
+    # The wiring is the subject here, not the wording: an empty completion must land on exactly what
+    # `compose_fallback_summary` states, and that function's contract has its own tests above.
     assert _sm.generate_summary(state, SimpleNamespace(name="Juan Perez")) == (
-        "Servicio: calefont. Problema: no enciende."
+        _sm.compose_fallback_summary(state)
     )
+    assert _sm.compose_fallback_summary(state) == "Motivo: calefont."
 
 
 # --- Task 4.2 / AC-8: no dead constants left; canned replies re-exported ------

@@ -174,6 +174,8 @@ export interface Memory {
   topic_key: string;
   pin: boolean;
   status: MemoryStatus;
+  /** Conversation the row was captured from; null for a memory written outside one. */
+  origin_thread_id?: string | null;
   created_at: string | null;
   updated_at: string | null;
 }

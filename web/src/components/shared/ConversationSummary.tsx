@@ -1,14 +1,30 @@
 import type { ReactNode } from "react";
 import { capturedFieldRows } from "./capturedFields";
 
-interface SummarySegment {
+interface SummaryToken {
+  label: string;
+  value: string;
+  start: number;
+  end: number;
+}
+
+export interface SummarySegment {
   label: string;
   value: string;
 }
 
 const CAPTURED_LABEL = "Datos capturados";
 
-const SUMMARY_MARKER = /(?:^|[\s,;.!?])(Cliente|Motivo|Intenci[oó]n|Conversaci[oó]n|Datos capturados|Clasificaci[oó]n(?: del caso)?|Siguiente paso|Escalada)\s*:\s*/giu;
+/** Every `Label:` the stored summary may carry. `Cliente` is still listed because summaries written
+ *  before F2a (S5) kept the identity inside the text, and segmentation must not break on them. */
+const SUMMARY_LABELS = "Cliente|Motivo|Intenci[oó]n|Conversaci[oó]n|Datos capturados|Clasificaci[oó]n(?: del caso)?|Siguiente paso|Escalada";
+const SUMMARY_MARKER = new RegExp(`(?:^|[\\s,;.!?])(${SUMMARY_LABELS})\\s*:\\s*`, "giu");
+/** The identity clause itself (`Cliente: <name> (telefono <phone>)`), the one line the screen never
+ *  prints: `Datos del cliente` is its only surface (S3, S5). */
+const IDENTITY_CLAUSE = new RegExp(`(?:^|[\\s,;.!?])cliente\\s*:\\s*[^.;\\n]*(?:[.;][^\\S\\n]*|\\n|$)`, "giu");
+const IDENTITY_LABEL = /^cliente$/iu;
+/** The metadata line the prompt writes first (`Conversacion <id>, turno <n>`); it is not the report. */
+const CONVERSATION_REFERENCE = /^\s*conversaci[oó]n\s+\d+(?:\s*,\s*turno\s+\d+)?[^\S\n]*\n?/iu;
 
 function displayLabel(marker: string) {
   if (/^intenci[oó]n$/iu.test(marker)) return "Motivo";
@@ -16,20 +32,43 @@ function displayLabel(marker: string) {
   return marker.charAt(0).toLocaleUpperCase("es-CL") + marker.slice(1);
 }
 
-function parseSummary(summary: string): SummarySegment[] {
-  const text = summary.trim();
+/** The labelled sections of a stored summary, with their offsets, or nothing when it is free prose. */
+function tokenize(summary: string): SummaryToken[] {
+  const text = summary.replace(CONVERSATION_REFERENCE, "");
   const markers = [...text.matchAll(SUMMARY_MARKER)];
-  // Only segment when the text starts with a known marker. Otherwise the caller
-  // falls back to the full text, so leading prose is never dropped.
+  // Only segment when the text starts with a known marker. Otherwise the caller falls back to the
+  // full text, so leading prose is never dropped.
   if (!markers.length || (markers[0].index ?? 0) !== 0) return [];
   return markers.flatMap((marker, index) => {
-    const matchStart = marker.index ?? 0;
-    const label = marker[1];
-    const valueStart = matchStart + marker[0].length;
-    const valueEnd = markers[index + 1]?.index ?? text.length;
-    const value = text.slice(valueStart, valueEnd).trim().replace(/[\s,;.!?]+$/u, "");
-    return value ? [{ label: displayLabel(label), value }] : [];
+    const start = marker.index ?? 0;
+    const valueStart = start + marker[0].length;
+    const end = markers[index + 1]?.index ?? text.length;
+    const value = text.slice(valueStart, end).trim().replace(/[\s,;.!?]+$/u, "");
+    return value ? [{ label: marker[1], value, start, end }] : [];
   });
+}
+
+/**
+ * The summary as rows, one label and one value each. The client identity is never one of them: the
+ * contract stopped writing it at its origin (F2a), and a summary stored before that still has to
+ * read as a report instead of repeating what `Datos del cliente` already shows.
+ */
+export function parseSummary(summary: string): SummarySegment[] {
+  return tokenize(summary)
+    .filter((token) => !IDENTITY_LABEL.test(token.label))
+    .map(({ label, value }) => ({ label: displayLabel(label), value }));
+}
+
+/** The stored text without the identity clause and the conversation reference line it may carry. */
+export function withoutClientIdentity(summary: string): string {
+  const text = summary.replace(CONVERSATION_REFERENCE, "");
+  const identity = tokenize(text).filter((token) => IDENTITY_LABEL.test(token.label));
+  let stripped = text;
+  for (const token of [...identity].reverse()) {
+    stripped = stripped.slice(0, token.start) + stripped.slice(token.end);
+  }
+  // A summary that does not start with a marker can still keep the clause inside its prose.
+  return stripped.replace(IDENTITY_CLAUSE, " ").replace(/[^\S\n]{2,}/gu, " ").trim();
 }
 
 /** One label and one value per captured field, in the shared contract order. */
@@ -47,12 +86,15 @@ export function ConversationSummary({ summary, fallback, captured }: { summary: 
   const capturedRows = capturedFieldRows(captured);
 
   if (!segments.length) {
-    if (!capturedRows.length) return fallback ?? <p className="conversation-summary__fallback">{summary}</p>;
-    // The prose is all we have, so it stays verbatim; the fields we do know must still render,
-    // because a summary that omits the block is not a reason to hide them.
-    const prose = summary.trim() ? fallback ?? <p className="conversation-summary__fallback">{summary}</p> : null;
+    // The prose is all we have, so it stays verbatim — minus the identity clause, which the screen
+    // never prints in either shape.
+    const prose = withoutClientIdentity(summary);
+    if (!capturedRows.length) return fallback ?? <p className="conversation-summary__fallback">{prose}</p>;
+    // ...and the fields we do know must still render, because a summary that omits the block is not
+    // a reason to hide them.
+    const proseNode = prose ? fallback ?? <p className="conversation-summary__fallback">{prose}</p> : null;
     return <>
-      {prose}
+      {proseNode}
       <dl className="conversation-summary__segments">
         <div className="conversation-summary__segment">
           <dt className="conversation-summary__label">{CAPTURED_LABEL}</dt>

@@ -70,6 +70,12 @@ plus their tests: two independent columns in the reference order; caso activo ca
 captured table); `Datos del cliente` with a single `Editar`; memoria as an extract; equipment card
 collapsed. Commit C2.
 T3 — F1 — `web/DESIGN_SYSTEM.md` §client ficha amendment. Commit C3.
+T4 — F2a — S5: `agent/prompts/summary.md` stops injecting the customer identity and the raw captured
+dump; the frontend parser stays tolerant of the summaries already stored with them; the memory
+serializer exposes `origin_thread_id` so the memoria eyebrow names its conversation. Commit C5.
+T5 — F2b — S5: `Datos capturados` becomes the difference against the ficha, with its capture date and
+an `Actualizar ficha` action that writes the differing values through the existing client PATCH.
+Commit C6.
 
 ## Log
 
@@ -114,3 +120,32 @@ from the no-pinning contract test.
 cards + tests), `2c1214ebf` (design system and this doc). 581 authored lines since `origin/main`, past
 one 400-line review slice, so the delivery shape is one PR for this phase and one more per phase, or a
 single stacked PR read in three passes — the owner's call when publishing.
+
+**L8** — F2a landed (`db5bea85b` backend contract, plus the frontend commit that follows). Verified by
+the parent: focused backend trio 55 passed, the database-free T1 tier 100%, `vitest` 136 passed across
+the four touched suites, `npm run build` green. `scripts/test.sh shape origin/main` exits 3, so the full
+backend suite is mandatory at this phase's closure and only CI can run it here: this worktree has no
+`.venv` and `infra/.env` is fenced off, so `infra/test-db.sh up` cannot be run locally.
+Accepted and recorded: the summary no longer restates the customer's preferred availability (it arrived
+through the captured dump); `compose_fallback_summary` still writes Equipo/Problema/Evidencia/
+Disponibilidad when the model returns nothing, which F2b aligns; the `Mensajes` tab still prints the
+stored summary verbatim through `plainSummary`, identity included, and moves to the shared helper in F2b.
+
+**L9** — F2b landed on the same branch. `Datos capturados` is a difference view: name, email, phone,
+comuna and address render only when they differ from the loaded customer (normalized comparison, phone by
+digits), equipment and problem always render because they have no ficha counterpart, and one `Actualizar
+ficha` writes exactly the differing update-capable fields through the existing client PATCH. A differing
+phone is listed but not sent, because that route does not accept it; the block says where it changes.
+
+**L10** — The payload carries no per-field capture timestamp: `captured` is a flat map of seven keys to
+strings with no time (`app/services/customers.py:1019`, `app/services/captured_fields.py:1-46`), and the
+case's own stamps are lifecycle events, not the capture moment. Each row therefore names its
+conversation (`Conversación #<id>`), falling back to `Origen no registrado`. Inventing a date was
+rejected.
+
+**L11** — Parent review of the F2b screenshot found three defects the worker's tests did not cover, now
+fixed and pinned: the parsed summary (`Motivo`, `Clasificación`, `Siguiente paso`) was rendering inside a
+disclosure labelled only `Datos capturados en la conversación` — the label now says both; the emergency
+chip was orphaned under the action footer instead of sitting with the state and priority chips; and the
+one-sentence narrative started lowercase because it took the raw motive. The narrative fix was observed
+RED (`expected 'el calefón…' to be 'El calefón…'`) before being restored green.

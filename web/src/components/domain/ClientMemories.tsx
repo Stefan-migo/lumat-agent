@@ -25,17 +25,20 @@ export interface ClientMemoriesProps {
   compact?: boolean;
   onViewAll?: () => void;
   bare?: boolean;
-  /** Conversation the extract was captured from, when the API can name it. A memory row carries no
-   *  source thread of its own (`to_memory_dict` omits `origin_thread_id`), so this stays optional:
-   *  without it the eyebrow names the memory type instead of guessing a conversation. */
+  /** Conversation the extract was captured from, when the caller knows it. A row carries its own
+   *  `origin_thread_id` (the panel serializer exposes it), so this is only the fallback for a caller
+   *  that resolves the source itself; without either the eyebrow names the memory type. */
   sourceConversationId?: number | null;
 }
 
-/** Eyebrow naming where the extract came from; never a conversation id the row does not carry. */
-const sourceEyebrow = (memory: Memory, sourceConversationId?: number | null) =>
-  sourceConversationId != null
-    ? `CONVERSACIÓN #${sourceConversationId}`
+/** Eyebrow naming where the extract came from: the conversation the row was captured from, else the
+ *  memory type. Never a conversation id the row does not carry. */
+const sourceEyebrow = (memory: Memory, sourceConversationId?: number | null) => {
+  const conversationId = memory.origin_thread_id ?? (sourceConversationId != null ? String(sourceConversationId) : null);
+  return conversationId != null
+    ? `CONVERSACIÓN #${conversationId}`
     : memoryTypeLabel(memory.tipo).toLocaleUpperCase("es-CL");
+};
 
 /** Ficha memories panel (MEM-6): list + edit + delete + mark(pin) over the
  *  customer's `scope='customer'` memories. Reuses primitives (Card,

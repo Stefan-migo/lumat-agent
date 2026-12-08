@@ -338,6 +338,62 @@ describe("ClientFicha page grammar", () => {
     expect(card.textContent).not.toContain("Marcela Fuentes");
   });
 
+  it("starts the case narrative like a sentence when the motive is lowercase", () => {
+    const lowercase = {
+      ...ficha,
+      history: {
+        ...ficha.history,
+        cases: ficha.history.cases.map((row) => row.id === 2
+          ? { ...row, summary: "Motivo: el calefón no enciende desde ayer. Clasificación del caso: urgente." }
+          : row),
+      },
+    };
+    render(<ClientFicha data={lowercase} memories={memories} />);
+
+    const narrative = document.querySelector(".client-ficha__case-narrative") as HTMLElement;
+    expect(narrative.textContent).toBe("El calefón no enciende desde ayer");
+  });
+
+  it("keeps the emergency chip with the case state chips, not under the action footer", () => {
+    const emergency = {
+      ...ficha,
+      history: {
+        ...ficha.history,
+        cases: ficha.history.cases.map((row) => row.id === 2 ? { ...row, emergency: true, ack_by: null } : row),
+      },
+    };
+    render(<ClientFicha data={emergency} memories={memories} />);
+
+    const chips = document.querySelector(".client-ficha__case-badges") as HTMLElement;
+    expect(within(chips).getByText("Emergencia sin reconocer")).toBeInTheDocument();
+    const footer = document.querySelector(".client-ficha__case-footer") as HTMLElement;
+    expect(footer.textContent).not.toContain("Emergencia");
+  });
+
+  // F2a (S5) stopped the summary contract from writing the identity at its origin; rows stored
+  // before that still carry it, so the ficha must read both shapes the same way.
+  it.each([
+    ["pre-F2a", "Cliente: Marcela Fuentes (telefono +56911112222)\nConversacion 101, turno 3\nIntencion: Calefón no enciende desde ayer.\nClasificacion del caso: urgente\nSiguiente paso: coordinar visita"],
+    ["current", "Conversacion 101, turno 3\nIntencion: Calefón no enciende desde ayer.\nClasificacion del caso: urgente\nSiguiente paso: coordinar visita"],
+  ])("reads the %s summary shape as one motive sentence without the identity", (_shape, summary) => {
+    const shaped = {
+      ...ficha,
+      history: { ...ficha.history, cases: ficha.history.cases.map((row) => row.id === 2 ? { ...row, summary } : row) },
+    };
+    render(<ClientFicha data={shaped} memories={memories} />);
+
+    expect(document.querySelector(".client-ficha__case-narrative")?.textContent).toBe("Calefón no enciende desde ayer");
+    const card = document.querySelector(".client-ficha__case-card") as HTMLElement;
+    expect(card.textContent).not.toContain("Marcela Fuentes");
+    expect(card.textContent).not.toContain("+56911112222");
+    // The extract segments the same fields in both shapes, and the identity never becomes a row.
+    const extract = document.querySelector(".client-ficha__case-summary") as HTMLElement;
+    expect(within(extract).queryByText("Cliente", { selector: "dt" })).not.toBeInTheDocument();
+    expect(extract.textContent).not.toContain("Marcela Fuentes");
+    expect(extract.textContent).not.toMatch(/intenci[oó]n\s*:/iu);
+    expect(within(extract).getByText("Motivo", { selector: "dt" })).toBeInTheDocument();
+  });
+
   it("renders active case facts and keeps it out of the archive", async () => {
     const user = userEvent.setup();
     render(<ClientFicha data={ficha} memories={memories} />);
@@ -427,13 +483,15 @@ describe("ClientFicha page grammar", () => {
     const disclosure = document.querySelector('.client-ficha__case-captured') as HTMLDetailsElement;
     expect(disclosure).not.toBeNull();
     expect(disclosure.open).toBe(false);
-    expect(within(disclosure).getByText('Datos capturados en la conversación')).toBeInTheDocument();
+    expect(within(disclosure).getByText('Resumen y datos capturados de la conversación')).toBeInTheDocument();
     const summary = document.querySelector('.client-ficha__case-summary') as HTMLElement;
     // The prose keeps its markdown rendering; the captured block may repeat a value, so target the
     // emphasized text instead of relying on a document-wide unique match.
     expect(summary.querySelector('strong')).toHaveTextContent('Calefón');
     expect(summary.textContent).not.toContain('**');
-    expect(within(summary).getByText('Datos capturados', { selector: 'dt' })).toBeInTheDocument();
+    // The captured block is the difference view: equipment has no ficha counterpart, so it stays.
+    expect(within(summary).getByText('Equipo', { selector: 'dt' })).toBeInTheDocument();
+    expect(within(summary).getByText('Calefón', { selector: 'dd' })).toBeInTheDocument();
     await user.click(screen.getByRole('tab', { name: 'Conversaciones' }));
     expect(screen.getByRole('option', { name: '#3 · Atención humana · Coordinar visita' })).toBeInTheDocument();
     expect(screen.queryByRole('option', { name: /\*\*/ })).not.toBeInTheDocument();
@@ -450,7 +508,8 @@ describe("ClientFicha page grammar", () => {
     render(<ClientFicha data={withoutSummary} memories={memories} />);
 
     const summary = document.querySelector('.client-ficha__case-summary') as HTMLElement;
-    expect(within(summary).getByText('Datos capturados', { selector: 'dt' })).toBeInTheDocument();
+    // The captured name differs from the ficha's, so it is listed under its own label.
+    expect(within(summary).getByText('Nombre', { selector: 'dt' })).toBeInTheDocument();
     expect(within(summary).getByText('Ana', { selector: 'dd' })).toBeInTheDocument();
     // The dash is the placeholder for "nothing to show"; beside real fields it would be noise.
     expect(summary.textContent).not.toContain('—');
@@ -479,7 +538,30 @@ describe("ClientFicha page grammar", () => {
     expect(document.querySelector(".client-ficha__case-narrative")?.textContent).toBe("Calefón no enciende");
   });
 
-  it("renders captured fields from the active case", () => {
+  // S5 (F2b): `Datos capturados` is a difference against the ficha, never a copy of it. The case
+  // payload carries no per-field capture timestamp — `captured` is a flat `{field: text}` map — so a
+  // row names the conversation it came from instead of inventing a date.
+  const capturedDifference: ClientFichaResponse = {
+    ...ficha,
+    history: {
+      ...ficha.history,
+      cases: ficha.history.cases.map((row) => row.id === 2 ? {
+        ...row,
+        summary: "Motivo: Calefón no enciende.",
+        captured: {
+          name: "Marcela Fuentes Rojas",
+          email: "marcela@example.com",
+          comuna: "Ñuñoa",
+          address: "Av. Italia 123",
+          phone: "+569 8765 4321",
+          equipment: "Calefón",
+          failure: "No enciende",
+        },
+      } : row),
+    },
+  };
+
+  it("does not repeat a captured value the ficha already holds", () => {
     const withCaptured = {
       ...ficha,
       history: {
@@ -490,10 +572,99 @@ describe("ClientFicha page grammar", () => {
     render(<ClientFicha data={withCaptured} memories={memories} />);
 
     const summary = document.querySelector(".client-ficha__case-summary") as HTMLElement;
-    expect(within(summary).getByText("Correo", { selector: "dt" })).toBeInTheDocument();
-    expect(within(summary).getByText("marcela@example.com", { selector: "dd" })).toBeInTheDocument();
+    // The captured e-mail is byte-identical to `Datos del cliente`'s, so listing it again is the
+    // three-fold duplication S5 removes.
+    expect(within(summary).queryByText("Correo", { selector: "dt" })).toBeNull();
+    expect(summary.textContent).not.toContain("marcela@example.com");
+    // Equipment has no counterpart on the ficha: it is a fact, not a duplicate, and stays visible.
     expect(within(summary).getByText("Equipo", { selector: "dt" })).toBeInTheDocument();
     expect(within(summary).getByText("Calefón", { selector: "dd" })).toBeInTheDocument();
+  });
+
+  it("lists only the captured values that differ, with their origin and the update action", () => {
+    render(<ClientFicha customerId={7} data={capturedDifference} memories={memories} />);
+
+    const body = document.querySelector(".client-ficha__case-summary") as HTMLElement;
+    // Differs from the ficha → shown, with the value the ficha holds today beside it.
+    expect(within(body).getByText("Nombre", { selector: "dt" })).toBeInTheDocument();
+    expect(within(body).getByText("Marcela Fuentes Rojas", { selector: "dd" })).toBeInTheDocument();
+    expect(within(body).getByText("Ficha: Marcela Fuentes · Conversación #1")).toBeInTheDocument();
+    // Identical → never listed: name, e-mail, comuna and address are the same on both sides except
+    // the name, so only the name survives.
+    for (const label of ["Correo", "Comuna", "Dirección"]) {
+      expect(within(body).queryByText(label, { selector: "dt" })).toBeNull();
+    }
+    expect(body.textContent).not.toContain("marcela@example.com");
+    expect(body.textContent).not.toContain("Av. Italia 123");
+    expect(body.textContent).not.toContain("Ñuñoa");
+    // A different phone is a difference like any other.
+    expect(within(body).getByText("Teléfono", { selector: "dt" })).toBeInTheDocument();
+    expect(within(body).getByText("+569 8765 4321", { selector: "dd" })).toBeInTheDocument();
+    // ...but the client PATCH does not take the phone, so the block says where it is changed.
+    expect(within(body).getByText("El teléfono se actualiza desde la identidad del cliente.")).toBeInTheDocument();
+    // Equipment and problem have no ficha counterpart and are always listed, with their origin.
+    expect(within(body).getByText("Equipo", { selector: "dt" })).toBeInTheDocument();
+    expect(within(body).getByText("Problema", { selector: "dt" })).toBeInTheDocument();
+    expect(within(body).getAllByText("Conversación #1", { selector: "div" })).toHaveLength(2);
+    expect(within(body).getByRole("button", { name: "Actualizar ficha" })).toBeInTheDocument();
+  });
+
+  it("writes only the differing contact fields through the client PATCH and refreshes the ficha", async () => {
+    const user = userEvent.setup();
+    let finish: (value: Awaited<ReturnType<typeof updateCustomerProfile>>) => void = () => undefined;
+    vi.mocked(updateCustomerProfile).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : capturedDifference);
+    render(<ToastProvider><ClientFicha customerId={7} data={capturedDifference} memories={memories} /></ToastProvider>);
+
+    await user.click(screen.getByRole("button", { name: "Actualizar ficha" }));
+
+    // Exactly the difference: the identical e-mail, comuna and address never travel, and neither
+    // does the phone, which this endpoint does not accept.
+    expect(updateCustomerProfile).toHaveBeenCalledTimes(1);
+    expect(updateCustomerProfile).toHaveBeenCalledWith(7, { name: "Marcela Fuentes Rojas" });
+    // Pending state, and the action cannot be fired twice while it saves.
+    expect(screen.getByRole("button", { name: "Actualizando…" })).toBeDisabled();
+
+    finish({ customer: ficha.customer });
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10"));
+    expect(await screen.findByText("Ficha actualizada", { selector: ".toast__message" })).toBeInTheDocument();
+  });
+
+  it("keeps the differing values on screen when the update fails", async () => {
+    const user = userEvent.setup();
+    vi.mocked(updateCustomerProfile).mockRejectedValue(new ApiError(500, "private"));
+    render(<ClientFicha customerId={7} data={capturedDifference} memories={memories} />);
+
+    await user.click(screen.getByRole("button", { name: "Actualizar ficha" }));
+
+    const body = document.querySelector(".client-ficha__case-summary") as HTMLElement;
+    expect(await within(body).findByRole("alert")).toHaveTextContent("No pudimos guardar la identidad");
+    // Nothing is lost: the captured value stays on screen, ready to be sent again.
+    expect(within(body).getByText("Marcela Fuentes Rojas", { selector: "dd" })).toBeInTheDocument();
+    expect(within(body).getByRole("button", { name: "Actualizar ficha" })).toBeEnabled();
+  });
+
+  it("never prints the stored summary's client identity in the conversations and messages tabs", async () => {
+    const user = userEvent.setup();
+    const legacy = {
+      ...ficha,
+      history: {
+        ...ficha.history,
+        conversations: [{ ...ficha.history.conversations[0], summary: "Cliente: Marcela Fuentes (telefono +56912345678)\nMotivo: Calefón no enciende." }, { ...ficha.history.conversations[0], id: 2, summary: "Cliente: Marcela Fuentes (telefono +56912345678)\nMotivo: Fuga de agua." }],
+        conversations_total: 2,
+      },
+    };
+    render(<ClientFicha customerId={7} data={legacy} memories={memories} />);
+
+    await user.click(screen.getByRole("tab", { name: "Conversaciones" }));
+    const cards = document.querySelector(".client-ficha__conversation-cards") as HTMLElement;
+    expect(cards.textContent).toContain("Calefón no enciende");
+    expect(cards.textContent).not.toContain("Marcela Fuentes");
+    expect(cards.textContent).not.toContain("+56912345678");
+    // The message-thread selector prints the same summary; the identity never reaches it either.
+    const selector = screen.getByLabelText("Conversación");
+    expect(selector.textContent).not.toContain("Marcela Fuentes");
+    expect(selector.textContent).not.toContain("+56912345678");
   });
 
   it("keeps the full summary text when it does not start with a known marker", () => {

@@ -1,8 +1,10 @@
 """summary node — conversation summary at completion (CM-5).
 
-Generates a concise summary (customer, issue, captured data, classification,
-outcome) with gpt-4o-mini, stores it on the conversation AND the case, and
-records the LLM cost on the current message (D6 via T3.6 costs).
+Generates a concise summary (motive, issue, classification, outcome) with
+gpt-4o-mini, stores it on the conversation AND the case, and records the LLM cost
+on the current message (D6 via T3.6 costs). The customer identity and the raw
+captured dump are NOT part of it (F2a / S5): the panel prints the identity in
+`Datos del cliente` and the captured data as a difference against the ficha.
 
 The escalation path does NOT go through this node since T4.4: the handoff
 node calls the same `generate_summary` and owns the escalation reply + state
@@ -32,21 +34,47 @@ from app.services.users import technician_display_name
 # that writes the operator's summary.
 _NO_BOOKED_VISIT = "ninguna"
 
+# State values the capture writes before it knows the answer; they are not facts to print.
+_UNUSABLE_VALUES = frozenset({"", "unknown", "_pending", "none", "null"})
+
+
+def _usable(value: object) -> str | None:
+    """A state value worth printing, or None: placeholders and non-strings are not facts."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text if text and text.casefold() not in _UNUSABLE_VALUES else None
+
 
 def compose_fallback_summary(
     state: ConversationState, booked_visit: str | None = None
 ) -> str:
-    """Compose a summary from captured fields without reading conversation text."""
-    fields = (
-        ("Servicio", (state.case or {}).get("service")),
-        ("Equipo", (state.captured or {}).get("equipment")),
-        ("Problema", (state.captured or {}).get("failure")),
-        ("Evidencia", (state.captured or {}).get("evidence")),
-        ("Disponibilidad", (state.captured or {}).get("availability")),
+    """Compose the summary from the case state without reading conversation text.
+
+    Same contract as the prompt (F2a / S5): motive, classification and next step only. The captured
+    dump that used to be printed here is gone — the equipment and the problem are not lost, the
+    panel's captured difference view owns them (F2b), and restating them in the summary is exactly
+    the duplication this phase removes. Nothing the customer said about themselves appears either:
+    the identity belongs to `Datos del cliente`, never to the summary.
+    """
+    case = state.case or {}
+    sentences: list[str] = []
+    motive = _usable(case.get("service"))
+    if motive:
+        sentences.append(f"Motivo: {motive}.")
+    classification = ", ".join(
+        f"{label} {value}"
+        for label, value in (
+            ("prioridad", _usable(case.get("priority"))),
+            ("estado", _usable(case.get("status"))),
+        )
+        if value
     )
-    sentences = [f"{label}: {value}." for label, value in fields if value not in (None, "", "unknown", "_pending")]
+    if classification:
+        sentences.append(f"Clasificación: {classification}.")
     if booked_visit:
-        sentences.append(f"Visita en la agenda: {booked_visit}.")
+        # The one next step the machine can state without inventing it: the visit the agenda holds.
+        sentences.append(f"Siguiente paso: visita agendada — {booked_visit}.")
     return " ".join(sentences) or "Solicitud registrada sin detalle del problema."
 
 
@@ -88,26 +116,25 @@ def _booked_visit(session, state: ConversationState) -> str | None:
 
 def _summary_context(
     state: ConversationState,
-    customer: Customer,
     booked_visit: str = _NO_BOOKED_VISIT,
 ) -> dict:
     """Return the prompt-template slot values for a summary render (task 3.3).
 
-    The customer name falls back to the phone when absent, matching the
-    pre-change f-string. ``generate_summary`` renders these into
-    ``prompts/summary.md``. `booked_visit` is the agenda fact of S1, read by the
-    caller so this function stays pure and the prompt never has to infer a visit
-    from the captured preference.
+    ``generate_summary`` renders these into ``prompts/summary.md``. `booked_visit`
+    is the agenda fact of S1, read by the caller so this function stays pure and
+    the prompt never has to infer a visit from the captured preference.
+
+    F2a (S5): no customer identity and no captured dump. The identity belongs to
+    `Datos del cliente` and the captured data surfaces where it differs from the
+    ficha (F2b); the summary states the motive, the classification and the next
+    step only. The template renders strictly, so a key left here without a slot
+    is a ``KeyError`` — the removal is enforced by both sides.
     """
-    name = customer.name if customer else None
     return {
-        "name": name or state.phone,
-        "phone": state.phone,
         "conversation_id": state.conversation_id,
         "turn": state.turn,
         "intent": state.intent,
         "case": state.case or {},
-        "captured": state.captured or {},
         "booked_visit": booked_visit,
         "escalate": state.escalate,
         "escalate_reason": state.escalate_reason or "-",
@@ -118,11 +145,14 @@ def generate_summary(state: ConversationState, customer: Customer | None) -> str
     """LLM summary persisted on conversation + case (CM-5); returns the text.
 
     Shared by the summary node (completion) and the handoff node (escalation,
-    T4.4). Records the LLM cost on the current message (D6).
+    T4.4). Records the LLM cost on the current message (D6). ``customer`` stays in
+    the signature because the nodes resolve it, but F2a (S5) removed the identity
+    from the summary contract: the model never sees it, so it cannot repeat it.
     """
+    del customer  # F2a (S5): the summary no longer states the customer identity.
     with session_scope() as session:
         booked_visit = _booked_visit(session, state)
-    context = _summary_context(state, customer, booked_visit or _NO_BOOKED_VISIT)
+    context = _summary_context(state, booked_visit or _NO_BOOKED_VISIT)
 
     client = openai_client()
     response = client.chat.completions.create(

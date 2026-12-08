@@ -133,3 +133,62 @@ describe("ConversationSummary captured fields", () => {
     expect(container).toHaveTextContent("coordinar");
   });
 });
+
+/** F2a (S5) removed the identity from the summary contract at its origin; the database still holds
+ *  summaries written before that, so both shapes have to read the same on screen. */
+describe("ConversationSummary summary shapes", () => {
+  const LEGACY = [
+    "Cliente: Marcela Fuentes (telefono +56911112222)",
+    "Conversacion 101, turno 3",
+    "Intencion: El calefón no enciende desde ayer.",
+    "Clasificacion del caso: urgente",
+    "Siguiente paso: coordinar visita",
+  ].join("\n");
+  const CURRENT = [
+    "Conversacion 101, turno 3",
+    "Intencion: El calefón no enciende desde ayer.",
+    "Clasificacion del caso: urgente",
+    "Siguiente paso: coordinar visita",
+  ].join("\n");
+
+  it.each([["pre-F2a", LEGACY], ["current", CURRENT]])(
+    "segments the %s summary into labelled rows without the identity or a raw marker",
+    (_shape, summary) => {
+      const { container } = render(<ConversationSummary summary={summary} />);
+
+      // The identity is `Datos del cliente`'s only job, in either shape.
+      expect(container.textContent).not.toContain("Marcela");
+      expect(container.textContent).not.toContain("+56911112222");
+      expect(container.textContent).not.toMatch(/cliente\s*:/iu);
+      // Conversation and turn are metadata, not part of the report.
+      expect(container.textContent).not.toMatch(/conversaci[oó]n\s+101/iu);
+      // No raw marker reaches the screen: each label is a <dt>, never inline text.
+      expect(container.textContent).not.toMatch(/intenci[oó]n\s*:/iu);
+      const labels = [...container.querySelectorAll(".conversation-summary__label")].map((node) => node.textContent);
+      expect(labels).toEqual(["Motivo", "Clasificación", "Siguiente paso"]);
+      const values = [...container.querySelectorAll(".conversation-summary__value")].map((node) => node.textContent);
+      expect(values).toEqual(["El calefón no enciende desde ayer", "urgente", "coordinar visita"]);
+    },
+  );
+
+  it("drops the identity from a single-line legacy summary and keeps its fields", () => {
+    const { container } = render(
+      <ConversationSummary summary="Cliente: Marcela. Motivo: No enciende. Siguiente paso: coordinar." />,
+    );
+
+    expect(container.textContent).not.toContain("Marcela");
+    const labels = [...container.querySelectorAll(".conversation-summary__label")].map((node) => node.textContent);
+    expect(labels).toEqual(["Motivo", "Siguiente paso"]);
+    expect(container).toHaveTextContent("No enciende");
+    expect(container).toHaveTextContent("coordinar");
+  });
+
+  it("keeps leading prose while dropping the identity it may still carry", () => {
+    const { container } = render(
+      <ConversationSummary summary="Nota libre sin formato. Cliente: Marcela. Motivo: No enciende." />,
+    );
+
+    expect(container).toHaveTextContent("Nota libre sin formato");
+    expect(container.textContent).not.toContain("Marcela");
+  });
+});

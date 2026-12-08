@@ -641,7 +641,9 @@ def to_memory_dict(memory: Memory) -> dict:
     """Memory row -> snake_case service dict (MEM-6 panel /clients/{id}/memories).
 
     Shape mirrors the design "Panel API + UI" payload: id, scope, entity_id,
-    tipo, titulo, contenido, topic_key, pin, status, ISO datetimes.
+    tipo, titulo, contenido, topic_key, pin, status, ISO datetimes, plus
+    `origin_thread_id` — the conversation the row was captured from, which is what
+    lets the ficha name its source (`CONVERSACIÓN #<id>`) instead of guessing.
     """
     return {
         "id": memory.id,
@@ -653,6 +655,7 @@ def to_memory_dict(memory: Memory) -> dict:
         "topic_key": memory.topic_key,
         "pin": memory.pin,
         "status": memory.status.value,
+        "origin_thread_id": memory.origin_thread_id,
         "created_at": _iso(memory.created_at),
         "updated_at": _iso(memory.updated_at),
     }
