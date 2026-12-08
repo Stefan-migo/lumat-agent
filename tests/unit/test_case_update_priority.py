@@ -180,3 +180,24 @@ def test_an_unchanged_priority_is_not_audited_again(service_calls, operator):
     assert case.priority == "alta"
     assert session.added == []
     assert session.committed == 1
+
+
+def test_update_without_any_field_is_still_audited(service_calls, operator):
+    """AP-5: a body that names no field still records the operator's action.
+
+    The status/responsible/amount service is what writes that audit entry, so it must keep running
+    for an empty body — the priority writer audits only its own field.
+    """
+    case = _case()
+    session = _RecordingSession({2: case})
+
+    cases_route.case_update(2, cases_route.CaseUpdateBody(), session=session, current=operator)
+
+    assert len(service_calls) == 1
+    assert service_calls[0]["status"] is None
+    assert service_calls[0]["responsible_id"] is cases_route._UNSET
+    assert service_calls[0]["amount"] is cases_route._UNSET
+    assert service_calls[0]["actor"] == "operador"
+    assert case.priority == "alta"
+    assert session.committed == 1
+

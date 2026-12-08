@@ -132,7 +132,13 @@ def case_update(
     the ficha's in-place controls rely on exactly that.
     """
     case = _case_or_404(session, case_id)
-    if body.status is not None or body.responsible_id is not _UNSET or body.amount is not _UNSET:
+    has_case_fields = (
+        body.status is not None or body.responsible_id is not _UNSET or body.amount is not _UNSET
+    )
+    # AP-5: a request with no field at all still records the operator's action, which is why the
+    # status/responsible/amount service keeps running for it. A priority-only request is audited by
+    # the priority writer itself, so calling that service there would add a second, empty entry.
+    if has_case_fields or body.priority is _UNSET:
         cases_service.update_case(
             session,
             case,
