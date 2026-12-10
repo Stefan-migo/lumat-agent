@@ -5,9 +5,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from app.chat.assistant.tools.registry import TOOL_REGISTRY
+from app.chat.assistant.state import merge_assistant_state
 from app.models import UserRole
 from app.services.prompts import load_assistant_config
-from app.services.project_config import ToolCeilingUnreadable, resolve_effective_config
+from app.services.project_config import ToolCeilingUnreadable, read_tool_ceiling, resolve_effective_config
 from app.services.skills import global_skill_index
 
 
@@ -341,3 +342,19 @@ def test_the_three_ceiling_outcomes_stay_distinct():
     assert keyless == empty_list == thread_keyless
     assert empty_list < absent
     assert absent - empty_list == OPT_IN_TOOLS
+
+
+def test_unrelated_state_writes_keep_an_empty_stored_ceiling():
+    """A stored `{}` must survive every thread-state write, or the floor would disappear.
+
+    `merge_assistant_state` writes unrelated keys on each turn. If it dropped an empty
+    mapping as "nothing to store", the thread ceiling would become **absent** and the
+    role's opt-in tools would come back: a permission widening by bookkeeping.
+    """
+    merged = merge_assistant_state(
+        {"tool_policy": {}, "live": {"status": "done"}},
+        {"approval": {"status": "none"}},
+    )
+
+    assert merged["tool_policy"] == {}
+    assert read_tool_ceiling(merged, level="thread", subject="thread:1") == frozenset()

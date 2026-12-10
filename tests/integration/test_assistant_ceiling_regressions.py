@@ -23,7 +23,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.db import SessionLocal
-from app.models import Project, ProjectAudit, User
+from app.models import InternalChatThread, Project, ProjectAudit, User
 from app.services import projects
 from app.services.users import hash_password
 
@@ -251,3 +251,61 @@ def test_every_registry_whitelisted_tool_exists_in_the_tool_registry(role):
 
     assert sorted(set(whitelist) - set(TOOL_REGISTRY)) == []
     assert set(ROLE_TOOL_ALLOWLIST) - set(TOOL_REGISTRY) == set()
+
+def _project_state(session, project_id: int) -> tuple:
+    row = session.get(Project, project_id)
+    status = row.status.value if hasattr(row.status, "value") else str(row.status)
+    return (row.id, row.slug, row.name, row.purpose, dict(row.config), status, row.owner_id)
+
+
+def test_a_failed_bind_to_a_missing_project_provisions_nothing(client):
+    """The General repair belongs to binding General, never to a bind that will fail.
+
+    `thread_context` revives the owner's General before delegating to `agent_context`. If
+    that repair ran unconditionally, a thread aimed at a missing folder would leave a
+    General row behind as a side effect of a request that answers 400.
+    """
+    with SessionLocal() as session:
+        owner = _user(session)
+        session.commit()
+        owner_id, username = owner.id, owner.username
+
+    assert client.post("/panel/api/login", json={"username": username, "password": PASSWORD}).status_code == 200
+    response = client.post("/panel/api/chat/threads", json={"proyecto": "no-such-folder"})
+
+    assert response.status_code == 400
+    with SessionLocal() as session:
+        assert session.scalar(
+            select(func.count()).select_from(Project).where(Project.owner_id == owner_id)
+        ) == 0
+        assert session.scalar(
+            select(func.count()).select_from(InternalChatThread).where(InternalChatThread.user_id == owner_id)
+        ) == 0
+
+
+def test_reviving_one_owners_general_leaves_the_other_owners_row_untouched(client):
+    """S4: two owners share the slug `general`; reviving one must not touch the other."""
+    with SessionLocal() as session:
+        owner, other = _user(session), _user(session)
+        general = projects.ensure_general(session, owner.id)
+        projects.ensure_general(session, other.id)
+        projects.archive(session, general, owner_id=owner.id, actor="operator")
+        session.commit()
+        general_id, other_general_id = general.id, projects.find_general(session, other.id).id
+        other_state = _project_state(session, other_general_id)
+        owner_id, username, other_id = owner.id, owner.username, other.id
+
+    assert client.post("/panel/api/login", json={"username": username, "password": PASSWORD}).status_code == 200
+    created = client.post("/panel/api/chat/threads", json={"proyecto": "general"})
+
+    assert created.status_code == 201, created.text
+    assert created.json()["thread"]["proyecto"] == "general"
+    with SessionLocal() as session:
+        revived = _project_state(session, general_id)
+        assert revived[5] == "active"
+        assert _project_state(session, other_general_id) == other_state
+        thread = session.get(InternalChatThread, created.json()["thread"]["id"])
+        assert thread.user_id == owner_id
+        assert session.scalar(
+            select(func.count()).select_from(InternalChatThread).where(InternalChatThread.user_id == other_id)
+        ) == 0
