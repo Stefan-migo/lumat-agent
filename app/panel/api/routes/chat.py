@@ -256,7 +256,12 @@ def rename_chat_thread(
             thread.proyecto = "default"
         else:
             try:
-                thread.proyecto = projects.agent_context(session, body.proyecto, owner_id=current.id).slug
+                # Reassignment binds through the same rule as thread creation: the owner's
+                # own archived General is revived in place (`projects.thread_context`),
+                # every other slug still resolves through `agent_context` unchanged. Doing
+                # it with `agent_context` here answered 400 for a folder the user owns and
+                # could create a conversation in, so the two paths disagreed on one rule.
+                thread.proyecto = projects.thread_context(session, body.proyecto, owner_id=current.id).slug
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         record_audit(session, actor=current.username, action="internal_chat.thread_project_changed",
