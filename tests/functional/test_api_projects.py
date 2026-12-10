@@ -1,9 +1,9 @@
 """Owner-scoped project browse and creation contract (PNL-APP-27)."""
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.db import SessionLocal
-from app.models import InternalChatThread, Project
+from app.models import InternalChatThread, Project, ProjectAudit
 
 
 def _login(client, make_user, *, role="operador", username="projects-operator", create=True):
@@ -250,3 +250,78 @@ def test_projects_listing_provisions_the_callers_general_folder_once(client, mak
     other = [row for row in client.get("/panel/api/projects").json()["projects"] if row["slug"] == "general"]
     assert len(other) == 1
     assert other[0]["id"] != generals[0]["id"]
+
+
+def _project_row_state(project_id: int) -> dict:
+    """Every stored column of one project row, plus how many audit entries it has.
+
+    `updated_at` is the cheap witness of a write: it only moves when a row is actually
+    rewritten, so an equal value proves provisioning did not touch the row.
+    """
+    with SessionLocal() as session:
+        row = session.get(Project, project_id)
+        audits = session.scalar(
+            select(func.count()).select_from(ProjectAudit).where(ProjectAudit.project_id == project_id)
+        )
+        return {
+            "row": {
+                "id": row.id, "owner_id": row.owner_id, "slug": row.slug,
+                "name": row.name, "purpose": row.purpose,
+                "status": getattr(row.status, "value", row.status),
+                "config": row.config, "created_at": row.created_at,
+                "updated_at": row.updated_at,
+            },
+            "audits": audits,
+        }
+
+
+def test_archived_general_is_reactivated_in_place_on_the_next_listing(client, make_user):
+    """S4: archiving cannot leave a user without a General, and provisioning restores it.
+
+    The row is reactivated, never replaced: it keeps its id, its folder contents and every
+    other column, and the archive stays visible in the audit trail.
+    """
+    owner_id = make_user("general-revive", "projects-pass")
+    _seed_project(owner_id, "sibling-project")
+    _login(client, make_user, username="general-revive", create=False)
+    provisioned = client.get("/panel/api/projects")
+    general = next(row for row in provisioned.json()["projects"] if row["slug"] == "general")
+    assert general["status"] == "active"
+    general_id = general["id"]
+    sibling_id = next(row["id"] for row in provisioned.json()["projects"] if row["slug"] == "sibling-project")
+    before_archive = _project_row_state(general_id)
+    sibling_before = _project_row_state(sibling_id)
+
+    # A non-archived General is never rewritten: a repeated listing adds no row and no
+    # audit entry, and leaves every column (including `updated_at`) untouched.
+    assert client.get("/panel/api/projects").status_code == 200
+    assert _project_row_state(general_id) == before_archive
+
+    archived = client.post("/panel/api/projects/general/archive")
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["project"]["status"] == "archived"
+    # The archived folder is not usable, which is exactly what the rail avoided showing.
+    assert client.post("/panel/api/chat/threads", json={"proyecto": "general"}).status_code == 400
+
+    listed = client.get("/panel/api/projects")
+    assert listed.status_code == 200
+    revived = [row for row in listed.json()["projects"] if row["slug"] == "general"]
+    assert len(revived) == 1
+    assert revived[0]["id"] == general_id
+    assert revived[0]["status"] == "active"
+
+    after_revive = _project_row_state(general_id)
+    # Same row: only `status` (and the timestamp the UPDATE necessarily moves) changed.
+    unchanged = ("id", "owner_id", "slug", "name", "purpose", "config", "created_at")
+    assert {key: after_revive["row"][key] for key in unchanged} == {
+        key: before_archive["row"][key] for key in unchanged
+    }
+    assert after_revive["row"]["status"] == "active"
+    assert after_revive["row"]["updated_at"] >= before_archive["row"]["updated_at"]
+    assert after_revive["audits"] == before_archive["audits"] + 2  # archive, reactivate
+    # An unrelated project of the same user is not part of the repair.
+    assert _project_row_state(sibling_id) == sibling_before
+
+    thread = client.post("/panel/api/chat/threads", json={"proyecto": "general"})
+    assert thread.status_code == 201, thread.text
+    assert thread.json()["thread"]["proyecto"] == "general"

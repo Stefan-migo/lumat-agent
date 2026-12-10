@@ -4,7 +4,8 @@ Two operators, A and B. B owns a project, a folder, a file, a thread with a mess
 artifact and a personal memory. The four blocks stay separate on purpose, because a
 filtered listing and a rejected direct access are different results:
 
-(a) listings answer 200 with nothing of B in them,
+(a) listings answer 200 with nothing of B in them — including the `general` slug both
+    owners own, which is what makes the filter load-bearing instead of vacuous,
 (b) direct access by id answers 404/403, never 200 and never B's data,
 (c) rejected mutations leave B's rows and bytes exactly as they were,
 (d) A's own resources — including a twin project with the same structure — stay usable.
@@ -29,6 +30,7 @@ from app.models import (
     MemoryVisibility,
     Project,
     ProjectFile,
+    ProjectFolder,
     User,
 )
 from app.services import assistant_artifacts, tukulpan
@@ -134,6 +136,13 @@ def _owner_snapshot(owner_id: int) -> dict:
     """Everything B owns, comparable before and after an attempted mutation."""
     with SessionLocal() as session:
         projects = session.scalars(select(Project).where(Project.owner_id == owner_id)).all()
+        project_ids = [row.id for row in projects]
+        # Folders carry no owner column, so they are scoped through the owner's projects.
+        # Block (c) attempts a folder creation in B's project: without this row set the
+        # snapshot could not prove that the rejected attempt wrote nothing.
+        folders = session.scalars(
+            select(ProjectFolder).where(ProjectFolder.project_id.in_(project_ids))
+        ).all() if project_ids else []
         threads = session.scalars(select(InternalChatThread).where(InternalChatThread.user_id == owner_id)).all()
         thread_ids = [row.id for row in threads]
         messages = session.scalars(
@@ -148,6 +157,7 @@ def _owner_snapshot(owner_id: int) -> dict:
             "projects": sorted((row.id, row.slug, row.name, row.status) for row in projects),
             "threads": sorted((row.id, row.proyecto) for row in threads),
             "messages": sorted((row.id, row.thread_id, row.content) for row in messages),
+            "folders": sorted((row.id, row.name, row.parent_id) for row in folders),
             "files": sorted((row.id, row.filename, row.sha256, row.size) for row in files),
             "file_bytes": {row.id: _file_sha256(row.stored_path) for row in files},
             "artifacts": sorted((row.id, row.filename, row.sha256) for row in artifacts),
@@ -161,24 +171,80 @@ def _owner_snapshot(owner_id: int) -> dict:
 
 def test_block_a_listings_answer_200_with_nothing_of_the_other_user(client, make_user, world):
     make_user("iso-a", PASSWORD, role=ROLE)
-    _login(client, "iso-a")
 
+    # A owns a listing that can actually falsify the ownership filter: one project with
+    # one folder and one file, and a file in A's own General. Asserting the absence of
+    # B's ids from a listing keyed by project id proves nothing, because those ids could
+    # never be in it; the shared `general` slug below is where the filter is load-bearing.
+    _login(client, "iso-a")
+    # The rail lists before it shows anything, which is also what provisions A's General.
     projects = client.get("/panel/api/projects")
+    assert projects.status_code == 200, projects.text
+    created = client.post("/panel/api/projects", json={
+        "slug": "iso-a-listing", "name": "A Listing", "purpose": "Carpetas privadas de Ana",
+    })
+    assert created.status_code == 201, created.text
+    folder = client.post("/panel/api/projects/iso-a-listing/folders", json={"name": "docs"})
+    assert folder.status_code == 201, folder.text
+    folder_id = folder.json()["folder"]["id"]
+    upload = client.post(
+        "/panel/api/projects/iso-a-listing/files",
+        files={"file": ("a-plan.txt", b"A-LISTING-BYTES", "text/plain")},
+        data={"folder_id": str(folder_id)},
+    )
+    assert upload.status_code == 201, upload.text
+    own_file_id = upload.json()["file"]["id"]
+    general_upload = client.post(
+        "/panel/api/projects/general/files",
+        files={"file": ("a-general.txt", b"A-GENERAL-BYTES", "text/plain")},
+    )
+    assert general_upload.status_code == 201, general_upload.text
+    own_general_file_id = general_upload.json()["file"]["id"]
+    own_general_id = client.get("/panel/api/projects/general").json()["project"]["id"]
+
     threads = client.get("/panel/api/chat/threads", params={"limit": 10})
     threads_of_b_project = client.get("/panel/api/chat/threads", params={"proyecto": world["project_slug"], "limit": 10})
     memories = client.get("/panel/api/assistant/memories")
-    files = client.get("/panel/api/projects/general/files")
-    folders = client.get("/panel/api/projects/general/folders")
+    own_files = client.get("/panel/api/projects/iso-a-listing/files")
+    own_folders = client.get("/panel/api/projects/iso-a-listing/folders")
 
-    for response in (projects, threads, threads_of_b_project, memories, files, folders):
+    for response in (projects, threads, threads_of_b_project, memories, own_files, own_folders):
         assert response.status_code == 200, response.text
+
+    # A's own listing is exact: a broken owner filter could only make it wrong here.
+    assert [row["id"] for row in own_files.json()["files"]] == [own_file_id]
+    assert [row["id"] for row in own_folders.json()["folders"]] == [folder_id]
 
     assert world["project_slug"] not in {row["slug"] for row in projects.json()["projects"]}
     assert world["thread_id"] not in {row["id"] for row in threads.json()["threads"]}
     assert threads_of_b_project.json()["threads"] == []
     assert world["memory_id"] not in {row["id"] for row in memories.json()["memories"]}
-    assert world["file_id"] not in {row["id"] for row in files.json()["files"]}
-    assert world["folder_id"] not in {row["id"] for row in folders.json()["folders"]}
+    _logout(client)
+
+    # Shared slug: both users own a project called `general`, so the slug alone must never
+    # resolve across owners — B's listing of it answers B's items only, and the detail
+    # route answers a different id to each owner.
+    _login(client, "iso-b")
+    b_projects = client.get("/panel/api/projects")
+    assert b_projects.status_code == 200, b_projects.text
+    b_general = client.get("/panel/api/projects/general")
+    b_general_files = client.get("/panel/api/projects/general/files")
+    assert b_general.status_code == b_general_files.status_code == 200
+    assert b_general.json()["project"]["id"] != own_general_id
+    assert own_general_file_id not in {row["id"] for row in b_general_files.json()["files"]}
+    b_upload = client.post(
+        "/panel/api/projects/general/files",
+        files={"file": ("b-general.txt", b"B-GENERAL-BYTES", "text/plain")},
+    )
+    assert b_upload.status_code == 201, b_upload.text
+    b_general_file_id = b_upload.json()["file"]["id"]
+    assert [row["id"] for row in client.get("/panel/api/projects/general/files").json()["files"]] == [b_general_file_id]
+    _logout(client)
+
+    _login(client, "iso-a")
+    a_general_files = client.get("/panel/api/projects/general/files")
+    assert a_general_files.status_code == 200, a_general_files.text
+    assert [row["id"] for row in a_general_files.json()["files"]] == [own_general_file_id]
 
 
 # --- (b) direct access: rejected ---------------------------------------------

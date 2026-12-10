@@ -191,7 +191,12 @@ def create(
 
 
 def find_general(session: Session, owner_id: int) -> models.Project | None:
-    """This owner's General folder, or ``None`` when it has not been provisioned yet."""
+    """This owner's General row, or ``None`` when it has not been provisioned yet.
+
+    Status-agnostic on purpose: the owner-scoped unique index on the normalized slug makes
+    this the user's single General row, so provisioning must find an archived one instead
+    of reading "no active General" as "never provisioned" and creating a second folder.
+    """
     return session.scalar(
         select(models.Project).where(
             models.Project.owner_id == owner_id,
@@ -200,11 +205,31 @@ def find_general(session: Session, owner_id: int) -> models.Project | None:
     )
 
 
+def _active_general(session: Session, project: models.Project) -> models.Project:
+    """Return ``project`` active, reactivating an archived General through the audited path.
+
+    Archiving writes a status, it does not remove the folder: the row, its id, its files
+    and folders and every other column stay exactly as they were. Reusing it is therefore
+    the only repair that keeps the user's General contents, and it goes through the same
+    `reactivate` operation the explicit route uses, so the audit trail keeps its shape.
+    An already-active General is returned untouched, so a repeated listing writes nothing.
+    """
+    if _status_value(project.status) == "active":
+        return project
+    return reactivate(session, project, owner_id=project.owner_id, actor="system")
+
+
 def ensure_general(session: Session, owner_id: int) -> models.Project:
-    """Return this owner's General folder, creating it once (S4).
+    """Return this owner's **active** General folder, creating it once (S4).
 
     Idempotent: a repeated first use finds the row, and two concurrent first uses
     converge through the owner-scoped unique index instead of duplicating the folder.
+
+    Archiving cannot leave a user without a General (S4). The simple rail lists active
+    projects, so an archived General would vanish from the rail while every thread
+    creation in it answered 400: the user would own a folder and still be unable to use
+    it. Provisioning therefore revives the owner's own row in place, keeping its id and
+    its contents, instead of creating a replacement.
 
     Provisioning never embeds anything. The folder is organizational, its purpose only
     exists because the column is required, and `_semantic_candidates` excludes it by
@@ -214,7 +239,7 @@ def ensure_general(session: Session, owner_id: int) -> models.Project:
     """
     existing = find_general(session, owner_id)
     if existing is not None:
-        return existing
+        return _active_general(session, existing)
     project = models.Project(
         owner_id=owner_id,
         slug=GENERAL_SLUG,
@@ -231,7 +256,9 @@ def ensure_general(session: Session, owner_id: int) -> models.Project:
         existing = find_general(session, owner_id)
         if existing is None:
             raise
-        return existing
+        # The concurrent first use lost the race to a row that is now committed: reuse it
+        # through the same activation rule, which also covers an archived winner.
+        return _active_general(session, existing)
     return project
 
 
