@@ -397,20 +397,38 @@ presentation only: it never changes the tools a thread resolves, it writes no pr
 state, and an unknown value falls back to the role default.
 
 - Keep the conversation and the thread list, and drop every concept the operator does not administer:
-  no project selector, no context or history tabs, no skills panel, no tool-selection control. The
-  words `proyecto`, `contexto`, `skill` and `política` do not reach the surface, including its dialogs,
-  titles and empty states.
-- The pane is one navigation block: `Nueva conversación`, the default space's threads, and `Memoria`.
-  A new thread is born in the default space with no previous step, and the list asks for that space
-  only. On the drawer widths the pane carries a close control in its own title row, reusing the shared
-  pane-toggle; the scrim and `Escape` close it as well. A drawer that can only be dismissed by tapping
-  an invisible scrim is not an acceptable mobile variant.
+  no context or history tabs, no skills panel, no project configuration, and no tool-selection
+  control. The words `contexto`, `skill` and `política` do not reach the surface, including its dialogs,
+  titles and empty states. `proyecto` is part of this surface's vocabulary now: projects are
+  organizational, not agent configuration.
+- The pane is one navigation block with three sections, in this order: `Hilos`, `Proyectos`, and the
+  selected project's worktree, followed by the `Memoria` link. Each section names itself with its own
+  `h3`; the pane is the same drawer the classic rail is, so on the drawer widths it carries a close
+  control in its own title row, reusing the shared pane-toggle, and the scrim and `Escape` close it as
+  well. A drawer that can only be dismissed by tapping an invisible scrim is not an acceptable mobile
+  variant.
+- `Proyectos` lists the owner's General folder first and then the projects they created. The section
+  header carries the visible `Nuevo proyecto` action — never a per-row menu — and its dialog asks only
+  for the name, because a project is a name and a folder; the slug is derived and the registry's
+  purpose field takes that name. Any role may create a project. The word «General» here is the owner's
+  own folder, not the inherited business-shared space.
+- Selecting a project is one decision with three effects: the thread list shows that project's threads,
+  a new conversation is born in it, and the worktree shows its folders and files. Opening a thread
+  selects its project in the rail, so the three sections never describe different projects. The list
+  asks the server for that project only and still drops any thread that answers with another one.
+- The worktree is the file tree alone (`ProjectResourcesPanel` in its `files` variant): folders, upload,
+  remove a file, expand a folder. Thread attachments never appear there; the files of a thread stay in
+  the thread. A space with no folder — the inherited `default` memory — shows a `Sin carpeta` empty
+  state instead of promising a worktree.
+- No project keeps a rename, archive, merge, delete or configure affordance in this mode: those live in
+  the classic administration page and are not reachable from the rail.
 - A thread that stores its own tool selection (`inherited === false`) is not run here: show one notice
   line and a link to the classic view, and leave no actionable control of that thread — no approval
   card, no artifact download, no retry, no send or stop. That thread is inspected and adjusted in the
   classic view.
 - Keep the work inside a thread: messages, composer, plan approval while the thread inherits its tools,
-  and artifact download. Creating a conversation and reading it must never sit behind a project step.
+  and artifact download. Starting a conversation takes one action in the selected project, never a
+  project step of its own.
 - The mode is reversible and removes nothing: the classic view keeps resolving projects, skills and
   thread policy exactly as it does today.
 
@@ -790,7 +808,9 @@ Known convergence work:
 ### Product fit
 
 - [ ] Navigation matches the shipped information architecture and role access.
-- [ ] The assistant's simple mode (`operador`) names no project, context, skill or policy and offers no project, skills or tool-selection control; `?modo=clasico` restores the classic view.
+- [ ] The assistant's simple mode (`operador`) keeps its three rail sections — threads, organizational
+      projects and the selected project's worktree — names no context, skill or policy, and offers no
+      project, skills or tool-selection control; `?modo=clasico` restores the classic view.
 - [ ] Dashboard metrics come from verified product data.
 - [ ] Emergency, handoff, reply-window, spend-limit, and permission states are explicit.
 - [ ] Raw backend state names are translated for users.

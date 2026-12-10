@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { preserveAssistantModeParam } from "../domain/assistantTabs";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { AgentChat } from "./AgentChat";
 
 vi.mock("../../api", async (importOriginal) => ({
@@ -44,7 +44,34 @@ const summary = (id: number, title: string, proyecto: string) => ({
   preview: null,
 });
 
-const FORBIDDEN_CONCEPTS = /proyecto|contexto|skill|pol[ií]tica/i;
+/** `GET /panel/api/projects` always carries the caller's own General folder
+ *  (`app/services/projects.py` provisions it idempotently). */
+const project = (id: number, slug: string, name: string) => ({
+  id,
+  slug,
+  name,
+  purpose: "Trabajo",
+  status: "active",
+  created_at: null,
+  updated_at: null,
+});
+
+const file = (id: number, projectId: number, filename: string) => ({
+  id,
+  project_id: projectId,
+  filename,
+  content_type: "application/pdf",
+  size: 10,
+  sha256: "hash",
+  status: "ready",
+  kb_document_id: null,
+  folder_id: null,
+  created_at: null,
+});
+
+// Projects are organizational now (S1, S5): the rail names them. What the simple
+// experience still never names is the configuration the owner does not administer.
+const FORBIDDEN_CONCEPTS = /contexto|skill|pol[ií]tica/i;
 
 describe("assistant simple mode (operator)", () => {
   beforeEach(() => {
@@ -58,15 +85,15 @@ describe("assistant simple mode (operator)", () => {
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 1024 });
   });
 
-  it("U1 — shows the conversation without naming project, context, skill or policy", async () => {
+  it("U1 — shows the conversation and the organizational rail without naming context, skill or policy", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/tool-policy")) return jsonResponse(policy());
-      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [summary(4, "Hilo general", "default")] });
-      if (url === "/panel/api/projects") return jsonResponse({ projects: [{ id: 1, slug: "ops", name: "Operaciones", purpose: "Trabajo", status: "active" }] });
-      return jsonResponse(threadResponse({
-        messages: [{ id: 5, author: "agent", content: "Listo, agendé la visita.", status: "processed" }],
-      }));
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [summary(4, "Hilo general", "general")] });
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General"), project(2, "ops", "Operaciones")] });
+      if (url.endsWith("/projects/general/files")) return jsonResponse({ files: [] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse(threadResponse({ thread: { proyecto: "general" }, messages: [{ id: 5, author: "agent", content: "Listo, agendé la visita.", status: "processed" }] }));
     });
 
     render(<AgentChat role="operador" threadId={4} />);
@@ -75,21 +102,27 @@ describe("assistant simple mode (operator)", () => {
     expect(screen.getByRole("textbox", { name: "Mensaje" })).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: "Hilo general" }, { timeout: 3000 })).toBeInTheDocument();
     expect(document.body.textContent ?? "").not.toMatch(FORBIDDEN_CONCEPTS);
-    // The simple pane replaces the project rail, the thread detail panel and the
-    // tool-selection control, so none of them reaches the accessibility tree.
+    // The rail is organizational: the projects block and its visible create action
+    // replace nothing the owner administers (S5, S16).
+    expect(await screen.findByRole("button", { name: "Nuevo proyecto" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Operaciones" })).toBeInTheDocument();
+    // The classic project rail, the thread detail panel and the tool-selection
+    // control do not reach the accessibility tree in this mode.
     expect(document.querySelector("#assistant-workspace-projects")).toBeNull();
     expect(document.querySelector("#assistant-workspace-context")).toBeNull();
-    expect(screen.queryByRole("button", { name: /Administrar proyectos/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
-    expect(fetchMock).not.toHaveBeenCalledWith("/panel/api/projects", expect.anything());
+    expect(fetchMock).toHaveBeenCalledWith("/panel/api/projects", expect.anything());
   });
 
-  it("U1 — the empty conversation state does not name a project either", async () => {
+  it("U1 — the empty conversation state does not name configuration either", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/tool-policy")) return jsonResponse(policy());
       if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
-      return jsonResponse(threadResponse());
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General")] });
+      if (url.endsWith("/projects/general/files")) return jsonResponse({ files: [] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse(threadResponse({ thread: { proyecto: "general" } }));
     });
 
     render(<AgentChat role="operador" threadId={4} />);
@@ -138,11 +171,14 @@ describe("assistant simple mode (operator)", () => {
     expect(root()).toHaveAttribute("data-simple-nav", "closed");
   });
 
-  it("U3 — creating a thread takes the default path with no picker", async () => {
+  it("U3 — creating a thread from the empty state uses the rail's selection with no picker", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
       if (url.endsWith("/tool-policy")) return jsonResponse(policy());
-      if (url === "/panel/api/chat/threads" && init?.method === "POST") return jsonResponse(threadResponse({ thread: { id: 8 } }), 201);
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General"), project(2, "ops", "Operaciones")] });
+      if (url.endsWith("/projects/general/files")) return jsonResponse({ files: [] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      if (url === "/panel/api/chat/threads" && init?.method === "POST") return jsonResponse(threadResponse({ thread: { id: 8, proyecto: "general" } }), 201);
       return jsonResponse({ threads: [] });
     });
 
@@ -151,22 +187,25 @@ describe("assistant simple mode (operator)", () => {
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
       "/panel/api/chat/threads",
-      expect.objectContaining({ method: "POST", body: JSON.stringify({ proyecto: "default" }) }),
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ proyecto: "general" }) }),
     ));
     expect(screen.queryByRole("dialog", { name: /elegir proyecto/i })).not.toBeInTheDocument();
-    expect(fetchMock).not.toHaveBeenCalledWith("/panel/api/projects", expect.anything());
   });
 
-  it("P3 — the thread list asks for the default space and never lists another one", async () => {
+  it("P3 — the thread list asks for the selected space and never lists another one", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/tool-policy")) return jsonResponse(policy());
       if (url.includes("/chat/threads?")) {
+        // A server answer that carries another space must still not leak into the rail.
         return jsonResponse({
-          threads: [summary(4, "Hilo general", "default"), summary(9, "Hilo de operaciones", "ops")],
+          threads: [summary(4, "Hilo general", "general"), summary(9, "Hilo de operaciones", "ops")],
         });
       }
-      return jsonResponse(threadResponse());
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General"), project(2, "ops", "Operaciones")] });
+      if (url.endsWith("/projects/general/files")) return jsonResponse({ files: [] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse(threadResponse({ thread: { proyecto: "general" } }));
     });
 
     render(<AgentChat role="operador" threadId={4} />);
@@ -174,7 +213,7 @@ describe("assistant simple mode (operator)", () => {
     expect(await screen.findByRole("button", { name: "Hilo general" }, { timeout: 3000 })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Hilo de operaciones" })).not.toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(
-      "/panel/api/chat/threads?limit=20&proyecto=default",
+      "/panel/api/chat/threads?limit=20&proyecto=general",
       expect.anything(),
     );
   });
@@ -292,6 +331,126 @@ describe("assistant simple mode (operator)", () => {
 
     await waitFor(() => expect(posts).toEqual(["/panel/api/chat/threads/4/attachments"]));
     expect((document.querySelector("#assistant-chat-file-picker") as HTMLInputElement).disabled).toBe(false);
+  });
+
+  it("S6 — selecting a project filters its threads, moves the worktree and files new conversations there", async () => {
+    const posts: string[] = [];
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General"), project(2, "ops", "Operaciones")] });
+      if (url === "/panel/api/chat/threads" && init?.method === "POST") {
+        posts.push(String(init.body));
+        return jsonResponse(threadResponse({ thread: { id: 12, proyecto: "ops" } }), 201);
+      }
+      if (url.includes("/chat/threads?") && url.includes("proyecto=ops")) return jsonResponse({ threads: [summary(9, "Hilo de operaciones", "ops")] });
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [summary(4, "Hilo general", "general")] });
+      if (url.endsWith("/projects/general/files")) return jsonResponse({ files: [file(31, 1, "carta.pdf")] });
+      if (url.endsWith("/projects/ops/files")) return jsonResponse({ files: [file(41, 2, "presupuesto.pdf")] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse(threadResponse({ thread: { proyecto: "general" } }));
+    });
+
+    render(<AgentChat role="operador" threadId={4} />);
+
+    // One selection drives the three blocks, so the rail opens on the thread's own
+    // space with its threads and its worktree.
+    expect(await screen.findByRole("button", { name: "Hilo general" })).toBeInTheDocument();
+    expect(await screen.findByText("carta.pdf")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Hilo de operaciones" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Operaciones" }));
+
+    expect(await screen.findByRole("button", { name: "Hilo de operaciones" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Hilo general" })).not.toBeInTheDocument();
+    expect(await screen.findByText("presupuesto.pdf")).toBeInTheDocument();
+    expect(screen.queryByText("carta.pdf")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Operaciones" })).toHaveAttribute("aria-pressed", "true");
+    expect(fetchMock).toHaveBeenCalledWith("/panel/api/chat/threads?limit=20&proyecto=ops", expect.anything());
+
+    fireEvent.click(screen.getByRole("button", { name: "Nueva conversación" }));
+    await waitFor(() => expect(posts).toEqual([JSON.stringify({ proyecto: "ops" })]));
+  });
+
+  it("S6 — an opened thread selects its project in the rail", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General"), project(2, "ops", "Operaciones")] });
+      if (url.includes("/chat/threads?") && url.includes("proyecto=ops")) return jsonResponse({ threads: [summary(9, "Hilo de operaciones", "ops")] });
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [summary(4, "Hilo general", "general")] });
+      if (url.endsWith("/projects/general/files")) return jsonResponse({ files: [] });
+      if (url.endsWith("/projects/ops/files")) return jsonResponse({ files: [file(41, 2, "presupuesto.pdf")] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse(threadResponse({ thread: { id: 9, proyecto: "ops" } }));
+    });
+
+    // A thread of Operaciones is open; the rail must show Operaciones, its threads
+    // and its worktree instead of staying on General.
+    render(<AgentChat role="operador" threadId={9} />);
+
+    expect(await screen.findByRole("button", { name: "Hilo de operaciones" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Operaciones" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "General" })).toHaveAttribute("aria-pressed", "false");
+    expect(await screen.findByText("presupuesto.pdf")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith("/panel/api/chat/threads?limit=20&proyecto=ops", expect.anything());
+  });
+
+  it("S9 — any role creates a project with a name only", async () => {
+    window.history.pushState({}, "", "/panel/app/chat?modo=simple");
+    const posts: Array<{ url: string; body: string }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url === "/panel/api/projects" && init?.method === "POST") {
+        posts.push({ url, body: String(init.body) });
+        return jsonResponse({ project: project(3, "compras", "Compras") }, 201);
+      }
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General")] });
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url.endsWith("/projects/general/files")) return jsonResponse({ files: [] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse(threadResponse({ thread: { proyecto: "general" } }));
+    });
+
+    // A technician previewing the simple mode creates projects too (S9).
+    render(<AgentChat role="tecnico" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Nuevo proyecto" }));
+    const dialog = await screen.findByRole("dialog", { name: "Crear proyecto" });
+    fireEvent.change(within(dialog).getByLabelText("Nombre"), { target: { value: "Compras" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Crear proyecto" }));
+
+    await waitFor(() => expect(posts).toEqual([
+      { url: "/panel/api/projects", body: JSON.stringify({ slug: "compras", name: "Compras", purpose: "Compras" }) },
+    ]));
+  });
+
+  it("S16 — no rename, archive, merge, delete or configure affordance reaches the simple mode", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General"), project(2, "ops", "Operaciones")] });
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url.endsWith("/files")) return jsonResponse({ files: [] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse(threadResponse({ thread: { proyecto: "general" } }));
+    });
+
+    render(<AgentChat role="operador" threadId={4} />);
+
+    expect(await screen.findByRole("button", { name: "Operaciones" })).toBeInTheDocument();
+    const forbiddenAdmin = /renombrar|archivar|fusionar|fusiona|eliminar|administrar|configurar/i;
+    expect(screen.queryByRole("button", { name: forbiddenAdmin })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: forbiddenAdmin })).not.toBeInTheDocument();
+    // The worktree is files only: project knowledge and skills are configuration.
+    expect(screen.queryByText("Conocimiento")).not.toBeInTheDocument();
+    expect(screen.queryByText("Habilidades")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Nuevo proyecto" }));
+    const dialog = await screen.findByRole("dialog", { name: "Crear proyecto" });
+    expect(within(dialog).getByLabelText("Nombre")).toBeInTheDocument();
+    expect(within(dialog).queryByLabelText("Slug")).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText("Propósito")).not.toBeInTheDocument();
   });
 
   it("P6 — ?modo=clasico restores the current experience for the same role", async () => {

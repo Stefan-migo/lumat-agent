@@ -810,6 +810,75 @@
   text-transform: uppercase;
 }
 
+/* Projects and the selected project's worktree (T2, T3). Both are navigation
+   blocks of the same rail, so they share the section grammar and each keeps its
+   own block classes instead of reusing the classic worktree markup. */
+.assistant-workspace__simple-section {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--corp-border);
+}
+
+.assistant-workspace__simple-section-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.assistant-workspace__simple-section-header h3 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.04em;
+  text-overflow: ellipsis;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.assistant-workspace__simple-section-header .btn { min-height: calc(var(--space-8) + var(--space-2)); }
+
+.assistant-workspace__simple-projects { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+
+.assistant-workspace__simple-project {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+  min-height: calc(var(--space-8) + var(--space-2));
+  padding: var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-2);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.assistant-workspace__simple-project span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.assistant-workspace__simple-project svg { flex: 0 0 auto; }
+.assistant-workspace__simple-project:hover { background: var(--brand-bg); }
+.assistant-workspace__simple-project:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+/* Selection is never colour alone: the row keeps its name and gains a check mark. */
+.assistant-workspace__simple-project[aria-pressed="true"] { border-color: var(--corp-border); background: var(--brand-bg); color: var(--corp-text); font-weight: var(--weight-semibold); }
+
+.assistant-workspace__simple-worktree { min-width: 0; }
+.assistant-workspace__simple-worktree .assistant-project-resources { gap: var(--space-2); }
+.assistant-workspace__simple-worktree .assistant-project-resources__card { padding: var(--space-2); }
+.assistant-workspace__simple-worktree .assistant-project-resources__card-header { flex-wrap: wrap; }
+
 .assistant-workspace__simple-threads { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 /* The classic row styling is scoped to the project-history containers, so the simple
    rail has to style its own row: without this the button falls back to the UA default

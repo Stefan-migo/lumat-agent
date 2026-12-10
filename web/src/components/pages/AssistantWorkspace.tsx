@@ -21,7 +21,7 @@ import { Textarea } from "../primitives/Textarea";
 import { Avatar } from "../primitives/Avatar";
 import { projectStatusLabel, projectStatusTone } from "../shared/toneMaps";
 import { pathForRoute } from "../domain/panelRoutes";
-import { mergeWorkspaceTabs, readWorkspaceTabState, resolveAssistantMode, workspaceTabIdentity, writeWorkspaceTabs } from "../domain/assistantTabs";
+import { mergeWorkspaceTabs, readWorkspaceTabState, resolveAssistantMode, GENERAL_PROJECT_SLUG, workspaceTabIdentity, writeWorkspaceTabs } from "../domain/assistantTabs";
 import type { AssistantMode, WorkspaceTab } from "../domain/assistantTabs";
 import { assistantFileIcon } from "./assistantFileIcon";
 import { ProjectDeletionConfirmation, ProjectsPage } from "./ProjectsPage";
@@ -33,6 +33,9 @@ import "./AssistantWorkspace.css";
 export type { WorkspaceTab } from "../domain/assistantTabs";
 
 const EMPTY_PROJECTS: Project[] = [];
+
+/** The simple rail asks one project's thread list at a time (S5, S6). */
+type SimpleThreadState = "loading" | "ready" | "empty" | "error" | "denied";
 
 function routeWorkspaceTabs(): WorkspaceTab[] {
   const params = new URLSearchParams(window.location.search);
@@ -106,10 +109,25 @@ function useDesktopWorkspace() {
   return desktop;
 }
 
-export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultThread, role, mode, userId, loadThreadTabs = true, attachments = [], artifacts = [], capabilities, capabilitiesLoading = false, capabilitiesError = false, activeProjectSlug, threadStarted = false, onChangeProject, onSelectProject, onDeleteArtifact }: { children: ReactNode; onCreateThread: () => void; onCreateDefaultThread?: () => void; role?: Role; mode?: AssistantMode; userId?: number; loadThreadTabs?: boolean; attachments?: AssistantAttachment[]; artifacts?: AssistantArtifact[]; capabilities?: AssistantCapabilities | null; capabilitiesLoading?: boolean; capabilitiesError?: boolean; activeProjectSlug?: string; threadStarted?: boolean; onChangeProject?: () => void; onSelectProject?: (slug: string) => void; onDeleteArtifact?: (artifact: AssistantArtifact) => Promise<void> }) {
+export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultThread, onCreateProjectThread, onSelectSimpleProject, role, mode, userId, loadThreadTabs = true, attachments = [], artifacts = [], capabilities, capabilitiesLoading = false, capabilitiesError = false, activeProjectSlug, threadStarted = false, onChangeProject, onSelectProject, onDeleteArtifact }: { children: ReactNode; onCreateThread: () => void; onCreateDefaultThread?: () => void; onCreateProjectThread?: (projectSlug: string) => void; onSelectSimpleProject?: (projectSlug: string) => void; role?: Role; mode?: AssistantMode; userId?: number; loadThreadTabs?: boolean; attachments?: AssistantAttachment[]; artifacts?: AssistantArtifact[]; capabilities?: AssistantCapabilities | null; capabilitiesLoading?: boolean; capabilitiesError?: boolean; activeProjectSlug?: string; threadStarted?: boolean; onChangeProject?: () => void; onSelectProject?: (slug: string) => void; onDeleteArtifact?: (artifact: AssistantArtifact) => Promise<void> }) {
   // One predicate decides the mode (S1, S8); the parent may hand it down, and the
   // workspace resolves it itself when it is mounted alone.
   const simpleMode = (mode ?? resolveAssistantMode(role)) === "simple";
+  // The simple rail is organizational (S5, S6): one selection drives its thread list,
+  // the worktree and where the next conversation is born. A thread's own project wins,
+  // so opening one selects it in the rail; an explicit rail choice survives while the
+  // open thread belongs to another project.
+  const [simpleProjectChoice, setSimpleProjectChoice] = useState<string | null>(null);
+  useEffect(() => { setSimpleProjectChoice(null); }, [activeProjectSlug]);
+  const simpleProjectSlug = simpleProjectChoice ?? activeProjectSlug ?? GENERAL_PROJECT_SLUG;
+  const selectSimpleProject = (slug: string) => setSimpleProjectChoice(slug);
+  // The parent needs the same selection to file a conversation started from the empty
+  // state in the rail's project, so a change is reported without re-rendering a loop.
+  const onSelectSimpleProjectRef = useRef(onSelectSimpleProject);
+  onSelectSimpleProjectRef.current = onSelectSimpleProject;
+  useEffect(() => {
+    if (simpleMode) onSelectSimpleProjectRef.current?.(simpleProjectSlug);
+  }, [simpleMode, simpleProjectSlug]);
   const desktopWorkspace = useDesktopWorkspace();
   const [projectsVisible, setProjectsVisible] = useState(desktopWorkspace);
   const [contextVisible, setContextVisible] = useState(desktopWorkspace);
@@ -235,7 +253,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     }
   };
   const loadProjects = useCallback(() => listProjects(), []);
-  const projectsData = useAsyncData(loadProjects, !simpleMode && (projectsVisible || navigationOpen || projectSheetOpen || projectPickerOpen || Boolean(panelProjectSlug) || Boolean(activeContextSlug)));
+  const projectsData = useAsyncData(loadProjects, simpleMode || projectsVisible || navigationOpen || projectSheetOpen || projectPickerOpen || Boolean(panelProjectSlug) || Boolean(activeContextSlug));
   const projects = projectsData.data?.projects ?? EMPTY_PROJECTS;
   const activeProjects = useMemo(() => projects.filter((project) => project.status === "active"), [projects]);
   const activeProject = projects.find((project) => project.slug === panelProjectSlug);
@@ -251,6 +269,15 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     const query = search.trim().toLocaleLowerCase();
     return query ? activeProjects.filter((project) => project.name.toLocaleLowerCase().includes(query)) : activeProjects;
   }, [activeProjects, search]);
+  // T2 (S5): the simple rail lists General first and then the projects the owner
+  // created, all of them organizational. Archived entries stay out of it, exactly like
+  // they stay out of the classic worktree.
+  const simpleProjects = useMemo(() => {
+    const general = activeProjects.find((project) => project.slug === GENERAL_PROJECT_SLUG);
+    const rest = activeProjects.filter((project) => project.slug !== GENERAL_PROJECT_SLUG);
+    return general ? [general, ...rest] : rest;
+  }, [activeProjects]);
+  const simpleProject = projects.find((project) => project.slug === simpleProjectSlug);
   useEffect(() => {
     let current = true;
     const refresh = async () => {
@@ -326,21 +353,32 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     if (activeHistorySlug) void loadProjectThreads(activeHistorySlug, 50);
   }, [activeHistorySlug]);
 
-  // S5: the simple pane lists one space only. It asks the endpoint for
-  // `proyecto=default` and drops anything else, so a thread of another space can
-  // never appear there even if a response ever carried one. The request starts
-  // after the commit's effects, so the conversation the route already opened is
-  // never queued behind the pane; `cancelled` guarantees a navigation or unmount
-  // in that window starts nothing at all.
-  const simpleThreads = defaultThreads.threads.filter((thread) => thread.proyecto === "default");
+  // T2 (S5, S6): the simple pane lists one space only — the selected project's. It asks
+  // the endpoint for that project and drops anything else, so a thread of another space
+  // can never appear there even if a response ever carried one. The request starts after
+  // the commit's effects, so the conversation the route already opened is never queued
+  // behind the pane; `cancelled` guarantees a navigation or unmount in that window starts
+  // nothing at all.
+  const [simpleThreadList, setSimpleThreadList] = useState<{ state: SimpleThreadState; threads: InternalChatThreadSummary[] }>({ state: "loading", threads: [] });
+  const loadSimpleThreads = useCallback(async (slug: string) => {
+    setSimpleThreadList((current) => ({ state: "loading", threads: current.threads }));
+    try {
+      const result = await listChatThreads(20, slug);
+      if (!Array.isArray(result.threads)) throw new Error("Invalid thread list response");
+      const threads = result.threads.filter((thread) => thread.proyecto === slug);
+      setSimpleThreadList({ state: threads.length ? "ready" : "empty", threads });
+    } catch (error: unknown) {
+      setSimpleThreadList({ state: error instanceof ApiError && error.status === 403 ? "denied" : "error", threads: [] });
+    }
+  }, []);
   useEffect(() => {
-    if (!simpleMode) return;
+    if (!simpleMode) return undefined;
     let cancelled = false;
     queueMicrotask(() => {
-      if (!cancelled) void loadDefaultThreads();
+      if (!cancelled) void loadSimpleThreads(simpleProjectSlug);
     });
     return () => { cancelled = true; };
-  }, [activeThreadId, simpleMode]);
+  }, [activeThreadId, loadSimpleThreads, simpleMode, simpleProjectSlug]);
 
   const navigateToThread = (threadId: number, projectSlug = routeProjectSlug) => {
     setOpenTabs((current) => current.some((tab) => tab.kind === "thread" && tab.threadId === threadId) ? current : [...current, { kind: "thread", threadId }]);
@@ -463,19 +501,33 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     setProjectCreateError(null);
   };
 
+  // S1, S9: a project is a name and a folder. The simple rail asks for the name only,
+  // derives the slug from it and sends that name as the purpose the registry requires;
+  // the classic administration dialog keeps its three fields.
+  const projectDraftSlug = projectSlug.trim();
+  const projectDraftName = projectName.trim();
+  const projectDraftPurpose = simpleMode ? projectDraftName : projectPurpose.trim();
+  const projectDraftValid = Boolean(projectDraftName) && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(projectDraftSlug);
+
   const submitProject = async () => {
-    if (!projectName.trim() || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(projectSlug.trim()) || !projectPurpose.trim()) return;
+    if (!projectDraftValid || !projectDraftPurpose) return;
     setProjectSubmitting(true);
     setProjectCreateError(null);
     try {
-      const { project } = await createProject({ slug: projectSlug.trim(), name: projectName.trim(), purpose: projectPurpose.trim() });
+      const { project } = await createProject({ slug: projectDraftSlug, name: projectDraftName, purpose: projectDraftPurpose });
       setCreateProjectOpen(false);
       resetProjectForm();
       setSearch("");
       setExpandedProjectSlug(project.slug);
+      // The project the owner just created is the one they want to work in.
+      if (simpleMode) selectSimpleProject(project.slug);
       await projectsData.retry();
-    } catch {
-      setProjectCreateError("No pudimos crear el proyecto. Revisa los datos e inténtalo nuevamente.");
+    } catch (error: unknown) {
+      // A similar purpose is an informed-consent gate on the assistant's own tool path.
+      // The simple rail exposes no reuse/merge decision (S16), so it says so instead.
+      setProjectCreateError(error instanceof ApiError && error.status === 409
+        ? "Ya existe un proyecto parecido. Prueba con otro nombre."
+        : "No pudimos crear el proyecto. Revisa los datos e inténtalo nuevamente.");
     } finally {
       setProjectSubmitting(false);
     }
@@ -560,14 +612,43 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
               <h2>Asistente Lumat</h2>
               <button type="button" className="assistant-workspace__pane-toggle assistant-workspace__simple-close" aria-label="Cerrar conversaciones" onClick={() => setSimpleNavOpen(false)}><Icon icon={PanelLeft} /></button>
             </div>
-            {(role === "admin" || role === "operador") ? <Button variant="primary" aria-label="Nueva conversación" onClick={onCreateDefaultThread}><Icon icon={MessageSquarePlus} /><span>Nueva conversación</span></Button> : null}
+            <Button variant="primary" aria-label="Nueva conversación" onClick={() => { if (onCreateProjectThread) onCreateProjectThread(simpleProjectSlug); else onCreateDefaultThread?.(); }}><Icon icon={MessageSquarePlus} /><span>Nueva conversación</span></Button>
           </header>
           <section className="assistant-workspace__simple-thread-section" aria-label="Hilos">
-            {defaultThreads.state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando conversaciones" /> : null}
-            {defaultThreads.state === "error" || defaultThreads.state === "denied" ? <StateMessage tone="danger" role="alert" title={defaultThreads.state === "denied" ? "No tienes permiso para ver estos hilos." : "No pudimos cargar los hilos."} /> : null}
-            {defaultThreads.state === "empty" ? <EmptyState title="No hay hilos" description="Tus conversaciones con el asistente aparecerán aquí." /> : null}
-            {simpleThreads.length > 0 ? <ul className="assistant-workspace__simple-threads">{simpleThreads.map((thread) => <li key={thread.id} className="assistant-workspace__thread-row"><button type="button" className="assistant-workspace__thread-row-open" aria-current={thread.id === activeThreadId ? "page" : undefined} onClick={() => { setSimpleNavOpen(false); navigateToThread(thread.id, "default"); }}><Icon icon={MessageSquareText} size="sm" /><span>{thread.title || "Sin título"}</span></button></li>)}</ul> : null}
-            {defaultThreads.state === "error" ? <Button variant="secondary" onClick={() => void loadDefaultThreads()}>Reintentar</Button> : null}
+            <h3>Hilos</h3>
+            {simpleThreadList.state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando conversaciones" /> : null}
+            {simpleThreadList.state === "error" || simpleThreadList.state === "denied" ? <StateMessage tone="danger" role="alert" title={simpleThreadList.state === "denied" ? "No tienes permiso para ver estos hilos." : "No pudimos cargar los hilos."} /> : null}
+            {simpleThreadList.state === "empty" ? <EmptyState title="No hay hilos" description="Las conversaciones de este proyecto aparecerán aquí." /> : null}
+            {simpleThreadList.threads.length > 0 ? <ul className="assistant-workspace__simple-threads">{simpleThreadList.threads.map((thread) => <li key={thread.id} className="assistant-workspace__thread-row"><button type="button" className="assistant-workspace__thread-row-open" aria-current={thread.id === activeThreadId ? "page" : undefined} onClick={() => { setSimpleNavOpen(false); selectSimpleProject(thread.proyecto ?? GENERAL_PROJECT_SLUG); navigateToThread(thread.id, thread.proyecto ?? GENERAL_PROJECT_SLUG); }}><Icon icon={MessageSquareText} size="sm" /><span>{thread.title || "Sin título"}</span></button></li>)}</ul> : null}
+            {simpleThreadList.state === "error" ? <Button variant="secondary" onClick={() => void loadSimpleThreads(simpleProjectSlug)}>Reintentar</Button> : null}
+          </section>
+          <section className="assistant-workspace__simple-section assistant-workspace__simple-projects-section" aria-label="Proyectos">
+            <header className="assistant-workspace__simple-section-header">
+              <h3>Proyectos</h3>
+              {/* S5: creation is an action of the section, never hidden in a row menu. */}
+              <Button variant="secondary" onClick={() => { setProjectCreateError(null); setCreateProjectOpen(true); }}><Icon icon={Plus} size="sm" /><span>Nuevo proyecto</span></Button>
+            </header>
+            {projectsData.state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando proyectos" /> : null}
+            {projectsData.state === "error" || projectsData.state === "denied" ? <>
+              <StateMessage tone="danger" role="alert" title="No pudimos cargar los proyectos" detail={projectsData.state === "denied" ? "No tienes permiso para verlos." : undefined} />
+              {projectsData.state === "error" ? <Button variant="secondary" onClick={projectsData.retry}>Reintentar</Button> : null}
+            </> : null}
+            {projectsData.state === "ready" && simpleProjects.length === 0 ? <EmptyState title="No hay proyectos" description="Aquí aparecerán tus proyectos." /> : null}
+            {simpleProjects.length > 0 ? <ul className="assistant-workspace__simple-projects">{simpleProjects.map((project) => {
+              const selected = project.slug === simpleProjectSlug;
+              return <li key={project.slug}><button type="button" className="assistant-workspace__simple-project" aria-pressed={selected} onClick={() => selectSimpleProject(project.slug)}><Icon icon={Folder} size="sm" /><span>{project.name}</span>{selected ? <Icon icon={Check} size="sm" /> : null}</button></li>;
+            })}</ul> : null}
+          </section>
+          <section className="assistant-workspace__simple-section assistant-workspace__simple-worktree" aria-label="Archivos del proyecto">
+            <header className="assistant-workspace__simple-section-header">
+              <h3><Icon icon={Folder} size="sm" />{simpleProject?.name ?? "Archivos del proyecto"}</h3>
+            </header>
+            {projectsData.state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando archivos" /> : null}
+            {/* A legacy `default` thread lives in the business-shared space, which has no
+                folder (S8): the worktree says so instead of promising one. */}
+            {projectsData.state !== "loading" && !simpleProject ? <EmptyState title="Sin carpeta" description="Este espacio no tiene carpeta asociada." /> : null}
+            {projectsData.state === "error" || projectsData.state === "denied" ? <StateMessage tone="danger" role="alert" title="No pudimos cargar los archivos del proyecto" /> : null}
+            {simpleProject ? <ProjectResourcesPanel project={simpleProject} expanded variant="files" onOpenFile={setViewerFile} /> : null}
           </section>
           <button type="button" className="assistant-workspace__simple-link" onClick={() => { setSimpleNavOpen(false); setUserMemoriesOpen(true); }}><Icon icon={BrainCircuit} size="sm" /><span>Memoria</span><Icon icon={ChevronRight} size="sm" /></button>
         </aside>
@@ -711,17 +792,25 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
       {simpleMode ? null : <Dialog open={projectAction !== null} onClose={() => { setProjectAction(null); setProjectActionError(null); }} title="Eliminar proyecto" variant="sheet">
         {projectAction ? <ProjectDeletionConfirmation project={projectAction.project} busy={projectActionBusy} error={projectActionError} onConfirm={() => void (async () => { setProjectActionBusy(true); setProjectActionError(null); try { await deleteProject(projectAction.project.slug); setProjectAction(null); await projectsData.retry(); } catch (error: unknown) { setProjectActionError(error instanceof ApiError ? error.detail : "No pudimos completar la acción."); } finally { setProjectActionBusy(false); } })()} /> : null}
       </Dialog>}
-      {simpleMode ? null : <Dialog open={createProjectOpen} onClose={() => { setCreateProjectOpen(false); resetProjectForm(); }} title="Crear proyecto" variant="sheet">
-        <div className="assistant-workspace__thread-dialog">
+      <Dialog open={createProjectOpen} onClose={() => { setCreateProjectOpen(false); resetProjectForm(); }} title="Crear proyecto" variant="sheet">
+        {simpleMode ? <div className="assistant-workspace__thread-dialog">
+          {/* S1, S16: creating is organizational, so the simple surface asks for the
+              name the owner chose and nothing that configures the project. */}
+          <Input label="Nombre" value={projectName} onChange={(event) => updateProjectName(event.target.value)} autoComplete="off" helper="Se creará una carpeta con este nombre." />
+          {projectCreateError ? <p role="alert">{projectCreateError}</p> : null}
+          <Button onClick={() => void submitProject()} disabled={projectSubmitting || !projectDraftValid}>
+            {projectSubmitting ? "Creando…" : "Crear proyecto"}
+          </Button>
+        </div> : <div className="assistant-workspace__thread-dialog">
           <Input label="Nombre" value={projectName} onChange={(event) => updateProjectName(event.target.value)} autoComplete="off" />
           <Input label="Slug" value={projectSlug} onChange={(event) => { setProjectSlugEdited(true); setProjectSlug(event.target.value); }} autoComplete="off" />
           <Textarea label="Propósito" value={projectPurpose} onChange={(event) => setProjectPurpose(event.target.value)} />
           {projectCreateError ? <p role="alert">{projectCreateError}</p> : null}
-          <Button onClick={() => void submitProject()} disabled={projectSubmitting || !projectName.trim() || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(projectSlug.trim()) || !projectPurpose.trim()}>
+          <Button onClick={() => void submitProject()} disabled={projectSubmitting || !projectDraftValid || !projectDraftPurpose}>
             {projectSubmitting ? "Creando…" : "Crear proyecto"}
           </Button>
-        </div>
-      </Dialog>}
+        </div>}
+      </Dialog>
 
       <section className="assistant-workspace__thread" aria-label="Área del hilo">
         {!simpleMode && openTabs.length > 0 ? <nav className="assistant-workspace__thread-tabs" aria-label="Pestañas abiertas">

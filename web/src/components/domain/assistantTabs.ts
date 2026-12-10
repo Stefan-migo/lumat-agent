@@ -30,6 +30,12 @@ export function preserveAssistantModeParam(path: string): string {
   return `${base}?${next.toString()}`;
 }
 
+/** The caller's own General folder. `app/services/projects.py` provisions it on every
+ *  `GET /panel/api/projects`, so the simple rail always has one project to open on and
+ *  a folder to show. The legacy `default` space is business-shared memory with no folder
+ *  (S8, S10) and never appears in that rail. */
+export const GENERAL_PROJECT_SLUG = "general";
+
 export type WorkspaceTab =
   | { kind: "thread"; threadId: number }
   | { kind: "context"; projectSlug: string }

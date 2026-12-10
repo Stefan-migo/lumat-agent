@@ -15,6 +15,10 @@ interface ProjectResourcesPanelProps {
   project?: Project;
   threadId?: number;
   expanded: boolean;
+  /** `files` is the worktree of the simple rail (S5, S7): folders and files only.
+   *  Project knowledge and skills are configuration surfaces there, so they are not
+   *  even fetched. The classic context panel keeps the full inventory. */
+  variant?: "full" | "files";
   onSummary?: (summary: string) => void;
   onOpenFile?: (source: ViewerSource) => void;
 }
@@ -25,7 +29,8 @@ const PROJECT_FILE_MOVE_TYPE = "application/x-lumat-project-file-move";
 
 const pluralize = (count: number, singular: string, plural: string) => `${count} ${count === 1 ? singular : plural}`;
 
-export function ProjectResourcesPanel({ project, threadId, expanded, onSummary, onOpenFile }: ProjectResourcesPanelProps) {
+export function ProjectResourcesPanel({ project, threadId, expanded, variant = "full", onSummary, onOpenFile }: ProjectResourcesPanelProps) {
+  const filesOnly = variant === "files";
   const [files, setFiles] = useState<ProjectFile[]>([]);
   const [folders, setFolders] = useState<ProjectFolder[]>([]);
   const [docs, setDocs] = useState<Doc[]>([]);
@@ -55,26 +60,31 @@ export function ProjectResourcesPanel({ project, threadId, expanded, onSummary, 
       return () => { live = false; };
     }
     setLoading(true);
-    const loadSkills = threadId ? getThreadResources(threadId) : Promise.resolve(null);
     void Promise.all([
       listProjectFiles(project.slug),
       listProjectFolders(project.slug),
-      refreshKbDocuments(project.id),
-      loadSkills,
+      filesOnly ? Promise.resolve(null) : refreshKbDocuments(project.id),
+      !filesOnly && threadId ? getThreadResources(threadId) : Promise.resolve(null),
     ]).then(([fileResult, folderResult, kbResult, resourceResult]) => {
       if (!live) return;
-      const projectDocs = kbResult.docs.filter((doc) => doc.project_id === project.id);
-      const loadedSkills = resourceResult?.available.skills ?? [];
-      setFiles(fileResult.files);
-      setFolders(folderResult.folders);
+      // A payload without the expected lists renders as an empty tree instead of
+      // crashing the pane that hosts this panel.
+      const projectFiles = Array.isArray(fileResult.files) ? fileResult.files : [];
+      const projectFolders = Array.isArray(folderResult.folders) ? folderResult.folders : [];
+      const projectDocs = kbResult && Array.isArray(kbResult.docs) ? kbResult.docs.filter((doc) => doc.project_id === project.id) : [];
+      const loadedSkills = Array.isArray(resourceResult?.available.skills) ? resourceResult.available.skills : [];
+      setFiles(projectFiles);
+      setFolders(projectFolders);
       setDocs(projectDocs);
       setSkills(loadedSkills);
-      onSummaryRef.current?.(`${pluralize(fileResult.files.length, "archivo", "archivos")} · ${pluralize(projectDocs.length, "documento", "documentos")} · ${pluralize(loadedSkills.length, "habilidad", "habilidades")}`);
+      onSummaryRef.current?.(filesOnly
+        ? pluralize(projectFiles.length, "archivo", "archivos")
+        : `${pluralize(projectFiles.length, "archivo", "archivos")} · ${pluralize(projectDocs.length, "documento", "documentos")} · ${pluralize(loadedSkills.length, "habilidad", "habilidades")}`);
     }).catch((reason: unknown) => {
       if (live) setError(reason instanceof ApiError ? reason.detail : "No pudimos cargar los recursos del proyecto.");
     }).finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
-  }, [expanded, project?.id, project?.slug, threadId]);
+  }, [expanded, filesOnly, project?.id, project?.slug, threadId]);
 
   const reloadTree = async () => {
     if (!project) return;
@@ -214,6 +224,7 @@ export function ProjectResourcesPanel({ project, threadId, expanded, onSummary, 
         {folders.length === 0 && files.length === 0 ? <p className="assistant-project-resources__empty">Sin archivos del proyecto.</p> : tree(null)}
       </div>
     </section>
+    {filesOnly ? null : <>
     <section className="assistant-project-resources__card" aria-label="Conocimiento del proyecto">
       <header className="assistant-project-resources__card-header">
         <div className="assistant-project-resources__heading"><Icon icon={BookOpen} size="md" /><h3>Conocimiento</h3><Badge>{docs.length}</Badge><Icon icon={Lock} size="sm" /></div>
@@ -230,6 +241,7 @@ export function ProjectResourcesPanel({ project, threadId, expanded, onSummary, 
       {skills.map((skill) => <div className="assistant-project-resources__skill" key={skill.name}><Icon icon={Sparkles} size="sm" /><strong>{skill.name}</strong><Badge>Proyecto</Badge><small>{skill.description}</small></div>)}
       {skills.length === 0 ? <p className="assistant-project-resources__empty">Sin habilidades disponibles.</p> : null}
     </section>
+    </>}
     <Dialog open={createFolderOpen} onClose={() => setCreateFolderOpen(false)} title="Nueva carpeta" icon={FolderPlus} description="Crea una carpeta para organizar los archivos del proyecto.">
       <div className="assistant-project-resources__dialog-form">
         <Input label="Nombre de la carpeta" value={folderName} onChange={(event) => setFolderName(event.target.value)} disabled={busy} />
