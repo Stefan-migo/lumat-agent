@@ -708,3 +708,33 @@ describe("assistant simple mode (operator)", () => {
     expect(screen.queryByRole("link", { name: /vista clásica/i })).not.toBeInTheDocument();
   });
 });
+
+describe("S6 — the rail keeps the open thread's own project", () => {
+  // Opening a thread URL carries no project, so the thread answers after the projects
+  // list. The rail must still land on that thread's project: an archived one keeps its
+  // read-only worktree instead of falling back to an active project's write controls.
+  it("R4 — a thread whose project arrives after the projects list keeps its own archived worktree", async () => {
+    window.history.pushState({}, "", "/panel/app/chat?thread_id=9");
+    let releaseThread: () => void = () => {};
+    const threadGate = new Promise<void>((resolve) => { releaseThread = resolve; });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url === "/panel/api/projects") {
+        return jsonResponse({ projects: [project(1, "general", "General"), { ...project(2, "ops", "Operaciones"), status: "archived" }] });
+      }
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url.endsWith("/projects/ops/files")) return jsonResponse({ files: [file(41, 2, "presupuesto.pdf")] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      await threadGate;
+      return jsonResponse(threadResponse({ thread: { id: 9, proyecto: "ops" } }));
+    });
+
+    render(<AgentChat role="operador" threadId={9} />);
+    releaseThread();
+
+    expect(await screen.findByText("presupuesto.pdf")).toBeInTheDocument();
+    expect(screen.getByText("Solo lectura")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Subir archivo" })).not.toBeInTheDocument();
+  });
+});
