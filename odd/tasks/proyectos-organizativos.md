@@ -309,3 +309,32 @@ Revisión nativa `review-578293dbd162c962`: aprobada y acreditada, sin hallazgos
 independiente: las cinco afirmaciones sostienen; ningún camino amplía permisos ni toca datos ajenos.
 Seguimiento explícito, fuera de esta unidad por decisión del dueño: `PATCH /chat/threads/{id}` sigue
 rechazando un General archivado (A1), los textos secundarios del rail y retirar el bloqueo visual S13.
+
+L16 — A1 y worktree archivado (2026-12-10). `8a8d6a798`: `PATCH /chat/threads/{id}` reasigna por
+`projects.thread_context`, la misma función que la creación, así que un General archivado se reaviva en
+su fila con lock y una sola auditoría, sin listado previo y sin embedder; un proyecto archivado
+no-General sigue rechazándose y `default` conserva su guarda. Cinco pruebas, tres de ellas en RED con
+`assert 400 == 200`. `f2b41597e`: el worktree de un proyecto archivado queda en estado explícito de
+solo lectura (lista, abre y descarga; sin subir, crear carpeta, reemplazar ni eliminar; sin reactivar al
+abrir) y el panel se monta con `key={slug}`, así que una respuesta lenta no pinta archivos de otro
+proyecto; `web/DESIGN_SYSTEM.md` actualizado en el mismo cambio. `5272ea0a7`: pin de que un hilo cuyo
+proyecto responde tarde conserva su worktree archivado.
+
+Verificado en navegador sobre el código final. Worktree archivado: el archivo propio listado y abrible,
+«Solo lectura» visible, sin «Subir archivo», y muestreo de 24 s con la selección estable en el proyecto
+del hilo. A1: desde el selector del panel clásico el hilo 2 pasó de `movible` a `general`, la fila 2
+volvió a `active` con el mismo id y `project_audit` registró una sola `project.reactivate`. Una
+transición a «General» vista una vez durante el recorrido no se reprodujo en 24 s de muestreo ni en
+jsdom, y ninguna ruta del código la explica (`activeProjectSlug` viene del hilo); queda anotada como
+observación no atribuida, no como defecto corregido.
+
+Revisión nativa `review-9a44e9781869abfe`: aprobada y acreditada; una sugerencia no bloqueante
+(`R2-MAGIC-TUPLE`, la tupla de siete campos del helper `_project_snapshot`). Verificación independiente:
+las cuatro afirmaciones sostienen, con falsificación en la base (sin estos commits, PATCH da 400 y el
+worktree archivado muestra «Subir archivo»).
+
+Seguimiento explícito, no hecho acá: el backend sigue aceptando escrituras a un proyecto archivado por
+API directa (`_owned_project` no mira el estado; las guardas existentes no se tocaron); «Nueva
+conversación» con un proyecto archivado seleccionado sigue apuntando ahí y el backend la rechaza;
+cursor de arrastre cosmético en filas de solo lectura; textos secundarios del rail y retiro del bloqueo
+S13.
