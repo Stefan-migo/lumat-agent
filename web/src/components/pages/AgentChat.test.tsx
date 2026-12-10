@@ -236,6 +236,10 @@ describe("AgentChat", () => {
     expect(dialog).toHaveTextContent("Adjuntar archivo");
     expect(dialog).toHaveTextContent("Sube un documento o una imagen");
     expect(dialog).toHaveTextContent("Solo lectura");
+    // S13: the policy is read-only, but it has to be readable as a policy: the names the
+    // thread may execute are shown, not just how many there are.
+    expect(dialog).toHaveTextContent("web.search");
+    expect(dialog).not.toHaveTextContent("web.fetch");
     expect(dialog).not.toHaveTextContent(/\d+ de \d+ activadas/);
     expect(dialog).not.toHaveTextContent("CONSULTAR INFORMACIÓN");
     expect(dialog).not.toHaveTextContent("ACCIONES DEL ASISTENTE");

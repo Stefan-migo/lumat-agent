@@ -1307,8 +1307,8 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
                     {toolPolicyLoading ? <p role="status">Cargando herramientas…</p> : null}
                     {toolPolicyError ? <p role="alert">{toolPolicyError}</p> : null}
                     {toolPolicy && toolPolicy.available.length === 0 ? <p role="status">No hay herramientas opcionales disponibles.</p> : null}
-                    {toolPolicy && toolPolicy.available.length > 0 ? <p className="assistant-chat__tool-row"><Icon icon={Wrench} size="sm" /><span><strong>{toolPolicy.opt_in_enabled.length} herramienta(s) opcionales activas</strong><small>Solo lectura: la política del hilo se conserva y no se edita desde el panel.</small></span></p> : null}
-                    <p className="assistant-chat__popover-footer">La selección se aplica a este hilo.</p>
+                    {toolPolicy && toolPolicy.available.length > 0 ? <p className="assistant-chat__tool-row"><Icon icon={Wrench} size="sm" /><span><strong>{toolPolicy.opt_in_enabled.length} herramienta(s) opcionales activas</strong><small>{toolPolicy.opt_in_enabled.length > 0 ? toolPolicy.opt_in_enabled.join(", ") : "Ninguna herramienta opcional habilitada en este hilo."}</small><small>Solo lectura: la política del hilo se conserva y no se edita desde el panel.</small></span></p> : null}
+                    <p className="assistant-chat__popover-footer">Solo lectura: estas herramientas aplican a este hilo.</p>
                   </div>
                 </Popover></div>}
                 <button
