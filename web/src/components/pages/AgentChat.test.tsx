@@ -78,7 +78,6 @@ describe("AgentChat", () => {
     inherited: true,
     ...overrides,
   });
-  const toolToggle = (name: string) => document.querySelector<HTMLInputElement>(`input[aria-label="${name}"]`);
 
   it("reattaches to the processing run on mount and renders its final response", async () => {
     const run = "run-reconnect";
@@ -221,27 +220,30 @@ describe("AgentChat", () => {
     expect(document.querySelector(".assistant-chat__hero-icon")).toBeNull();
   });
 
-  it("fetches and renders the thread tool policy", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
-      String(input).endsWith("/tool-policy")
+  it("shows the thread tools read-only and offers no tool-selection control", async () => {
+    const methods: string[] = [];
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      methods.push(String(init?.method ?? "GET"));
+      return String(input).endsWith("/tool-policy")
         ? jsonResponse(policy({ available: ["web.search", "web.fetch"], opt_in_enabled: ["web.search"] }))
-        : jsonResponse({ thread: makeThread(), messages: [] }),
-    );
+        : jsonResponse({ thread: makeThread(), messages: [] });
+    });
     render(<AgentChat threadId={4} />);
     await screen.findByRole("heading", { name: "¿En qué trabajamos hoy?" });
+    await waitFor(() => expect(document.querySelector(".assistant-chat__tools-summary")).toHaveTextContent("Herramientas 1"));
     fireEvent.click(screen.getByRole("button", { name: "+" }));
-    await waitFor(() => expect(toolToggle("Todas las herramientas")).not.toBeNull());
     const dialog = screen.getByRole("dialog", { name: "Herramientas del hilo" });
-    expect(dialog.querySelector("h2")).toHaveClass("visually-hidden");
-    expect(dialog.querySelector("h2")).toHaveTextContent("Herramientas del hilo");
-    expect(dialog).not.toHaveTextContent(/\d+ de \d+ activadas/);
     expect(dialog).toHaveTextContent("Adjuntar archivo");
     expect(dialog).toHaveTextContent("Sube un documento o una imagen");
-    expect(dialog.querySelector(".assistant-chat__tool-chips")).toHaveClass("assistant-chat__tool-chips--stacked");
-    expect(screen.getByRole("checkbox", { name: "Buscar en la web" })).not.toBeChecked();
-    expect(dialog.querySelectorAll(".assistant-chat__tool-row")).toHaveLength(2);
+    expect(dialog).toHaveTextContent("Solo lectura");
+    expect(dialog).not.toHaveTextContent(/\d+ de \d+ activadas/);
     expect(dialog).not.toHaveTextContent("CONSULTAR INFORMACIÓN");
     expect(dialog).not.toHaveTextContent("ACCIONES DEL ASISTENTE");
+    // S12: no control may write this ceiling, so no checkbox and no reset action is left.
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Usar la selección del proyecto/ })).not.toBeInTheDocument();
+    expect(methods).not.toContain("PUT");
+    expect(methods).not.toContain("DELETE");
     expect(fetchMock).toHaveBeenCalledWith("/panel/api/chat/threads/4/tool-policy", expect.anything());
   });
 
@@ -253,86 +255,6 @@ describe("AgentChat", () => {
     const picker = document.querySelector("#assistant-chat-file-picker") as HTMLInputElement;
 
     expect(picker.accept).toBe("image/*,.pdf,.csv,.txt,.docx,.xlsx,.md");
-  });
-
-  it("toggles web search and fetch together", async () => {
-    let enabled: string[] = [];
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      if (String(input).endsWith("/tool-policy")) {
-        if (init?.method === "PUT") enabled = JSON.parse(String(init.body)).opt_in_enabled;
-        return jsonResponse(policy({ available: ["web.search", "web.fetch"], opt_in_enabled: enabled }));
-      }
-      return jsonResponse({ thread: makeThread(), messages: [] });
-    });
-    render(<AgentChat threadId={4} />);
-    await screen.findByRole("heading", { name: "¿En qué trabajamos hoy?" });
-    fireEvent.click(screen.getByRole("button", { name: "+" }));
-    const toggle = await screen.findByRole("checkbox", { name: "Buscar en la web" });
-    fireEvent.click(toggle);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
-      "/panel/api/chat/threads/4/tool-policy",
-      expect.objectContaining({ method: "PUT", body: JSON.stringify({ opt_in_enabled: ["web.search", "web.fetch"] }) }),
-    ));
-    await waitFor(() => expect(toggle).toBeChecked());
-    fireEvent.click(toggle);
-    await waitFor(() => expect(fetchMock).toHaveBeenLastCalledWith(
-      "/panel/api/chat/threads/4/tool-policy",
-      expect.objectContaining({ method: "PUT", body: JSON.stringify({ opt_in_enabled: [] }) }),
-    ));
-    await waitFor(() => expect(toggle).not.toBeChecked());
-  });
-
-  it("enables all available optional tools from the master switch", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      if (String(input).endsWith("/tool-policy")) {
-        return init?.method === "PUT" ? jsonResponse(policy({ opt_in_enabled: ["tool.one", "tool.two"] })) : jsonResponse(policy());
-      }
-      return jsonResponse({ thread: makeThread(), messages: [] });
-    });
-    render(<AgentChat threadId={4} />);
-    await screen.findByRole("heading", { name: "¿En qué trabajamos hoy?" });
-    fireEvent.click(screen.getByRole("button", { name: "+" }));
-    const masterToggle = await screen.findByRole("checkbox", { name: "Todas las herramientas" });
-    expect(masterToggle).not.toBeChecked();
-    fireEvent.click(masterToggle);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
-      "/panel/api/chat/threads/4/tool-policy",
-      expect.objectContaining({ method: "PUT", body: JSON.stringify({ opt_in_enabled: ["tool.one", "tool.two"] }) }),
-    ));
-  });
-
-  it("resets the thread policy to the project selection", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      if (String(input).endsWith("/tool-policy")) {
-        return init?.method === "DELETE" ? jsonResponse(policy({ inherited: true, opt_in_enabled: [] })) : jsonResponse(policy({ inherited: false }));
-      }
-      return jsonResponse({ thread: makeThread(), messages: [] });
-    });
-    render(<AgentChat threadId={4} />);
-    await screen.findByRole("heading", { name: "¿En qué trabajamos hoy?" });
-    fireEvent.click(screen.getByRole("button", { name: "+" }));
-    await waitFor(() => expect(document.querySelector(".assistant-chat__tool-chips button")).not.toBeNull());
-    expect(screen.getByRole("button", { name: /Usar la selección del proyecto/ })).toHaveTextContent("Aplicar las herramientas definidas en el proyecto.");
-    fireEvent.click(document.querySelector(".assistant-chat__tool-chips button")!);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
-      "/panel/api/chat/threads/4/tool-policy",
-      expect.objectContaining({ method: "DELETE" }),
-    ));
-    await waitFor(() => expect(document.querySelector(".assistant-chat__tool-chips button")).toBeNull());
-  });
-
-  it("locks policy controls while a persisted run is active", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
-      String(input).endsWith("/tool-policy") ? jsonResponse(policy({ available: ["web.search", "web.fetch"], inherited: false })) : jsonResponse({
-        thread: makeThread(),
-        messages: [{ id: 1, author: "admin", content: "Working", status: "processing" }],
-      }),
-    );
-    render(<AgentChat threadId={4} />);
-    await screen.findByRole("button", { name: /detener ejecución/i });
-    fireEvent.click(screen.getByRole("button", { name: "+" }));
-    await waitFor(() => expect(toolToggle("Buscar en la web")).not.toBeNull());
-    expect(toolToggle("Buscar en la web")).toBeDisabled();
   });
 
   it("shows stop only for an active run and sends its current run id", async () => {
@@ -531,26 +453,6 @@ describe("AgentChat", () => {
       "/panel/api/chat/threads/4/attachments/from-project",
       expect.anything(),
     );
-  });
-
-  it("keeps the stop control off while only the tool policy is saving", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      if (String(input).endsWith("/tool-policy")) {
-        if (init?.method === "PUT") return new Promise<Response>(() => {});
-        return jsonResponse(policy({ available: ["web.search", "web.fetch"], inherited: false }));
-      }
-      return jsonResponse({ thread: makeThread(), messages: [] });
-    });
-    render(<AgentChat threadId={4} />);
-    await screen.findByRole("heading", { name: "¿En qué trabajamos hoy?" });
-    fireEvent.click(screen.getByRole("button", { name: "+" }));
-    await waitFor(() => expect(toolToggle("Buscar en la web")).not.toBeNull());
-    fireEvent.click(toolToggle("Buscar en la web")!);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
-      "/panel/api/chat/threads/4/tool-policy",
-      expect.objectContaining({ method: "PUT" }),
-    ));
-    expect(screen.queryByRole("button", { name: /detener ejecución/i })).not.toBeInTheDocument();
   });
 
   it("renders a persisted cancelled message distinctly", async () => {

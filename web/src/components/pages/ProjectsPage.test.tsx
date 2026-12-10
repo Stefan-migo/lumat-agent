@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ProjectsPage } from "./ProjectsPage";
 import { ToastProvider } from "../primitives/Toast";
@@ -129,7 +129,7 @@ describe("projects panel", () => {
     expect(onOpenChat).toHaveBeenCalledWith("ops");
   });
 
-  it("renders editable instructions while keeping project identity and resource controls disabled", async () => {
+  it("renders the project identity read-only and offers no configuration editor", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(JSON.stringify({ project: { id: 1, slug: "ops", name: "Operations", purpose: "Run ops", status: "active", created_at: null, updated_at: null } }), { status: 200 })).mockResolvedValue(new Response(JSON.stringify({ files: [] }), { status: 200 }));
     render(<ProjectsPage projectSlug="ops" data={{ projects: [] }} />);
 
@@ -139,34 +139,26 @@ describe("projects panel", () => {
     expect(screen.getByLabelText("Nombre del proyecto")).toHaveValue("Operations");
     expect(screen.getByLabelText("Nombre del proyecto")).toBeDisabled();
     expect(screen.getByLabelText("Propósito")).toHaveValue("Run ops");
-    expect(screen.getByLabelText("Instrucciones del proyecto")).toHaveValue("");
-    expect(screen.getByLabelText("Instrucciones del proyecto")).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Guardar cambios" })).toBeEnabled();
+    // S1/S16: the stored instructions, skills and ceiling are no longer a project surface.
+    expect(screen.queryByLabelText("Instrucciones del proyecto")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Guardar cambios" })).not.toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Archivos del proyecto" })).toBeInTheDocument();
   });
 
-  it("saves project instructions through the config endpoint", async () => {
-    const project = (instructions: string) => ({ project: { id: 1, slug: "ops", name: "Operations", purpose: "Run ops", status: "active", created_at: null, updated_at: null, config: { instructions, tool_policy: { opt_in_enabled: [] }, skills: [] } } });
-    // Keyed by URL, not by call order: ProjectResources also fetches on mount, so a sequence of
-    // mockResolvedValueOnce handed the PATCH someone else's response and the save silently failed
-    // while the old assertion (local textarea state) still passed.
+  it("never writes project configuration from the detail view", async () => {
+    const methods: string[] = [];
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = String(input);
-      if (url === "/panel/api/projects/ops/config" && init?.method === "PATCH") return new Response(JSON.stringify(project("Answer in Spanish.")), { status: 200 });
-      if (url === "/panel/api/projects/ops") return new Response(JSON.stringify(project("Existing instructions")), { status: 200 });
+      methods.push(`${init?.method ?? "GET"} ${String(input)}`);
+      if (String(input) === "/panel/api/projects/ops") return new Response(JSON.stringify({ project: { id: 1, slug: "ops", name: "Operations", purpose: "Run ops", status: "active", created_at: null, updated_at: null } }), { status: 200 });
       return new Response(JSON.stringify({ files: [] }), { status: 200 });
     });
     render(<ToastProvider><ProjectsPage projectSlug="ops" data={{ projects: [] }} /></ToastProvider>);
 
-    const textarea = await screen.findByLabelText("Instrucciones del proyecto");
-    expect(textarea).toHaveValue("Existing instructions");
-    fireEvent.change(textarea, { target: { value: "Answer in Spanish." } });
-    fireEvent.click(screen.getByRole("button", { name: "Guardar cambios" }));
+    await screen.findByRole("heading", { level: 1, name: "Operations" });
 
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/panel/api/projects/ops/config", expect.objectContaining({ method: "PATCH", body: JSON.stringify({ instructions: "Answer in Spanish." }) })));
-    expect(await screen.findByLabelText("Instrucciones del proyecto")).toHaveValue("Answer in Spanish.");
-    expect(await screen.findByText("Instrucciones guardadas.", { selector: ".toast__message" })).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledWith("/panel/api/projects/ops/config", expect.objectContaining({ method: "PATCH", body: JSON.stringify({ instructions: "Answer in Spanish." }) }));
+    expect(methods).not.toContain("PATCH /panel/api/projects/ops/config");
+    expect(methods.every((call) => call.startsWith("GET "))).toBe(true);
+    expect(fetchMock).toHaveBeenCalledWith("/panel/api/projects/ops", expect.anything());
   });
 
   it("wires the Hilos tab to the project thread list and loads the project agent roster", async () => {

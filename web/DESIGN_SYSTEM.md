@@ -424,13 +424,14 @@ state, and an unknown value falls back to the role default.
   the classic administration page and are not reachable from the rail.
 - A thread that stores its own tool selection (`inherited === false`) is not run here: show one notice
   line and a link to the classic view, and leave no actionable control of that thread — no approval
-  card, no artifact download, no retry, no send or stop. That thread is inspected and adjusted in the
-  classic view.
+  card, no artifact download, no retry, no send or stop. That thread is inspected in the classic view,
+  where its inherited ceiling is displayed read-only; no surface writes a project or thread tool policy,
+  so the ceiling can neither be lowered nor raised from the panel.
 - Keep the work inside a thread: messages, composer, plan approval while the thread inherits its tools,
   and artifact download. Starting a conversation takes one action in the selected project, never a
   project step of its own.
-- The mode is reversible and removes nothing: the classic view keeps resolving projects, skills and
-  thread policy exactly as it does today.
+- The mode is reversible and removes nothing: the classic view keeps resolving projects and the agent's
+  skills exactly as it does today, and shows a thread's inherited tool policy as a read-only line.
 
 ### Page header
 
@@ -591,6 +592,8 @@ unfinished surface, not a minimal one.
 - Rename preserves the slug; archive removes the project from the assistant worktree, and reactivation restores it.
 - Moving transfers only files and folders, preserving folder hierarchy and linked KB documents; threads remain in the source project. Deletion is irreversible: name the affected project, enumerate the data and counts that will be removed, require the exact project name to enable confirmation, and explain that recovery is unavailable.
 - In the detail view, show project name, purpose, status, and the explicit `Volver a proyectos` control.
+  A project is a name plus a folder: the detail view exposes no project configuration, because the stored
+  instructions, skills and inherited tool ceiling are not surfaces of the panel and nothing here edits them.
 - Group artifacts by SDB entity. Use one read-only table per entity, headed by the entity name, with `Título`, `Contenido`, `Tipo`, and `Estado` columns.
 - Never show raw machine identifiers. The former `Identificador técnico` column exposed `topic_key` values and must not return; raw implementation labels belong only in an explicitly advanced technical view.
 - Provide loading, permission, error, empty, and filtered-empty states.

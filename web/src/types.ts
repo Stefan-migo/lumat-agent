@@ -37,7 +37,6 @@ export interface PanelSessionsResponse { sessions: PanelSession[]; }
 export interface AdminUser { id: number; username: string; role: Role; active: boolean; email: string | null; name: string | null; phone: string | null; position: string | null; locked_until: string | null; failed_logins: number; }
 export type AdminUserProfileUpdate = Pick<AdminUser, 'email' | 'name' | 'phone' | 'position'>;
 export interface AdminUsersResponse { users: AdminUser[]; }
-export interface ProjectToolPolicy { opt_in_enabled: string[]; }
 export interface ThreadToolPolicy { available: string[]; opt_in_enabled: string[]; inherited: boolean; }
 export interface ThreadResourcesSelection { project_files: number[]; skills: string[]; }
 export interface ThreadResourceFile { id: number; filename: string; content_type: string; size: number; }
@@ -45,12 +44,9 @@ export interface ThreadResourceSkill { name: string; description: string; }
 export interface ThreadResourcesAvailable { project_files: ThreadResourceFile[]; skills: ThreadResourceSkill[]; }
 export interface ThreadResources { resources: ThreadResourcesSelection; available: ThreadResourcesAvailable; inherited: boolean; }
 export interface StopThreadRunResponse { status: 'stopping' | 'cancelled'; run_id: string; }
-export interface ProjectSkill { name: string; description: string; body: string; }
 export interface GlobalSkill { name: string; description: string; scope: "global"; body: string | null; }
 export interface SkillsCatalogResponse { skills: GlobalSkill[]; }
-export interface ProjectConfig { instructions: string; tool_policy: ProjectToolPolicy; skills: ProjectSkill[]; }
-export type ProjectConfigUpdate = Partial<ProjectConfig>;
-export interface Project { id: number; slug: string; name: string; purpose: string; status: 'active' | 'archived'; created_at: string | null; updated_at: string | null; config?: ProjectConfig; }
+export interface Project { id: number; slug: string; name: string; purpose: string; status: 'active' | 'archived'; created_at: string | null; updated_at: string | null; }
 export interface ProjectsResponse { projects: Project[]; }
 export type ProjectStatusFilter = 'active' | 'archived' | 'all';
 export interface ProjectDeleteCounts { threads: number; messages: number; files: number; folders: number; kb_documents: number; kb_chunks: number; memories: number; artifacts: number; attachments: number; }

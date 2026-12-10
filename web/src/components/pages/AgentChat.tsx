@@ -17,17 +17,15 @@ import {
   getThreadToolPolicy,
   listProjectFiles,
   listProjects,
-  resetThreadToolPolicy,
   sendChatMessage,
   stopChatThread,
   streamChatEvents,
   setChatThreadProject,
   attachProjectFileToThread,
-  updateThreadToolPolicy,
   uploadAssistantAttachment,
   threadAttachmentContentUrl,
 } from "../../api";
-import { ArrowUp, Check, ChevronDown, Copy, Download, Folder, Globe, Paperclip, Plus, RotateCcw, Square, Wrench, X } from "lucide-react";
+import { ArrowUp, Check, ChevronDown, Copy, Download, Folder, Paperclip, Plus, RotateCcw, Square, Wrench, X } from "lucide-react";
 import { roleLabels } from "../../roleLabels";
 import type {
   AssistantApproval,
@@ -357,7 +355,6 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   const [toolPolicy, setToolPolicy] = useState<ThreadToolPolicy | null>(null);
   const [toolPolicyLoading, setToolPolicyLoading] = useState(false);
   const [toolPolicyError, setToolPolicyError] = useState<string | null>(null);
-  const [toolPolicySaving, setToolPolicySaving] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [stopMessage, setStopMessage] = useState<string | null>(null);
   // Copy feedback: the icon that was just used swaps to a check and says so,
@@ -530,21 +527,6 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
       });
     return () => { current = false; };
   }, [thread?.id]);
-
-  const changeToolPolicy = async (next: () => Promise<ThreadToolPolicy>) => {
-    setToolPolicySaving(true);
-    setToolPolicyError(null);
-    try {
-      const policy = await next();
-      setToolPolicy(policy);
-    } catch (reason: unknown) {
-      setToolPolicyError(reason instanceof ApiError && reason.status === 409
-        ? "No puedes cambiar las herramientas mientras se ejecuta el asistente."
-        : reason instanceof ApiError ? reason.detail : "No pudimos actualizar las herramientas");
-    } finally {
-      setToolPolicySaving(false);
-    }
-  };
 
   const stopRun = async () => {
     if (!thread) return;
@@ -946,9 +928,6 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   // A thread the simple mode refuses to run keeps its composer as a disabled
   // hint, never as a stop control: stopping is an action on the same run (S6).
   const runControlsActive = isRunActive && !blockedByStoredTools;
-  const toolControlsDisabled = isRunActive || toolPolicySaving;
-  const webToolsAvailable = toolPolicy?.available.includes("web.search") && toolPolicy.available.includes("web.fetch");
-  const webToolsEnabled = webToolsAvailable && toolPolicy?.opt_in_enabled.includes("web.search") && toolPolicy.opt_in_enabled.includes("web.fetch");
   const state = loading ? (
     <StateMessage tone="info" role="status" spinner title="Cargando chat" />
   ) : error ? (
@@ -1294,7 +1273,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
                   <div className="assistant-chat__file-actions"><label className="assistant-chat__tool-option" htmlFor="assistant-chat-file-picker"><strong>+ Adjuntar archivo</strong></label>
                   {!simpleMode && thread.proyecto && thread.proyecto !== "default" ? <div className="assistant-chat__project-files-popover" onClick={(event) => { if (!(event.target as HTMLElement).closest(".popover__trigger")) return; setProjectFilesLoading(true); setProjectFilesError(null); void listProjectFiles(thread.proyecto!).then((result) => setProjectFiles(Array.isArray(result.files) ? result.files : [])).catch((reason: unknown) => setProjectFilesError(reason instanceof ApiError ? reason.detail : "No pudimos cargar los archivos del proyecto.")).finally(() => setProjectFilesLoading(false)); }}><Popover title="Archivos del proyecto" triggerLabel="Agregar del proyecto">{projectFilesLoading ? <p role="status">Cargando archivos…</p> : null}{projectFilesError ? <p role="alert">{projectFilesError}</p> : null}{projectFiles.filter((file) => file.filename.toLocaleLowerCase("es-CL").includes(fileSearch.toLocaleLowerCase("es-CL"))).map((file) => <button type="button" className="assistant-chat__project-option" key={file.id} disabled={projectActionLoading || isRunActive} onClick={() => void attachProjectFile(file.id)}><Icon icon={assistantFileIcon(file.filename, file.content_type)} size="sm" /><span className="assistant-chat__menu-label"><span className="assistant-chat__filename" title={file.filename}>{file.filename}</span><small>{file.content_type}</small></span></button>)}{!projectFilesLoading && !projectFilesError && projectFiles.length === 0 ? <p role="status">Este proyecto no tiene archivos disponibles.</p> : null}</Popover></div> : null}</div>
                 </Popover>
-                {simpleMode ? null : <span className="assistant-chat__tools-summary"><Icon icon={Wrench} size="sm" />Herramientas <span>{toolPolicy?.opt_in_enabled.length ?? 0}</span></span>}
+                {simpleMode ? null : <span className="assistant-chat__tools-summary" title="Herramientas opcionales activas en este hilo"><Icon icon={Wrench} size="sm" />Herramientas <span>{toolPolicy ? toolPolicy.opt_in_enabled.length : "—"}</span></span>}
                 {projectActionLoading ? <span role="status">Actualizando…</span> : null}
               </div>
             </div> : null}
@@ -1322,24 +1301,13 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
                     <span><strong>Adjuntar archivo</strong><small>Sube un documento o una imagen</small></span>
                   </label>
                   <hr className="assistant-chat__tool-divider" />
-                  <div className="assistant-chat__tool-chips assistant-chat__tool-chips--stacked" aria-label="Herramientas disponibles">
+                  {/* S12/S13: the thread ceiling is displayed, never edited. Its writers were
+                      retired, so this block carries no control of any kind. */}
+                  <div className="assistant-chat__tool-chips assistant-chat__tool-chips--stacked" aria-label="Herramientas del hilo">
                     {toolPolicyLoading ? <p role="status">Cargando herramientas…</p> : null}
                     {toolPolicyError ? <p role="alert">{toolPolicyError}</p> : null}
                     {toolPolicy && toolPolicy.available.length === 0 ? <p role="status">No hay herramientas opcionales disponibles.</p> : null}
-                    {toolPolicy && toolPolicy.available.length > 0 ? <label className="assistant-chat__tool-row assistant-chat__tool-master"><Icon icon={Wrench} size="sm" /><span><strong>Todas las herramientas</strong><small>Activar o desactivar todas</small></span><input type="checkbox" aria-label="Todas las herramientas" checked={toolPolicy.available.every((name) => toolPolicy.opt_in_enabled.includes(name))} disabled={toolControlsDisabled || toolPolicyLoading} onChange={() => void changeToolPolicy(() => updateThreadToolPolicy(thread.id, toolPolicy.available.every((name) => toolPolicy.opt_in_enabled.includes(name)) ? [] : [...toolPolicy.available]))} /></label> : null}
-                    {webToolsAvailable && toolPolicy ? <label className="assistant-chat__tool-row"><Icon icon={Globe} size="sm" /><span><strong>Buscar en la web</strong><small>Activa la búsqueda y consulta web</small></span><input type="checkbox" aria-label="Buscar en la web" checked={webToolsEnabled} disabled={toolControlsDisabled || toolPolicyLoading} onChange={() => {
-                      const selected = new Set(toolPolicy.opt_in_enabled);
-                      if (webToolsEnabled) {
-                        selected.delete("web.search");
-                        selected.delete("web.fetch");
-                      } else {
-                        selected.add("web.search");
-                        selected.add("web.fetch");
-                      }
-                      void changeToolPolicy(() => updateThreadToolPolicy(thread.id, [...selected]));
-                    }} /></label> : null}
-                    {toolPolicy && !toolPolicy.inherited ? <><hr className="assistant-chat__tool-divider" /><button type="button" className="assistant-chat__tool-option assistant-chat__tool-reset" disabled={toolControlsDisabled} onClick={() => void changeToolPolicy(() => resetThreadToolPolicy(thread.id))}><Icon icon={RotateCcw} size="sm" /><span><strong>Usar la selección del proyecto</strong><small>Aplicar las herramientas definidas en el proyecto.</small></span></button></> : null}
-                    {isRunActive ? <p role="status">Las herramientas están bloqueadas durante la ejecución.</p> : null}
+                    {toolPolicy && toolPolicy.available.length > 0 ? <p className="assistant-chat__tool-row"><Icon icon={Wrench} size="sm" /><span><strong>{toolPolicy.opt_in_enabled.length} herramienta(s) opcionales activas</strong><small>Solo lectura: la política del hilo se conserva y no se edita desde el panel.</small></span></p> : null}
                     <p className="assistant-chat__popover-footer">La selección se aplica a este hilo.</p>
                   </div>
                 </Popover></div>}

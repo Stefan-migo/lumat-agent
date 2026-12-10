@@ -9,6 +9,10 @@ Both ceilings exist because retiring either one would broaden what a thread can 
 the project ceiling can remove an opt-in tool exactly like the thread ceiling can.
 They intersect with the role allowlist, never replace it, and an unreadable ceiling
 refuses the affected run instead of falling back to the full role set.
+
+Nothing here writes a ceiling any more (S12): the surfaces that could create one were
+retired, and every consumer of this module reads rows that already exist. ``ProjectConfig``
+and ``ToolPolicy`` therefore stay as read-only models of stored data.
 """
 
 from dataclasses import dataclass
@@ -19,7 +23,6 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.chat.assistant.tools.registry import TOOL_REGISTRY, is_tool_allowed_for_role
-from app.chat.assistant.state import merge_assistant_state
 from app.models import Project, UserRole
 from app.services.prompts import load_assistant_config
 from app.services.skills import SkillDefinition, global_skill_index
@@ -79,24 +82,6 @@ class ProjectConfig(BaseModel):
         if len(names) != len(set(names)):
             raise ValueError("Duplicate project skill name")
         return skills
-
-
-class ProjectConfigUpdate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    instructions: str | None = None
-    tool_policy: ToolPolicy | None = None
-    skills: list[ProjectSkill] | None = None
-
-
-def set_project_config(session, project: Project, update: ProjectConfigUpdate) -> ProjectConfig:
-    merged = ProjectConfig.model_validate(project.config or {}).model_dump()
-    for field, value in update.model_dump(exclude_unset=True).items():
-        if value is not None:
-            merged[field] = value
-    validated = ProjectConfig.model_validate(merged)
-    project.config = validated.model_dump()
-    session.flush()
-    return validated
 
 
 @dataclass(frozen=True)
@@ -218,7 +203,11 @@ def available_opt_in_tools(role: UserRole | str) -> list[str]:
 
 
 def thread_tool_policy(session, thread, role: UserRole | str) -> dict:
-    """Return this thread's selected opt-in tools and its role-available choices."""
+    """Return this thread's effective opt-in tools and its role-available choices.
+
+    Read-only by design (S13): the policy is shown so the thread's behaviour is not
+    invisible, and no route can edit it any more.
+    """
     available = available_opt_in_tools(role)
     effective = resolve_effective_config(session, thread, role)
     enabled = [
@@ -230,22 +219,3 @@ def thread_tool_policy(session, thread, role: UserRole | str) -> dict:
         "opt_in_enabled": enabled,
         "inherited": "tool_policy" not in (thread.assistant_state or {}),
     }
-
-
-def set_thread_tool_policy(thread, names: list[str], role: UserRole | str) -> None:
-    """Set a validated per-thread full replacement of project opt-in selection."""
-    policy = ToolPolicy(opt_in_enabled=names)
-    allowed = set(available_opt_in_tools(role))
-    denied = sorted(set(policy.opt_in_enabled) - allowed)
-    if denied:
-        raise ValueError(f"Tool(s) are not available for this role: {', '.join(denied)}")
-    thread.assistant_state = merge_assistant_state(
-        thread.assistant_state or {}, {"tool_policy": policy.model_dump()}
-    )
-
-
-def reset_thread_tool_policy(thread) -> None:
-    """Remove the thread override so it inherits the project selection again."""
-    state = dict(thread.assistant_state or {})
-    state.pop("tool_policy", None)
-    thread.assistant_state = state

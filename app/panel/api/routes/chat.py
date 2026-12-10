@@ -33,11 +33,7 @@ from app.services.audit import record_audit
 from sqlalchemy import func, select
 from app.services import projects
 from app.services import assistant_artifacts
-from app.services.project_config import (
-    reset_thread_tool_policy,
-    set_thread_tool_policy,
-    thread_tool_policy,
-)
+from app.services.project_config import thread_tool_policy
 from app.services.thread_resources import (
     ThreadResources,
     read_thread_resources,
@@ -83,10 +79,6 @@ class ChatThreadBody(BaseModel):
     proyecto: str = Field(min_length=1, max_length=100)
 
 
-class ChatThreadToolPolicyBody(BaseModel):
-    opt_in_enabled: list[str]
-
-
 class ChatThreadResourcesBody(BaseModel):
     project_files: list[int] = []
     skills: list[str] = []
@@ -117,37 +109,12 @@ def read_thread_tool_policy(
     session: Session = Depends(get_db),
     current: User = Depends(require_agent_surface_json),
 ) -> dict:
+    """Read-only view of this thread's inherited ceiling (S13).
+
+    There is no `PUT` and no `DELETE`: a ceiling that can still be written would change
+    what the thread may execute, so the two writers were retired (S12).
+    """
     thread = _tool_policy_thread(session, thread_id, current)
-    return _thread_tool_policy_response(session, thread, current)
-
-
-@router.put("/chat/threads/{thread_id}/tool-policy")
-def update_thread_tool_policy(
-    thread_id: int,
-    body: ChatThreadToolPolicyBody,
-    session: Session = Depends(get_db),
-    current: User = Depends(require_agent_surface_json),
-) -> dict:
-    thread = _tool_policy_thread(session, thread_id, current)
-    _require_no_active_run(thread)
-    try:
-        set_thread_tool_policy(thread, body.opt_in_enabled, current.role)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    session.flush()
-    return _thread_tool_policy_response(session, thread, current)
-
-
-@router.delete("/chat/threads/{thread_id}/tool-policy")
-def delete_thread_tool_policy(
-    thread_id: int,
-    session: Session = Depends(get_db),
-    current: User = Depends(require_agent_surface_json),
-) -> dict:
-    thread = _tool_policy_thread(session, thread_id, current)
-    _require_no_active_run(thread)
-    reset_thread_tool_policy(thread)
-    session.flush()
     return _thread_tool_policy_response(session, thread, current)
 
 
