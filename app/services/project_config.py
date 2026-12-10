@@ -14,7 +14,7 @@ refuses the affected run instead of falling back to the full role set.
 from dataclasses import dataclass
 import logging
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
