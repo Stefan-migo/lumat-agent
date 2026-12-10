@@ -372,6 +372,75 @@ describe("assistant simple mode (operator)", () => {
     await waitFor(() => expect(posts).toEqual([JSON.stringify({ proyecto: "ops" })]));
   });
 
+  it("S6 — a thread list that lands after another project was selected never overwrites it", async () => {
+    // Two list requests can be in flight at once. The rail shows the threads of the
+    // selection, never those of the project whose answer happened to arrive last.
+    const pending = new Map<string, Array<(response: Response) => void>>();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General"), project(2, "ops", "Operaciones")] });
+      if (url.includes("/chat/threads?")) {
+        const slug = new URLSearchParams(url.split("?")[1]).get("proyecto") ?? "default";
+        return new Promise<Response>((resolve) => { pending.set(slug, [...(pending.get(slug) ?? []), resolve]); });
+      }
+      if (url.endsWith("/files")) return jsonResponse({ files: [] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse(threadResponse({ thread: { proyecto: "general" } }));
+    });
+
+    render(<AgentChat role="operador" threadId={4} />);
+
+    // Project A (general) owns the first request and is still waiting for its answer.
+    await waitFor(() => expect(pending.get("general")?.length).toBe(1));
+    fireEvent.click(await screen.findByRole("button", { name: "Operaciones" }));
+    await waitFor(() => expect(pending.get("ops")?.length).toBe(1));
+
+    // B answers first …
+    pending.get("ops")![0](jsonResponse({ threads: [summary(9, "Hilo de operaciones", "ops")] }));
+    expect(await screen.findByRole("button", { name: "Hilo de operaciones" })).toBeInTheDocument();
+
+    // … and A lands afterwards, without the right to replace the pane.
+    pending.get("general")![0](jsonResponse({ threads: [summary(4, "Hilo general", "general")] }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(screen.queryByRole("button", { name: "Hilo general" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Hilo de operaciones" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Operaciones" })).toHaveAttribute("aria-pressed", "true");
+    expect(fetchMock).toHaveBeenCalledWith("/panel/api/chat/threads?limit=20&proyecto=ops", expect.anything());
+  });
+
+  it("S6 — selecting another project never leaves the previous project's threads under the new selection", async () => {
+    // The gap between the click and the new answer is part of the selection: the previous
+    // project's threads are gone the moment another project is chosen, without a race.
+    const pendingOps: Array<(response: Response) => void> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General"), project(2, "ops", "Operaciones")] });
+      if (url.includes("/chat/threads?") && url.includes("proyecto=ops")) return new Promise<Response>((resolve) => { pendingOps.push(resolve); });
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [summary(4, "Hilo general", "general")] });
+      if (url.endsWith("/files")) return jsonResponse({ files: [] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse(threadResponse({ thread: { proyecto: "general" } }));
+    });
+
+    render(<AgentChat role="operador" threadId={4} />);
+    expect(await screen.findByRole("button", { name: "Hilo general" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Operaciones" }));
+
+    // Before B answers, the rail already belongs to B.
+    expect(screen.queryByRole("button", { name: "Hilo general" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Operaciones" })).toHaveAttribute("aria-pressed", "true");
+
+    await waitFor(() => expect(pendingOps.length).toBe(1));
+    pendingOps[0](jsonResponse({ threads: [summary(9, "Hilo de operaciones", "ops")] }));
+
+    expect(await screen.findByRole("button", { name: "Hilo de operaciones" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Hilo general" })).not.toBeInTheDocument();
+  });
+
   it("S6 — an opened thread selects its project in the rail", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);

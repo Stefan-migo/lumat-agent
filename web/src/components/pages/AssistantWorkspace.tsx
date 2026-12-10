@@ -359,16 +359,26 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
   // the commit's effects, so the conversation the route already opened is never queued
   // behind the pane; `cancelled` guarantees a navigation or unmount in that window starts
   // nothing at all.
-  const [simpleThreadList, setSimpleThreadList] = useState<{ state: SimpleThreadState; threads: InternalChatThreadSummary[] }>({ state: "loading", threads: [] });
+  // Two requests can be in flight at once, so the list carries the project it belongs to
+  // and the pane only renders it while that project is the selection: a late answer for a
+  // project the owner already left cannot land, and the previous project's threads stop
+  // being visible the moment another one is selected.
+  const [simpleThreadList, setSimpleThreadList] = useState<{ slug: string; state: SimpleThreadState; threads: InternalChatThreadSummary[] }>({ slug: simpleProjectSlug, state: "loading", threads: [] });
+  const simpleThreadRequestRef = useRef(0);
   const loadSimpleThreads = useCallback(async (slug: string) => {
-    setSimpleThreadList((current) => ({ state: "loading", threads: current.threads }));
+    const request = simpleThreadRequestRef.current + 1;
+    simpleThreadRequestRef.current = request;
+    // Keeping the rows of the same project avoids a flicker; another project's never stay.
+    setSimpleThreadList((current) => ({ slug, state: "loading", threads: current.slug === slug ? current.threads : [] }));
     try {
       const result = await listChatThreads(20, slug);
+      if (simpleThreadRequestRef.current !== request) return;
       if (!Array.isArray(result.threads)) throw new Error("Invalid thread list response");
       const threads = result.threads.filter((thread) => thread.proyecto === slug);
-      setSimpleThreadList({ state: threads.length ? "ready" : "empty", threads });
+      setSimpleThreadList({ slug, state: threads.length ? "ready" : "empty", threads });
     } catch (error: unknown) {
-      setSimpleThreadList({ state: error instanceof ApiError && error.status === 403 ? "denied" : "error", threads: [] });
+      if (simpleThreadRequestRef.current !== request) return;
+      setSimpleThreadList({ slug, state: error instanceof ApiError && error.status === 403 ? "denied" : "error", threads: [] });
     }
   }, []);
   useEffect(() => {
@@ -379,6 +389,11 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     });
     return () => { cancelled = true; };
   }, [activeThreadId, loadSimpleThreads, simpleMode, simpleProjectSlug]);
+  // The rail renders the selection's own list: until that project answers, the pane is
+  // loading and shows no rows at all instead of the previous project's.
+  const simpleThreads = simpleThreadList.slug === simpleProjectSlug
+    ? simpleThreadList
+    : { state: "loading" as SimpleThreadState, threads: [] as InternalChatThreadSummary[] };
 
   const navigateToThread = (threadId: number, projectSlug = routeProjectSlug) => {
     setOpenTabs((current) => current.some((tab) => tab.kind === "thread" && tab.threadId === threadId) ? current : [...current, { kind: "thread", threadId }]);
@@ -616,11 +631,11 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
           </header>
           <section className="assistant-workspace__simple-thread-section" aria-label="Hilos">
             <h3>Hilos</h3>
-            {simpleThreadList.state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando conversaciones" /> : null}
-            {simpleThreadList.state === "error" || simpleThreadList.state === "denied" ? <StateMessage tone="danger" role="alert" title={simpleThreadList.state === "denied" ? "No tienes permiso para ver estos hilos." : "No pudimos cargar los hilos."} /> : null}
-            {simpleThreadList.state === "empty" ? <EmptyState title="No hay hilos" description="Las conversaciones de este proyecto aparecerán aquí." /> : null}
-            {simpleThreadList.threads.length > 0 ? <ul className="assistant-workspace__simple-threads">{simpleThreadList.threads.map((thread) => <li key={thread.id} className="assistant-workspace__thread-row"><button type="button" className="assistant-workspace__thread-row-open" aria-current={thread.id === activeThreadId ? "page" : undefined} onClick={() => { setSimpleNavOpen(false); selectSimpleProject(thread.proyecto ?? GENERAL_PROJECT_SLUG); navigateToThread(thread.id, thread.proyecto ?? GENERAL_PROJECT_SLUG); }}><Icon icon={MessageSquareText} size="sm" /><span>{thread.title || "Sin título"}</span></button></li>)}</ul> : null}
-            {simpleThreadList.state === "error" ? <Button variant="secondary" onClick={() => void loadSimpleThreads(simpleProjectSlug)}>Reintentar</Button> : null}
+            {simpleThreads.state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando conversaciones" /> : null}
+            {simpleThreads.state === "error" || simpleThreads.state === "denied" ? <StateMessage tone="danger" role="alert" title={simpleThreads.state === "denied" ? "No tienes permiso para ver estos hilos." : "No pudimos cargar los hilos."} /> : null}
+            {simpleThreads.state === "empty" ? <EmptyState title="No hay hilos" description="Las conversaciones de este proyecto aparecerán aquí." /> : null}
+            {simpleThreads.threads.length > 0 ? <ul className="assistant-workspace__simple-threads">{simpleThreads.threads.map((thread) => <li key={thread.id} className="assistant-workspace__thread-row"><button type="button" className="assistant-workspace__thread-row-open" aria-current={thread.id === activeThreadId ? "page" : undefined} onClick={() => { setSimpleNavOpen(false); selectSimpleProject(thread.proyecto ?? GENERAL_PROJECT_SLUG); navigateToThread(thread.id, thread.proyecto ?? GENERAL_PROJECT_SLUG); }}><Icon icon={MessageSquareText} size="sm" /><span>{thread.title || "Sin título"}</span></button></li>)}</ul> : null}
+            {simpleThreads.state === "error" ? <Button variant="secondary" onClick={() => void loadSimpleThreads(simpleProjectSlug)}>Reintentar</Button> : null}
           </section>
           <section className="assistant-workspace__simple-section assistant-workspace__simple-projects-section" aria-label="Proyectos">
             <header className="assistant-workspace__simple-section-header">
