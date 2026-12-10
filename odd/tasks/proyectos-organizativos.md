@@ -101,16 +101,16 @@ S16. El modo simple no expone renombrar, archivar, fusionar, borrar ni configura
 
 ## Tareas
 
-| ID | Qué | Specs |
-|---|---|---|
-| T1 | General por usuario, idempotente; resolución que ignora `instructions`/`skills` y conserva los dos techos | S1-S4, S11, S12 |
-| T2 | Rail con proyectos, «Nuevo proyecto» visible, selección que filtra hilos y worktree | S5, S6, S9, S16 |
-| T3 | Worktree sobre `ProjectResourcesPanel`; adjuntos fuera | S5, S7 |
-| T4 | Publicación en `outputs`, con la excepción de `default` | S8 |
-| T5 | **Pruebas de aislamiento** con dos usuarios del mismo rol | S4 |
-| T6 | Deprecar `skill.propose`, su allowlist y sus tests | S15 |
-| T7 | Conservar la guarda de `default`, con comentario y prueba | S14 |
-| T8 | Verificación completa (ver abajo) | todas |
+| ID | Qué | Specs | Commit |
+|---|---|---|---|
+| T1 | General por usuario, idempotente; resolución que ignora `instructions`/`skills` y conserva los dos techos | S1-S4, S11, S12 | `5a4493741`, `6461ad6b0` |
+| T2 | Rail con proyectos, «Nuevo proyecto» visible, selección que filtra hilos y worktree | S5, S6, S9, S16 | `553046033` |
+| T3 | Worktree sobre `ProjectResourcesPanel`; adjuntos fuera | S5, S7 | `553046033` |
+| T4 | Publicación en `outputs`, con la excepción de `default` | S8 | `9ebc7f6e6` |
+| T5 | **Pruebas de aislamiento** con dos usuarios del mismo rol | S4 | `ae160fa31` |
+| T6 | Deprecar `skill.propose`, su allowlist y sus tests | S15 | `cb30690ed`, `c1a9aa0f9` |
+| T7 | Conservar la guarda de `default`, con comentario y prueba | S14 | `cb30690ed` |
+| T8 | Verificación completa (ver abajo) | todas | pendiente |
 
 ### T5 — matriz de aislamiento obligatoria
 
@@ -227,3 +227,16 @@ L10 — Tercera ronda: «Corregí el fallback de S12: una política presente per
 ejecución afectada, nunca recuperar todas las herramientas del rol» · «Agregá pruebas para política
 ausente, vacía e inválida» · «Reconciliá S1/S11 con la conservación de techos heredados, explicitá esa
 excepción en S3 y corregí la doble negación sobre crear políticas.»
+
+L11 — Evidencia de la sesión de implementación (2026-12-10). T1: resolución con los dos techos y
+General por usuario, con `tests/unit/test_effective_config.py` (ausente/vacía/inválida en ambos
+niveles, intersección, S3) y `tests/integration/test_assistant_general_project.py`. T5:
+`tests/functional/test_isolation_matrix.py` con los cuatro bloques; comprobado por falsificación —
+quitar el filtro de dueño de `_owned_project` pone rojos (b) y (c) y revertirlo los devuelve verdes.
+T4: la publicación ya existía; el defecto era que resolvía por slug y dueño sin exigir proyecto
+activo. T6/S15: retirada completa del tool, su escritor y sus fixtures, con el test de rechazo
+reescrito sobre un tool vigente para no perder `internal_chat.approval_rejected`. Un techo guardado
+que nombre la herramienta retirada sigue siendo legible (S12 no lo convierte en ilegible).
+Pendiente al escribir esta línea: T8 (full, gate frontend, verificación independiente) y la
+exposición de `instructions`/`skills` en el panel clásico (`PATCH /projects/{slug}/config` y el
+serializador), que S1 retira y que ninguna tarea reclamó todavía.
