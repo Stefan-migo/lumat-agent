@@ -213,10 +213,26 @@ def _active_general(session: Session, project: models.Project) -> models.Project
     the only repair that keeps the user's General contents, and it goes through the same
     `reactivate` operation the explicit route uses, so the audit trail keeps its shape.
     An already-active General is returned untouched, so a repeated listing writes nothing.
+
+    Two recoveries can arrive holding the same archived row, so the decision is taken
+    under a row lock that re-reads the status it protects: whoever wins the lock flips
+    archived -> active and audits once, and whoever finds it already active writes
+    nothing. Without the re-read, the loser keeps its pre-transition status in the
+    identity map and audits a second, non-existent transition.
     """
     if _status_value(project.status) == "active":
         return project
-    return reactivate(session, project, owner_id=project.owner_id, actor="system")
+    locked = session.scalars(
+        select(models.Project)
+        .where(models.Project.id == project.id)
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    ).one_or_none()
+    if locked is None:
+        raise ValueError(f"project {project.slug!r} not found")
+    if _status_value(locked.status) == "active":
+        return locked
+    return reactivate(session, locked, owner_id=locked.owner_id, actor="system")
 
 
 def ensure_general(session: Session, owner_id: int) -> models.Project:
@@ -270,6 +286,25 @@ def agent_context(session: Session, proyecto: str, owner_id: int | None = None) 
     if project is None or _status_value(project.status) != "active":
         raise ValueError(f"project {proyecto!r} is not an active project")
     return _ProjectAuthorization(slug=project.slug, owner_id=project.owner_id)
+
+
+def thread_context(session: Session, proyecto: str, owner_id: int) -> _ProjectAuthorization:
+    """Resolve the active namespace a new thread binds to, provisioning General first.
+
+    Binding a conversation to the owner's own General is what keeps that folder usable
+    (S4): archiving writes a status, and a user must not have to list projects before a
+    conversation can exist in the one folder they always own. Reviving it here reuses
+    `ensure_general`, so it is the same row, contents and audited transition the listing
+    performs — the repair belongs to the binding, not to browsing.
+
+    The rule is deliberately narrow. Every other project resolves exactly as
+    `agent_context` resolves it, so an archived non-General folder still refuses the
+    thread. `default` never reaches this function: S14 decides it in `create_thread`,
+    including which roles may bind to the business-shared memory.
+    """
+    if normalize_slug(proyecto) == GENERAL_SLUG:
+        ensure_general(session, owner_id)
+    return agent_context(session, proyecto, owner_id=owner_id)
 
 
 def _project_id(project: models.Project | str) -> str:

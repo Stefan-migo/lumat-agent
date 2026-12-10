@@ -3,7 +3,7 @@
 from sqlalchemy import func, select
 
 from app.db import SessionLocal
-from app.models import InternalChatThread, Project, ProjectAudit
+from app.models import InternalChatThread, Project, ProjectAudit, ProjectFile, ProjectFolder
 
 
 def _login(client, make_user, *, role="operador", username="projects-operator", create=True):
@@ -300,8 +300,10 @@ def test_archived_general_is_reactivated_in_place_on_the_next_listing(client, ma
     archived = client.post("/panel/api/projects/general/archive")
     assert archived.status_code == 200, archived.text
     assert archived.json()["project"]["status"] == "archived"
-    # The archived folder is not usable, which is exactly what the rail avoided showing.
-    assert client.post("/panel/api/chat/threads", json={"proyecto": "general"}).status_code == 400
+    assert _project_row_state(general_id)["row"]["status"] == "archived"
+    # Browsing is no longer the only way back: binding a thread to General revives the same
+    # row too, which `test_archived_general_binds_a_thread_without_listing_first` covers.
+    # This test keeps the listing path, the one that has to repair the folder for the rail.
 
     listed = client.get("/panel/api/projects")
     assert listed.status_code == 200
@@ -325,3 +327,63 @@ def test_archived_general_is_reactivated_in_place_on_the_next_listing(client, ma
     thread = client.post("/panel/api/chat/threads", json={"proyecto": "general"})
     assert thread.status_code == 201, thread.text
     assert thread.json()["thread"]["proyecto"] == "general"
+
+
+def test_archived_general_binds_a_thread_without_listing_first(client, make_user):
+    """S4: a conversation in General works with no prior listing to revive the folder.
+
+    Archiving writes a status; it does not remove the folder. The user asked for a
+    conversation in their own General, and that request — not browsing — is what has to
+    leave them a usable folder: it revives the same row, with its contents and its audit
+    trail, before the thread is bound to it.
+    """
+    owner_id = make_user("general-bind", "projects-pass")
+    _login(client, make_user, username="general-bind", create=False)
+    listing = client.get("/panel/api/projects")
+    general_id = next(row["id"] for row in listing.json()["projects"] if row["slug"] == "general")
+    with SessionLocal() as session:
+        folder = ProjectFolder(project_id=general_id, name="contracts")
+        session.add(folder)
+        session.flush()
+        session.add(ProjectFile(
+            project_id=general_id, owner_id=owner_id, folder_id=folder.id,
+            filename="contract.txt", content_type="text/plain", size=8,
+            sha256="0" * 64, stored_path="/tmp/general-bind-contract.txt",
+        ))
+        session.commit()
+    before_archive = _project_row_state(general_id)
+    assert client.post("/panel/api/projects/general/archive").status_code == 200
+
+    # A fresh panel session that has not listed projects: nothing in it has revived the
+    # folder yet, so the thread creation is the only thing that can.
+    assert client.post("/panel/api/logout").status_code == 200
+    _login(client, make_user, username="general-bind", create=False)
+
+    thread = client.post("/panel/api/chat/threads", json={"proyecto": "general"})
+
+    assert thread.status_code == 201, thread.text
+    assert thread.json()["thread"]["proyecto"] == "general"
+    after = _project_row_state(general_id)
+    unchanged = ("id", "owner_id", "slug", "name", "purpose", "config", "created_at")
+    assert {key: after["row"][key] for key in unchanged} == {
+        key: before_archive["row"][key] for key in unchanged
+    }
+    assert after["row"]["status"] == "active"
+    assert after["audits"] == before_archive["audits"] + 2  # archive, reactivate
+    with SessionLocal() as session:
+        generals = session.scalars(
+            select(Project).where(
+                Project.owner_id == owner_id, func.lower(func.btrim(Project.slug)) == "general"
+            )
+        ).all()
+        folders = session.scalars(
+            select(ProjectFolder).where(ProjectFolder.project_id == general_id)
+        ).all()
+        files = session.scalars(
+            select(ProjectFile).where(ProjectFile.project_id == general_id)
+        ).all()
+    assert [row.id for row in generals] == [general_id]
+    assert [(row.name, row.parent_id) for row in folders] == [("contracts", None)]
+    assert [(row.filename, row.sha256, row.folder_id) for row in files] == [
+        ("contract.txt", "0" * 64, folders[0].id)
+    ]

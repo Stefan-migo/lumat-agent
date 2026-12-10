@@ -4,7 +4,7 @@ import pytest
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import InternalChatThread, Project, User
+from app.models import InternalChatThread, Project, ProjectStatus, User
 from app.services.users import hash_password
 
 
@@ -65,6 +65,30 @@ def test_thread_creation_rejects_another_users_project_without_creating_thread(c
     assert response.status_code == 400
     with SessionLocal() as session:
         assert session.scalar(select(InternalChatThread).where(InternalChatThread.user_id == caller_id)) is None
+
+
+def test_thread_creation_still_refuses_an_archived_non_general_project(client, migrated_db):
+    """Binding to General is self-healing; every other archived folder keeps refusing.
+
+    The General repair is deliberately narrow: it exists because a user cannot be left
+    without the folder they own (S4), not as a general "unarchive on use" rule.
+    """
+    owner_id = _user("chat-archived-owner", "admin")
+    project_slug = f"archived-{uuid4().hex[:8]}"
+    with SessionLocal() as session:
+        session.add(Project(
+            slug=project_slug, name="Archived project", purpose="A", purpose_embedding=[0.0] * 384,
+            owner_id=owner_id, status=ProjectStatus.ARCHIVED,
+        ))
+        session.commit()
+    _login(client, "chat-archived-owner")
+
+    response = client.post("/panel/api/chat/threads", json={"proyecto": project_slug})
+
+    assert response.status_code == 400
+    with SessionLocal() as session:
+        assert session.scalar(select(Project).where(Project.slug == project_slug)).status == ProjectStatus.ARCHIVED
+        assert session.scalar(select(InternalChatThread).where(InternalChatThread.user_id == owner_id)) is None
 
 
 def test_thread_creation_accepts_callers_own_project(client, migrated_db):

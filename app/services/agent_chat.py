@@ -277,7 +277,10 @@ def create_thread(session: Session, user: User, *, proyecto: str = "default") ->
             raise ValueError("role is not allowed to bind a thread to business-shared memory")
         bound_project = "default"
     else:
-        bound_project = projects.agent_context(session, proyecto, owner_id=user.id).slug
+        # Reviving the owner's own General is part of binding a thread to it (S4), so a
+        # conversation works without a prior listing. S14's `default` guard above stays as
+        # it is, and an archived non-General project still refuses the thread.
+        bound_project = projects.thread_context(session, proyecto, owner_id=user.id).slug
     thread = InternalChatThread(user_id=user.id, proyecto=bound_project)
     session.add(thread)
     session.flush()
