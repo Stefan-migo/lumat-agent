@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import models
@@ -12,6 +13,15 @@ from app.services import kb
 
 SIMILARITY_THRESHOLD = 0.85
 MAX_CANDIDATES = 3
+
+# Every user owns one General folder (S4). Its slug is per owner, so the same name
+# names a different folder for each user, and the owner-scoped unique index keeps it
+# to exactly one row.
+GENERAL_SLUG = "general"
+GENERAL_NAME = "General"
+# The column is required; the folder is organizational, so this text never describes a
+# purpose and the General is excluded from purpose matching (see `create`).
+GENERAL_PURPOSE = "Personal general folder"
 
 
 @dataclass(frozen=True)
@@ -87,7 +97,11 @@ def _semantic_candidates(session: Session, vector: list[float], owner_id: int | 
     owner_filter = models.Project.owner_id.is_(None) if owner_id is None else models.Project.owner_id == owner_id
     rows = session.execute(
         select(models.Project, similarity)
-        .where(owner_filter, models.Project.purpose_embedding.cosine_distance(vector) <= 1 - SIMILARITY_THRESHOLD)
+        .where(
+            owner_filter,
+            models.Project.slug != GENERAL_SLUG,
+            models.Project.purpose_embedding.cosine_distance(vector) <= 1 - SIMILARITY_THRESHOLD,
+        )
         .order_by(similarity.desc())
         .limit(MAX_CANDIDATES)
     ).all()
@@ -145,6 +159,7 @@ def create(
     duplicate = session.scalar(
         select(models.Project).where(
             models.Project.owner_id.is_(None) if owner_id is None else models.Project.owner_id == owner_id,
+            models.Project.slug != GENERAL_SLUG,
             func.lower(func.regexp_replace(models.Project.purpose, r"\s+", " ", "g"))
             == normalized_purpose
         )
@@ -172,6 +187,46 @@ def create(
         owner_id=owner_id,
     )
     session.add(project)
+    return project
+
+
+def find_general(session: Session, owner_id: int) -> models.Project | None:
+    """This owner's General folder, or ``None`` when it has not been provisioned yet."""
+    return session.scalar(
+        select(models.Project).where(
+            models.Project.owner_id == owner_id,
+            func.lower(func.btrim(models.Project.slug)) == GENERAL_SLUG,
+        )
+    )
+
+
+def ensure_general(session: Session, owner_id: int) -> models.Project:
+    """Return this owner's General folder, creating it once (S4).
+
+    Idempotent: a repeated first use finds the row, and two concurrent first uses
+    converge through the owner-scoped unique index instead of duplicating the folder.
+    """
+    existing = find_general(session, owner_id)
+    if existing is not None:
+        return existing
+    embedding, _ = kb.embed_texts([GENERAL_PURPOSE])
+    project = models.Project(
+        owner_id=owner_id,
+        slug=GENERAL_SLUG,
+        name=GENERAL_NAME,
+        purpose=GENERAL_PURPOSE,
+        purpose_embedding=embedding[0],
+        status=models.ProjectStatus.ACTIVE,
+    )
+    try:
+        with session.begin_nested():
+            session.add(project)
+            session.flush()
+    except IntegrityError:
+        existing = find_general(session, owner_id)
+        if existing is None:
+            raise
+        return existing
     return project
 
 

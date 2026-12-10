@@ -9,12 +9,10 @@ injected in full every turn.
 from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
 
 from app.chat.assistant.state import merge_assistant_state
 from app.models import InternalChatThread, Project
 from app.services import project_files
-from app.services.projects import normalize_slug
 
 
 class ThreadResources(BaseModel):
@@ -24,21 +22,18 @@ class ThreadResources(BaseModel):
 
 
 def _thread_project(session, thread) -> Project | None:
-    proyecto = thread.proyecto
-    if not proyecto or normalize_slug(proyecto) == "default":
-        return None
-    owner_filter = Project.owner_id.is_(None) if thread.user_id is None else Project.owner_id == thread.user_id
-    return session.scalar(select(Project).where(Project.slug == normalize_slug(proyecto), owner_filter))
+    from app.services.project_config import thread_project
+
+    return thread_project(session, thread)
 
 
 def _available_skills(session, thread) -> list[dict]:
-    from app.services.project_config import ProjectConfig
+    """Project skills are no longer read or offered on the assistant path (S1).
 
-    project = _thread_project(session, thread)
-    if project is None:
-        return []
-    config = ProjectConfig.model_validate(project.config or {})
-    return [{"name": skill.name, "description": skill.description} for skill in config.skills]
+    The rows remain stored and untouched (S11); they simply stop being a resource a
+    thread can pin, because the agent's own skills are the only index a turn uses.
+    """
+    return []
 
 
 def available_resources(session, thread) -> dict:

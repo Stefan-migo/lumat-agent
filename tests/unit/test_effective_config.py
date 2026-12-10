@@ -1,12 +1,12 @@
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-from app.chat.assistant.tools.registry import TOOL_REGISTRY
 from app.models import UserRole
 from app.services.prompts import load_assistant_config
-from app.services.project_config import resolve_effective_config
+from app.services.project_config import ToolCeilingUnreadable, resolve_effective_config
 from app.services.skills import global_skill_index
 
 
@@ -91,15 +91,36 @@ def test_effective_config_includes_resolved_project_id():
     assert effective.project_id == 42
 
 
-def test_project_skill_is_appended_to_effective_index():
+def test_project_instructions_are_not_applied_on_the_assistant_path():
+    effective = resolve(
+        proyecto="workspace",
+        config={"instructions": "Use the project-specific vocabulary."},
+    )
+
+    assert effective.instructions == ""
+
+
+def test_project_skills_are_not_part_of_the_effective_index():
     effective = resolve(
         proyecto="workspace",
         config={"skills": [{"name": "local", "description": "Local skill", "body": "Inline body"}]},
     )
 
-    skill = effective.skills_index[-1]
-    assert (skill.name, skill.description, skill.scope, skill.path, skill.body) == (
-        "local", "Local skill", "project", None, "Inline body"
+    assert effective.skills_index == global_skill_index(load_assistant_config())
+    assert "local" not in {skill.name for skill in effective.skills_index}
+
+
+def test_project_skill_cannot_override_a_global_skill():
+    global_index = global_skill_index(load_assistant_config())
+    global_skill = next(skill for skill in global_index if skill.name == "memoria-tukulpan")
+    effective = resolve(
+        proyecto="workspace",
+        config={"skills": [{"name": global_skill.name, "description": "Project description", "body": "Project body"}]},
+    )
+
+    kept = next(skill for skill in effective.skills_index if skill.name == global_skill.name)
+    assert (kept.description, kept.scope, kept.path, kept.body) == (
+        global_skill.description, global_skill.scope, global_skill.path, global_skill.body
     )
 
 
@@ -116,23 +137,6 @@ def test_project_skill_content_cannot_change_effective_tool_whitelist():
 
     assert injected.tools_whitelist == baseline.tools_whitelist
     assert "automation.create_rule" not in injected.tools_whitelist
-
-
-def test_project_skill_overrides_global_skill_in_place():
-    global_index = global_skill_index(load_assistant_config())
-    global_skill = next(skill for skill in global_index if skill.name == "memoria-tukulpan")
-    effective = resolve(
-        proyecto="workspace",
-        config={"skills": [{"name": global_skill.name, "description": "Project description", "body": "Project body"}]},
-    )
-
-    assert len([skill for skill in effective.skills_index if skill.name == global_skill.name]) == 1
-    overridden = next(skill for skill in effective.skills_index if skill.name == global_skill.name)
-    assert effective.skills_index.index(overridden) == global_index.index(global_skill)
-    assert overridden.description == "Project description"
-    assert overridden.scope == "project"
-    assert overridden.path is None
-    assert overridden.body == "Project body"
 
 
 def test_empty_project_config_enables_default_and_opt_in_tier():
@@ -163,18 +167,6 @@ def test_project_cannot_add_opt_in_tool_outside_role_allowlist(role):
     assert "automation.create_rule" not in effective.tools_whitelist
 
 
-def test_thread_override_replaces_only_project_opt_in_policy():
-    effective = resolve(
-        proyecto="workspace",
-        config={"tool_policy": {"opt_in_enabled": ["web.search"]}},
-        assistant_state={"tool_policy": {"opt_in_enabled": ["web.fetch"]}},
-    )
-
-    assert DEFAULT_TOOLS <= set(effective.tools_whitelist)
-    assert "web.fetch" in effective.tools_whitelist
-    assert "web.search" not in effective.tools_whitelist
-
-
 def test_role_filter_applies_to_default_tier():
     effective = resolve(proyecto="default", role=UserRole.TECNICO)
 
@@ -194,3 +186,109 @@ def test_tool_order_follows_global_whitelist():
     )
 
     assert effective.tools_whitelist == expected
+
+
+# --- S3: configuration is shared; only the declared ceiling may differ ---------
+
+
+def test_two_projects_of_the_same_user_and_role_resolve_the_same_tools():
+    first = resolve(proyecto="general", config={}, role=UserRole.OPERADOR)
+    second = resolve(proyecto="clients", config={}, role=UserRole.OPERADOR)
+
+    assert first.tools_whitelist == second.tools_whitelist
+    assert first.instructions == second.instructions == ""
+    assert first.skills_index == second.skills_index
+
+
+def test_projects_never_widen_or_narrow_roles_against_each_other():
+    admin = resolve(proyecto="general", config={}, role=UserRole.ADMIN)
+    tecnico = resolve(proyecto="general", config={}, role=UserRole.TECNICO)
+
+    assert set(tecnico.tools_whitelist) < set(admin.tools_whitelist)
+
+
+# --- S12/T8: the inherited ceilings, at both levels, with three cases ---------
+
+
+def test_project_ceiling_absent_applies_no_restriction():
+    effective = resolve(proyecto="workspace", config={})
+
+    assert OPT_IN_TOOLS <= set(effective.tools_whitelist)
+
+
+def test_project_ceiling_empty_excludes_every_opt_in_tool():
+    effective = resolve(proyecto="workspace", config={"tool_policy": {"opt_in_enabled": []}})
+
+    assert set(effective.tools_whitelist) == DEFAULT_TOOLS
+
+
+def test_thread_ceiling_absent_applies_no_restriction():
+    effective = resolve(proyecto="workspace", config={}, assistant_state={})
+
+    assert OPT_IN_TOOLS <= set(effective.tools_whitelist)
+
+
+def test_thread_ceiling_empty_excludes_every_opt_in_tool():
+    effective = resolve(
+        proyecto="workspace", config={},
+        assistant_state={"tool_policy": {"opt_in_enabled": []}},
+    )
+
+    assert set(effective.tools_whitelist) == DEFAULT_TOOLS
+
+
+def test_thread_ceiling_intersects_the_project_ceiling():
+    effective = resolve(
+        proyecto="workspace",
+        config={"tool_policy": {"opt_in_enabled": ["web.search", "web.fetch"]}},
+        assistant_state={"tool_policy": {"opt_in_enabled": ["web.fetch"]}},
+    )
+
+    assert DEFAULT_TOOLS <= set(effective.tools_whitelist)
+    assert "web.fetch" in effective.tools_whitelist
+    assert "web.search" not in effective.tools_whitelist
+
+
+def test_thread_ceiling_cannot_widen_the_project_ceiling():
+    effective = resolve(
+        proyecto="workspace",
+        config={"tool_policy": {"opt_in_enabled": []}},
+        assistant_state={"tool_policy": {"opt_in_enabled": ["web.fetch"]}},
+    )
+
+    assert set(effective.tools_whitelist) == DEFAULT_TOOLS
+
+
+@pytest.mark.parametrize("level", ["project", "thread"])
+@pytest.mark.parametrize("broken", [
+    {"opt_in_enabled": "web.search"},
+    {"opt_in_enabled": None},
+    {"opt_in_enabled": ["web.search", "not.a.tool"]},
+    {"unknown_key": True},
+])
+def test_unreadable_ceiling_refuses_the_run_at_either_level(level, broken, caplog):
+    kwargs = {"config": {"tool_policy": broken}} if level == "project" else {
+        "config": {},
+        "assistant_state": {"tool_policy": broken},
+    }
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(ToolCeilingUnreadable):
+            resolve(proyecto="workspace", **kwargs)
+
+    assert "unreadable" in caplog.text.lower()
+
+
+def test_uninterpretable_project_config_refuses_the_run():
+    with pytest.raises(ToolCeilingUnreadable):
+        resolve(proyecto="workspace", config="broken-json-object")
+
+
+def test_the_three_ceiling_outcomes_stay_distinct():
+    absent = set(resolve(proyecto="workspace", config={}).tools_whitelist)
+    empty = set(resolve(proyecto="workspace", config={"tool_policy": {"opt_in_enabled": []}}).tools_whitelist)
+    with pytest.raises(ToolCeilingUnreadable):
+        resolve(proyecto="workspace", config={"tool_policy": {"opt_in_enabled": "broken"}})
+
+    assert empty < absent
+    assert absent - empty == OPT_IN_TOOLS

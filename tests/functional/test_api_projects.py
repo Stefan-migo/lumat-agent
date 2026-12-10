@@ -74,13 +74,14 @@ def test_project_reads_are_scoped_and_admin_has_no_override(client, make_user):
     _seed_project(owner_a, "shared")
     _seed_project(owner_b, "shared")
     _login(client, make_user, username="owner-a", create=False)
-    assert [p["slug"] for p in client.get("/panel/api/projects").json()["projects"]] == ["shared"]
+    # The owner always has a General folder; the other owner's project stays invisible.
+    assert [p["slug"] for p in client.get("/panel/api/projects").json()["projects"]] == ["general", "shared"]
     detail = client.get("/panel/api/projects/shared")
     assert detail.status_code == 200
     assert detail.json()["project"]["slug"] == "shared"
     client.post("/panel/api/logout")
     _login(client, make_user, role="admin", username="owner-admin")
-    assert client.get("/panel/api/projects").json()["projects"] == []
+    assert [p["slug"] for p in client.get("/panel/api/projects").json()["projects"]] == ["general"]
     assert client.get("/panel/api/projects/shared").status_code == 404
 
 
@@ -92,7 +93,7 @@ def test_project_creation_is_owned_and_ambiguous_purpose_conflicts(client, make_
     with SessionLocal() as session:
         row = session.scalar(select(Project).where(Project.slug == "created"))
         assert row.owner_id == owner
-    assert [p["slug"] for p in client.get("/panel/api/projects").json()["projects"]] == ["created"]
+    assert [p["slug"] for p in client.get("/panel/api/projects").json()["projects"]] == ["created", "general"]
     duplicate = client.post("/panel/api/projects", json={"slug": "other", "name": "Other", "purpose": "A unique project purpose"})
     assert duplicate.status_code == 409
     assert duplicate.json()["candidates"][0]["slug"] == "created"
@@ -234,3 +235,23 @@ def test_project_agents_show_latest_thread_with_live_run(client, make_user):
 
     assert response.status_code == 200
     assert response.json()["latest_run"] == {"status": "running", "tool": None, "at": expected_at}
+
+
+def test_projects_listing_provisions_the_callers_general_folder_once(client, make_user):
+    make_user("general-owner", "projects-pass")
+    make_user("general-other", "projects-pass")
+    _login(client, make_user, username="general-owner", create=False)
+
+    first = client.get("/panel/api/projects")
+    second = client.get("/panel/api/projects")
+
+    assert first.status_code == second.status_code == 200
+    generals = [row for row in second.json()["projects"] if row["slug"] == "general"]
+    assert len(generals) == 1
+    assert generals[0]["name"] == "General"
+
+    client.post("/panel/api/logout")
+    _login(client, make_user, username="general-other", create=False)
+    other = [row for row in client.get("/panel/api/projects").json()["projects"] if row["slug"] == "general"]
+    assert len(other) == 1
+    assert other[0]["id"] != generals[0]["id"]

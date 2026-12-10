@@ -1,0 +1,229 @@
+# Proyectos organizativos y worktree en el asistente simple
+
+Los proyectos dejan de ser configuración de agente y pasan a ser carpetas con nombre. Cada usuario tiene
+su General propio, con worktree visible en el rail izquierdo. El agente conserva sus skills y prompts.
+
+## Specs
+
+### Configuración y permisos
+
+S1. Un proyecto es **nombre + carpeta**. Las `instructions` y `skills` de un proyecto dejan de leerse en el
+camino del asistente y dejan de exponerse. El `tool_policy` del proyecto **no** entra en esa retirada: se
+sigue leyendo, pero únicamente como **techo que resta** (S12). No es configuración del agente; es una
+restricción heredada que se conserva hasta que se normalice de forma explícita.
+
+S2. El agente conserva su configuración propia: `agent/registry.yaml`, `agent/skills/*` y
+`agent/prompts/*` siguen cargándose y gobernando persona, prompts, skills y allowlist. Es lo que le
+enseña a manejar el panel y no depende del proyecto.
+
+S3. **Configuración común no significa permisos iguales.** Para el mismo usuario y el mismo rol, cambiar
+de proyecto no altera la configuración del agente ni sus permisos: el conjunto de herramientas resuelto
+es idéntico. Los roles mantienen permisos distintos entre sí, exactamente como hoy
+(`ROLE_TOOL_ALLOWLIST`); la uniformidad es entre proyectos, nunca entre roles. No existe camino por el
+que un proyecto gane una herramienta que su rol no tiene, ni por el que dos roles converjan.
+
+**Excepción única y declarada:** un proyecto puede seguir **restando** herramientas por un techo heredado
+(S12). Es la única diferencia admitida entre dos proyectos del mismo rol, solo puede quitar, y desaparece
+cuando el techo se normaliza. Ninguna diferencia entre proyectos puede sumar.
+
+### Aislamiento
+
+S4. Cada usuario tiene un proyecto **General propio**, creado en su primer uso, con su propio worktree.
+Ningún usuario puede **listar, abrir ni modificar** proyectos, conversaciones, memorias personales,
+archivos ni artefactos de otro usuario, **incluso conociendo sus IDs y llamando los endpoints
+directamente**. El aislamiento no se afirma por construcción: se prueba con dos usuarios del mismo rol,
+que es el caso más exigente.
+
+### Experiencia
+
+S5. El rail izquierdo del modo simple tiene tres bloques:
+
+1. **Hilos**, con su historial.
+2. **Proyectos**: el General y los que el usuario haya creado, con la acción **«Nuevo proyecto» visible en
+   la sección**, no escondida en el menú de una fila.
+3. **Worktree del proyecto seleccionado**: carpetas, subir archivo, quitar archivo, abrir carpeta.
+
+S6. Seleccionar un proyecto cambia las tres cosas a la vez: la lista de hilos muestra los de ese proyecto,
+una conversación nueva nace en él, y el worktree muestra sus carpetas y archivos. Abrir un hilo desde la
+lista selecciona su proyecto en el rail. Sin esto, un proyecto creado queda inutilizable.
+
+S7. Los adjuntos del hilo no aparecen en el worktree; los archivos del hilo siguen viviendo en el hilo.
+
+S8. Los artefactos que produce el asistente, incluido el PDF de `artifact.pdf`, se publican en la carpeta
+`outputs` del proyecto del hilo. **Excepción explícita:** los hilos heredados con `proyecto = 'default'` no
+tienen carpeta y no publican en `outputs`; su artefacto vive en el hilo, como hoy. No se les promete
+carpeta.
+
+S9. Cualquier rol —admin, operador, técnico— puede crear proyectos, siempre acotados por S3. Crear es
+organizativo; renombrar, archivar, fusionar, borrar y configurar no se exponen.
+
+### Herencia y seguridad
+
+S10. Nada existente se borra por este cambio. `default` queda como espacio heredado y sus 29 hilos siguen
+funcionando; no tienen carpeta (S8).
+
+S11. **Lo que se deja de leer no se borra.** Las `instructions` y `skills` guardados en filas de proyecto
+permanecen en la base, sin aplicarse, auditables y reversibles. El `tool_policy` no queda inerte: se sigue
+aplicando como techo (S12), y su fila tampoco se modifica.
+
+S12. **Retirar una restricción no puede ampliar permisos, en los dos niveles donde hoy existe.** Dos
+fuentes podían restringir el conjunto de herramientas de un rol: el `tool_policy` **del proyecto**
+(`ProjectConfig`) y el `tool_policy` **del hilo** (`assistant_state`). Dejar de aplicar cualquiera de las
+dos ampliaría lo que un hilo puede hacer. Por lo tanto:
+
+- ambas se siguen aplicando como **techos**: el conjunto efectivo es
+  `allowlist del rol ∩ techo del proyecto ∩ techo del hilo`;
+- ningún techo puede sumar herramientas que el rol no tiene, ni anular a otro;
+- **ninguna de las dos puede crearse en adelante**: S1 y S15 retiran las superficies que las escribían;
+- las filas no se modifican; el techo se sigue leyendo de donde está guardado (S11);
+- **si un techo está presente pero no puede leerse, la ejecución afectada se impide.** Nunca se recupera
+  el conjunto completo del rol: eso reintroduciría justamente las herramientas que el techo quitaba. El
+  resultado es un error explícito y registrado, no una degradación silenciosa;
+- **un techo ausente no es un techo ilegible.** Ausente significa que no hay restricción que aplicar, y el
+  hilo resuelve el conjunto de su rol. Un `tool_policy` presente y **vacío** sí es un techo válido: no
+  habilita ninguna herramienta opt-in;
+- los techos heredados dejan de aplicar solo con una acción explícita, auditada y por proyecto o por hilo.
+
+S13. **Techo y bloqueo son decisiones distintas.** Aplicar el techo de un hilo (S12) protege permisos: no
+exige impedir el hilo. Bloquearlo en el modo simple es una decisión de **transparencia**: hoy el rail no
+muestra ni permite editar la política, así que ejecutar ese hilo aplicaría configuración invisible. Por eso
+se bloquea **mientras la superficie no la muestre**. Si el rail pasa a mostrar la política como línea de
+solo lectura, el bloqueo deja de ser necesario y se retira con su propia decisión. Una cosa no implica la
+otra, y la spec no las acopla.
+
+S14. La guarda que impide atar un hilo a `default` para roles fuera de `BUSINESS_MEMORY_ROLES` se conserva
+tal cual, con su motivo documentado en el código y una prueba que la cubra. `default` es la memoria
+compartida del negocio, no una carpeta, y el General de un técnico no la sustituye.
+
+S15. `skill.propose` se depreca: proponer skills deja de ser capacidad del usuario.
+
+S16. El modo simple no expone renombrar, archivar, fusionar, borrar ni configurar proyectos.
+
+## Tareas
+
+| ID | Qué | Specs |
+|---|---|---|
+| T1 | General por usuario, idempotente; resolución que ignora `instructions`/`skills` y conserva los dos techos | S1-S4, S11, S12 |
+| T2 | Rail con proyectos, «Nuevo proyecto» visible, selección que filtra hilos y worktree | S5, S6, S9, S16 |
+| T3 | Worktree sobre `ProjectResourcesPanel`; adjuntos fuera | S5, S7 |
+| T4 | Publicación en `outputs`, con la excepción de `default` | S8 |
+| T5 | **Pruebas de aislamiento** con dos usuarios del mismo rol | S4 |
+| T6 | Deprecar `skill.propose`, su allowlist y sus tests | S15 |
+| T7 | Conservar la guarda de `default`, con comentario y prueba | S14 |
+| T8 | Verificación completa (ver abajo) | todas |
+
+### T5 — matriz de aislamiento obligatoria
+
+Dos usuarios con el **mismo rol**, A y B. B crea proyecto, hilo, memoria personal, carpeta, archivo y
+artefacto. Los cuatro bloques se prueban por separado, porque **un listado filtrado y un acceso directo
+rechazado son resultados distintos**:
+
+**(a) Listados: 200, filtrados.** A lista proyectos, hilos, memorias personales, carpetas y archivos. La
+respuesta es correcta pero **no incluye nada de B**. Un listado vacío o sin los ítems de B es el resultado
+esperado; un error no lo es.
+
+**(b) Accesos directos: rechazados.** A pide por ID el proyecto de B, el hilo de B, su transcripción, sus
+artefactos, la descarga de su archivo y su memoria personal. Cada uno responde **404 o 403, nunca 200 ni
+datos de B**.
+
+**(c) Mutaciones rechazadas sin efecto.** A intenta escribir un archivo en el proyecto de B, borrar el
+proyecto de B, borrar el hilo de B y borrar la memoria de B. Todas se rechazan **y** después del intento
+se verifica que B conserva exactamente las mismas filas y el mismo contenido: contadores iguales, hash del
+archivo igual, memoria intacta.
+
+**(d) Los recursos propios siguen accesibles.** Con la misma sesión de A se verifica el caso legítimo: A
+lista, abre, sube un archivo, descarga y borra lo suyo, incluyendo un proyecto propio con la misma
+estructura que el de B. Un rechazo que además rompa el caso propio no es un aislamiento correcto.
+
+Cruce de roles: un técnico no puede atar un hilo a `default` (S14), y ningún rol obtiene por proyecto una
+herramienta que su rol no tiene (S3).
+
+### T8 — techos heredados: tres casos por nivel
+
+Se prueban en los **dos niveles** —proyecto y hilo— porque un techo puede existir en cualquiera:
+
+**(a) Ausente.** Sin la clave: no hay restricción que aplicar, el hilo resuelve el conjunto de su rol.
+
+**(b) Vacía.** `opt_in_enabled: []`: es un techo válido y excluye **todas** las herramientas opt-in. El
+hilo no gana ninguna; las del tier `default` siguen disponibles.
+
+**(c) Inválida.** Presente y corrupta — tipo erróneo, clave desconocida, JSON roto, contenido no
+interpretable: **la ejecución afectada se impide** con un error explícito y registrado. No se cae al
+conjunto del rol, ni se ignora la clave, ni se interpreta como "sin restricción".
+
+Se verifica además que los tres casos producen resultados distintos entre sí: si ausente e inválida
+resuelven lo mismo, la prueba no está midiendo nada.
+
+### T8 — verificación
+
+- Matriz T5 completa en verde, con los cuatro bloques y la integridad posterior a cada rechazo.
+- Invariancia de S3: dos proyectos distintos del mismo usuario y rol resuelven **el mismo** conjunto de
+  herramientas, salvo el techo heredado declarado.
+- S12 en los dos niveles con los tres casos por nivel: ausente, vacía e inválida.
+- S13: el bloqueo del hilo con techo se prueba por separado del techo.
+- Gate frontend íntegro: `npm ci`, `npm run build` (`tsc -b`) y `npm test`.
+- `bash scripts/test.sh quick` al iterar y **`full` al cierre**, según la política del proyecto.
+- Verificación independiente, obligatoria por tratarse de cambios de seguridad y de configuración
+  compartida: no la reemplaza el assessment nativo.
+
+## Riesgos
+
+- **S1 toca `resolve_effective_config`**, el camino de cada turno, incluidos los 29 hilos heredados.
+- **S4 es el requisito central del dueño**: la matriz de T5 con los cuatro bloques es el entregable, no un
+  extra.
+- **S12 es una trampa silenciosa y de dos filos**: ignorar un techo de proyecto parece limpieza y amplía
+  permisos igual que ignorar el del hilo. Y su peor variante es el fallback: caer al conjunto del rol ante
+  un techo ilegible reintroduce las herramientas que el techo quitaba.
+- **S13 acoplaría dos decisiones** si se implementa como una sola: el bloqueo no debe ser la forma de
+  aplicar el techo.
+- **S14 borrable por error**: parece código muerto ahora que todos tienen proyecto.
+- **S6 es acoplamiento de UI**: si seleccionar un proyecto no filtra hilos, el worktree y las
+  conversaciones quedan desincronizados.
+
+## Log
+
+L1 — «Okay, ¿y qué tal si mantenemos la lógica de los proyectos pero solamente desde una lógica
+organizacional […]? Todo lo que sea configuración de proyecto queda escondido, es decir, se pueden crear
+proyectos nuevos, pero todos los proyectos nuevos van a partir como el general. […] que pueda manejar a
+través de sus herramientas el panel de LUMAT. Así se puede crear más de un proyecto si es que llegara a
+ser necesario y todo se mantiene solamente en el sidebar de la izquierda.»
+
+L2 — «es importante que aún las memorias se guarden por usuario, que no se combinen las conversaciones que
+tiene un usuario con las de otro.»
+
+L3 — «el usuario ya no va a poder crear skills, ya no va a poder configurar prompts, el agente tiene que
+seguir leyéndolos porque por debajo nosotros vamos a estructurar el agente.»
+
+L4 — «cualquiera puede crear proyectos. Cualquier usuario, ya sea administrador o u operador. Incluso el
+técnico. Pero claro, el proyecto tiene que estar acotado a la configuración que establezcamos como
+default.»
+
+L5 — «si el proyecto test-del agente se va con toda su informacion» → ejecutado en producción el
+2026-12-09 con dump previo.
+
+L6 — «1. si, nace como proyecto por usuario.» → General propio por usuario, no compartido.
+
+L7 — Herramientas a deprecar: `skill.propose`. Herramienta faltante detectada: mergear dos clientes, que
+el panel sí permite y el asistente no tiene. Anotado, no se implementa acá.
+
+L8 — Correcciones del dueño sobre esta spec: «Configuración común no significa permisos iguales […] para
+el mismo usuario y rol, cambiar de proyecto no modifica la configuración del agente ni sus permisos.» ·
+«El aislamiento necesita pruebas explícitas […] con dos usuarios del mismo rol que ninguno puede listar,
+abrir o modificar proyectos, conversaciones, memorias personales, archivos y artefactos del otro, incluso
+usando sus IDs directamente.» · «Falta definir cómo se utilizan los proyectos adicionales […] Pondría
+“Nuevo proyecto” como acción visible en la sección Proyectos, no escondido en el menú de una fila.» ·
+«Conservar datos no equivale a conservar comportamiento […] Debe explicitar qué ocurre con instrucciones,
+skills y políticas anteriores, incluyendo las políticas guardadas en el hilo […] Retirar restricciones
+particulares no debe ampliar permisos inadvertidamente […] los hilos heredados default permanecen sin
+carpeta; S6 no debería prometerles publicación en outputs.»
+
+L9 — Segunda ronda de correcciones: «corregí la protección de las políticas heredadas de proyecto, no solo
+las de hilo» · «distingí listados filtrados de accesos directos rechazados en T5» · «comprobación de que
+las mutaciones rechazadas no alteran datos y que los recursos propios siguen accesibles» · «aclarar también
+por qué conservar el techo de un hilo requiere bloquearlo: son decisiones distintas» · «No amplíes el
+alcance ni rediseñes el resto.»
+
+L10 — Tercera ronda: «Corregí el fallback de S12: una política presente pero ilegible debe impedir la
+ejecución afectada, nunca recuperar todas las herramientas del rol» · «Agregá pruebas para política
+ausente, vacía e inválida» · «Reconciliá S1/S11 con la conservación de techos heredados, explicitá esa
+excepción en S3 y corregí la doble negación sobre crear políticas.»

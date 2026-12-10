@@ -38,6 +38,10 @@ class ProjectCreateRequest(BaseModel):
 def projects_list(
     session: Session = Depends(get_db), current: User = Depends(require_agent_surface_json)
 ) -> dict:
+    # First use of the organizational surface: every user owns one General folder (S4).
+    # Provisioning is idempotent, so a repeated listing creates nothing.
+    project_service.ensure_general(session, current.id)
+    session.flush()
     return {"projects": [to_project_dict(project) for project in session.scalars(select(Project).where(Project.owner_id == current.id).order_by(Project.slug))]}
 
 

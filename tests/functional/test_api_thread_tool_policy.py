@@ -14,7 +14,9 @@ def _seed_thread(owner_id, *, slug="policy-project", policy=None, state=None):
         project = Project(
             slug=slug, name="Policy Project", purpose="Thread tool policy test",
             purpose_embedding=[0.0] * 384, owner_id=owner_id,
-            config={"tool_policy": {"opt_in_enabled": policy or []}},
+            # No policy keyword means no inherited project ceiling at all (S12); an
+            # explicit list — including an empty one — is a ceiling that only subtracts.
+            config={} if policy is None else {"tool_policy": {"opt_in_enabled": policy}},
         )
         session.add(project)
         session.flush()
@@ -140,3 +142,17 @@ def test_put_policy_is_effective_for_next_turn(client, make_user):
         effective = resolve_effective_config(session, thread, UserRole.OPERADOR)
     assert "web.fetch" in effective.tools_whitelist
     assert "web.search" not in effective.tools_whitelist
+
+
+def test_thread_policy_cannot_widen_the_project_ceiling(client, make_user):
+    """S12: the two ceilings intersect, so a thread cannot restore a tool the project removed."""
+    owner = make_user("policy-ceiling-owner", "policy-pass")
+    thread_id = _seed_thread(owner, policy=["web.search"])
+    _login(client, "policy-ceiling-owner")
+
+    response = client.put(
+        f"/panel/api/chat/threads/{thread_id}/tool-policy", json={"opt_in_enabled": ["web.fetch"]}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["opt_in_enabled"] == []

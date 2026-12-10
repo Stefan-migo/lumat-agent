@@ -49,7 +49,7 @@ def _pinned_thread(client, make_user, monkeypatch, tmp_path, username, slug):
         set_thread_resources(
             session,
             thread,
-            ThreadResources(project_files=[file["id"]], skills=["local-skill"]),
+            ThreadResources(project_files=[file["id"]]),
         )
         session.commit()
     get_settings.cache_clear()
@@ -70,10 +70,11 @@ def test_assemble_context_surfaces_a_compact_pinned_reference(client, make_user,
     assert reference.startswith("<pinned_resources>")
     assert "notes.txt" in reference
     assert "plan-1" not in reference
-    assert "local-skill" in reference
+    # S1: a project skill is not part of the turn's index, so it never reaches context.
+    assert "local-skill" not in reference
     assert "HELLO-CONTENT" not in reference
     assert "BODY-MARKER" not in reference
-    assert assembled["effective"]["pinned_skills"] == ["local-skill"]
+    assert assembled["effective"]["pinned_skills"] == []
 
 
 def test_no_pinned_reference_when_nothing_is_pinned(client, make_user, monkeypatch, tmp_path):
@@ -93,20 +94,28 @@ def test_no_pinned_reference_when_nothing_is_pinned(client, make_user, monkeypat
 
 
 def test_pinned_skills_are_declared_for_the_responder():
+    from app.services.prompts import load_assistant_config
+    from app.services.skills import global_skill_index
+
+    global_skill = next(
+        skill for skill in global_skill_index(load_assistant_config()) if skill.name == "memoria-tukulpan"
+    )
     effective = {
         "project_id": None,
         "instructions": "",
         "tools_whitelist": [],
         "skills_index": [
-            {"name": "local-skill", "description": "Local", "scope": "project", "path": None, "body": "BODY-MARKER"},
+            {
+                "name": global_skill.name, "description": global_skill.description,
+                "scope": global_skill.scope, "path": global_skill.path, "body": global_skill.body,
+            },
         ],
-        "pinned_skills": ["local-skill"],
+        "pinned_skills": [global_skill.name],
     }
     state = {"effective": effective, "plan": {"kind": "respond"}, "content": "hola"}
 
     guarded = nodes.guardrails(state)
 
-    assert "local-skill" in guarded["guardrails"]["skills"]
+    assert global_skill.name in guarded["guardrails"]["skills"]
     skill_context = nodes._skill_context({**state, **guarded})
-    assert "local-skill" in skill_context
-    assert "BODY-MARKER" in skill_context
+    assert global_skill.name in skill_context
