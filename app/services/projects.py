@@ -205,17 +205,22 @@ def ensure_general(session: Session, owner_id: int) -> models.Project:
 
     Idempotent: a repeated first use finds the row, and two concurrent first uses
     converge through the owner-scoped unique index instead of duplicating the folder.
+
+    Provisioning never embeds anything. The folder is organizational, its purpose only
+    exists because the column is required, and `_semantic_candidates` excludes it by
+    slug, so a zero vector carries exactly the information it needs. Calling the local
+    embedder here would make the first `GET /projects` of a user fail whenever that
+    model was unavailable, taking every project the user already had down with it.
     """
     existing = find_general(session, owner_id)
     if existing is not None:
         return existing
-    embedding, _ = kb.embed_texts([GENERAL_PURPOSE])
     project = models.Project(
         owner_id=owner_id,
         slug=GENERAL_SLUG,
         name=GENERAL_NAME,
         purpose=GENERAL_PURPOSE,
-        purpose_embedding=embedding[0],
+        purpose_embedding=[0.0] * kb.EMBED_DIMS,
         status=models.ProjectStatus.ACTIVE,
     )
     try:
