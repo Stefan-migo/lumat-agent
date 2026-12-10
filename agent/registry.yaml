@@ -104,7 +104,6 @@ assistant:
     - project_file.save
     - project_file.update
     - view_image
-    - skill.propose
     - artifact.save
     - artifact.pdf
     - artifact.update

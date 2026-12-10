@@ -866,44 +866,14 @@ def test_step_two_write_plan_gets_its_own_approval(monkeypatch):
     assert result["approval"]["tool"] == "automation.create_rule"
 
 
-def test_global_skill_name_collision_is_audited_and_never_issues_approval(monkeypatch):
-    audited = []
-    monkeypatch.setattr("app.chat.assistant.nodes._effective_tools", lambda _state: {"skill.propose"})
-    monkeypatch.setattr("app.chat.assistant.nodes.record_audit", lambda *args, **kwargs: audited.append(kwargs))
-    state = _tool_state(
-        session=object(),
-        plan={"kind": "tool", "tool": "skill.propose", "arguments": {
-            "name": "memoria-tukulpan", "description": "D", "body": "B",
-        }},
-    )
-
-    result = guardrails(state)
-
-    assert result["status"] == "completed"
-    assert result["approval"] is None
-    assert result["guardrails"]["decision"] == "skill_shadow_refused"
-    assert audited[0]["action"] == "skill.propose.rejected"
-
-
-def test_valid_skill_proposal_is_gated_by_existing_approval_flow(monkeypatch):
-    monkeypatch.setattr("app.chat.assistant.nodes._effective_tools", lambda _state: {"skill.propose"})
-    state = _tool_state(plan={
-        "kind": "tool", "tool": "skill.propose",
-        "arguments": {"name": "local-guide", "description": "Project guide", "body": "Use grounded data."},
-    })
-
-    result = guardrails(state)
-
-    assert result["status"] == "approval_pending"
-    assert result["approval"]["status"] == "pending"
-    assert result["approval"]["tool"] == "skill.propose"
-
-
-def test_rejecting_skill_proposal_audits_without_executing(monkeypatch):
+def test_rejecting_a_class_a_write_audits_without_executing(monkeypatch):
     from app.chat.assistant.approval import issue_approval
     from app.services import agent_chat
 
-    plan = {"tool": "skill.propose", "arguments": {"name": "local", "description": "D", "body": "B"}}
+    plan = {
+        "tool": "automation.create_rule",
+        "arguments": {"recipe_id": "appointment_confirmation", "parameters": {"channel": "whatsapp"}},
+    }
     approval = issue_approval(plan)
     audits = []
     message = SimpleNamespace(status="processed")
@@ -927,7 +897,7 @@ def test_rejecting_skill_proposal_audits_without_executing(monkeypatch):
 
     assert result is message
     assert message.status == "rejected"
-    assert [item["action"] for item in audits] == ["internal_chat.approval_rejected", "skill.propose.rejected"]
+    assert [item["action"] for item in audits] == ["internal_chat.approval_rejected"]
 
 
 def test_graph_pauses_step_two_class_a_write_for_its_own_approval(monkeypatch):

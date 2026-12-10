@@ -44,7 +44,7 @@ def test_tecnico_lumat_narrows_the_technician_tool_set(repo_root):
     assert "kb.retrieve" in tools
     assert "appointments.upcoming" in tools
     assert tools.isdisjoint({"project.create", "project.rename", "project.archive", "project.merge"})
-    assert tools.isdisjoint({"skill.propose", "planning.open"})
+    assert tools.isdisjoint({"planning.open"})
 
 
 def test_kb_retrieve_is_allowed_for_the_tecnico_role():

@@ -45,7 +45,6 @@ DEFAULT_TOOLS = {
     "artifact.pdf",
     "artifact.update",
     "artifact.delete",
-    "skill.propose",
 }
 
 OPT_IN_TOOLS = {
