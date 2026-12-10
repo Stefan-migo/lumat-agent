@@ -80,8 +80,9 @@ dos ampliaría lo que un hilo puede hacer. Por lo tanto:
   el conjunto completo del rol: eso reintroduciría justamente las herramientas que el techo quitaba. El
   resultado es un error explícito y registrado, no una degradación silenciosa;
 - **un techo ausente no es un techo ilegible.** Ausente significa que no hay restricción que aplicar, y el
-  hilo resuelve el conjunto de su rol. Un `tool_policy` presente y **vacío** sí es un techo válido: no
-  habilita ninguna herramienta opt-in;
+  hilo resuelve el conjunto de su rol. Un `tool_policy` presente y **vacío** —`{}`, sin la clave
+  `opt_in_enabled`, o `opt_in_enabled: []`— sí es un techo válido: no habilita ninguna herramienta
+  opt-in, y las herramientas normales autorizadas al rol siguen disponibles;
 - los techos heredados dejan de aplicar solo con una acción explícita, auditada y por proyecto o por hilo.
 
 S13. **Techo y bloqueo son decisiones distintas.** Aplicar el techo de un hilo (S12) protege permisos: no
@@ -144,8 +145,8 @@ Se prueban en los **dos niveles** —proyecto y hilo— porque un techo puede ex
 
 **(a) Ausente.** Sin la clave: no hay restricción que aplicar, el hilo resuelve el conjunto de su rol.
 
-**(b) Vacía.** `opt_in_enabled: []`: es un techo válido y excluye **todas** las herramientas opt-in. El
-hilo no gana ninguna; las del tier `default` siguen disponibles.
+**(b) Vacía.** `{}` y `opt_in_enabled: []`: es un techo válido y excluye **todas** las herramientas
+opt-in. El hilo no gana ninguna; las del tier `default` siguen disponibles.
 
 **(c) Inválida.** Presente y corrupta — tipo erróneo, clave desconocida, JSON roto, contenido no
 interpretable: **la ejecución afectada se impide** con un error explícito y registrado. No se cae al
@@ -280,3 +281,10 @@ pendiente de decisión del dueño junto con la consulta de impacto sobre filas e
 
 Gates de cierre: backend `pytest tests/` exit 0 y frontend `npm ci` → `npm run build` (`tsc -b`) →
 `npm test` con 126 archivos / 1616 tests, ambos sobre el árbol final.
+
+L14 — Decisión del dueño sobre la política vacía (2026-12-10), confirmada y aplicada en proyecto e hilo:
+ausente = sin restricción adicional al rol; `tool_policy: {}` y `opt_in_enabled: []` = techo vacío de
+opt-in, con las herramientas normales autorizadas al rol intactas; presente e inválida = ejecución
+afectada rechazada con error explícito; los dos techos se intersectan y ninguno amplía permisos. No se
+reescriben políticas almacenadas ni se hace migración de datos. Cierra la ambigüedad que quedaba abierta
+en L12/L13.

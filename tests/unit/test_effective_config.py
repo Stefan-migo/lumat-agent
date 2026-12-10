@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from app.chat.assistant.tools.registry import TOOL_REGISTRY
 from app.models import UserRole
 from app.services.prompts import load_assistant_config
 from app.services.project_config import ToolCeilingUnreadable, resolve_effective_config
@@ -221,6 +222,34 @@ def test_project_ceiling_empty_excludes_every_opt_in_tool():
     assert set(effective.tools_whitelist) == DEFAULT_TOOLS
 
 
+# L14: a policy object present without `opt_in_enabled` is an empty ceiling, not an
+# absent one, so it excludes every opt-in tool and keeps the role's default tier.
+
+
+@pytest.mark.parametrize("level", ["project", "thread"])
+@pytest.mark.parametrize("empty_policy", [{}, {"opt_in_enabled": []}])
+def test_keyless_policy_object_is_an_empty_ceiling_at_either_level(level, empty_policy):
+    kwargs = {"config": {"tool_policy": empty_policy}} if level == "project" else {
+        "config": {},
+        "assistant_state": {"tool_policy": empty_policy},
+    }
+
+    effective = resolve(proyecto="workspace", **kwargs)
+
+    assert set(effective.tools_whitelist) == DEFAULT_TOOLS
+
+
+def test_keyless_policy_object_keeps_a_non_admin_roles_own_default_tools():
+    absent = resolve(proyecto="workspace", config={}, role=UserRole.TECNICO)
+    empty = resolve(proyecto="workspace", config={"tool_policy": {}}, role=UserRole.TECNICO)
+
+    role_defaults = {name for name in absent.tools_whitelist if TOOL_REGISTRY[name].tier == "default"}
+
+    assert set(empty.tools_whitelist) == role_defaults
+    assert role_defaults < set(absent.tools_whitelist)
+    assert not {name for name in empty.tools_whitelist if TOOL_REGISTRY[name].tier == "opt_in"}
+
+
 def test_thread_ceiling_absent_applies_no_restriction():
     effective = resolve(proyecto="workspace", config={}, assistant_state={})
 
@@ -301,9 +330,14 @@ def test_uninterpretable_project_config_refuses_the_run():
 
 def test_the_three_ceiling_outcomes_stay_distinct():
     absent = set(resolve(proyecto="workspace", config={}).tools_whitelist)
-    empty = set(resolve(proyecto="workspace", config={"tool_policy": {"opt_in_enabled": []}}).tools_whitelist)
+    keyless = set(resolve(proyecto="workspace", config={"tool_policy": {}}).tools_whitelist)
+    empty_list = set(resolve(proyecto="workspace", config={"tool_policy": {"opt_in_enabled": []}}).tools_whitelist)
+    thread_keyless = set(resolve(
+        proyecto="workspace", config={}, assistant_state={"tool_policy": {}},
+    ).tools_whitelist)
     with pytest.raises(ToolCeilingUnreadable):
         resolve(proyecto="workspace", config={"tool_policy": {"opt_in_enabled": "broken"}})
 
-    assert empty < absent
-    assert absent - empty == OPT_IN_TOOLS
+    assert keyless == empty_list == thread_keyless
+    assert empty_list < absent
+    assert absent - empty_list == OPT_IN_TOOLS

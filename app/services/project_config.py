@@ -127,6 +127,10 @@ def read_tool_ceiling(container: object, *, level: str, subject: str) -> frozens
     no longer has is simply a restriction that constrains nothing. Retiring a tool —
     `skill.propose` in S15 — must never turn every stored ceiling that mentioned it
     into a corrupt one and refuse those threads.
+
+    A present policy object without ``opt_in_enabled`` is an empty ceiling of opt-in
+    tools, exactly like ``opt_in_enabled: []`` (L14): it enables no opt-in tool and the
+    role's ``default``-tier tools stay. Only an absent key means no restriction at all.
     """
     if container is None:
         return None
@@ -141,8 +145,9 @@ def read_tool_ceiling(container: object, *, level: str, subject: str) -> frozens
     if unknown_keys:
         raise _ceiling_unreadable(level, subject, f"unknown key(s): {', '.join(unknown_keys)}")
     if "opt_in_enabled" not in raw:
-        # A policy object without the key keeps today's full opt-in set: it removes nothing.
-        return frozenset(_default_opt_in_tools())
+        # An empty policy object is a valid ceiling that enables no opt-in tool (L14);
+        # it is never "no restriction", which is the absent-key case above.
+        return frozenset()
     names = raw["opt_in_enabled"]
     if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
         raise _ceiling_unreadable(level, subject, "opt_in_enabled must be a list of tool names")
