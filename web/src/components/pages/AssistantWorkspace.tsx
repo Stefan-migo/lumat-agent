@@ -278,6 +278,10 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     return general ? [general, ...rest] : rest;
   }, [activeProjects]);
   const simpleProject = projects.find((project) => project.slug === simpleProjectSlug);
+  // An archived project keeps a readable worktree and offers no write control there (S5,
+  // S6). It stays selected because it is the open thread's own space; the rail never
+  // reactivates it, and the projects block keeps listing active projects only.
+  const simpleProjectArchived = simpleProject?.status === "archived";
   useEffect(() => {
     let current = true;
     const refresh = async () => {
@@ -663,7 +667,10 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
                 folder (S8): the worktree says so instead of promising one. */}
             {projectsData.state !== "loading" && !simpleProject ? <EmptyState title="Sin carpeta" description="Este espacio no tiene carpeta asociada." /> : null}
             {projectsData.state === "error" || projectsData.state === "denied" ? <StateMessage tone="danger" role="alert" title="No pudimos cargar los archivos del proyecto" /> : null}
-            {simpleProject ? <ProjectResourcesPanel project={simpleProject} expanded variant="files" onOpenFile={setViewerFile} /> : null}
+            {/* The worktree belongs to the selected project, so it is keyed by it: a slow
+                answer for another project cannot paint its files under this one, the
+                same guarantee the thread list carries with its project (S6). */}
+            {simpleProject ? <ProjectResourcesPanel key={simpleProject.slug} project={simpleProject} expanded variant="files" readOnly={simpleProjectArchived} onOpenFile={setViewerFile} /> : null}
           </section>
           <button type="button" className="assistant-workspace__simple-link" onClick={() => { setSimpleNavOpen(false); setUserMemoriesOpen(true); }}><Icon icon={BrainCircuit} size="sm" /><span>Memoria</span><Icon icon={ChevronRight} size="sm" /></button>
         </aside>

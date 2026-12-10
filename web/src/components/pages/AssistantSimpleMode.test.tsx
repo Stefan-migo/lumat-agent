@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { preserveAssistantModeParam } from "../domain/assistantTabs";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { AgentChat } from "./AgentChat";
 
 vi.mock("../../api", async (importOriginal) => ({
@@ -463,6 +464,170 @@ describe("assistant simple mode (operator)", () => {
     expect(screen.getByRole("button", { name: "General" })).toHaveAttribute("aria-pressed", "false");
     expect(await screen.findByText("presupuesto.pdf")).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith("/panel/api/chat/threads?limit=20&proyecto=ops", expect.anything());
+  });
+
+  it("R4 — an archived project's worktree reads its files and offers no write control", async () => {
+    // Opening a thread of an archived project selects it in the rail, and the rail's
+    // projects block only lists active ones. The worktree still shows that project,
+    // because it is the thread's own space: it reads, and it writes nothing.
+    window.history.pushState({}, "", "/panel/app/chat?thread_id=9");
+    const createObjectURL = vi.fn(() => "blob:test-download");
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, value: createObjectURL });
+    Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: vi.fn() });
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General"), { ...project(2, "ops", "Operaciones"), status: "archived" }] });
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url.endsWith("/projects/ops/files/41/download")) return new Response(new Blob(["bytes"]), { status: 200 });
+      if (url.endsWith("/projects/ops/files")) return jsonResponse({ files: [file(41, 2, "presupuesto.pdf")] });
+      if (url.endsWith("/projects/ops/folders")) return jsonResponse({ folders: [{ id: 7, project_id: 2, parent_id: null, name: "Informes", created_at: null }] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse(threadResponse({ thread: { id: 9, proyecto: "ops" } }));
+    });
+
+    render(<AgentChat role="operador" threadId={9} />);
+
+    // Reading stays: the archived project's own folder and file are listed …
+    expect(await screen.findByText("presupuesto.pdf")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Informes/ })).toBeInTheDocument();
+
+    // No control that writes is offered: no upload, no new folder, no replace, no delete.
+    expect(screen.queryByRole("button", { name: "Subir archivo" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Acciones de archivos" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Acciones de carpeta/ })).not.toBeInTheDocument();
+    expect(document.querySelector('.assistant-project-resources input[type="file"]')).toBeNull();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Acciones de presupuesto.pdf" }));
+    expect(await screen.findByRole("menuitem", { name: "Abrir" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Descargar" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Eliminar archivo" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Crear carpeta" })).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    // … and downloading the owner's own content is a read path that still works.
+    await user.click(screen.getByRole("button", { name: "Acciones de presupuesto.pdf" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Descargar" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/panel/api/projects/ops/files/41/download", expect.anything()));
+
+    // The state is explicit instead of looking broken.
+    const worktree = document.querySelector(".assistant-workspace__simple-worktree")!;
+    expect(worktree).toHaveTextContent(/archivado/i);
+
+    // Opening the thread never reactivates the project.
+    expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining("reactivate"), expect.anything());
+  });
+
+  it("R4 — an active project's worktree keeps every write control", async () => {
+    // Control twin for the test above: the same worktree with an active project keeps
+    // its upload, new-folder, replace and delete paths, so their absence in the
+    // archived state is a real state and not a fixture that never rendered them.
+    window.history.pushState({}, "", "/panel/app/chat?thread_id=9");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General"), project(2, "ops", "Operaciones")] });
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url.endsWith("/projects/ops/files")) return jsonResponse({ files: [file(41, 2, "presupuesto.pdf")] });
+      if (url.endsWith("/projects/ops/folders")) return jsonResponse({ folders: [{ id: 7, project_id: 2, parent_id: null, name: "Informes", created_at: null }] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse(threadResponse({ thread: { id: 9, proyecto: "ops" } }));
+    });
+
+    render(<AgentChat role="operador" threadId={9} />);
+
+    expect(await screen.findByText("presupuesto.pdf")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Subir archivo" })).toBeInTheDocument();
+    expect(document.querySelector('.assistant-project-resources input[type="file"]')).not.toBeNull();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Acciones de archivos" }));
+    expect(await screen.findByRole("menuitem", { name: "Crear carpeta" })).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menuitem", { name: "Crear carpeta" })).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: "Acciones de presupuesto.pdf" }));
+    expect(await screen.findByRole("menuitem", { name: "Eliminar archivo" })).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menuitem", { name: "Eliminar archivo" })).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: "Acciones de carpeta Informes" }));
+    expect(await screen.findByRole("menuitem", { name: "Subir aquí" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Eliminar carpeta" })).toBeInTheDocument();
+  });
+
+  it("R4 — a worktree keyed to its project never paints the previous project's files", async () => {
+    // The worktree belongs to the selected project, like the thread list belongs to it.
+    // A slow answer for project A cannot land under project B: the tree carries its
+    // project, so switching selection drops A's pane instead of repainting it.
+    const pendingReload: Array<(response: Response) => void> = [];
+    let generalReads = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General"), project(2, "ops", "Operaciones")] });
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url === "/panel/api/projects/general/files" && init?.method === "POST") return jsonResponse({ file: file(31, 1, "carta.pdf") }, 201);
+      if (url === "/panel/api/projects/general/files") {
+        generalReads += 1;
+        // The first read answers; the reload a write triggers stays in flight.
+        return generalReads === 1 ? jsonResponse({ files: [] }) : new Promise<Response>((resolve) => { pendingReload.push(resolve); });
+      }
+      if (url.endsWith("/projects/ops/files")) return jsonResponse({ files: [file(41, 2, "presupuesto.pdf")] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse(threadResponse({ thread: { id: 4, proyecto: "general" } }));
+    });
+
+    render(<AgentChat role="operador" threadId={4} />);
+    await waitFor(() => expect(generalReads).toBe(1));
+    await waitFor(() => expect(document.querySelector('.assistant-project-resources input[type="file"]')).not.toBeNull());
+
+    // A write into project A triggers a tree reload that has not answered yet.
+    fireEvent.change(document.querySelector('.assistant-project-resources input[type="file"]')!, {
+      target: { files: [new File(["%PDF"], "carta.pdf", { type: "application/pdf" })] },
+    });
+    await waitFor(() => expect(pendingReload.length).toBe(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Operaciones" }));
+    expect(await screen.findByText("presupuesto.pdf")).toBeInTheDocument();
+
+    // A's late answer belongs to A, and Operaciones is the selection.
+    pendingReload[0](jsonResponse({ files: [file(31, 1, "carta.pdf")] }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(screen.queryByText("carta.pdf")).not.toBeInTheDocument();
+    expect(screen.getByText("presupuesto.pdf")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Operaciones" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("R4 — a file list that lands after another project was selected never paints under it", async () => {
+    // The read path answers asynchronously too. The pane belongs to the selection, so an
+    // answer for the project the owner already left is dropped, not rendered.
+    const pendingGeneral: Array<(response: Response) => void> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General"), project(2, "ops", "Operaciones")] });
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url === "/panel/api/projects/general/files") return new Promise<Response>((resolve) => { pendingGeneral.push(resolve); });
+      if (url.endsWith("/projects/ops/files")) return jsonResponse({ files: [file(41, 2, "presupuesto.pdf")] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse(threadResponse({ thread: { id: 4, proyecto: "general" } }));
+    });
+
+    render(<AgentChat role="operador" threadId={4} />);
+    await waitFor(() => expect(pendingGeneral.length).toBe(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Operaciones" }));
+    expect(await screen.findByText("presupuesto.pdf")).toBeInTheDocument();
+
+    // General answers last, without the right to paint in Operaciones' pane.
+    pendingGeneral[0](jsonResponse({ files: [file(31, 1, "carta.pdf")] }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(screen.queryByText("carta.pdf")).not.toBeInTheDocument();
+    expect(screen.getByText("presupuesto.pdf")).toBeInTheDocument();
   });
 
   it("S9 — any role creates a project with a name only", async () => {

@@ -420,6 +420,15 @@ state, and an unknown value falls back to the role default.
   remove a file, expand a folder. Thread attachments never appear there; the files of a thread stay in
   the thread. A space with no folder — the inherited `default` memory — shows a `Sin carpeta` empty
   state instead of promising a worktree.
+- The worktree belongs to the selected project and is keyed by it, so a slow answer for another project
+  never paints its files under this one. It is the same guarantee the thread list carries with the
+  project it belongs to.
+- A selected project that is archived (`status: "archived"`) keeps a **read-only** worktree instead of
+  disappearing from it: folders and files still list, open and download the owner's own content, while
+  upload, replace, a new folder and any delete are hidden rather than disabled, and one line of copy
+  plus a `Solo lectura` badge names the state so it does not read as broken. Opening a thread of an
+  archived project selects that project this way; it never reactivates it, and the projects block keeps
+  listing active projects only.
 - No project keeps a rename, archive, merge, delete or configure affordance in this mode: those live in
   the classic administration page and are not reachable from the rail.
 - A thread that stores its own tool selection (`inherited === false`) is not run here: show one notice
@@ -813,7 +822,8 @@ Known convergence work:
 - [ ] Navigation matches the shipped information architecture and role access.
 - [ ] The assistant's simple mode (`operador`) keeps its three rail sections — threads, organizational
       projects and the selected project's worktree — names no context, skill or policy, and offers no
-      project, skills or tool-selection control; `?modo=clasico` restores the classic view.
+      project, skills or tool-selection control; an archived project's worktree is read-only and says
+      so; `?modo=clasico` restores the classic view.
 - [ ] Dashboard metrics come from verified product data.
 - [ ] Emergency, handoff, reply-window, spend-limit, and permission states are explicit.
 - [ ] Raw backend state names are translated for users.
