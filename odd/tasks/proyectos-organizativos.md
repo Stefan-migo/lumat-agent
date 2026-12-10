@@ -260,3 +260,23 @@ Huecos declarados y **no** hechos: aserciones vacuas del bloque (a) de T5 y el s
 (R2-002, R2-003, R3-002, R4-archived-project-worktree, R4-simple-thread-list-race); `R2-001` discute la
 letra de S12 sobre `tool_policy` presente y vacío. En `R2-003` la afirmación de un import muerto es
 falsa: `Button` se usa en el reintento del catálogo.
+
+L13 — Ronda de corrección acotada (2026-12-10). `6e425c0fe`: la lista de hilos del rail simple
+lleva su proyecto y cada pedido una generación, así que una respuesta tardía no pisa la selección
+actual y no se ven hilos de un proyecto bajo otro. `f4470f56b`: el General archivado se reaviva en
+su propia fila por el camino auditado (`project.reactivate`, actor `system`), conservando id y
+contenido, sin escribir cuando ya está activo; el bloque (a) de T5 deja de tener aserciones vacuas
+(proyecto propio con carpeta y archivo, más el caso de slug `general` compartido) y el snapshot del
+bloque (c) incluye `ProjectFolder`; regresiones nuevas para carrera de dos primeros usos con
+barrera, provisioning sin embedder y consistencia whitelist/registro por rol. Falsificación rehecha
+por el padre: con el filtro de dueño roto, (a) pasa a rojo.
+
+Tercera revisión nativa `review-49a2cf5468257eba`: **aprobada y acreditada** sin corrección.
+Advisories abiertos: `R3-ARCHIVE-CONCURRENCY` (dos reavivaciones concurrentes pueden duplicar la
+entrada de auditoría, sin daño de datos), `R3-ARCHIVE-WINDOW` (la garantía de S4 no se cumple en el
+camino de creación de hilo hasta que un listado reaviva la fila) y `R3-EMBEDDER-REVIVAL` (falta el
+caso de reavivación con el embedder caído). Semántica de `tool_policy: {}` **sin modificar**,
+pendiente de decisión del dueño junto con la consulta de impacto sobre filas existentes.
+
+Gates de cierre: backend `pytest tests/` exit 0 y frontend `npm ci` → `npm run build` (`tsc -b`) →
+`npm test` con 126 archivos / 1616 tests, ambos sobre el árbol final.
