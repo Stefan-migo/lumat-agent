@@ -288,3 +288,24 @@ opt-in, con las herramientas normales autorizadas al rol intactas; presente e in
 afectada rechazada con error explícito; los dos techos se intersectan y ninguno amplía permisos. No se
 reescriben políticas almacenadas ni se hace migración de datos. Cierra la ambigüedad que quedaba abierta
 en L12/L13.
+
+L15 — Unidad de cierre (2026-12-10). `5733a669d`: L14 aplicado en `read_tool_ceiling` (`{}` y
+`opt_in_enabled: []` son techo vacío; ausente sigue sin restricción; inválida rechaza). `f7a25acf2`:
+crear una conversación en General lo reaviva sin listado previo (`projects.thread_context`, sólo para
+el General; un proyecto archivado no-General sigue rechazando), la reavivación toma la fila bajo
+`with_for_update` y re-lee el estado, así que dos recuperaciones convergen con una sola auditoría
+`project.reactivate`, y no usa el embedder en ninguno de los dos caminos. `2a9612524`: tres regresiones
+más — un bind a un proyecto inexistente no provisiona nada, reavivar un General no toca la fila
+homónima de otro dueño, y un `{}` guardado sobrevive a cualquier escritura de estado del hilo.
+
+Recorrido verificado en navegador sobre el código final (vite en 5174 contra el API en 8011 y una base
+efímera migrada): con el General **archivado** y sin listado previo, `POST /chat/threads
+{"proyecto":"general"}` → 201 y la misma fila vuelve a `active`; en el panel, el rail muestra General
+en Proyectos (reavivado por el listado, +1 auditoría), «Nuevo proyecto» crea «Demo Clientes», la
+selección mueve el encabezado y el worktree a DEMO CLIENTES, y una conversación nueva nace en el
+proyecto seleccionado (`proyecto = demo-clientes`).
+
+Revisión nativa `review-578293dbd162c962`: aprobada y acreditada, sin hallazgos. Verificación
+independiente: las cinco afirmaciones sostienen; ningún camino amplía permisos ni toca datos ajenos.
+Seguimiento explícito, fuera de esta unidad por decisión del dueño: `PATCH /chat/threads/{id}` sigue
+rechazando un General archivado (A1), los textos secundarios del rail y retirar el bloqueo visual S13.
