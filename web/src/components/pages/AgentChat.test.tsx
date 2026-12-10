@@ -867,7 +867,7 @@ describe("AgentChat", () => {
         thread: {
           ...makeThread(),
           active_run_id: "run",
-          current_plan: { tool: "skill.propose", arguments: { name: "calefont", description: "Guía del proyecto", body: "Usa solo evidencia local." }, status: "pending" },
+          current_plan: { tool: "agenda.create", arguments: { cliente: "calefont", nota: "Usa solo evidencia local." }, status: "pending" },
           assistant_state: {
             approval: { token: "token", status: "pending" },
             events: [{ evidence: [{ tool: "agenda", status: "completed", detail: "Creado" }] }],
@@ -885,8 +885,10 @@ describe("AgentChat", () => {
     expect(message).toContainElement(screen.getByRole("button", { name: "Aprobar" }));
     expect(message.querySelector("details")).toBeTruthy();
     expect(message).toHaveTextContent("calefont");
-    expect(message).toHaveTextContent("Guía del proyecto");
     expect(message).toHaveTextContent("Usa solo evidencia local.");
+    // S15: proposing skills is not a user capability any more, so a plan carries no
+    // bespoke skill-proposal card even when an old plan names that tool.
+    expect(message).not.toHaveTextContent("Propuesta de habilidad");
   });
 
   it("keeps processing until the SSE stream closes", async () => {
@@ -1895,7 +1897,9 @@ describe("AgentChat", () => {
   });
 
   it("hides the handoff control from a non-admin", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({
+    // The simple rail lists projects and threads too, so every request needs its own
+    // response: a single mocked `Response` can be read only once.
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({
       thread: {
         ...makeThread(),
         assistant_state: {

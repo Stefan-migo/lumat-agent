@@ -60,7 +60,7 @@ import { SearchInput } from "../primitives/SearchInput";
 import { AssistantWorkspace } from "./AssistantWorkspace";
 import { assistantFileIcon } from "./assistantFileIcon";
 import { useStickToBottom } from "../domain/useStickToBottom";
-import { resolveAssistantMode } from "../domain/assistantTabs";
+import { GENERAL_PROJECT_SLUG, resolveAssistantMode } from "../domain/assistantTabs";
 import "./AgentChat.css";
 
 export const COMMAND_CENTER_BREAKPOINTS = {
@@ -158,7 +158,6 @@ export function PlanCard({
     consumed: "Aprobado",
     completed: "Completado",
   }[plan.status ?? ""] ?? "Propuesto";
-  const skillProposal = plan.tool === "skill.propose" ? plan.arguments ?? {} : null;
   const projectDecision = approval?.project_decision;
   const decisionOptions = projectDecision ? [
     ...(projectDecision.options?.includes("selected_slug") ? (projectDecision.candidates ?? []).map((candidate) => ({
@@ -183,16 +182,9 @@ export function PlanCard({
 
   return (
     <Card title="Plan de acción" className="assistant-chat__plan-card">
-      {skillProposal ? (
-        <section aria-label="Propuesta de habilidad">
-          <h3>Propuesta de habilidad</h3>
-          <dl>
-            <dt>Nombre</dt><dd>{displayArgumentValue(skillProposal.name)}</dd>
-            <dt>Descripción</dt><dd>{displayArgumentValue(skillProposal.description)}</dd>
-            <dt>Vista previa</dt><dd>{displayArgumentValue(skillProposal.body)}</dd>
-          </dl>
-        </section>
-      ) : <dl>
+      {/* A retired tool has no bespoke card: `skill.propose` no longer exists (S15), so
+          every plan renders through the same tool/arguments grammar. */}
+      <dl>
         <dt>Herramienta</dt>
         <dd>{plan.tool || "Respuesta del asistente"}</dd>
         <dt>Argumentos</dt>
@@ -210,7 +202,7 @@ export function PlanCard({
             "—"
           )}
         </dd>
-      </dl>}
+      </dl>
       <Badge tone={pending ? "warning" : plan.status === "rejected" ? "danger" : "success"}>
         {label}
       </Badge>
@@ -381,6 +373,9 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   const [projectActionLoading, setProjectActionLoading] = useState(false);
   const [projectActionError, setProjectActionError] = useState<string | null>(null);
   const [projectSearch, setProjectSearch] = useState("");
+  // T2 (S5, S6): the simple rail owns the project selection and reports it here, so a
+  // conversation started from the empty state is filed in the project the rail shows.
+  const [simpleProjectSlug, setSimpleProjectSlug] = useState<string | null>(null);
   const [fileSearch, setFileSearch] = useState("");
   const watchCancelledRef = useRef(false);
   const watchedRunRef = useRef<string | null>(null);
@@ -670,10 +665,11 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
 
   const newChat = async () => {
     setError(null);
-    // S4: in the simple experience a new thread has no previous step at all; it
-    // is born in the default space through the path that already existed.
+    // S5, S6: in the simple experience a new thread has no previous step and is born in
+    // the project the rail has selected, so the conversation, the thread list and the
+    // worktree keep talking about the same folder.
     if (simpleMode) {
-      await createDefaultChat();
+      await createProjectChat(simpleProjectSlug ?? GENERAL_PROJECT_SLUG);
       return;
     }
     let project = thread?.proyecto || requestedProject;
@@ -707,7 +703,6 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   };
 
   const createProjectChat = async (project: string) => {
-    if (simpleMode) return;
     setProjectPickerOpen(false);
     setLoading(true);
     try {
@@ -977,7 +972,10 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
       onChangeProject={() => void openProjectPicker()}
       onCreateThread={() => void newChat()}
       onCreateDefaultThread={() => void createDefaultChat()}
+      onCreateProjectThread={(slug) => void createProjectChat(slug)}
+      onSelectSimpleProject={setSimpleProjectSlug}
       role={role}
+      mode={assistantMode}
       userId={userId}
       loadThreadTabs={Boolean(onThreadOpened)}
       activeProjectSlug={thread?.proyecto ?? undefined}
