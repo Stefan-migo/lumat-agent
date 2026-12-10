@@ -263,8 +263,9 @@ def test_thread_ceiling_cannot_widen_the_project_ceiling():
 @pytest.mark.parametrize("broken", [
     {"opt_in_enabled": "web.search"},
     {"opt_in_enabled": None},
-    {"opt_in_enabled": ["web.search", "not.a.tool"]},
+    {"opt_in_enabled": ["web.search", 42]},
     {"unknown_key": True},
+    ["not-an-object"],
 ])
 def test_unreadable_ceiling_refuses_the_run_at_either_level(level, broken, caplog):
     kwargs = {"config": {"tool_policy": broken}} if level == "project" else {
@@ -277,6 +278,21 @@ def test_unreadable_ceiling_refuses_the_run_at_either_level(level, broken, caplo
             resolve(proyecto="workspace", **kwargs)
 
     assert "unreadable" in caplog.text.lower()
+
+
+def test_ceiling_naming_a_retired_tool_stays_readable():
+    """A stored ceiling that mentions a tool the registry no longer has still applies.
+
+    Retiring a tool (S15) must not turn every ceiling that named it into a corrupt one:
+    the name constrains nothing, the rest of the ceiling keeps subtracting.
+    """
+    effective = resolve(
+        proyecto="workspace",
+        config={"tool_policy": {"opt_in_enabled": ["web.search", "tool.removed.later"]}},
+    )
+
+    assert "web.search" in effective.tools_whitelist
+    assert "web.fetch" not in effective.tools_whitelist
 
 
 def test_uninterpretable_project_config_refuses_the_run():

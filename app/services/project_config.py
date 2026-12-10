@@ -136,6 +136,12 @@ def read_tool_ceiling(container: object, *, level: str, subject: str) -> frozens
     Absent and unreadable are deliberately different outcomes: absent means there is
     no restriction to apply, while unreadable refuses the run. Falling back to the
     role's full set would restore exactly the tools the ceiling was removing.
+
+    A ceiling is read structurally, not through ``ToolPolicy``: the shape must be
+    interpretable (an object, a list of names, no unknown key) but a name the registry
+    no longer has is simply a restriction that constrains nothing. Retiring a tool —
+    `skill.propose` in S15 — must never turn every stored ceiling that mentioned it
+    into a corrupt one and refuse those threads.
     """
     if container is None:
         return None
@@ -143,11 +149,19 @@ def read_tool_ceiling(container: object, *, level: str, subject: str) -> frozens
         raise _ceiling_unreadable(level, subject, f"expected an object, got {type(container).__name__}")
     if CEILING_KEY not in container:
         return None
-    try:
-        policy = ToolPolicy.model_validate(container[CEILING_KEY])
-    except ValidationError as exc:
-        raise _ceiling_unreadable(level, subject, exc) from exc
-    return frozenset(policy.opt_in_enabled)
+    raw = container[CEILING_KEY]
+    if not isinstance(raw, dict):
+        raise _ceiling_unreadable(level, subject, f"expected an object, got {type(raw).__name__}")
+    unknown_keys = sorted(set(raw) - {"opt_in_enabled"})
+    if unknown_keys:
+        raise _ceiling_unreadable(level, subject, f"unknown key(s): {', '.join(unknown_keys)}")
+    if "opt_in_enabled" not in raw:
+        # A policy object without the key keeps today's full opt-in set: it removes nothing.
+        return frozenset(_default_opt_in_tools())
+    names = raw["opt_in_enabled"]
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise _ceiling_unreadable(level, subject, "opt_in_enabled must be a list of tool names")
+    return frozenset(name for name in names if name in TOOL_REGISTRY)
 
 
 def resolve_effective_config(session, thread, role: UserRole | str) -> EffectiveConfig:
