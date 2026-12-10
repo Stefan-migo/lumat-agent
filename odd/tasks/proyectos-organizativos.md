@@ -110,7 +110,7 @@ S16. El modo simple no expone renombrar, archivar, fusionar, borrar ni configura
 | T5 | **Pruebas de aislamiento** con dos usuarios del mismo rol | S4 | `ae160fa31` |
 | T6 | Deprecar `skill.propose`, su allowlist y sus tests | S15 | `cb30690ed`, `c1a9aa0f9` |
 | T7 | Conservar la guarda de `default`, con comentario y prueba | S14 | `cb30690ed` |
-| T8 | Verificación completa (ver abajo) | todas | pendiente |
+| T8 | Verificación completa (ver abajo) | todas | `28f3b3d92`, `09be919b9` |
 
 ### T5 — matriz de aislamiento obligatoria
 
@@ -240,3 +240,23 @@ que nombre la herramienta retirada sigue siendo legible (S12 no lo convierte en 
 Pendiente al escribir esta línea: T8 (full, gate frontend, verificación independiente) y la
 exposición de `instructions`/`skills` en el panel clásico (`PATCH /projects/{slug}/config` y el
 serializador), que S1 retira y que ninguna tarea reclamó todavía.
+
+L12 — Cierre de superficies y revisiones (2026-12-10). Decisión del dueño: retirar **ahora**, en
+este branch, las dos superficies que todavía podían escribir un techo. `28f3b3d92` quita
+`PATCH /projects/{slug}/config`, `PUT|DELETE /chat/threads/{id}/tool-policy`, sus servicios y wrappers,
+y el campo `config` de la respuesta de proyecto; `GET .../tool-policy` queda de solo lectura (S13).
+Commits de corrección de revisión: `5b4dadb7d` (el General se provisionaba llamando al embedder y podía
+tumbar el listado) y `09be919b9` (la política de hilo se mostraba como conteo, no como política).
+
+Revisiones nativas: `review-9b5d9f413faf1112` y `review-77fefaf66824cde8`, ambas **aprobadas y
+acreditadas**, cada una con un CRITICAL corregido y verificado por su validador. Gates: backend
+`pytest tests/` con 4749 tests recolectados y exit 0 sobre el árbol anterior y sobre el de la retirada;
+frontend `npm ci` → `npm run build` (`tsc -b`) → `npm test` con 126 archivos / 1614 tests.
+
+Verificación independiente: S3, S8, S14 y S15 sostienen; S4 sostiene con la salvedad de un General
+archivado que no se reprovisiona; S12 estaba incumplido por las dos superficies vivas y quedó cerrado.
+Huecos declarados y **no** hechos: aserciones vacuas del bloque (a) de T5 y el snapshot sin
+`ProjectFolder` (R3-003); General archivado sin recuperación automática; carreras y estados del rail
+(R2-002, R2-003, R3-002, R4-archived-project-worktree, R4-simple-thread-list-race); `R2-001` discute la
+letra de S12 sobre `tool_policy` presente y vacío. En `R2-003` la afirmación de un import muerto es
+falsa: `Button` se usa en el reintento del catálogo.
