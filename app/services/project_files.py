@@ -56,10 +56,19 @@ def require_writable_project(project: Project) -> None:
     """Refuse every write to an archived project (S5/S7).
 
     Archiving is the owner's decision to keep a folder visible and unchanged, so the rule
-    belongs in the one module every write path meets: the panel routes, the assistant
-    tools and artifact publication all call these functions instead of writing rows
-    themselves. Reads bypass it on purpose — listing, downloading and reading text must
-    keep working on an archived project, and none of them reactivates it either.
+    belongs in the one module every write path meets: the panel routes and the assistant
+    tools call these functions instead of writing rows themselves. Reads bypass it on
+    purpose — listing, downloading and reading text must keep working on an archived
+    project, and none of them reactivates it either.
+
+    Concurrency semantics, stated so nobody reads more into it than it does: the guard
+    decides on the status of the row the caller already loaded in this session, and it
+    takes no lock. A write whose project row was read **after** the archive committed is
+    refused; a write that read the row **before** a concurrent archive commits may still
+    land, because the two transactions interleave. Closing that window belongs to the
+    archive (which takes its own row lock), not to a read-checked guard, and the accepted
+    consequence is that archiving is not serializable against in-flight writes: it never
+    deletes content and it never turns a refusal into a widening of permissions.
     """
     status = getattr(project.status, "value", project.status)
     if status != ProjectStatus.ACTIVE.value:

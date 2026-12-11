@@ -368,3 +368,13 @@ petición y sin lock, así que un archivado que commitea entre la carga y el INS
 en vez de 404, consecuencia deliberada de aplicar la regla antes de resolver el recurso; `A3`
 `publish_artifact` reescribe bytes de republicación por su cuenta y sólo está a salvo por su filtro de
 proyecto activo; `A4` cierre del docstring del módulo (hecho en este mismo cierre).
+
+L18 — Aceptación y semántica concurrente (2026-12-10). «Iniciar conversación», el estado vacío del
+hilo, es la misma acción que «Nueva conversación» desde otra superficie: ahora respeta la misma
+condición y no termina en un error previsible del backend, con la misma razón que muestra el rail.
+La semántica concurrente de la guarda queda registrada junto al código y acá: la guarda decide con el
+estado de la fila que la petición ya cargó y no toma lock, así que una escritura cuya fila se leyó
+**después** del archivado se rechaza, y una que la leyó **antes** de que el archivado commitee todavía
+puede entrar; cerrar esa ventana pertenece al archivado, que sí toma su lock, y la consecuencia
+aceptada es que archivar no es serializable contra escrituras en vuelo: nunca borra contenido ni
+convierte un rechazo en una ampliación de permisos. No se implementa lock adicional en la guarda.
