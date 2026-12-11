@@ -1,4 +1,13 @@
-"""Durable project-scoped file storage."""
+"""Durable project-scoped file storage.
+
+Every writer in this module asks `require_writable_project` first, so an archived project
+stays readable and unchangeable wherever the write comes from. Two neighbours deliberately
+sit outside that rule and are named here so the boundary is not read as an oversight:
+`projects.move_files` reparents rows itself (merging out of an archived project is the
+legitimate case, and it only requires an active target), and
+`assistant_artifacts.publish_artifact` filters `ProjectStatus.ACTIVE` before it writes a
+republished artifact's bytes directly.
+"""
 
 import hashlib
 import mimetypes

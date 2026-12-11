@@ -338,3 +338,33 @@ API directa (`_owned_project` no mira el estado; las guardas existentes no se to
 conversación» con un proyecto archivado seleccionado sigue apuntando ahí y el backend la rechaza;
 cursor de arrastre cosmético en filas de solo lectura; textos secundarios del rail y retiro del bloqueo
 S13.
+
+L17 — Solo lectura de proyectos archivados, del backend (2026-12-10). `7c041f31f`: una sola
+`require_writable_project` en `app/services/project_files.py`, llamada al comienzo de las seis
+funciones de escritura (subir, mover/reemplazar, borrar archivo, crear, renombrar y borrar carpeta);
+las lecturas no la llaman y no reactivan nada; las rutas de borrado de archivo y carpeta ahora
+convierten el rechazo en 400; y `project_file.update`, que reescribe los bytes por su cuenta, la
+consulta antes de tocar nada. `f7d5f11f5`: «Nueva conversación» no se ofrece con un proyecto archivado
+seleccionado, con `Badge` y motivo. La fusión (`projects.move_files`) sigue vaciando un proyecto
+archivado hacia uno activo: reparenta filas y no escribe dentro.
+
+RED → GREEN observado: las seis escrituras devolvían 201/200/204 y la herramienta `project_file.update`
+devolvía `completed` escribiendo en el archivado; ahora 400 con `project '<slug>' is archived and
+read-only` y `status: error` sin escribir fila, byte ni auditoría. El verificador reprodujo el RED con
+`git archive` de la base: seis escrituras mutando estado.
+
+Gates: backend `pytest tests/` exit 0; frontend `npm ci` → `npm run build` (`tsc -b`) → `npm test` con
+126 archivos / 1623 tests. Revisión nativa `review-029c50eee83e3d65`: aprobada y acreditada, sin
+hallazgos. Verificación independiente: las seis afirmaciones sostienen.
+
+Navegador (código final): con un hilo del proyecto archivado abierto, el rail muestra «Nueva
+conversación» deshabilitada, el `Badge` «Archivado» con el motivo, «Solo lectura» y el archivo propio
+listado y abrible; con un hilo de un proyecto activo, la acción está habilitada y «Subir archivo»
+presente.
+
+Advisories abiertos del verificador: `A1` la guarda lee el estado de la fila cargada al inicio de la
+petición y sin lock, así que un archivado que commitea entre la carga y el INSERT todavía escribiría
+(derivado, no observado); `A2` un id inexistente en un proyecto archivado ahora responde 400 archivado
+en vez de 404, consecuencia deliberada de aplicar la regla antes de resolver el recurso; `A3`
+`publish_artifact` reescribe bytes de republicación por su cuenta y sólo está a salvo por su filtro de
+proyecto activo; `A4` cierre del docstring del módulo (hecho en este mismo cierre).
