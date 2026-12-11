@@ -737,4 +737,78 @@ describe("S6 — the rail keeps the open thread's own project", () => {
     expect(screen.getByText("Solo lectura")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Subir archivo" })).not.toBeInTheDocument();
   });
+
+  it("R4 — an archived project selected in the rail offers no new conversation and names why", async () => {
+    // A new conversation in the selected project is what the backend rejects for an
+    // archived one (only General is revived), so the rail must not offer the action:
+    // the control stays visible but unavailable, and one line names the state.
+    window.history.pushState({}, "", "/panel/app/chat?thread_id=9");
+    const posts: string[] = [];
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General"), { ...project(2, "ops", "Operaciones"), status: "archived" }] });
+      if (url === "/panel/api/chat/threads" && init?.method === "POST") {
+        posts.push(String(init.body));
+        return jsonResponse(threadResponse({ thread: { id: 12, proyecto: "ops" } }), 201);
+      }
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url.endsWith("/projects/ops/files")) return jsonResponse({ files: [file(41, 2, "presupuesto.pdf")] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse(threadResponse({ thread: { id: 9, proyecto: "ops" } }));
+    });
+
+    render(<AgentChat role="operador" threadId={9} />);
+
+    // The archived project is really the selection: its worktree still reads its file.
+    expect(await screen.findByText("presupuesto.pdf")).toBeInTheDocument();
+
+    // The action is offered as unavailable, not as one that would fail.
+    const newConversation = screen.getByRole("button", { name: "Nueva conversación" });
+    expect(newConversation).toBeDisabled();
+
+    // Trying it anyway starts nothing: no thread is created for the archived project.
+    fireEvent.click(newConversation);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(posts).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalledWith("/panel/api/chat/threads", expect.objectContaining({ method: "POST" }));
+
+    // The state is named next to the action, in this surface's own vocabulary.
+    const header = document.querySelector(".assistant-workspace__simple-header")!;
+    expect(header).toHaveTextContent("Archivado");
+    expect(header).toHaveTextContent(/no se pueden crear conversaciones/i);
+  });
+
+  it("R4 — an active project selected in the rail keeps the new conversation action", async () => {
+    // Control twin for the test above: the same setup with `status: "active"` keeps the
+    // enabled action and creates the thread in the selected project, so the state
+    // asserted there is the project's archive and not a fixture that never rendered.
+    window.history.pushState({}, "", "/panel/app/chat?thread_id=9");
+    const posts: string[] = [];
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General"), project(2, "ops", "Operaciones")] });
+      if (url === "/panel/api/chat/threads" && init?.method === "POST") {
+        posts.push(String(init.body));
+        return jsonResponse(threadResponse({ thread: { id: 12, proyecto: "ops" } }), 201);
+      }
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url.endsWith("/projects/ops/files")) return jsonResponse({ files: [file(41, 2, "presupuesto.pdf")] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse(threadResponse({ thread: { id: 9, proyecto: "ops" } }));
+    });
+
+    render(<AgentChat role="operador" threadId={9} />);
+    expect(await screen.findByText("presupuesto.pdf")).toBeInTheDocument();
+
+    const newConversation = screen.getByRole("button", { name: "Nueva conversación" });
+    expect(newConversation).toBeEnabled();
+    const header = document.querySelector(".assistant-workspace__simple-header")!;
+    expect(header).not.toHaveTextContent(/archivado/i);
+
+    fireEvent.click(newConversation);
+    await waitFor(() => expect(posts).toEqual([JSON.stringify({ proyecto: "ops" })]));
+    expect(fetchMock).toHaveBeenCalledWith("/panel/api/chat/threads", expect.objectContaining({ method: "POST" }));
+  });
 });

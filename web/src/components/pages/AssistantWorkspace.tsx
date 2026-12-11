@@ -34,6 +34,9 @@ export type { WorkspaceTab } from "../domain/assistantTabs";
 
 const EMPTY_PROJECTS: Project[] = [];
 
+/** Names the state that makes «Nueva conversación» unavailable in the simple rail. */
+const ARCHIVED_PROJECT_NOTE = "En un proyecto archivado no se pueden crear conversaciones. Sus conversaciones y sus archivos siguen disponibles.";
+
 /** The simple rail asks one project's thread list at a time (S5, S6). */
 type SimpleThreadState = "loading" | "ready" | "empty" | "error" | "denied";
 
@@ -631,7 +634,19 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
               <h2>Asistente Lumat</h2>
               <button type="button" className="assistant-workspace__pane-toggle assistant-workspace__simple-close" aria-label="Cerrar conversaciones" onClick={() => setSimpleNavOpen(false)}><Icon icon={PanelLeft} /></button>
             </div>
-            <Button variant="primary" aria-label="Nueva conversación" onClick={() => { if (onCreateProjectThread) onCreateProjectThread(simpleProjectSlug); else onCreateDefaultThread?.(); }}><Icon icon={MessageSquarePlus} /><span>Nueva conversación</span></Button>
+            {/* An archived project accepts no new conversation — only General is revived —,
+                so the action is offered as unavailable instead of being sent to be
+                rejected. Reading its threads and worktree stays exactly as it is. */}
+            <Button
+              variant="primary"
+              aria-label="Nueva conversación"
+              disabled={simpleProjectArchived}
+              onClick={() => {
+                if (simpleProjectArchived) return;
+                if (onCreateProjectThread) onCreateProjectThread(simpleProjectSlug); else onCreateDefaultThread?.();
+              }}
+            ><Icon icon={MessageSquarePlus} /><span>Nueva conversación</span></Button>
+            {simpleProjectArchived ? <p className="assistant-workspace__context-note" role="note"><Badge tone="warning">Archivado</Badge><span>{ARCHIVED_PROJECT_NOTE}</span></p> : null}
           </header>
           <section className="assistant-workspace__simple-thread-section" aria-label="Hilos">
             <h3>Hilos</h3>

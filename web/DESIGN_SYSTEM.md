@@ -429,6 +429,11 @@ state, and an unknown value falls back to the role default.
   plus a `Solo lectura` badge names the state so it does not read as broken. Opening a thread of an
   archived project selects that project this way; it never reactivates it, and the projects block keeps
   listing active projects only.
+- While that archived project is selected, `Nueva conversación` is not offered as an action that would
+  fail: the same control stays in the rail header, disabled, and one line of copy with an `Archivado`
+  badge beside it names the state and says that conversations cannot be created there while its
+  conversations and files remain readable. The action returns to normal as soon as an active project —
+  General included — is the selection.
 - No project keeps a rename, archive, merge, delete or configure affordance in this mode: those live in
   the classic administration page and are not reachable from the rail.
 - A thread that stores its own tool selection (`inherited === false`) is not run here: show one notice
@@ -823,7 +828,8 @@ Known convergence work:
 - [ ] The assistant's simple mode (`operador`) keeps its three rail sections — threads, organizational
       projects and the selected project's worktree — names no context, skill or policy, and offers no
       project, skills or tool-selection control; an archived project's worktree is read-only and says
-      so; `?modo=clasico` restores the classic view.
+      so, and with it selected `Nueva conversación` is disabled with its reason named beside it;
+      `?modo=clasico` restores the classic view.
 - [ ] Dashboard metrics come from verified product data.
 - [ ] Emergency, handoff, reply-window, spend-limit, and permission states are explicit.
 - [ ] Raw backend state names are translated for users.
