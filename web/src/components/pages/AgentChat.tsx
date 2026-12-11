@@ -58,7 +58,7 @@ import { SearchInput } from "../primitives/SearchInput";
 import { AssistantWorkspace } from "./AssistantWorkspace";
 import { assistantFileIcon } from "./assistantFileIcon";
 import { useStickToBottom } from "../domain/useStickToBottom";
-import { GENERAL_PROJECT_SLUG, resolveAssistantMode } from "../domain/assistantTabs";
+import { ARCHIVED_PROJECT_NOTE, GENERAL_PROJECT_SLUG, resolveAssistantMode } from "../domain/assistantTabs";
 import "./AgentChat.css";
 
 export const COMMAND_CENTER_BREAKPOINTS = {
@@ -362,7 +362,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [messagesExpanded, setMessagesExpanded] = useState(false);
   const copyTimer = useRef<number | null>(null);
-  const [projectChoices, setProjectChoices] = useState<{ slug: string; name: string }[]>([]);
+  const [projectChoices, setProjectChoices] = useState<{ slug: string; name: string; status: string }[]>([]);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [projectFiles, setProjectFiles] = useState<ProjectFile[]>([]);
   const [projectFilesLoading, setProjectFilesLoading] = useState(false);
@@ -388,6 +388,14 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
     params.set("modo", "clasico");
     return `${globalThis.location.pathname}?${params.toString()}`;
   })();
+  // The project a conversation started from the empty state would be filed in: the
+  // rail's selection in the simple experience (S6), which is also the project its own
+  // «Nueva conversación» reads. The classic experience has no rail, and its action
+  // already resolves a project or opens the picker, so the condition lives here.
+  const emptyStateProjectSlug = simpleMode ? simpleProjectSlug ?? GENERAL_PROJECT_SLUG : null;
+  const emptyStateArchived = emptyStateProjectSlug
+    ? projectChoices.find((project) => project.slug === emptyStateProjectSlug)?.status === "archived"
+    : false;
 
   const loadThread = (result: InternalChatResponse, preserveArtifacts = false) => {
     const state = result.thread.assistant_state;
@@ -481,6 +489,31 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
       streamGenerationRef.current += 1;
     };
   }, [requestedId, requestedProject]);
+
+  // «Iniciar conversación» in the empty state is the rail's «Nueva conversación» from the
+  // other surface, so it answers to the same condition: an archived project takes no new
+  // thread, and sending it would end in a rejection the page can avoid. The rail keeps
+  // its project list to itself, so the page resolves the project's status through the
+  // list it already loads for the picker (`listProjects`, cached in `projectChoices`).
+  // Only the simple experience renders that action, and only while no thread is open, so
+  // no other path pays for the request.
+  useEffect(() => {
+    if (!simpleMode || loading || thread || projectChoices.length > 0) return;
+    let current = true;
+    void listProjects()
+      .then((result) => {
+        if (!current) return;
+        const projects = Array.isArray(result.projects) ? result.projects : [];
+        setProjectChoices(projects.map(({ slug, name, status }) => ({ slug, name, status })));
+      })
+      .catch(() => {
+        // An unknown status never invents unavailability: the action stays offered and
+        // the backend remains the one that answers.
+      });
+    return () => {
+      current = false;
+    };
+  }, [simpleMode, loading, thread, projectChoices.length]);
 
   useEffect(() => {
     if (!thread) return;
@@ -647,6 +680,9 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
 
   const newChat = async () => {
     setError(null);
+    // The empty state does not offer this action while the project is archived, so a
+    // call that reaches here anyway never sends the request the backend would reject.
+    if (emptyStateArchived) return;
     // S5, S6: in the simple experience a new thread has no previous step and is born in
     // the project the rail has selected, so the conversation, the thread list and the
     // worktree keep talking about the same folder.
@@ -665,7 +701,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
           setError("Crea un proyecto primero para iniciar un chat.");
           return;
         }
-        setProjectChoices(result.projects.map(({ slug, name }) => ({ slug, name })));
+        setProjectChoices(result.projects.map(({ slug, name, status }) => ({ slug, name, status })));
         setProjectPickerOpen(true);
       } catch (reason: unknown) {
         setError(reason instanceof ApiError ? reason.detail : "No pudimos cargar los proyectos");
@@ -877,7 +913,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
     setProjectActionError(null);
     try {
       const result = await listProjects();
-      setProjectChoices(result.projects.map(({ slug, name }) => ({ slug, name })));
+      setProjectChoices(result.projects.map(({ slug, name, status }) => ({ slug, name, status })));
       setProjectPickerOpen(true);
     } catch (reason: unknown) {
       setProjectActionError(reason instanceof ApiError ? reason.detail : "No pudimos cargar los proyectos.");
@@ -1020,7 +1056,8 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
               <div className="assistant-chat__hero assistant-chat__hero--welcome">
                 <h2>{`${new Date().getHours() < 12 ? "Buenos días" : new Date().getHours() < 20 ? "Buenas tardes" : "Buenas noches"}${userName ? `, ${userName}` : ""}`}</h2>
                 <p>¿En qué trabajamos hoy?</p>
-                <Button onClick={() => void newChat()} disabled={loading}>Iniciar conversación</Button>
+                <Button onClick={() => void newChat()} disabled={loading || emptyStateArchived}>Iniciar conversación</Button>
+                {emptyStateArchived ? <p className="assistant-chat__simple-block" role="note"><Badge tone="warning">Archivado</Badge><span>{ARCHIVED_PROJECT_NOTE}</span></p> : null}
               </div>
             ) : null}
             {thread && messages.length === 0 && !loading ? (
@@ -1257,7 +1294,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
             </div> : null}
             {!activeConversation && !blockedByStoredTools ? <div className="assistant-chat__composer-tray">
                 <div className="assistant-chat__composer-bottom-row assistant-chat__composer-bottom-row--grouped">
-                {simpleMode ? null : <div className="assistant-chat__project-popover" onClick={(event) => { if (!(event.target as HTMLElement).closest(".popover__trigger")) return; setProjectActionLoading(true); setProjectActionError(null); void listProjects().then((result) => setProjectChoices(result.projects.map(({ slug, name }) => ({ slug, name })))).catch((reason: unknown) => setProjectActionError(reason instanceof ApiError ? reason.detail : "No pudimos cargar los proyectos.")).finally(() => setProjectActionLoading(false)); }}><Popover title="Proyecto" triggerLabel={thread.proyecto === "default" ? "General" : projectChoices.find((project) => project.slug === thread.proyecto)?.name ?? thread.proyecto ?? "General"} trigger={<><Icon icon={Folder} size="sm" />{thread.proyecto === "default" ? "General" : projectChoices.find((project) => project.slug === thread.proyecto)?.name ?? thread.proyecto ?? "General"}<Icon icon={ChevronDown} size="sm" /></>} state={isRunActive ? "disabled" : "default"}>
+                {simpleMode ? null : <div className="assistant-chat__project-popover" onClick={(event) => { if (!(event.target as HTMLElement).closest(".popover__trigger")) return; setProjectActionLoading(true); setProjectActionError(null); void listProjects().then((result) => setProjectChoices(result.projects.map(({ slug, name, status }) => ({ slug, name, status })))).catch((reason: unknown) => setProjectActionError(reason instanceof ApiError ? reason.detail : "No pudimos cargar los proyectos.")).finally(() => setProjectActionLoading(false)); }}><Popover title="Proyecto" triggerLabel={thread.proyecto === "default" ? "General" : projectChoices.find((project) => project.slug === thread.proyecto)?.name ?? thread.proyecto ?? "General"} trigger={<><Icon icon={Folder} size="sm" />{thread.proyecto === "default" ? "General" : projectChoices.find((project) => project.slug === thread.proyecto)?.name ?? thread.proyecto ?? "General"}<Icon icon={ChevronDown} size="sm" /></>} state={isRunActive ? "disabled" : "default"}>
                   {projectActionLoading ? <p role="status">Cargando proyectos…</p> : null}
                   {projectActionError ? <p role="alert">{projectActionError}</p> : null}
                   <SearchInput aria-label="Buscar proyecto" placeholder="Buscar proyecto…" onSearch={setProjectSearch} />

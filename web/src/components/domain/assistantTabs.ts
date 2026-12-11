@@ -36,6 +36,11 @@ export function preserveAssistantModeParam(path: string): string {
  *  (S8, S10) and never appears in that rail. */
 export const GENERAL_PROJECT_SLUG = "general";
 
+/** Said by both surfaces that create a conversation — the rail's action and the empty
+ *  state's — when the project the thread would go to is archived: only General is
+ *  revived, so offering the action anywhere else would send a predictable rejection. */
+export const ARCHIVED_PROJECT_NOTE = "En un proyecto archivado no se pueden crear conversaciones. Sus conversaciones y sus archivos siguen disponibles.";
+
 export type WorkspaceTab =
   | { kind: "thread"; threadId: number }
   | { kind: "context"; projectSlug: string }

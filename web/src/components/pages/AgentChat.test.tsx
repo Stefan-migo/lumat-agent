@@ -506,6 +506,76 @@ describe("AgentChat", () => {
     );
   });
 
+  it("offers no empty-state conversation while the selected project is archived", async () => {
+    // «Iniciar conversación» is the rail's «Nueva conversación» from the other surface,
+    // so it answers to the same condition the rail reads: an archived project takes no
+    // new thread. The selection defaults to General, which is the only project whose
+    // archive the rail and the empty state can show at the same time: the rail's project
+    // block lists active projects only, so a non-General archived project is reachable
+    // there only through a thread of its own, and an open thread renders no empty state.
+    const posts: string[] = [];
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [
+        { id: 1, slug: "general", name: "General", purpose: "Hogar", status: "archived", created_at: null, updated_at: null },
+        { id: 2, slug: "ops", name: "Operaciones", purpose: "Trabajo", status: "active", created_at: null, updated_at: null },
+      ] });
+      if (url === "/panel/api/chat/threads" && init?.method === "POST") {
+        posts.push(String(init.body));
+        return jsonResponse({ thread: { ...makeThread(8), proyecto: "general" }, messages: [] }, 201);
+      }
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url.endsWith("/files")) return jsonResponse({ files: [] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse({ threads: [] });
+    });
+
+    render(<AgentChat role="operador" />);
+
+    const conversation = await screen.findByRole("region", { name: "Conversación" });
+    const start = await within(conversation).findByRole("button", { name: "Iniciar conversación" });
+    await waitFor(() => expect(start).toBeDisabled());
+    expect(conversation).toHaveTextContent("Archivado");
+    expect(conversation).toHaveTextContent(/no se pueden crear conversaciones/i);
+
+    fireEvent.click(start);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(posts).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalledWith("/panel/api/chat/threads", expect.objectContaining({ method: "POST" }));
+  });
+
+  it("keeps the empty-state conversation for an active project", async () => {
+    // Control twin: the same setup with `status: "active"` keeps the action and still
+    // creates the thread, so the archived assertions above describe the project state
+    // and not a fixture that never rendered.
+    const posts: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [
+        { id: 1, slug: "general", name: "General", purpose: "Hogar", status: "active", created_at: null, updated_at: null },
+        { id: 2, slug: "ops", name: "Operaciones", purpose: "Trabajo", status: "active", created_at: null, updated_at: null },
+      ] });
+      if (url === "/panel/api/chat/threads" && init?.method === "POST") {
+        posts.push(String(init.body));
+        return jsonResponse({ thread: { ...makeThread(8), proyecto: "general" }, messages: [] }, 201);
+      }
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url.endsWith("/files")) return jsonResponse({ files: [] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse({ threads: [] });
+    });
+
+    render(<AgentChat role="operador" />);
+
+    const conversation = await screen.findByRole("region", { name: "Conversación" });
+    const start = await within(conversation).findByRole("button", { name: "Iniciar conversación" });
+    expect(start).toBeEnabled();
+    expect(conversation).not.toHaveTextContent(/no se pueden crear conversaciones/i);
+
+    fireEvent.click(start);
+    await waitFor(() => expect(posts).toEqual([JSON.stringify({ proyecto: "general" })]));
+  });
+
   it("requires a project selection before creating a new chat", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       if (String(input) === "/panel/api/projects") return jsonResponse({ projects: [{ id: 1, slug: "ops", name: "Operations", purpose: "Run operations", status: "active" }] });

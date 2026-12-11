@@ -21,7 +21,7 @@ import { Textarea } from "../primitives/Textarea";
 import { Avatar } from "../primitives/Avatar";
 import { projectStatusLabel, projectStatusTone } from "../shared/toneMaps";
 import { pathForRoute } from "../domain/panelRoutes";
-import { mergeWorkspaceTabs, readWorkspaceTabState, resolveAssistantMode, GENERAL_PROJECT_SLUG, workspaceTabIdentity, writeWorkspaceTabs } from "../domain/assistantTabs";
+import { ARCHIVED_PROJECT_NOTE, mergeWorkspaceTabs, readWorkspaceTabState, resolveAssistantMode, GENERAL_PROJECT_SLUG, workspaceTabIdentity, writeWorkspaceTabs } from "../domain/assistantTabs";
 import type { AssistantMode, WorkspaceTab } from "../domain/assistantTabs";
 import { assistantFileIcon } from "./assistantFileIcon";
 import { ProjectDeletionConfirmation, ProjectsPage } from "./ProjectsPage";
@@ -33,9 +33,6 @@ import "./AssistantWorkspace.css";
 export type { WorkspaceTab } from "../domain/assistantTabs";
 
 const EMPTY_PROJECTS: Project[] = [];
-
-/** Names the state that makes «Nueva conversación» unavailable in the simple rail. */
-const ARCHIVED_PROJECT_NOTE = "En un proyecto archivado no se pueden crear conversaciones. Sus conversaciones y sus archivos siguen disponibles.";
 
 /** The simple rail asks one project's thread list at a time (S5, S6). */
 type SimpleThreadState = "loading" | "ready" | "empty" | "error" | "denied";
