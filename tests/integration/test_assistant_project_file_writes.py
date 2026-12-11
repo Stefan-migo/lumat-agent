@@ -8,7 +8,7 @@ from app.chat.assistant.approval import consume_approval, issue_approval
 from app.chat.assistant.tools.registry import ToolValidationError, execute_tool
 from app.config import get_settings
 from app.db import SessionLocal
-from app.models import AssistantArtifact, AuditLog, InternalChatThread, Project, ProjectFile, ProjectFolder, User
+from app.models import AssistantArtifact, AuditLog, InternalChatThread, Project, ProjectFile, ProjectFolder, ProjectStatus, User
 from app.services import assistant_artifacts
 from app.services.project_files import store_project_file
 from app.services.users import hash_password
@@ -94,6 +94,54 @@ def test_save_rejects_non_text_missing_project_and_missing_folder():
         with pytest.raises(ToolValidationError, match="thread has no project"):
             execute_tool(session, "project_file.save", args, approval=approval, owner_id=no_project_owner.id,
                          trusted_thread_id=no_project_thread.id, role="admin")
+        session.rollback()
+
+
+def test_save_into_an_archived_project_fails_cleanly_and_stores_nothing():
+    """S5/S7: the assistant inherits the API's refusal for an archived project.
+
+    `project_file.save` reaches the shared service layer, so the archived state stops it
+    before a row or a byte is written, and the tool reports the reason instead of a file.
+    """
+    with SessionLocal() as session:
+        owner, project, thread = _setup(session, "archived-save")
+        project.status = ProjectStatus.ARCHIVED
+        session.flush()
+
+        result = _run(session, owner, thread, "project_file.save", {"filename": "notes.md", "content": "archived"})
+
+        assert result["status"] == "error", result
+        assert "archived" in result["error"], result
+        assert "result" not in result
+        assert session.scalar(select(ProjectFile).where(ProjectFile.project_id == project.id)) is None
+        assert session.scalar(select(AuditLog).where(AuditLog.action == "project_file.assistant_saved")) is None
+        assert project.status == ProjectStatus.ARCHIVED
+        session.rollback()
+
+
+def test_list_and_read_tools_keep_serving_an_archived_project():
+    """The same archived project stays readable: listing and text reads are not writes."""
+    with SessionLocal() as session:
+        owner, project, thread = _setup(session, "archived-read")
+        row = store_project_file(session, project, owner, "notes.md", "text/markdown", b"readable")
+        project.status = ProjectStatus.ARCHIVED
+        session.flush()
+
+        listed = execute_tool(
+            session, "list_project_files", {}, owner_id=owner.id, trusted_thread_id=thread.id,
+            role="admin", whitelist={"list_project_files"}, proyecto=project.slug,
+        )
+        assert listed["status"] == "completed", listed
+        assert [item["filename"] for item in listed["result"]["files"]] == ["notes.md"]
+
+        read = execute_tool(
+            session, "read_project_file", {"file_id": row.id}, owner_id=owner.id,
+            trusted_thread_id=thread.id, role="admin", whitelist={"read_project_file"},
+            proyecto=project.slug,
+        )
+        assert read["status"] == "completed", read
+        assert read["result"]["text"] == "readable"
+        assert project.status == ProjectStatus.ARCHIVED
         session.rollback()
 
 
@@ -235,3 +283,29 @@ def test_update_rejects_other_project_artifact_published_and_non_text_files():
                              trusted_thread_id=thread.id, role="admin")
         session.rollback()
     get_settings.cache_clear()
+
+
+def test_update_in_an_archived_project_fails_cleanly_and_changes_nothing():
+    """S5/S7: `project_file.update` refuses an archived project too.
+
+    This tool rewrites the stored bytes itself instead of calling the service layer, so the
+    shared guard alone does not reach it: without the check it would replace the content of
+    a folder the owner archived, and that is the exact hole the screen-level rule left.
+    """
+    with SessionLocal() as session:
+        owner, project, thread = _setup(session, "archived-update")
+        row = store_project_file(session, project, owner, "notes.md", "text/markdown", b"original")
+        session.flush()
+        before_sha, before_bytes = row.sha256, Path(row.stored_path).read_bytes()
+        project.status = ProjectStatus.ARCHIVED
+        session.flush()
+
+        result = _run(session, owner, thread, "project_file.update", {"file_id": row.id, "content": "replaced"})
+
+        assert result["status"] == "error", result
+        assert "archived" in result["error"], result
+        assert session.get(ProjectFile, row.id).sha256 == before_sha
+        assert Path(row.stored_path).read_bytes() == before_bytes
+        assert session.scalar(select(AuditLog).where(AuditLog.action == "project_file.assistant_updated")) is None
+        assert project.status == ProjectStatus.ARCHIVED
+        session.rollback()

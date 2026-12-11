@@ -1158,6 +1158,10 @@ def _update_project_file(session, args: ProjectFileUpdateArgs, *, owner_id: int 
     from app.services.audit import record_audit
 
     project, _owner, thread = _resolve_project_file_target(session, trusted_thread_id, owner_id)
+    # This tool rewrites the stored bytes itself, so it asks the shared layer's rule before
+    # touching anything: an archived project is read-only for every writer, not just for
+    # the panel routes that call the service functions (S5/S7).
+    project_files.require_writable_project(project)
     row = project_files.get_project_file(session, project.id, args.file_id)
     if row is None:
         raise ToolValidationError("project file not found")
