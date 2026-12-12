@@ -392,7 +392,11 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   // rail's selection in the simple experience (S6), which is also the project its own
   // «Nueva conversación» reads. The classic experience has no rail, and its action
   // already resolves a project or opens the picker, so the condition lives here.
-  const emptyStateProjectSlug = simpleMode ? simpleProjectSlug ?? GENERAL_PROJECT_SLUG : null;
+  // A deep link may name the project in the URL, so it counts as a selection here: the
+  // empty state must describe the project the page would file the thread into.
+  const emptyStateProjectSlug = simpleMode
+    ? simpleProjectSlug ?? requestedProject ?? GENERAL_PROJECT_SLUG
+    : null;
   const emptyStateArchived = emptyStateProjectSlug
     ? projectChoices.find((project) => project.slug === emptyStateProjectSlug)?.status === "archived"
     : false;
@@ -449,6 +453,21 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
 
   const selectedAttachments = attachments.filter((item) => selectedAttachmentIds.includes(item.id));
 
+  // A deep link opens a project by slug, and a project archived since the link was saved
+  // must not receive a thread: only General is revived, everything else answers a 400.
+  // The status is resolved first here and the same list feeds the empty state's guard.
+  const openRequestedProject = async (slug: string) => {
+    try {
+      const result = await listProjects();
+      const choices = result.projects.map(({ slug: value, name, status }) => ({ slug: value, name, status }));
+      setProjectChoices(choices);
+      if (choices.find((project) => project.slug === slug)?.status !== "active") return null;
+    } catch {
+      // An unreadable list must not hide the action; creating keeps today's behaviour.
+    }
+    return createChatThread(slug);
+  };
+
   useEffect(() => {
     let current = true;
     const generation = ++streamGenerationRef.current;
@@ -458,7 +477,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
     const request = requestedId
       ? getChatThread(requestedId)
       : requestedProject
-        ? createChatThread(requestedProject)
+        ? openRequestedProject(requestedProject)
         : Promise.resolve(null);
     void request
       .then((result) => {

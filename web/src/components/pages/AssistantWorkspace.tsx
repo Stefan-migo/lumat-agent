@@ -125,9 +125,12 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
   // state in the rail's project, so a change is reported without re-rendering a loop.
   const onSelectSimpleProjectRef = useRef(onSelectSimpleProject);
   onSelectSimpleProjectRef.current = onSelectSimpleProject;
+  // Only a deliberate rail choice is reported upward. Publishing the inferred fallback
+  // would overwrite the project a deep link names (`?proyecto=`), so the page would offer
+  // a conversation in General while the URL asked for another project.
   useEffect(() => {
-    if (simpleMode) onSelectSimpleProjectRef.current?.(simpleProjectSlug);
-  }, [simpleMode, simpleProjectSlug]);
+    if (simpleMode && simpleProjectChoice) onSelectSimpleProjectRef.current?.(simpleProjectChoice);
+  }, [simpleMode, simpleProjectChoice]);
   const desktopWorkspace = useDesktopWorkspace();
   const [projectsVisible, setProjectsVisible] = useState(desktopWorkspace);
   const [contextVisible, setContextVisible] = useState(desktopWorkspace);

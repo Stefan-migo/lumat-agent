@@ -2236,3 +2236,38 @@ describe("AgentChat", () => {
     rerender(<AgentChat threadId={4} />);
     await waitFor(() => expect(streamCalls()).toHaveLength(2));
   });
+
+describe("S5 — a deep link into an archived project never creates a thread", () => {
+  // A bookmark from when the project was active still opens its URL. Only General is
+  // revived, so creating the thread there is a predictable rejection the page can avoid;
+  // it must resolve the status first and leave the action unavailable instead.
+  it("opens the empty state without posting into the archived project", async () => {
+    window.history.pushState({}, "", "/panel/app/chat?proyecto=ops");
+    const posts: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [
+        { id: 2, slug: "ops", name: "Operaciones", purpose: "Trabajo", status: "archived", created_at: null, updated_at: null },
+        { id: 1, slug: "general", name: "General", purpose: "Hogar", status: "active", created_at: null, updated_at: null },
+      ] });
+      if (url === "/panel/api/chat/threads" && init?.method === "POST") {
+        posts.push(String(init.body));
+        return jsonResponse({ detail: "project 'ops' is not an active project" }, 400);
+      }
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url.endsWith("/files")) return jsonResponse({ files: [] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse({ threads: [] });
+    });
+
+    render(<AgentChat role="operador" />);
+
+    const conversation = await screen.findByRole("region", { name: "Conversación" });
+    const start = await within(conversation).findByRole("button", { name: "Iniciar conversación" });
+    await waitFor(() => expect(start).toBeDisabled());
+    await waitFor(() => expect(start).toBeDisabled());
+    expect(conversation).toHaveTextContent(/no se pueden crear conversaciones/i);
+    expect(posts).toEqual([]);
+    expect(screen.queryByText(/is not an active project/)).not.toBeInTheDocument();
+  });
+});
