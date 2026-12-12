@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { FileText, Folder, Pencil, Trash2, Archive, RotateCcw, ArrowRightLeft, ExternalLink } from "lucide-react";
-import { ApiError, archiveProject, createProject, deleteProject, getProject, getProjectDeletionImpact, listProjects, moveProjectFiles, reactivateProject, renameProject, updateProjectConfig } from "../../api";
+import { ApiError, archiveProject, createProject, deleteProject, getProject, getProjectDeletionImpact, listProjects, moveProjectFiles, reactivateProject, renameProject } from "../../api";
 import type { Project, ProjectCandidate, ProjectDeleteCounts, ProjectDetailResponse, ProjectsResponse, Role } from "../../types";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
 import { Button } from "../primitives/Button";
@@ -68,40 +68,22 @@ export function ProjectsPage({ projectSlug, onOpenProject, onOpenChat, onOpenThr
   const [actionValue, setActionValue] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
-  const [instructions, setInstructions] = useState("");
-  const [savingInstructions, setSavingInstructions] = useState(false);
   const load = useCallback(() => listProjects(), []);
   const fetched = useAsyncData(load, data === undefined);
   const detailLoad = useCallback(() => getProject(projectSlug!), [projectSlug]);
   const detail = useAsyncData(detailLoad, projectSlug !== undefined);
   const body = detail.data as ProjectDetailResponse | null;
-  useEffect(() => {
-    setInstructions(body?.project.config?.instructions ?? "");
-  }, [body?.project.slug, body?.project.config?.instructions]);
-  const saveInstructions = async () => {
-    setSavingInstructions(true);
-    try {
-      await updateProjectConfig(projectSlug!, { instructions });
-      toast.show("Instrucciones guardadas.");
-    } catch (reason: unknown) {
-      toast.show(reason instanceof ApiError ? reason.detail : "No pudimos guardar las instrucciones.", "danger");
-    } finally {
-      setSavingInstructions(false);
-    }
-  };
   if (projectSlug) {
     const notFound = detail.state === "error" && detail.error instanceof ApiError && detail.error.status === 404;
     return <PageFrame className={embedded ? "projects-page--embedded" : undefined} title={body?.project.name ?? "Proyecto"} titleIcon={body ? Folder : undefined} titleAdornment={body ? <Badge tone={projectStatusTone(body.project.status)}>{projectStatusLabel(body.project.status)}</Badge> : null} subtitle={body ? body.project.purpose : "Detalle del proyecto"} actions={embedded ? null : <><Button variant="secondary" onClick={() => onOpenChat?.(body?.project.slug ?? projectSlug)}>Abrir asistente</Button><Button variant="secondary" onClick={() => window.history.back()}>Volver a proyectos</Button></>} state={detail.state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando proyecto" /> : notFound ? <StateMessage tone="warning" role="alert" title="No encontramos este proyecto" detail="Revisa el enlace o vuelve a la lista de proyectos." /> : detail.state === "error" ? <><StateMessage tone="danger" role="alert" title="No pudimos cargar el proyecto" detail="Intenta cargar el proyecto nuevamente más tarde." /><Button variant="secondary" onClick={detail.retry}>Reintentar</Button></> : undefined}>
       {body ? <Tabs ariaLabel="Secciones del proyecto" tabs={[{ id: "context", label: "Contexto" }, { id: "threads", label: "Hilos" }, { id: "agents", label: "Agentes" }, { id: "skills", label: "Skills" }]}>{(active) => {
         if (active === "threads") return <ProjectThreads projectSlug={body.project.slug} projectName={body.project.name} onOpenThread={onOpenThread} onOpenHistory={onOpenHistory} />;
         if (active === "agents") return <ProjectAgents projectSlug={body.project.slug} />;
-        if (active === "skills") return <ProjectSkills projectSlug={body.project.slug} role={role} skills={body.project.config?.skills ?? []} />;
+        if (active === "skills") return <ProjectSkills />;
         return <div className="projects-page__context">
-          <Card icon={FileText} title="Instrucciones del proyecto" description="Define el contexto compartido por el asistente." footer={<Button disabled={savingInstructions} onClick={() => void saveInstructions()}>{savingInstructions ? "Guardando…" : "Guardar cambios"}</Button>}>
+          <Card icon={FileText} title="Datos del proyecto" description="Un proyecto es un nombre y una carpeta; su configuración no se edita desde el panel.">
             <Input label="Nombre del proyecto" value={body.project.name} disabled onChange={() => undefined} />
             <Textarea label="Propósito" value={body.project.purpose} disabled onChange={() => undefined} />
-            <Textarea label="Instrucciones del proyecto" placeholder="Describe cómo debe trabajar el asistente en este proyecto…" value={instructions} onChange={(event) => setInstructions(event.target.value)} />
-            <p className="projects-page__hint">Estas instrucciones forman parte del contexto del proyecto.</p>
           </Card>
           <ProjectResources projectSlug={body.project.slug} projectId={body.project.id} projectName={body.project.name} role={role} />
         </div>;

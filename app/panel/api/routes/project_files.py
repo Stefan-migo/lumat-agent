@@ -86,7 +86,11 @@ def remove_project_file(
     current: User = Depends(require_agent_surface_json),
 ) -> None:
     project = _owned_project(session, slug, current.id)
-    if not delete_project_file(session, project, current, file_id):
+    try:
+        removed = delete_project_file(session, project, current, file_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not removed:
         raise HTTPException(status_code=404, detail="file not found")
     session.commit()
 
@@ -177,6 +181,10 @@ def remove_project_folder(
     current: User = Depends(require_agent_surface_json),
 ) -> None:
     project = _owned_project(session, slug, current.id)
-    if delete_project_folder(session, project, current, folder_id) is None:
+    try:
+        removed = delete_project_folder(session, project, current, folder_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if removed is None:
         raise HTTPException(status_code=404, detail="folder not found")
     session.commit()

@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from app.db import SessionLocal
-from app.models import KbDocument, Project, ProjectFile
+from app.models import KbDocument, Project, ProjectFile, ProjectStatus
 
 
 def _login(client, make_user, username):
@@ -11,9 +11,11 @@ def _login(client, make_user, username):
     return owner_id
 
 
-def _seed_project(owner_id, slug):
+def _seed_project(owner_id, slug, *, status=None):
     with SessionLocal() as session:
         project = Project(slug=slug, name=slug, purpose=f"Purpose {slug}", purpose_embedding=[0.0] * 384, owner_id=owner_id)
+        if status is not None:
+            project.status = status
         session.add(project)
         session.commit()
         return project.slug
@@ -81,6 +83,37 @@ def test_project_file_api_requires_auth_and_owner_scoping(client, make_user):
     assert client.post(f"/panel/api/projects/{slug}/files", files={"file": ("x.txt", b"x", "text/plain")}).status_code == 404
     assert client.get(f"/panel/api/projects/{slug}/files").status_code == 404
     assert client.get(f"/panel/api/projects/{slug}/files/1/download").status_code == 404
+
+
+def test_foreign_write_against_an_archived_slug_is_still_an_ownership_rejection(client, make_user):
+    """S4 outranks the read-only rule: another user gets ownership, never the archived reason.
+
+    The two refusals are different answers to different questions, and conflating them
+    would tell a stranger that the slug exists. Nothing of the owner is written.
+    """
+    owner_id = make_user("archived-file-owner", "project-files-pass")
+    slug = _seed_project(owner_id, "project-file-archived-scope", status=ProjectStatus.ARCHIVED)
+    make_user("archived-file-other", "project-files-pass")
+    client.post("/panel/api/login", json={"username": "archived-file-other", "password": "project-files-pass"})
+
+    for response in (
+        client.post(f"/panel/api/projects/{slug}/files", files={"file": ("x.txt", b"x", "text/plain")}),
+        client.post(f"/panel/api/projects/{slug}/folders", json={"name": "Intruso"}),
+    ):
+        assert response.status_code == 404, response.text
+        assert response.json()["detail"] == "project not found"
+    with SessionLocal() as session:
+        project = session.query(Project).filter_by(slug=slug).one()
+        assert session.query(ProjectFile).filter_by(project_id=project.id).count() == 0
+        assert project.status == ProjectStatus.ARCHIVED
+
+    # The same request from the owner is refused for the archived rule instead: the
+    # ownership answer above was not this new rule in disguise.
+    client.post("/panel/api/logout")
+    client.post("/panel/api/login", json={"username": "archived-file-owner", "password": "project-files-pass"})
+    owned = client.post(f"/panel/api/projects/{slug}/files", files={"file": ("x.txt", b"x", "text/plain")})
+    assert owned.status_code == 400, owned.text
+    assert "archived" in owned.json()["detail"]
 
 
 def test_project_file_api_rejects_invalid_files_and_missing_project(client, make_user, monkeypatch):

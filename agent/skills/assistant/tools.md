@@ -10,7 +10,7 @@ use the exact argument shape the catalog gives you.
   `project.merge`) are enabled by default too, but a project or thread policy can
   turn them off — a disabled or role-denied tool is absent from your catalog.
 - Write and destructive tools (`kb.propose_document`, `settings.update`, `settings.revert`,
-  `automation.create_rule`, `project.create|rename|archive|merge`, `skill.propose`) require
+  `automation.create_rule`, `project.create|rename|archive|merge`) require
   an explicit owner approval of the exact plan before they run. Propose the precise
   arguments; a paraphrase is not an approval.
 - `settings.update` changes a live DB-backed chatbot setting. Its assistant-writable keys

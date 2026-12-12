@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import models
@@ -12,6 +13,15 @@ from app.services import kb
 
 SIMILARITY_THRESHOLD = 0.85
 MAX_CANDIDATES = 3
+
+# Every user owns one General folder (S4). Its slug is per owner, so the same name
+# names a different folder for each user, and the owner-scoped unique index keeps it
+# to exactly one row.
+GENERAL_SLUG = "general"
+GENERAL_NAME = "General"
+# The column is required; the folder is organizational, so this text never describes a
+# purpose and the General is excluded from purpose matching (see `create`).
+GENERAL_PURPOSE = "Personal general folder"
 
 
 @dataclass(frozen=True)
@@ -87,7 +97,11 @@ def _semantic_candidates(session: Session, vector: list[float], owner_id: int | 
     owner_filter = models.Project.owner_id.is_(None) if owner_id is None else models.Project.owner_id == owner_id
     rows = session.execute(
         select(models.Project, similarity)
-        .where(owner_filter, models.Project.purpose_embedding.cosine_distance(vector) <= 1 - SIMILARITY_THRESHOLD)
+        .where(
+            owner_filter,
+            models.Project.slug != GENERAL_SLUG,
+            models.Project.purpose_embedding.cosine_distance(vector) <= 1 - SIMILARITY_THRESHOLD,
+        )
         .order_by(similarity.desc())
         .limit(MAX_CANDIDATES)
     ).all()
@@ -145,6 +159,7 @@ def create(
     duplicate = session.scalar(
         select(models.Project).where(
             models.Project.owner_id.is_(None) if owner_id is None else models.Project.owner_id == owner_id,
+            models.Project.slug != GENERAL_SLUG,
             func.lower(func.regexp_replace(models.Project.purpose, r"\s+", " ", "g"))
             == normalized_purpose
         )
@@ -175,6 +190,94 @@ def create(
     return project
 
 
+def find_general(session: Session, owner_id: int) -> models.Project | None:
+    """This owner's General row, or ``None`` when it has not been provisioned yet.
+
+    Status-agnostic on purpose: the owner-scoped unique index on the normalized slug makes
+    this the user's single General row, so provisioning must find an archived one instead
+    of reading "no active General" as "never provisioned" and creating a second folder.
+    """
+    return session.scalar(
+        select(models.Project).where(
+            models.Project.owner_id == owner_id,
+            func.lower(func.btrim(models.Project.slug)) == GENERAL_SLUG,
+        )
+    )
+
+
+def _active_general(session: Session, project: models.Project) -> models.Project:
+    """Return ``project`` active, reactivating an archived General through the audited path.
+
+    Archiving writes a status, it does not remove the folder: the row, its id, its files
+    and folders and every other column stay exactly as they were. Reusing it is therefore
+    the only repair that keeps the user's General contents, and it goes through the same
+    `reactivate` operation the explicit route uses, so the audit trail keeps its shape.
+    An already-active General is returned untouched, so a repeated listing writes nothing.
+
+    Two recoveries can arrive holding the same archived row, so the decision is taken
+    under a row lock that re-reads the status it protects: whoever wins the lock flips
+    archived -> active and audits once, and whoever finds it already active writes
+    nothing. Without the re-read, the loser keeps its pre-transition status in the
+    identity map and audits a second, non-existent transition.
+    """
+    if _status_value(project.status) == "active":
+        return project
+    locked = session.scalars(
+        select(models.Project)
+        .where(models.Project.id == project.id)
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    ).one_or_none()
+    if locked is None:
+        raise ValueError(f"project {project.slug!r} not found")
+    if _status_value(locked.status) == "active":
+        return locked
+    return reactivate(session, locked, owner_id=locked.owner_id, actor="system")
+
+
+def ensure_general(session: Session, owner_id: int) -> models.Project:
+    """Return this owner's **active** General folder, creating it once (S4).
+
+    Idempotent: a repeated first use finds the row, and two concurrent first uses
+    converge through the owner-scoped unique index instead of duplicating the folder.
+
+    Archiving cannot leave a user without a General (S4). The simple rail lists active
+    projects, so an archived General would vanish from the rail while every thread
+    creation in it answered 400: the user would own a folder and still be unable to use
+    it. Provisioning therefore revives the owner's own row in place, keeping its id and
+    its contents, instead of creating a replacement.
+
+    Provisioning never embeds anything. The folder is organizational, its purpose only
+    exists because the column is required, and `_semantic_candidates` excludes it by
+    slug, so a zero vector carries exactly the information it needs. Calling the local
+    embedder here would make the first `GET /projects` of a user fail whenever that
+    model was unavailable, taking every project the user already had down with it.
+    """
+    existing = find_general(session, owner_id)
+    if existing is not None:
+        return _active_general(session, existing)
+    project = models.Project(
+        owner_id=owner_id,
+        slug=GENERAL_SLUG,
+        name=GENERAL_NAME,
+        purpose=GENERAL_PURPOSE,
+        purpose_embedding=[0.0] * kb.EMBED_DIMS,
+        status=models.ProjectStatus.ACTIVE,
+    )
+    try:
+        with session.begin_nested():
+            session.add(project)
+            session.flush()
+    except IntegrityError:
+        existing = find_general(session, owner_id)
+        if existing is None:
+            raise
+        # The concurrent first use lost the race to a row that is now committed: reuse it
+        # through the same activation rule, which also covers an archived winner.
+        return _active_general(session, existing)
+    return project
+
+
 def agent_context(session: Session, proyecto: str, owner_id: int | None = None) -> _ProjectAuthorization:
     """Issue the canonical service capability for an active project namespace."""
     slug = normalize_slug(proyecto)
@@ -183,6 +286,25 @@ def agent_context(session: Session, proyecto: str, owner_id: int | None = None) 
     if project is None or _status_value(project.status) != "active":
         raise ValueError(f"project {proyecto!r} is not an active project")
     return _ProjectAuthorization(slug=project.slug, owner_id=project.owner_id)
+
+
+def thread_context(session: Session, proyecto: str, owner_id: int) -> _ProjectAuthorization:
+    """Resolve the active namespace a new thread binds to, provisioning General first.
+
+    Binding a conversation to the owner's own General is what keeps that folder usable
+    (S4): archiving writes a status, and a user must not have to list projects before a
+    conversation can exist in the one folder they always own. Reviving it here reuses
+    `ensure_general`, so it is the same row, contents and audited transition the listing
+    performs — the repair belongs to the binding, not to browsing.
+
+    The rule is deliberately narrow. Every other project resolves exactly as
+    `agent_context` resolves it, so an archived non-General folder still refuses the
+    thread. `default` never reaches this function: S14 decides it in `create_thread`,
+    including which roles may bind to the business-shared memory.
+    """
+    if normalize_slug(proyecto) == GENERAL_SLUG:
+        ensure_general(session, owner_id)
+    return agent_context(session, proyecto, owner_id=owner_id)
 
 
 def _project_id(project: models.Project | str) -> str:

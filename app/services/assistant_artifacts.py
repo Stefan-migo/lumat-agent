@@ -44,7 +44,15 @@ def remove_files_after_commit(session: Session, paths: list[str]) -> None:
     event.listen(session, "after_rollback", _after_rollback)
 
 from app.config import get_settings
-from app.models import AssistantArtifact, InternalChatThread, Project, ProjectFile, ProjectFolder, User
+from app.models import (
+    AssistantArtifact,
+    InternalChatThread,
+    Project,
+    ProjectFile,
+    ProjectFolder,
+    ProjectStatus,
+    User,
+)
 from app.services.audit import record_audit
 from app.services import project_files
 from app.services.projects import normalize_slug
@@ -208,6 +216,11 @@ def publish_artifact(
 ) -> ProjectFile | None:
     """Best-effort publication of an artifact into its owning project's outputs folder.
 
+    Publication only targets an **active** project of the thread's own owner: `default` is the
+    legacy shared space with no folder (S8), and an archived, missing or foreign project is no
+    folder to publish into either. Every one of those answers `None` before a single row is
+    written, so a publication that cannot resolve its target never leaves a partial `ProjectFile`.
+
     A savepoint bounds every write below: a publication that cannot complete must leave the artifact
     operation intact, and a failed flush would otherwise poison the caller's transaction and lose the
     artifact row the turn exists to produce.
@@ -217,7 +230,9 @@ def publish_artifact(
         if not slug or slug == "default":
             return None
         project = session.scalar(select(Project).where(
-            Project.slug == slug, Project.owner_id == thread.user_id
+            Project.slug == slug,
+            Project.owner_id == thread.user_id,
+            Project.status == ProjectStatus.ACTIVE,
         ))
         owner = session.get(User, thread.user_id)
         if project is None or owner is None:

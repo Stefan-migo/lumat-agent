@@ -602,7 +602,7 @@ describe("AssistantWorkspace", () => {
   it("opens project context as a tab and closes it without changing thread tab behavior", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
-      if (url.endsWith("/panel/api/projects/operaciones")) return new Response(JSON.stringify({ project: { id: 1, slug: "operaciones", name: "Operaciones", purpose: "Gestión", status: "active", config: { instructions: "Instrucciones del proyecto", skills: [] }, created_at: null, updated_at: null } }), { status: 200 });
+      if (url.endsWith("/panel/api/projects/operaciones")) return new Response(JSON.stringify({ project: { id: 1, slug: "operaciones", name: "Operaciones", purpose: "Gestión", status: "active", created_at: null, updated_at: null } }), { status: 200 });
       if (url.includes("/panel/api/projects")) return new Response(JSON.stringify({ projects: [{ id: 1, slug: "operaciones", name: "Operaciones", purpose: "Gestión", status: "active", created_at: null, updated_at: null }] }), { status: 200 });
       if (url.includes("/threads")) return new Response(JSON.stringify({ threads: [] }), { status: 200 });
       if (url.includes("/project-files")) return new Response(JSON.stringify({ files: [] }), { status: 200 });
@@ -615,7 +615,9 @@ describe("AssistantWorkspace", () => {
     await userEvent.click(await screen.findByRole("menuitem", { name: "Contexto y archivos" }));
     expect(window.location.search).toBe("?context=operaciones");
     expect(await screen.findByRole("button", { name: "Configuración · Operaciones" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Instrucciones del proyecto" })).toBeInTheDocument();
+    // S1: the context tab shows the project's identity and folder, never its retired configuration.
+    expect(screen.getByRole("heading", { name: "Datos del proyecto" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Instrucciones del proyecto")).not.toBeInTheDocument();
     const projectPage = screen.getByRole("main");
     for (const label of ["Contexto", "Hilos", "Agentes", "Skills"]) expect(within(projectPage).getByRole("tab", { name: label })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Acciones de Configuración · Operaciones" })).toBeInTheDocument();
@@ -786,6 +788,8 @@ describe("AssistantWorkspace", () => {
     expect(window.location.search).toContain("thread_id=71");
 
     unmount();
+    // `operador` opens in the assistant's simple mode (S1), so this case asks for the classic view explicitly.
+    window.history.replaceState({}, "", "/panel/app/chat?modo=clasico");
     const operator = render(<AgentChat role="operador" />);
     expect(await screen.findByRole("button", { name: "Nueva conversación" })).toBeInTheDocument();
     expect(within(screen.getByRole("complementary", { name: "Proyectos" })).getByRole("button", { name: "Historial de conversaciones" })).toBeInTheDocument();
@@ -999,7 +1003,7 @@ describe("AssistantWorkspace", () => {
   it("opens the existing context view from the project menu and never offers a transfer", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
-      if (url.endsWith("/panel/api/projects/operaciones")) return new Response(JSON.stringify({ project: { id: 1, slug: "operaciones", name: "Operaciones", purpose: "Gestión", status: "active", config: { instructions: "Instrucciones del proyecto", skills: [] }, created_at: null, updated_at: null } }), { status: 200 });
+      if (url.endsWith("/panel/api/projects/operaciones")) return new Response(JSON.stringify({ project: { id: 1, slug: "operaciones", name: "Operaciones", purpose: "Gestión", status: "active", created_at: null, updated_at: null } }), { status: 200 });
       if (url.includes("/panel/api/projects")) return new Response(JSON.stringify({ projects: [{ id: 1, slug: "operaciones", name: "Operaciones", purpose: "Gestión", status: "active", created_at: null, updated_at: null }] }), { status: 200 });
       if (url.includes("/threads")) return new Response(JSON.stringify({ threads: [] }), { status: 200 });
       if (url.includes("/project-files")) return new Response(JSON.stringify({ files: [] }), { status: 200 });

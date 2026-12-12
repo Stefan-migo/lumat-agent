@@ -1,3 +1,46 @@
+import type { Role } from "../../types";
+
+/** Presentation-only switch between the assisted and the classic assistant. It
+ *  never changes what the assistant can do: the same thread resolves the same
+ *  tools in both modes (S2). */
+export type AssistantMode = "simple" | "classic";
+
+/** The single source of the mode (S1, S8): the operator gets the simple
+ *  experience unless the URL says otherwise, and `?modo=clasico` restores the
+ *  classic one for everybody. An unknown value falls back to the role default,
+ *  so a hand-edited URL never breaks the surface. */
+export function resolveAssistantMode(role: Role | undefined, search: string = globalThis.location?.search ?? ""): AssistantMode {
+  const override = new URLSearchParams(search).get("modo");
+  if (override === "clasico") return "classic";
+  if (override === "simple") return "simple";
+  return role === "operador" ? "simple" : "classic";
+}
+
+/** The shell canonicalizes the URL with `pathForRoute()` on mount and on `popstate`,
+ *  which drops every query param it does not model. Carrying `modo` across that rewrite
+ *  is what makes `?modo=clasico` survive a real navigation instead of only surviving in
+ *  a rendered component: without it, the classic escape offered to an operator whose
+ *  thread stores its own tool selection is a dead end. Nothing else is carried over. */
+export function preserveAssistantModeParam(path: string): string {
+  const requested = new URLSearchParams(globalThis.location?.search ?? "").get("modo");
+  if (requested === null) return path;
+  const [base, query = ""] = path.split("?");
+  const next = new URLSearchParams(query);
+  next.set("modo", requested);
+  return `${base}?${next.toString()}`;
+}
+
+/** The caller's own General folder. `app/services/projects.py` provisions it on every
+ *  `GET /panel/api/projects`, so the simple rail always has one project to open on and
+ *  a folder to show. The legacy `default` space is business-shared memory with no folder
+ *  (S8, S10) and never appears in that rail. */
+export const GENERAL_PROJECT_SLUG = "general";
+
+/** Said by both surfaces that create a conversation — the rail's action and the empty
+ *  state's — when the project the thread would go to is archived: only General is
+ *  revived, so offering the action anywhere else would send a predictable rejection. */
+export const ARCHIVED_PROJECT_NOTE = "En un proyecto archivado no se pueden crear conversaciones. Sus conversaciones y sus archivos siguen disponibles.";
+
 export type WorkspaceTab =
   | { kind: "thread"; threadId: number }
   | { kind: "context"; projectSlug: string }

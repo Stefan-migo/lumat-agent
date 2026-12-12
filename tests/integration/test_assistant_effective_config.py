@@ -71,9 +71,10 @@ def test_run_assistant_uses_effective_project_config(monkeypatch):
     assert "web.search" in {tool["name"] for tool in catalogs[0]}
     assert "web.search" not in {tool["name"] for tool in catalogs[1]}
     system_message = planner_calls[0]["messages"][0]["content"]
-    assert system_message.startswith(
-        f"{load_assistant_config().persona}\n\nUse the project-specific vocabulary."
-    )
+    # S1: project instructions are no longer read on the assistant path; only the
+    # thread ceiling still narrows this turn.
+    assert system_message.startswith(load_assistant_config().persona)
+    assert "Use the project-specific vocabulary." not in system_message
 
 
 def test_assistant_kb_reads_global_and_current_project_only(fake_embedder):

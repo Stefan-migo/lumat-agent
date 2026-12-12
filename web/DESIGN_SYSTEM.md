@@ -389,6 +389,64 @@ The left pane is navigation; project actions live in menus.
 - A project write requires an explicit project decision as part of approval: the first gate is informed consent to create or reuse a project, and a detected purpose conflict is shown as a second gate for the owner to resolve.
 - Keep the project choice limited to the options and candidates returned with the pending approval. Never infer consent or choose a project on the owner's behalf.
 
+#### Asistente Lumat · modo simple
+
+`operador` opens the assistant in the simple mode, `admin` and `tecnico` keep the classic view, and
+`?modo=clasico` restores it for anyone while `?modo=simple` previews the simple one. The mode is
+presentation only: it never changes the tools a thread resolves, it writes no project or assistant
+state, and an unknown value falls back to the role default.
+
+- Keep the conversation and the thread list, and drop every concept the operator does not administer:
+  no context or history tabs, no skills panel, no project configuration, and no tool-selection
+  control. The words `contexto`, `skill` and `política` do not reach the surface, including its dialogs,
+  titles and empty states. `proyecto` is part of this surface's vocabulary now: projects are
+  organizational, not agent configuration.
+- The pane is one navigation block with three sections, in this order: `Hilos`, `Proyectos`, and the
+  selected project's worktree, followed by the `Memoria` link. Each section names itself with its own
+  `h3`; the pane is the same drawer the classic rail is, so on the drawer widths it carries a close
+  control in its own title row, reusing the shared pane-toggle, and the scrim and `Escape` close it as
+  well. A drawer that can only be dismissed by tapping an invisible scrim is not an acceptable mobile
+  variant.
+- `Proyectos` lists the owner's General folder first and then the projects they created. The section
+  header carries the visible `Nuevo proyecto` action — never a per-row menu — and its dialog asks only
+  for the name, because a project is a name and a folder; the slug is derived and the registry's
+  purpose field takes that name. Any role may create a project. The word «General» here is the owner's
+  own folder, not the inherited business-shared space.
+- Selecting a project is one decision with three effects: the thread list shows that project's threads,
+  a new conversation is born in it, and the worktree shows its folders and files. Opening a thread
+  selects its project in the rail, so the three sections never describe different projects. The list
+  asks the server for that project only and still drops any thread that answers with another one.
+- The worktree is the file tree alone (`ProjectResourcesPanel` in its `files` variant): folders, upload,
+  remove a file, expand a folder. Thread attachments never appear there; the files of a thread stay in
+  the thread. A space with no folder — the inherited `default` memory — shows a `Sin carpeta` empty
+  state instead of promising a worktree.
+- The worktree belongs to the selected project and is keyed by it, so a slow answer for another project
+  never paints its files under this one. It is the same guarantee the thread list carries with the
+  project it belongs to.
+- A selected project that is archived (`status: "archived"`) keeps a **read-only** worktree instead of
+  disappearing from it: folders and files still list, open and download the owner's own content, while
+  upload, replace, a new folder and any delete are hidden rather than disabled, and one line of copy
+  plus a `Solo lectura` badge names the state so it does not read as broken. Opening a thread of an
+  archived project selects that project this way; it never reactivates it, and the projects block keeps
+  listing active projects only.
+- While that archived project is selected, `Nueva conversación` is not offered as an action that would
+  fail: the same control stays in the rail header, disabled, and one line of copy with an `Archivado`
+  badge beside it names the state and says that conversations cannot be created there while its
+  conversations and files remain readable. The action returns to normal as soon as an active project —
+  General included — is the selection.
+- No project keeps a rename, archive, merge, delete or configure affordance in this mode: those live in
+  the classic administration page and are not reachable from the rail.
+- A thread that stores its own tool selection (`inherited === false`) is not run here: show one notice
+  line and a link to the classic view, and leave no actionable control of that thread — no approval
+  card, no artifact download, no retry, no send or stop. That thread is inspected in the classic view,
+  where its inherited ceiling is displayed read-only; no surface writes a project or thread tool policy,
+  so the ceiling can neither be lowered nor raised from the panel.
+- Keep the work inside a thread: messages, composer, plan approval while the thread inherits its tools,
+  and artifact download. Starting a conversation takes one action in the selected project, never a
+  project step of its own.
+- The mode is reversible and removes nothing: the classic view keeps resolving projects and the agent's
+  skills exactly as it does today, and shows a thread's inherited tool policy as a read-only line.
+
 ### Page header
 
 Every page — top-level section, drill-down view, and compatibility route — renders one shared header through `PageFrame`/`PageHeader`. Do not restyle a header per page or add an opt-in class for it.
@@ -548,6 +606,8 @@ unfinished surface, not a minimal one.
 - Rename preserves the slug; archive removes the project from the assistant worktree, and reactivation restores it.
 - Moving transfers only files and folders, preserving folder hierarchy and linked KB documents; threads remain in the source project. Deletion is irreversible: name the affected project, enumerate the data and counts that will be removed, require the exact project name to enable confirmation, and explain that recovery is unavailable.
 - In the detail view, show project name, purpose, status, and the explicit `Volver a proyectos` control.
+  A project is a name plus a folder: the detail view exposes no project configuration, because the stored
+  instructions, skills and inherited tool ceiling are not surfaces of the panel and nothing here edits them.
 - Group artifacts by SDB entity. Use one read-only table per entity, headed by the entity name, with `Título`, `Contenido`, `Tipo`, and `Estado` columns.
 - Never show raw machine identifiers. The former `Identificador técnico` column exposed `topic_key` values and must not return; raw implementation labels belong only in an explicitly advanced technical view.
 - Provide loading, permission, error, empty, and filtered-empty states.
@@ -765,6 +825,11 @@ Known convergence work:
 ### Product fit
 
 - [ ] Navigation matches the shipped information architecture and role access.
+- [ ] The assistant's simple mode (`operador`) keeps its three rail sections — threads, organizational
+      projects and the selected project's worktree — names no context, skill or policy, and offers no
+      project, skills or tool-selection control; an archived project's worktree is read-only and says
+      so, and with it selected `Nueva conversación` is disabled with its reason named beside it;
+      `?modo=clasico` restores the classic view.
 - [ ] Dashboard metrics come from verified product data.
 - [ ] Emergency, handoff, reply-window, spend-limit, and permission states are explicit.
 - [ ] Raw backend state names are translated for users.

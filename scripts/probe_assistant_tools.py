@@ -74,7 +74,6 @@ ARGUMENT_FIXTURES: dict[str, dict[str, Any]] = {
     "project.rename": {"project": "probe", "name": "Probe"},
     "project.archive": {"project": "probe"},
     "project.merge": {"source": "probe", "target": "probe-target"},
-    "skill.propose": {"name": "probe", "description": "Probe", "body": "Probe"},
 }
 SKIP_REASONS: dict[str, str] = {
     # No tool is skipped for being expensive: probing a bounded read list is what this

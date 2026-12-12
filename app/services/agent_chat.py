@@ -269,11 +269,18 @@ def assemble_context(session, thread_id: int, *, messages=None, attachments=None
 
 def create_thread(session: Session, user: User, *, proyecto: str = "default") -> InternalChatThread:
     if proyecto == "default":
+        # S14 keeps this guard on purpose. `default` is the business-shared memory, not a
+        # folder, and it stays that way now that every user owns a General folder: a
+        # technician's General does not replace the business memory, so no role outside
+        # BUSINESS_MEMORY_ROLES may bind a thread to it. It looks like dead code and is not.
         if user.role.value not in BUSINESS_MEMORY_ROLES:
             raise ValueError("role is not allowed to bind a thread to business-shared memory")
         bound_project = "default"
     else:
-        bound_project = projects.agent_context(session, proyecto, owner_id=user.id).slug
+        # Reviving the owner's own General is part of binding a thread to it (S4), so a
+        # conversation works without a prior listing. S14's `default` guard above stays as
+        # it is, and an archived non-General project still refuses the thread.
+        bound_project = projects.thread_context(session, proyecto, owner_id=user.id).slug
     thread = InternalChatThread(user_id=user.id, proyecto=bound_project)
     session.add(thread)
     session.flush()
@@ -1002,12 +1009,6 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
             after={"run_id": run_id, "tool": plan.get("tool"), "reason": "operator_rejected",
                    "step": settled.get("tool_steps", 0)},
         )
-        if plan.get("tool") == "skill.propose":
-            record_audit(
-                session, actor=user.username, action="skill.propose.rejected",
-                entity="internal_chat_thread", entity_id=str(thread.id),
-                after={"run_id": run_id, "name": (plan.get("arguments") or {}).get("name")},
-            )
         session.flush()
         return message
     actor_role = getattr(user.role, "value", user.role)

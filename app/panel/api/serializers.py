@@ -42,7 +42,6 @@ from app.models import (
 from app.services.customers import CUSTOMER_STATE_TRANSITIONS
 from app.services.captured_fields import normalize_captured
 from app.services.location import read_pin
-from app.services.project_config import ProjectConfig
 from app.services.automation_installations import installation_snapshot
 
 
@@ -692,9 +691,14 @@ def to_memory_relation_dict(
     }
 
 
-def to_project_dict(project: Project, *, include_config: bool = False) -> dict:
-    """Project registry row -> read-only panel shape."""
-    payload = {
+def to_project_dict(project: Project) -> dict:
+    """Project registry row -> read-only panel shape.
+
+    A project is a name plus a folder: the stored `config` (instructions, skills and the
+    inherited tool ceiling) is deliberately absent. It stays in the row because the ceiling
+    is still read from there, and S11 forbids deleting it.
+    """
+    return {
         "id": project.id,
         "slug": project.slug,
         "name": project.name,
@@ -703,6 +707,3 @@ def to_project_dict(project: Project, *, include_config: bool = False) -> dict:
         "created_at": _iso(project.created_at),
         "updated_at": _iso(project.updated_at),
     }
-    if include_config:
-        payload["config"] = ProjectConfig.model_validate(project.config or {}).model_dump()
-    return payload

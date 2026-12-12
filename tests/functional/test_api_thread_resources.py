@@ -49,7 +49,8 @@ def test_resources_lists_available_and_starts_inherited(client, make_user, monke
     assert body["inherited"] is True
     assert body["resources"] == {"project_files": [], "skills": []}
     assert [row["id"] for row in body["available"]["project_files"]] == [file["id"]]
-    assert [row["name"] for row in body["available"]["skills"]] == ["local-skill"]
+    # S1: the project skill stays stored but is no longer offered as a resource.
+    assert body["available"]["skills"] == []
     with SessionLocal() as session:
         legacy_thread = session.query(InternalChatThread).filter_by(user_id=owner_id).order_by(InternalChatThread.id.desc()).first()
         assert legacy_thread.assistant_state["cortex_session"]["slug"] == "plan-1"
@@ -67,13 +68,13 @@ def test_put_pins_resources_and_delete_resets(client, make_user, monkeypatch, tm
 
     response = client.put(
         f"/panel/api/chat/threads/{thread_id}/resources",
-        json={"project_files": [file["id"]], "skills": ["local-skill"]},
+        json={"project_files": [file["id"]]},
     )
 
     assert response.status_code == 200
     body = response.json()
     assert body["inherited"] is False
-    assert body["resources"] == {"project_files": [file["id"]], "skills": ["local-skill"]}
+    assert body["resources"] == {"project_files": [file["id"]], "skills": []}
     with SessionLocal() as session:
         thread = session.get(InternalChatThread, thread_id)
         assert thread.assistant_state["resources"]["project_files"] == [file["id"]]
@@ -102,6 +103,10 @@ def test_put_rejects_unknown_and_foreign_resources(client, make_user, monkeypatc
     assert cross_project.status_code == 400
     unknown_skill = client.put(f"/panel/api/chat/threads/{thread_id}/resources", json={"skills": ["missing"]})
     assert unknown_skill.status_code == 400
+    # S1: a skill stored on the project row is no longer pinnable either.
+    stored_skill = client.put(f"/panel/api/chat/threads/{thread_id}/resources", json={"skills": ["local-skill"]})
+    assert stored_skill.status_code == 400
+    assert "local-skill" in stored_skill.json()["detail"]
     get_settings.cache_clear()
 
 

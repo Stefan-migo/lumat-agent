@@ -15,6 +15,14 @@ interface ProjectResourcesPanelProps {
   project?: Project;
   threadId?: number;
   expanded: boolean;
+  /** `files` is the worktree of the simple rail (S5, S7): folders and files only.
+   *  Project knowledge and skills are configuration surfaces there, so they are not
+   *  even fetched. The classic context panel keeps the full inventory. */
+  variant?: "full" | "files";
+  /** An archived project keeps a readable worktree and nothing else: folders and files
+   *  still list, open and download, while upload, replace, new folder and delete are
+   *  absent instead of disabled, and one line of copy names the state. */
+  readOnly?: boolean;
   onSummary?: (summary: string) => void;
   onOpenFile?: (source: ViewerSource) => void;
 }
@@ -25,7 +33,8 @@ const PROJECT_FILE_MOVE_TYPE = "application/x-lumat-project-file-move";
 
 const pluralize = (count: number, singular: string, plural: string) => `${count} ${count === 1 ? singular : plural}`;
 
-export function ProjectResourcesPanel({ project, threadId, expanded, onSummary, onOpenFile }: ProjectResourcesPanelProps) {
+export function ProjectResourcesPanel({ project, threadId, expanded, variant = "full", readOnly = false, onSummary, onOpenFile }: ProjectResourcesPanelProps) {
+  const filesOnly = variant === "files";
   const [files, setFiles] = useState<ProjectFile[]>([]);
   const [folders, setFolders] = useState<ProjectFolder[]>([]);
   const [docs, setDocs] = useState<Doc[]>([]);
@@ -55,26 +64,31 @@ export function ProjectResourcesPanel({ project, threadId, expanded, onSummary, 
       return () => { live = false; };
     }
     setLoading(true);
-    const loadSkills = threadId ? getThreadResources(threadId) : Promise.resolve(null);
     void Promise.all([
       listProjectFiles(project.slug),
       listProjectFolders(project.slug),
-      refreshKbDocuments(project.id),
-      loadSkills,
+      filesOnly ? Promise.resolve(null) : refreshKbDocuments(project.id),
+      !filesOnly && threadId ? getThreadResources(threadId) : Promise.resolve(null),
     ]).then(([fileResult, folderResult, kbResult, resourceResult]) => {
       if (!live) return;
-      const projectDocs = kbResult.docs.filter((doc) => doc.project_id === project.id);
-      const loadedSkills = resourceResult?.available.skills ?? [];
-      setFiles(fileResult.files);
-      setFolders(folderResult.folders);
+      // A payload without the expected lists renders as an empty tree instead of
+      // crashing the pane that hosts this panel.
+      const projectFiles = Array.isArray(fileResult.files) ? fileResult.files : [];
+      const projectFolders = Array.isArray(folderResult.folders) ? folderResult.folders : [];
+      const projectDocs = kbResult && Array.isArray(kbResult.docs) ? kbResult.docs.filter((doc) => doc.project_id === project.id) : [];
+      const loadedSkills = Array.isArray(resourceResult?.available.skills) ? resourceResult.available.skills : [];
+      setFiles(projectFiles);
+      setFolders(projectFolders);
       setDocs(projectDocs);
       setSkills(loadedSkills);
-      onSummaryRef.current?.(`${pluralize(fileResult.files.length, "archivo", "archivos")} · ${pluralize(projectDocs.length, "documento", "documentos")} · ${pluralize(loadedSkills.length, "habilidad", "habilidades")}`);
+      onSummaryRef.current?.(filesOnly
+        ? pluralize(projectFiles.length, "archivo", "archivos")
+        : `${pluralize(projectFiles.length, "archivo", "archivos")} · ${pluralize(projectDocs.length, "documento", "documentos")} · ${pluralize(loadedSkills.length, "habilidad", "habilidades")}`);
     }).catch((reason: unknown) => {
       if (live) setError(reason instanceof ApiError ? reason.detail : "No pudimos cargar los recursos del proyecto.");
     }).finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
-  }, [expanded, project?.id, project?.slug, threadId]);
+  }, [expanded, filesOnly, project?.id, project?.slug, threadId]);
 
   const reloadTree = async () => {
     if (!project) return;
@@ -168,23 +182,27 @@ export function ProjectResourcesPanel({ project, threadId, expanded, onSummary, 
     if (!project) return;
     onOpenFile?.({ url: projectFileContentUrl(project.slug, file.id), filename: file.filename, contentType: file.content_type });
   };
-  const fileRow = (file: ProjectFile) => <li key={`file-${file.id}`} className="assistant-project-resources__file" draggable onDragStart={(event) => { event.dataTransfer.setData("application/x-lumat-project-file", JSON.stringify({ slug: project?.slug, fileId: file.id, filename: file.filename })); event.dataTransfer.setData(PROJECT_FILE_MOVE_TYPE, String(file.id)); event.dataTransfer.effectAllowed = "copyMove"; }}>
+  // Reading a file is opening and downloading it; every other item of this menu writes.
+  const fileMenuItems = () => readOnly
+    ? [{ value: "open", label: "Abrir", icon: FileText }, { value: "download", label: "Descargar", icon: Download }]
+    : [{ value: "open", label: "Abrir", icon: FileText }, { value: "download", label: "Descargar", icon: Download }, { value: "delete", label: "Eliminar archivo", icon: Trash2, tone: "danger" as const }];
+  const fileRow = (file: ProjectFile) => <li key={`file-${file.id}`} className="assistant-project-resources__file" draggable={!readOnly} onDragStart={readOnly ? undefined : (event) => { event.dataTransfer.setData("application/x-lumat-project-file", JSON.stringify({ slug: project?.slug, fileId: file.id, filename: file.filename })); event.dataTransfer.setData(PROJECT_FILE_MOVE_TYPE, String(file.id)); event.dataTransfer.effectAllowed = "copyMove"; }}>
     <Icon icon={FileText} size="sm" />
     <button type="button" className="assistant-project-resources__file-name" title={file.filename} onClick={() => openFile(file)}>{file.filename}</button>
-    <Menu label={`Acciones de ${file.filename}`} trigger="icon" align="end" items={[{ value: "open", label: "Abrir", icon: FileText }, { value: "download", label: "Descargar", icon: Download }, { value: "delete", label: "Eliminar archivo", icon: Trash2, tone: "danger" }]} onSelect={(value) => { if (value === "delete") setFileToDelete(file); else if (value === "open") openFile(file); else void download(file); }} />
+    <Menu label={`Acciones de ${file.filename}`} trigger="icon" align="end" items={fileMenuItems()} onSelect={(value) => { if (value === "delete") setFileToDelete(file); else if (value === "open") openFile(file); else void download(file); }} />
   </li>;
   const tree = (parentId: number | null): React.ReactNode => <ul className="assistant-project-resources__tree">{folders.filter((folder) => folder.parent_id === parentId).map((folder) => {
     const isOpen = open.has(folder.id);
     const folderCount = folderFileCount(folder.id);
     return <li key={`folder-${folder.id}`} className="assistant-project-resources__branch">
-      <div className="assistant-project-resources__folder" onDragOver={(event) => event.preventDefault()} onDrop={(event) => onDropZone(event, folder.id)}>
+      <div className="assistant-project-resources__folder" onDragOver={readOnly ? undefined : (event) => event.preventDefault()} onDrop={readOnly ? undefined : (event) => onDropZone(event, folder.id)}>
         <button type="button" aria-expanded={isOpen} onClick={() => setOpen((value) => { const next = new Set(value); isOpen ? next.delete(folder.id) : next.add(folder.id); return next; })}>
           <Icon icon={isOpen ? ChevronDown : ChevronRight} size="sm" />
           <Icon icon={Folder} size="sm" />
           <span>{folder.name}</span>
           <Badge>{folderCount}</Badge>
         </button>
-        <Menu label={`Acciones de carpeta ${folder.name}`} trigger="icon" align="end" items={[{ value: "upload", label: "Subir aquí", icon: Upload }, { value: "delete", label: "Eliminar carpeta", icon: Trash2, tone: "danger" }]} onSelect={(value) => { if (value === "upload") openUpload(folder.id); else setFolderToDelete(folder); }} />
+        {readOnly ? null : <Menu label={`Acciones de carpeta ${folder.name}`} trigger="icon" align="end" items={[{ value: "upload", label: "Subir aquí", icon: Upload }, { value: "delete", label: "Eliminar carpeta", icon: Trash2, tone: "danger" }]} onSelect={(value) => { if (value === "upload") openUpload(folder.id); else setFolderToDelete(folder); }} />}
       </div>
       {isOpen ? tree(folder.id) : null}
     </li>;
@@ -200,20 +218,22 @@ export function ProjectResourcesPanel({ project, threadId, expanded, onSummary, 
 
   return <div className="assistant-project-resources">
     {error ? <StateMessage tone="danger" role="alert" title={error} /> : null}
-    <section className="assistant-project-resources__card" aria-label="Archivos del proyecto" onDragOver={(event) => { if (Array.from(event.dataTransfer.types).includes("Files")) event.preventDefault(); }} onDrop={(event) => onDropZone(event, null)}>
+    <section className="assistant-project-resources__card" aria-label="Archivos del proyecto" onDragOver={readOnly ? undefined : (event) => { if (Array.from(event.dataTransfer.types).includes("Files")) event.preventDefault(); }} onDrop={readOnly ? undefined : (event) => onDropZone(event, null)}>
       <header className="assistant-project-resources__card-header">
         <div className="assistant-project-resources__heading"><h3>Archivos</h3><Badge>{fileCount}</Badge></div>
-        <div className="assistant-project-resources__actions">
+        {readOnly ? <Badge>Solo lectura</Badge> : <div className="assistant-project-resources__actions">
           <Button variant="secondary" disabled={busy} onClick={() => openUpload(null)}><Icon icon={Upload} size="sm" />Subir archivo</Button>
           <Menu label="Acciones de archivos" trigger="icon" align="end" disabled={busy} items={[{ value: "upload", label: "Subir archivo", icon: Upload }, { value: "folder", label: "Crear carpeta", icon: FolderPlus }]} onSelect={folderMenuAction} />
-        </div>
+        </div>}
       </header>
       <p className="assistant-project-resources__subtitle">Documentos compartidos del proyecto</p>
-      <input ref={fileInput} type="file" hidden aria-label="Archivo del proyecto" onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; void upload(file, uploadFolder.current); }} />
-      <div className="assistant-project-resources__drop" onDragOver={(event) => event.preventDefault()} onDrop={(event) => onDropZone(event, null)}>
+      {readOnly ? <p className="assistant-project-resources__readonly-note">Este proyecto está archivado: puedes abrir y descargar sus archivos, pero no modificarlos.</p> : null}
+      {readOnly ? null : <input ref={fileInput} type="file" hidden aria-label="Archivo del proyecto" onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; void upload(file, uploadFolder.current); }} />}
+      <div className="assistant-project-resources__drop" onDragOver={readOnly ? undefined : (event) => event.preventDefault()} onDrop={readOnly ? undefined : (event) => onDropZone(event, null)}>
         {folders.length === 0 && files.length === 0 ? <p className="assistant-project-resources__empty">Sin archivos del proyecto.</p> : tree(null)}
       </div>
     </section>
+    {filesOnly ? null : <>
     <section className="assistant-project-resources__card" aria-label="Conocimiento del proyecto">
       <header className="assistant-project-resources__card-header">
         <div className="assistant-project-resources__heading"><Icon icon={BookOpen} size="md" /><h3>Conocimiento</h3><Badge>{docs.length}</Badge><Icon icon={Lock} size="sm" /></div>
@@ -230,6 +250,8 @@ export function ProjectResourcesPanel({ project, threadId, expanded, onSummary, 
       {skills.map((skill) => <div className="assistant-project-resources__skill" key={skill.name}><Icon icon={Sparkles} size="sm" /><strong>{skill.name}</strong><Badge>Proyecto</Badge><small>{skill.description}</small></div>)}
       {skills.length === 0 ? <p className="assistant-project-resources__empty">Sin habilidades disponibles.</p> : null}
     </section>
+    </>}
+    {readOnly ? null : <>
     <Dialog open={createFolderOpen} onClose={() => setCreateFolderOpen(false)} title="Nueva carpeta" icon={FolderPlus} description="Crea una carpeta para organizar los archivos del proyecto.">
       <div className="assistant-project-resources__dialog-form">
         <Input label="Nombre de la carpeta" value={folderName} onChange={(event) => setFolderName(event.target.value)} disabled={busy} />
@@ -242,5 +264,6 @@ export function ProjectResourcesPanel({ project, threadId, expanded, onSummary, 
     <Dialog open={folderToDelete !== null} onClose={() => { if (!busy) setFolderToDelete(null); }} title={folderToDelete ? `Eliminar carpeta ${folderToDelete.name}` : "Eliminar carpeta"} icon={Trash2} description={folderToDelete ? `Se eliminará la carpeta ${folderToDelete.name} y su contenido.` : undefined}>
       <div className="assistant-project-resources__dialog-actions"><Button variant="secondary" disabled={busy} onClick={() => setFolderToDelete(null)}>Cancelar</Button><Button variant="danger" disabled={busy} onClick={() => void removeFolder()}>{busy ? "Eliminando…" : "Eliminar carpeta"}</Button></div>
     </Dialog>
+    </>}
   </div>;
 }

@@ -78,7 +78,6 @@ describe("AgentChat", () => {
     inherited: true,
     ...overrides,
   });
-  const toolToggle = (name: string) => document.querySelector<HTMLInputElement>(`input[aria-label="${name}"]`);
 
   it("reattaches to the processing run on mount and renders its final response", async () => {
     const run = "run-reconnect";
@@ -221,27 +220,34 @@ describe("AgentChat", () => {
     expect(document.querySelector(".assistant-chat__hero-icon")).toBeNull();
   });
 
-  it("fetches and renders the thread tool policy", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
-      String(input).endsWith("/tool-policy")
+  it("shows the thread tools read-only and offers no tool-selection control", async () => {
+    const methods: string[] = [];
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      methods.push(String(init?.method ?? "GET"));
+      return String(input).endsWith("/tool-policy")
         ? jsonResponse(policy({ available: ["web.search", "web.fetch"], opt_in_enabled: ["web.search"] }))
-        : jsonResponse({ thread: makeThread(), messages: [] }),
-    );
+        : jsonResponse({ thread: makeThread(), messages: [] });
+    });
     render(<AgentChat threadId={4} />);
     await screen.findByRole("heading", { name: "¿En qué trabajamos hoy?" });
+    await waitFor(() => expect(document.querySelector(".assistant-chat__tools-summary")).toHaveTextContent("Herramientas 1"));
     fireEvent.click(screen.getByRole("button", { name: "+" }));
-    await waitFor(() => expect(toolToggle("Todas las herramientas")).not.toBeNull());
     const dialog = screen.getByRole("dialog", { name: "Herramientas del hilo" });
-    expect(dialog.querySelector("h2")).toHaveClass("visually-hidden");
-    expect(dialog.querySelector("h2")).toHaveTextContent("Herramientas del hilo");
-    expect(dialog).not.toHaveTextContent(/\d+ de \d+ activadas/);
     expect(dialog).toHaveTextContent("Adjuntar archivo");
     expect(dialog).toHaveTextContent("Sube un documento o una imagen");
-    expect(dialog.querySelector(".assistant-chat__tool-chips")).toHaveClass("assistant-chat__tool-chips--stacked");
-    expect(screen.getByRole("checkbox", { name: "Buscar en la web" })).not.toBeChecked();
-    expect(dialog.querySelectorAll(".assistant-chat__tool-row")).toHaveLength(2);
+    expect(dialog).toHaveTextContent("Solo lectura");
+    // S13: the policy is read-only, but it has to be readable as a policy: the names the
+    // thread may execute are shown, not just how many there are.
+    expect(dialog).toHaveTextContent("web.search");
+    expect(dialog).not.toHaveTextContent("web.fetch");
+    expect(dialog).not.toHaveTextContent(/\d+ de \d+ activadas/);
     expect(dialog).not.toHaveTextContent("CONSULTAR INFORMACIÓN");
     expect(dialog).not.toHaveTextContent("ACCIONES DEL ASISTENTE");
+    // S12: no control may write this ceiling, so no checkbox and no reset action is left.
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Usar la selección del proyecto/ })).not.toBeInTheDocument();
+    expect(methods).not.toContain("PUT");
+    expect(methods).not.toContain("DELETE");
     expect(fetchMock).toHaveBeenCalledWith("/panel/api/chat/threads/4/tool-policy", expect.anything());
   });
 
@@ -253,86 +259,6 @@ describe("AgentChat", () => {
     const picker = document.querySelector("#assistant-chat-file-picker") as HTMLInputElement;
 
     expect(picker.accept).toBe("image/*,.pdf,.csv,.txt,.docx,.xlsx,.md");
-  });
-
-  it("toggles web search and fetch together", async () => {
-    let enabled: string[] = [];
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      if (String(input).endsWith("/tool-policy")) {
-        if (init?.method === "PUT") enabled = JSON.parse(String(init.body)).opt_in_enabled;
-        return jsonResponse(policy({ available: ["web.search", "web.fetch"], opt_in_enabled: enabled }));
-      }
-      return jsonResponse({ thread: makeThread(), messages: [] });
-    });
-    render(<AgentChat threadId={4} />);
-    await screen.findByRole("heading", { name: "¿En qué trabajamos hoy?" });
-    fireEvent.click(screen.getByRole("button", { name: "+" }));
-    const toggle = await screen.findByRole("checkbox", { name: "Buscar en la web" });
-    fireEvent.click(toggle);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
-      "/panel/api/chat/threads/4/tool-policy",
-      expect.objectContaining({ method: "PUT", body: JSON.stringify({ opt_in_enabled: ["web.search", "web.fetch"] }) }),
-    ));
-    await waitFor(() => expect(toggle).toBeChecked());
-    fireEvent.click(toggle);
-    await waitFor(() => expect(fetchMock).toHaveBeenLastCalledWith(
-      "/panel/api/chat/threads/4/tool-policy",
-      expect.objectContaining({ method: "PUT", body: JSON.stringify({ opt_in_enabled: [] }) }),
-    ));
-    await waitFor(() => expect(toggle).not.toBeChecked());
-  });
-
-  it("enables all available optional tools from the master switch", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      if (String(input).endsWith("/tool-policy")) {
-        return init?.method === "PUT" ? jsonResponse(policy({ opt_in_enabled: ["tool.one", "tool.two"] })) : jsonResponse(policy());
-      }
-      return jsonResponse({ thread: makeThread(), messages: [] });
-    });
-    render(<AgentChat threadId={4} />);
-    await screen.findByRole("heading", { name: "¿En qué trabajamos hoy?" });
-    fireEvent.click(screen.getByRole("button", { name: "+" }));
-    const masterToggle = await screen.findByRole("checkbox", { name: "Todas las herramientas" });
-    expect(masterToggle).not.toBeChecked();
-    fireEvent.click(masterToggle);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
-      "/panel/api/chat/threads/4/tool-policy",
-      expect.objectContaining({ method: "PUT", body: JSON.stringify({ opt_in_enabled: ["tool.one", "tool.two"] }) }),
-    ));
-  });
-
-  it("resets the thread policy to the project selection", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      if (String(input).endsWith("/tool-policy")) {
-        return init?.method === "DELETE" ? jsonResponse(policy({ inherited: true, opt_in_enabled: [] })) : jsonResponse(policy({ inherited: false }));
-      }
-      return jsonResponse({ thread: makeThread(), messages: [] });
-    });
-    render(<AgentChat threadId={4} />);
-    await screen.findByRole("heading", { name: "¿En qué trabajamos hoy?" });
-    fireEvent.click(screen.getByRole("button", { name: "+" }));
-    await waitFor(() => expect(document.querySelector(".assistant-chat__tool-chips button")).not.toBeNull());
-    expect(screen.getByRole("button", { name: /Usar la selección del proyecto/ })).toHaveTextContent("Aplicar las herramientas definidas en el proyecto.");
-    fireEvent.click(document.querySelector(".assistant-chat__tool-chips button")!);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
-      "/panel/api/chat/threads/4/tool-policy",
-      expect.objectContaining({ method: "DELETE" }),
-    ));
-    await waitFor(() => expect(document.querySelector(".assistant-chat__tool-chips button")).toBeNull());
-  });
-
-  it("locks policy controls while a persisted run is active", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
-      String(input).endsWith("/tool-policy") ? jsonResponse(policy({ available: ["web.search", "web.fetch"], inherited: false })) : jsonResponse({
-        thread: makeThread(),
-        messages: [{ id: 1, author: "admin", content: "Working", status: "processing" }],
-      }),
-    );
-    render(<AgentChat threadId={4} />);
-    await screen.findByRole("button", { name: /detener ejecución/i });
-    fireEvent.click(screen.getByRole("button", { name: "+" }));
-    await waitFor(() => expect(toolToggle("Buscar en la web")).not.toBeNull());
-    expect(toolToggle("Buscar en la web")).toBeDisabled();
   });
 
   it("shows stop only for an active run and sends its current run id", async () => {
@@ -533,26 +459,6 @@ describe("AgentChat", () => {
     );
   });
 
-  it("keeps the stop control off while only the tool policy is saving", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      if (String(input).endsWith("/tool-policy")) {
-        if (init?.method === "PUT") return new Promise<Response>(() => {});
-        return jsonResponse(policy({ available: ["web.search", "web.fetch"], inherited: false }));
-      }
-      return jsonResponse({ thread: makeThread(), messages: [] });
-    });
-    render(<AgentChat threadId={4} />);
-    await screen.findByRole("heading", { name: "¿En qué trabajamos hoy?" });
-    fireEvent.click(screen.getByRole("button", { name: "+" }));
-    await waitFor(() => expect(toolToggle("Buscar en la web")).not.toBeNull());
-    fireEvent.click(toolToggle("Buscar en la web")!);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
-      "/panel/api/chat/threads/4/tool-policy",
-      expect.objectContaining({ method: "PUT" }),
-    ));
-    expect(screen.queryByRole("button", { name: /detener ejecución/i })).not.toBeInTheDocument();
-  });
-
   it("renders a persisted cancelled message distinctly", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
       String(input).endsWith("/tool-policy") ? jsonResponse(policy()) : jsonResponse({
@@ -598,6 +504,76 @@ describe("AgentChat", () => {
       "/panel/api/chat/threads",
       expect.anything(),
     );
+  });
+
+  it("offers no empty-state conversation while the selected project is archived", async () => {
+    // «Iniciar conversación» is the rail's «Nueva conversación» from the other surface,
+    // so it answers to the same condition the rail reads: an archived project takes no
+    // new thread. The selection defaults to General, which is the only project whose
+    // archive the rail and the empty state can show at the same time: the rail's project
+    // block lists active projects only, so a non-General archived project is reachable
+    // there only through a thread of its own, and an open thread renders no empty state.
+    const posts: string[] = [];
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [
+        { id: 1, slug: "general", name: "General", purpose: "Hogar", status: "archived", created_at: null, updated_at: null },
+        { id: 2, slug: "ops", name: "Operaciones", purpose: "Trabajo", status: "active", created_at: null, updated_at: null },
+      ] });
+      if (url === "/panel/api/chat/threads" && init?.method === "POST") {
+        posts.push(String(init.body));
+        return jsonResponse({ thread: { ...makeThread(8), proyecto: "general" }, messages: [] }, 201);
+      }
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url.endsWith("/files")) return jsonResponse({ files: [] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse({ threads: [] });
+    });
+
+    render(<AgentChat role="operador" />);
+
+    const conversation = await screen.findByRole("region", { name: "Conversación" });
+    const start = await within(conversation).findByRole("button", { name: "Iniciar conversación" });
+    await waitFor(() => expect(start).toBeDisabled());
+    expect(conversation).toHaveTextContent("Archivado");
+    expect(conversation).toHaveTextContent(/no se pueden crear conversaciones/i);
+
+    fireEvent.click(start);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(posts).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalledWith("/panel/api/chat/threads", expect.objectContaining({ method: "POST" }));
+  });
+
+  it("keeps the empty-state conversation for an active project", async () => {
+    // Control twin: the same setup with `status: "active"` keeps the action and still
+    // creates the thread, so the archived assertions above describe the project state
+    // and not a fixture that never rendered.
+    const posts: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [
+        { id: 1, slug: "general", name: "General", purpose: "Hogar", status: "active", created_at: null, updated_at: null },
+        { id: 2, slug: "ops", name: "Operaciones", purpose: "Trabajo", status: "active", created_at: null, updated_at: null },
+      ] });
+      if (url === "/panel/api/chat/threads" && init?.method === "POST") {
+        posts.push(String(init.body));
+        return jsonResponse({ thread: { ...makeThread(8), proyecto: "general" }, messages: [] }, 201);
+      }
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url.endsWith("/files")) return jsonResponse({ files: [] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse({ threads: [] });
+    });
+
+    render(<AgentChat role="operador" />);
+
+    const conversation = await screen.findByRole("region", { name: "Conversación" });
+    const start = await within(conversation).findByRole("button", { name: "Iniciar conversación" });
+    expect(start).toBeEnabled();
+    expect(conversation).not.toHaveTextContent(/no se pueden crear conversaciones/i);
+
+    fireEvent.click(start);
+    await waitFor(() => expect(posts).toEqual([JSON.stringify({ proyecto: "general" })]));
   });
 
   it("requires a project selection before creating a new chat", async () => {
@@ -867,7 +843,7 @@ describe("AgentChat", () => {
         thread: {
           ...makeThread(),
           active_run_id: "run",
-          current_plan: { tool: "skill.propose", arguments: { name: "calefont", description: "Guía del proyecto", body: "Usa solo evidencia local." }, status: "pending" },
+          current_plan: { tool: "agenda.create", arguments: { cliente: "calefont", nota: "Usa solo evidencia local." }, status: "pending" },
           assistant_state: {
             approval: { token: "token", status: "pending" },
             events: [{ evidence: [{ tool: "agenda", status: "completed", detail: "Creado" }] }],
@@ -885,8 +861,10 @@ describe("AgentChat", () => {
     expect(message).toContainElement(screen.getByRole("button", { name: "Aprobar" }));
     expect(message.querySelector("details")).toBeTruthy();
     expect(message).toHaveTextContent("calefont");
-    expect(message).toHaveTextContent("Guía del proyecto");
     expect(message).toHaveTextContent("Usa solo evidencia local.");
+    // S15: proposing skills is not a user capability any more, so a plan carries no
+    // bespoke skill-proposal card even when an old plan names that tool.
+    expect(message).not.toHaveTextContent("Propuesta de habilidad");
   });
 
   it("keeps processing until the SSE stream closes", async () => {
@@ -1895,7 +1873,9 @@ describe("AgentChat", () => {
   });
 
   it("hides the handoff control from a non-admin", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({
+    // The simple rail lists projects and threads too, so every request needs its own
+    // response: a single mocked `Response` can be read only once.
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({
       thread: {
         ...makeThread(),
         assistant_state: {
@@ -2256,3 +2236,38 @@ describe("AgentChat", () => {
     rerender(<AgentChat threadId={4} />);
     await waitFor(() => expect(streamCalls()).toHaveLength(2));
   });
+
+describe("S5 — a deep link into an archived project never creates a thread", () => {
+  // A bookmark from when the project was active still opens its URL. Only General is
+  // revived, so creating the thread there is a predictable rejection the page can avoid;
+  // it must resolve the status first and leave the action unavailable instead.
+  it("opens the empty state without posting into the archived project", async () => {
+    window.history.pushState({}, "", "/panel/app/chat?proyecto=ops");
+    const posts: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [
+        { id: 2, slug: "ops", name: "Operaciones", purpose: "Trabajo", status: "archived", created_at: null, updated_at: null },
+        { id: 1, slug: "general", name: "General", purpose: "Hogar", status: "active", created_at: null, updated_at: null },
+      ] });
+      if (url === "/panel/api/chat/threads" && init?.method === "POST") {
+        posts.push(String(init.body));
+        return jsonResponse({ detail: "project 'ops' is not an active project" }, 400);
+      }
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url.endsWith("/files")) return jsonResponse({ files: [] });
+      if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+      return jsonResponse({ threads: [] });
+    });
+
+    render(<AgentChat role="operador" />);
+
+    const conversation = await screen.findByRole("region", { name: "Conversación" });
+    const start = await within(conversation).findByRole("button", { name: "Iniciar conversación" });
+    await waitFor(() => expect(start).toBeDisabled());
+    await waitFor(() => expect(start).toBeDisabled());
+    expect(conversation).toHaveTextContent(/no se pueden crear conversaciones/i);
+    expect(posts).toEqual([]);
+    expect(screen.queryByText(/is not an active project/)).not.toBeInTheDocument();
+  });
+});

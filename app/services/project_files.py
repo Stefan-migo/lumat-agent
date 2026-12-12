@@ -1,4 +1,13 @@
-"""Durable project-scoped file storage."""
+"""Durable project-scoped file storage.
+
+Every writer in this module asks `require_writable_project` first, so an archived project
+stays readable and unchangeable wherever the write comes from. Two neighbours deliberately
+sit outside that rule and are named here so the boundary is not read as an oversight:
+`projects.move_files` reparents rows itself (merging out of an archived project is the
+legitimate case, and it only requires an active target), and
+`assistant_artifacts.publish_artifact` filters `ProjectStatus.ACTIVE` before it writes a
+republished artifact's bytes directly.
+"""
 
 import hashlib
 import mimetypes
@@ -9,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.models import KbDocument, Project, ProjectFile, ProjectFolder, User
+from app.models import KbDocument, Project, ProjectFile, ProjectFolder, ProjectStatus, User
 from app.services.audit import record_audit
 from app.services.document_extract import extract_document_text
 
@@ -43,7 +52,31 @@ def project_file_path(project_id: int, opaque_id: str | None = None) -> Path:
     return Path(get_settings().media_dir) / "projects" / str(project_id) / (opaque_id or uuid4().hex)
 
 
+def require_writable_project(project: Project) -> None:
+    """Refuse every write to an archived project (S5/S7).
+
+    Archiving is the owner's decision to keep a folder visible and unchanged, so the rule
+    belongs in the one module every write path meets: the panel routes and the assistant
+    tools call these functions instead of writing rows themselves. Reads bypass it on
+    purpose — listing, downloading and reading text must keep working on an archived
+    project, and none of them reactivates it either.
+
+    Concurrency semantics, stated so nobody reads more into it than it does: the guard
+    decides on the status of the row the caller already loaded in this session, and it
+    takes no lock. A write whose project row was read **after** the archive committed is
+    refused; a write that read the row **before** a concurrent archive commits may still
+    land, because the two transactions interleave. Closing that window belongs to the
+    archive (which takes its own row lock), not to a read-checked guard, and the accepted
+    consequence is that archiving is not serializable against in-flight writes: it never
+    deletes content and it never turns a refusal into a widening of permissions.
+    """
+    status = getattr(project.status, "value", project.status)
+    if status != ProjectStatus.ACTIVE.value:
+        raise ValueError(f"project {project.slug!r} is archived and read-only")
+
+
 def store_project_file(session: Session, project: Project, owner: User, filename: str, content_type: str | None, content: bytes, folder_id: int | None = None) -> ProjectFile:
+    require_writable_project(project)
     kind = allowed_project_file(filename, content_type, len(content))
     destination = project_file_path(project.id)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -79,6 +112,7 @@ def get_project_folder(session: Session, project_id: int, folder_id: int) -> Pro
 
 
 def create_project_folder(session: Session, project: Project, owner: User, name: str, parent_id: int | None = None) -> ProjectFolder:
+    require_writable_project(project)
     cleaned = name.strip()
     if not cleaned:
         raise ValueError("folder name is required")
@@ -103,6 +137,7 @@ def create_project_folder(session: Session, project: Project, owner: User, name:
 
 
 def rename_project_folder(session: Session, project: Project, owner: User, folder_id: int, name: str) -> ProjectFolder | None:
+    require_writable_project(project)
     row = get_project_folder(session, project.id, folder_id)
     if row is None:
         return None
@@ -118,6 +153,7 @@ def rename_project_folder(session: Session, project: Project, owner: User, folde
 
 def move_project_file(session: Session, project: Project, owner: User, file_id: int, folder_id: int | None) -> ProjectFile | None:
     """Reparent a project file; a null folder moves it back to the project root."""
+    require_writable_project(project)
     row = get_project_file(session, project.id, file_id)
     if row is None:
         return None
@@ -133,6 +169,7 @@ def move_project_file(session: Session, project: Project, owner: User, file_id: 
 
 def delete_project_file(session: Session, project: Project, owner: User, file_id: int) -> bool:
     """Remove a project file, its stored bytes and the KB document it produced."""
+    require_writable_project(project)
     row = get_project_file(session, project.id, file_id)
     if row is None:
         return False
@@ -160,6 +197,7 @@ def delete_project_folder(session: Session, project: Project, owner: User, folde
 
     Returns the number of deleted files, or None when the folder is unknown.
     """
+    require_writable_project(project)
     row = get_project_folder(session, project.id, folder_id)
     if row is None:
         return None
