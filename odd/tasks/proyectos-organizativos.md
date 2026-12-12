@@ -378,3 +378,19 @@ estado de la fila que la petición ya cargó y no toma lock, así que una escrit
 puede entrar; cerrar esa ventana pertenece al archivado, que sí toma su lock, y la consecuencia
 aceptada es que archivar no es serializable contra escrituras en vuelo: nunca borra contenido ni
 convierte un rechazo en una ampliación de permisos. No se implementa lock adicional en la guarda.
+
+L19 — «Iniciar conversación» y aceptación final (2026-12-10). `2d873c87a`: el estado vacío usa la
+misma condición que «Nueva conversación» (deshabilitado con el mismo motivo) y la frase queda en un
+único lugar (`ARCHIVED_PROJECT_NOTE` en `assistantTabs`). `ce5910ac0`: un enlace guardado a un proyecto
+archivado ya no crea el hilo al montar —se resuelve el estado antes de crear— y el rail deja de
+publicar su selección inferida, que tapaba el proyecto del enlace. RED observado en los dos: botón
+habilitado y POST disparado con 400. Gates: frontend 126 archivos / 1626 tests; el backend no cambió
+en estas dos correcciones y el `full` previo sigue vigente.
+
+Aceptación final independiente sobre `bbfa7d221..ce5910ac0`: **S1 a S16 satisfechas, sin
+bloqueantes**, con una limitación declarada en S12 — la acción explícita de normalizar un techo
+heredado no existe porque L12 retiró las dos superficies que los escribían; ninguna restricción se
+retira de forma implícita, así que la cláusula se cumple de forma vacía y la normalización sigue
+siendo una decisión pendiente. Advisories registrados: `A2` (400 archivado antes que 404 para ids
+inexistentes), `ProjectConfig`/`ProjectSkill` quedaron como modelos sin uso, S7 no tiene aserción
+dedicada, y los hilos heredados `default` sólo aparecen en el rail simple cuando uno está abierto.
