@@ -81,6 +81,7 @@ EXPECTED_TABLES = {
     "panel_sessions",  # 069_panel_sessions.sql (revocable per-device remember credentials)
     "mcp_connections",  # 077_mcp_connections.sql (lumat-mcp S10/S14/S18 connections)
     "mcp_credentials",  # 077_mcp_connections.sql (hashed access/refresh credentials)
+    "mcp_authorization_codes",  # 078_mcp_authorization_codes.sql (single-use, hashed codes)
     "schema_migrations",
 }
 
@@ -834,6 +835,7 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("075_automation_logical_removal",),
         ("076_customer_state_facts",),
         ("077_mcp_connections",),
+        ("078_mcp_authorization_codes",),
     ]
 
 

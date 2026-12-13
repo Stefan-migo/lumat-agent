@@ -1,11 +1,14 @@
-"""HTTP surface of the MCP resource server's OAuth layer (S6-S9, T2).
+"""HTTP surface of the MCP resource server's OAuth layer (S6-S10, T2/T3).
 
-Three routes, and no more:
+Routes, and no more:
 
 * `GET /.well-known/oauth-protected-resource` — RFC 9728, the document a client fetches to find
   out where to authorize.
 * `GET /.well-known/oauth-authorization-server` — RFC 8414, the document Lumat publishes as the
   authorization server itself.
+* `GET|POST /oauth/authorize` — the authorization endpoint and its consent step (`authorize.py`,
+  T3). The path is `metadata.AUTHORIZATION_ENDPOINT_PATH`, the same constant the RFC 8414
+  document advertises, so discovery and routing cannot drift apart.
 * the protected path (`app.mcp.MCP_PATH`) — a **placeholder** that answers `401` with the
   RFC 9728 challenge. It is not the MCP transport: T7 replaces this handler with the real
   Streamable HTTP endpoint, and T4/T9 add the token check that decides between 401 and 200.
@@ -27,6 +30,7 @@ from fastapi.responses import JSONResponse
 
 from app.config import get_settings
 from app.mcp import MCP_PATH
+from app.mcp.oauth.authorize import router as authorize_router
 from app.mcp.oauth.metadata import (
     AUTHORIZATION_SERVER_METADATA_PATH,
     PROTECTED_RESOURCE_METADATA_PATH,
@@ -36,6 +40,11 @@ from app.mcp.oauth.metadata import (
 )
 
 router = APIRouter(tags=["mcp-oauth"])
+
+# T3: the authorization endpoint and its consent step, mounted at the path the metadata
+# document advertises. Included before the `/mcp` placeholder so route order never matters
+# between unrelated paths.
+router.include_router(authorize_router)
 
 
 @router.get(PROTECTED_RESOURCE_METADATA_PATH)
