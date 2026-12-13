@@ -30,6 +30,28 @@ revocation back (S14, L20).
 
 Refusals carry the same RFC 9728 `WWW-Authenticate` challenge the placeholder used, so a client
 that has no credential still learns where discovery lives.
+
+## Quota, audit and size limits (S19, S20)
+
+This router is also where the surface is *bounded and recorded*, and both live in
+`app.mcp.limits`:
+
+* every `tools/call` leaves one audit row whose actor is the connection
+  (`mcp:user:{user_id}:conn:{connection_id}`) and whose `after` carries the tool, the outcome,
+  the reason, the project and the client name — sizes and counts, never a credential or a
+  result;
+* a request without a usable credential is bounded by its own IP bucket and audited as
+  `mcp:unauthenticated` before anything is parsed, so it can never be attributed to a user;
+* 60 tool calls per rolling minute per connection, counted in the database, answered with
+  `429` + `Retry-After` and *no execution*; `tools/list` and `server/discover` are not tool
+  calls and do not spend the quota;
+* the per-tool `limit` ceiling is refused by name (never silently clamped), the result is
+  capped by a byte budget that advertises itself as `truncated` in the payload, and the
+  request body has its own bound.
+
+Every refusal on this path is **returned**, never raised: `get_db` commits after the handler
+returns, and the quota answer must commit whatever `resolve_access` staged just as the `401`
+does (S14/L20).
 """
 
 from __future__ import annotations
@@ -43,7 +65,7 @@ from sqlalchemy.orm import Session
 
 from app.chat.assistant.tools.registry import ToolValidationError
 from app.config import get_settings
-from app.mcp import MCP_PATH
+from app.mcp import MCP_PATH, limits
 from app.mcp.adapter import call_tool
 from app.mcp.catalog import list_tools_for, tool_names_for
 from app.mcp.oauth.metadata import bearer_challenge
@@ -105,6 +127,34 @@ def _challenge() -> JSONResponse:
     )
 
 
+def _client_host(request: Request) -> str | None:
+    """The caller's address, for the bucket a request without a credential is counted in.
+
+    No `X-Forwarded-For` parsing: the header is client-controlled unless a trusted proxy
+    rewrites it, and a spoofable bucket is not a bucket. Behind nginx the deployment sets
+    uvicorn's proxy headers, which is where `request.client` becomes the real peer.
+    """
+    return request.client.host if request.client is not None else None
+
+
+def _refuse_unauthenticated(session: Session, request: Request, *, reason: str) -> Response:
+    """Bound, audit and challenge a request that carried no usable credential (S19, S20).
+
+    Returned rather than raised for the same reason the challenge is: `get_db` commits after
+    the handler returns, and a staged revocation in `resolve_access` must survive the
+    refusal (S14/L20).
+
+    The bucket refusal writes nothing at all: the 60 refusals that filled the bucket are
+    already audited, and letting a saturated bucket keep writing rows would hand an
+    unauthenticated caller a way to fill the audit log.
+    """
+    quota = limits.allow_unauthenticated_request(session, _client_host(request))
+    if not quota.allowed:
+        return _too_many(quota)
+    limits.audit_unauthenticated(session, reason=reason)
+    return _challenge()
+
+
 def _rpc_error(
     rpc_id,
     code: int,
@@ -125,6 +175,31 @@ def _rpc_result(rpc_id, result: dict) -> JSONResponse:
     return JSONResponse({"jsonrpc": "2.0", "id": rpc_id, "result": result})
 
 
+def _too_many(quota: limits.Quota) -> JSONResponse:
+    """`429` with `Retry-After`, returned (not raised) so the caller's commit still runs."""
+    return JSONResponse(
+        {
+            "error": "too_many_requests",
+            "error_description": "The MCP request quota for this caller is exhausted.",
+            "limit": quota.limit,
+            "window_seconds": int(limits.WINDOW.total_seconds()),
+            "retry_after": quota.retry_after,
+        },
+        status_code=429,
+        headers={"Retry-After": str(quota.retry_after)},
+    )
+
+
+def _body_too_large() -> JSONResponse:
+    return _rpc_error(
+        None,
+        INVALID_REQUEST,
+        "Request body exceeds the MCP limit",
+        data={"byte_limit": limits.MAX_REQUEST_BYTES},
+        status_code=413,
+    )
+
+
 def _server_meta() -> dict:
     """The `_meta` server identity the 2026-07-28 result models carry on every response."""
     settings = get_settings()
@@ -134,7 +209,9 @@ def _server_meta() -> dict:
 
 
 def _tool_text(payload: dict) -> str:
-    return json.dumps(payload, ensure_ascii=False, default=str)
+    # One rendering, shared with the size cap: a payload measured by `limits.payload_bytes`
+    # and rendered any other way could exceed the budget it was checked against.
+    return limits.render_payload(payload)
 
 
 def _tool_failure(message: str) -> dict:
@@ -231,16 +308,24 @@ def _requested_version(request: Request, params: object) -> tuple[str | None, st
 async def mcp_endpoint(request: Request, session: Session = Depends(get_db)):
     """One stateless MCP exchange: authorize, parse, dispatch, answer."""
     # Authorization first: nothing is parsed, listed or executed for a request without a live
-    # credential, and a revocation staged by `resolve_access` is committed by `get_db`.
+    # credential, and a revocation staged by `resolve_access` is committed by `get_db`. A
+    # request that carries no usable credential is bounded by its own IP bucket and audited
+    # without a user identity (S19, S20).
     raw_token = _bearer(request)
     if raw_token is None:
-        return _challenge()
+        return _refuse_unauthenticated(
+            session, request, reason=limits.MISSING_CREDENTIAL
+        )
     connection = mcp_connections.resolve_access(session, raw_token)
     if connection is None:
-        return _challenge()
+        return _refuse_unauthenticated(
+            session, request, reason=limits.INVALID_CREDENTIAL
+        )
     user = session.get(User, connection.user_id)
     if user is None:
-        return _challenge()
+        return _refuse_unauthenticated(
+            session, request, reason=limits.INVALID_CREDENTIAL
+        )
 
     if request.method != "POST":
         # The stateless revision answers JSON-RPC over POST with a JSON body. An SSE stream
@@ -254,8 +339,18 @@ async def mcp_endpoint(request: Request, session: Session = Depends(get_db)):
             headers={"Allow": "POST"},
         )
 
+    # S20: the body has its own bound, checked from the declared length and again from the
+    # bytes that actually arrived, so a lying `Content-Length` is not a way in.
+    declared_length = request.headers.get("content-length")
+    if declared_length is not None and declared_length.isdigit():
+        if int(declared_length) > limits.MAX_REQUEST_BYTES:
+            return _body_too_large()
+    raw_body = await request.body()
+    if len(raw_body) > limits.MAX_REQUEST_BYTES:
+        return _body_too_large()
+
     try:
-        body = await request.json()
+        body = json.loads(raw_body)
     except Exception:
         return _rpc_error(None, PARSE_ERROR, "Parse error")
 
@@ -341,7 +436,12 @@ def _tools_call(
     project: Project | None,
     role: str,
 ) -> JSONResponse:
-    """`tools/call`: per-connection catalog gate, then the adapter, then `isError` mapping."""
+    """`tools/call`: quota, paid gate, catalog gate, the adapter, then `isError` mapping.
+
+    Every branch here is audited against the connection (S19): a refusal is as recordable as
+    a success, and the row says which one it was. Nothing is executed before the quota and
+    both gates have allowed the call.
+    """
     if not isinstance(params, dict):
         return _rpc_error(rpc_id, INVALID_PARAMS, "tools/call requires an object params")
     name = params.get("name")
@@ -350,14 +450,64 @@ def _tools_call(
         return _rpc_error(
             rpc_id, INVALID_PARAMS, "tools/call requires a tool name and an object arguments"
         )
+    project_id = None if project is None else project.id
+
+    # S20: 60 tool calls per rolling minute per connection. A refused call is not a 61st
+    # counted call: the counter does not move when the window is full.
+    quota = limits.allow_tool_call(session, connection)
+    if not quota.allowed:
+        limits.audit_tool_call(
+            session,
+            connection=connection,
+            tool=name,
+            outcome=limits.OUTCOME_DENIED,
+            reason="rate_limited",
+            project_id=project_id,
+            quota_limit=quota.limit,
+            retry_after=quota.retry_after,
+        )
+        return _too_many(quota)
+
+    # S19: `cost_allowed` is false for every paid provider tool. They are outside the S11
+    # catalog anyway, so this is the second door in front of a closed one — the point is
+    # that a future catalog edit cannot open the first one on its own.
+    if not limits.cost_allowed_for(name):
+        return _deny_tool(
+            session,
+            rpc_id,
+            connection,
+            name,
+            project_id,
+            reason=(
+                f"tool {name} is billed by a provider and cost_allowed is false for the "
+                "MCP surface"
+            ),
+        )
 
     allowed = set(tool_names_for(session, role=role, project=project))
     if name not in allowed:
         # S11/S12: a name outside this connection's catalog is not executable by direct name,
         # whether it is outside S11 entirely or removed by the role/ceiling.
-        return _rpc_result(
+        return _deny_tool(
+            session,
             rpc_id,
-            _tool_failure(f"tool is not available to this connection: {name}"),
+            connection,
+            name,
+            project_id,
+            reason=f"tool is not available to this connection: {name}",
+        )
+
+    # S20: the per-tool `limit` ceiling. Refused, and named, before the tool is reached.
+    violation = limits.limit_violation(name, arguments)
+    if violation is not None:
+        return _deny_tool(
+            session,
+            rpc_id,
+            connection,
+            name,
+            project_id,
+            reason=violation,
+            limit=limits.limit_ceiling(name),
         )
 
     try:
@@ -368,18 +518,78 @@ def _tools_call(
             owner_id=connection.user_id,
             role=role,
             proyecto="default" if project is None else project.slug,
-            project_id=None if project is None else project.id,
+            project_id=project_id,
         )
     except ToolValidationError as exc:
         # A refusal or an invalid argument is the tool's answer, not a protocol failure, and
         # the message is the shared layer's reason — never a traceback.
-        return _rpc_result(rpc_id, _tool_failure(str(exc)))
+        return _deny_tool(
+            session,
+            rpc_id,
+            connection,
+            name,
+            project_id,
+            reason=str(exc),
+            outcome=limits.OUTCOME_ERROR,
+        )
     except Exception:
         # No stack trace, no driver detail, no row reaches the client.
         logger.exception("MCP tool %s failed for connection %s", name, connection.id)
-        return _rpc_result(rpc_id, _tool_failure(f"tool {name} failed"))
+        return _deny_tool(
+            session,
+            rpc_id,
+            connection,
+            name,
+            project_id,
+            reason=f"tool {name} failed",
+            outcome=limits.OUTCOME_ERROR,
+        )
 
     if isinstance(payload, dict) and payload.get("status") == "error":
         reason = payload.get("error") or f"tool {name} failed"
-        return _rpc_result(rpc_id, _tool_failure(str(reason)))
-    return _rpc_result(rpc_id, _tool_success(payload))
+        return _deny_tool(
+            session,
+            rpc_id,
+            connection,
+            name,
+            project_id,
+            reason=str(reason),
+            outcome=limits.OUTCOME_ERROR,
+        )
+
+    # S20: the byte budget bounds the result, and the payload says when it was cut.
+    capped, truncated = limits.cap_payload(payload if isinstance(payload, dict) else {})
+    limits.audit_tool_call(
+        session,
+        connection=connection,
+        tool=name,
+        outcome=limits.OUTCOME_OK,
+        project_id=project_id,
+        result_bytes=limits.payload_bytes(capped),
+        truncated=truncated,
+    )
+    return _rpc_result(rpc_id, _tool_success(capped))
+
+
+def _deny_tool(
+    session: Session,
+    rpc_id,
+    connection,
+    name: str,
+    project_id: int | None,
+    *,
+    reason: str,
+    outcome: str = limits.OUTCOME_DENIED,
+    limit: int | None = None,
+) -> JSONResponse:
+    """Refuse one `tools/call` with the shared layer's reason, and audit that refusal (S19)."""
+    limits.audit_tool_call(
+        session,
+        connection=connection,
+        tool=name,
+        outcome=outcome,
+        reason=reason,
+        project_id=project_id,
+        limit=limit,
+    )
+    return _rpc_result(rpc_id, _tool_failure(reason))

@@ -113,13 +113,11 @@ def create_app() -> FastAPI:
 
     app.include_router(webhook_router)
     app.include_router(panel_router)
-    # MCP resource server (lumat-mcp S7): the two discovery documents and the protected path's
-    # 401 challenge. Mounted here rather than under the panel router because the audience is a
-    # remote MCP client, not a panel session.
+    # MCP surface (lumat-mcp S7): one protected path and one OAuth plumbing router.
     #
-    # Order matters: the Streamable HTTP transport (T7) is mounted **before** the OAuth router,
-    # so it wins `/mcp` and the T2 placeholder never answers a real request. The placeholder
-    # stays where it is as the fallback shape of a `401`; no second `/mcp` route is defined.
+    # `mcp_server_router` owns `MCP_PATH` (the Streamable HTTP transport) and
+    # `mcp_oauth_router` owns the discovery documents plus authorize/token. Mount order is kept so
+    # the single `/mcp` owner is unambiguous; no router declares a second route at that path.
     app.include_router(mcp_server_router)
     app.include_router(mcp_oauth_router)
     return app

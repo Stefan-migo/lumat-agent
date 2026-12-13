@@ -22,6 +22,7 @@ from __future__ import annotations
 import app.chat.assistant.tools.registry as _registry
 from app.chat.assistant.tools.registry import ToolValidationError
 from app.mcp.catalog import CATALOG_NAMES
+from app.mcp.limits import cost_allowed_for
 
 CLOSED_CATALOG = frozenset(CATALOG_NAMES)
 
@@ -81,4 +82,8 @@ def call_tool(
         role=role,
         proyecto=proyecto,
         project_id=project_id,
+        # S19: `execute_tool` defaults `cost_allowed` to True, so the paid-tool decision has to
+        # travel with the call. The server also refuses a paid name at its own boundary; this
+        # line is what makes the guarantee hold at the shared layer instead of only in front of it.
+        cost_allowed=cost_allowed_for(name),
     )

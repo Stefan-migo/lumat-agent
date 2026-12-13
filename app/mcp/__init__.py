@@ -11,9 +11,9 @@ remote URL, authenticated with OAuth. Two roles are separated on purpose (S7):
 `app/mcp/oauth/` holds the resource server's OAuth plumbing. `app/mcp/server.py` is the
 Streamable HTTP + JSON-RPC transport (`server/discover`, `tools/list`, `tools/call`),
 `app/mcp/catalog.py` projects the closed S11 catalog (and its per-connection view), and
-`app/mcp/adapter.py` translates a call into the shared `execute_tool` signature. The server
-router is mounted before the OAuth router, so the real transport at this path shadows the
-T2 `401` placeholder without a second route being defined.
+`app/mcp/adapter.py` translates a call into the shared `execute_tool` signature. `MCP_PATH`
+below is owned by exactly one router: the transport's. The OAuth router serves only the
+discovery documents and the authorize/token endpoints, and declares no `/mcp` route of its own.
 """
 
 # The one protected path of the MCP server. It is also the path of the RFC 9728 resource
