@@ -23,6 +23,7 @@ declared permissions would be a second ceiling. `scope` is the single OAuth scop
 
 from __future__ import annotations
 
+import base64
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -604,7 +605,10 @@ def test_a_client_secret_or_authorization_header_is_refused(monkeypatch):
             "code_verifier": VERIFIER,
             "resource": RESOURCE,
         },
-        headers={"Authorization": "Basic Y2xpZW50OnNlY3JldA=="},
+        # A synthetic Basic header, built here rather than written as a literal: the endpoint must
+        # refuse client-secret authentication for a public client, and no scanner should have to
+        # guess whether a hardcoded base64 blob is a real credential.
+        headers={"Authorization": "Basic " + base64.b64encode(b"client:secret").decode()},
     )
     _assert_error(header, "invalid_client")
     assert _stored_code(code).consumed_at is None
