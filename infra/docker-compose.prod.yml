@@ -52,6 +52,13 @@ services:
       HF_HOME: /home/appuser/.cache/huggingface
       FASTEMBED_CACHE_PATH: /home/appuser/.cache/fastembed
       BRAVE_SEARCH_API_KEY: ${BRAVE_SEARCH_API_KEY:-}
+      # lumat-mcp S6/S9: the MCP settings reach the process only through this block.
+      # Without them the server advertises its localhost default in the discovery
+      # documents, which no remote client can use (found on the 2026.12.4 deploy).
+      MCP_PUBLIC_BASE_URL: ${MCP_PUBLIC_BASE_URL:-http://localhost:8000}
+      MCP_AUTHORIZATION_SERVER_URL: ${MCP_AUTHORIZATION_SERVER_URL:-}
+      MCP_CLIENT_ID: ${MCP_CLIENT_ID:-}
+      MCP_CLIENT_REDIRECT_URI: ${MCP_CLIENT_REDIRECT_URI:-}
     networks:
       - internal
       - default
