@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { McpConnection } from "../../api";
+import type { McpConnection, McpDenialReason } from "../../api";
 import { McpConnections } from "./McpConnections";
 
 const live: McpConnection = {
@@ -25,8 +25,12 @@ const byMethod = (handlers: { delete?: unknown; put?: unknown }, list: unknown) 
 beforeEach(() => { vi.restoreAllMocks(); });
 
 describe("McpConnections — the caller's own connections (Perfil)", () => {
+  const mine = (overrides: Record<string, unknown> = {}) => ({
+    role: "operador", mcp_enabled: true, eligible: true, denial_reason: null, connections: [], ...overrides,
+  });
+
   it("lists only the caller's connections with client, project, dates and text state", async () => {
-    const fetchSpy = own({ mcp_enabled: true, connections: [live, revoked] });
+    const fetchSpy = own(mine({ connections: [live, revoked] }));
     render(<McpConnections />);
 
     expect(await screen.findByText("ChatGPT")).toBeInTheDocument();
@@ -44,7 +48,7 @@ describe("McpConnections — the caller's own connections (Perfil)", () => {
   });
 
   it("says the access is disabled instead of showing an empty list with no reason", async () => {
-    own({ mcp_enabled: false, connections: [] });
+    own(mine({ mcp_enabled: false, eligible: false, denial_reason: "flag_disabled" }));
     render(<McpConnections />);
 
     expect(await screen.findByText("El acceso MCP está deshabilitado")).toBeInTheDocument();
@@ -52,8 +56,28 @@ describe("McpConnections — the caller's own connections (Perfil)", () => {
     expect(screen.getByText("Sin conexiones MCP")).toBeInTheDocument();
   });
 
+  it("tells a tecnico the rule instead of sending them to ask for a flag that cannot help", async () => {
+    // S13: the refusal is a rule. Asking an admin to enable it would be a dead end.
+    own(mine({ role: "tecnico", mcp_enabled: false, eligible: false, denial_reason: "role_not_eligible" }));
+    render(<McpConnections />);
+
+    expect(await screen.findByText("El MCP no está disponible para tu rol")).toBeInTheDocument();
+    expect(screen.getByText(/Sólo admin y operador pueden conectar clientes MCP/)).toBeInTheDocument();
+    expect(screen.queryByText(/Un administrador debe habilitarlo/)).not.toBeInTheDocument();
+  });
+
+  it("renders a connection that was never used as a dash, not as 1970", async () => {
+    // `last_used_at` is null until the first call; `new Date(null)` is the epoch.
+    own(mine({ connections: [{ ...live, last_used_at: null }] }));
+    render(<McpConnections />);
+
+    const row = (await screen.findByText("ChatGPT")).closest("tr")!;
+    expect(row).toHaveTextContent("—");
+    expect(row).not.toHaveTextContent("1970");
+  });
+
   it("confirms before revoking, names the client and refetches the list", async () => {
-    const fetchSpy = byMethod({ delete: { connection: { ...live, state: "revoked" } } }, { mcp_enabled: true, connections: [live] });
+    const fetchSpy = byMethod({ delete: { connection: { ...live, state: "revoked" } } }, mine({ connections: [live] }));
     const user = userEvent.setup();
     render(<McpConnections />);
 
@@ -79,7 +103,8 @@ describe("McpConnections — the caller's own connections (Perfil)", () => {
 });
 
 describe("McpConnections — the admin block inside a user's ficha (Usuarios)", () => {
-  const block = (role: string, enabled: boolean) => ({ user_id: 5, role, mcp_enabled: enabled, eligible: enabled, connections: [] });
+  const block = (role: string, enabled: boolean, reason: McpDenialReason | null = enabled ? null : "flag_disabled") =>
+    ({ user_id: 5, role, mcp_enabled: enabled, eligible: reason === null, denial_reason: reason, connections: [] });
 
   it("states the eligibility and enables it through the API", async () => {
     const fetchSpy = byMethod({ put: block("operador", true) }, block("operador", false));
@@ -97,13 +122,24 @@ describe("McpConnections — the admin block inside a user's ficha (Usuarios)", 
   });
 
   it("omits the control for a tecnico and names the rule instead", async () => {
-    own(block("tecnico", false));
+    own(block("tecnico", false, "role_not_eligible"));
     render(<McpConnections userId={9} userLabel="Pedro Técnico" />);
 
-    expect(await screen.findByText(/Los técnicos no pueden usar MCP/)).toBeInTheDocument();
+    expect(await screen.findByText(/Sólo admin y operador pueden usar MCP/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Habilitar acceso|Deshabilitar acceso/ })).not.toBeInTheDocument();
     expect(screen.getByText("No disponible")).toBeInTheDocument();
     expect(screen.getByText("Sin conexiones MCP")).toBeInTheDocument();
+  });
+
+  it("does not call a deactivated account's access enabled, and offers no control", async () => {
+    // The flag is on, but eligibility is not: the flag alone is not the state (S14).
+    own({ ...block("operador", true, "user_inactive") });
+    render(<McpConnections userId={5} userLabel="Marcela Pérez" />);
+
+    expect(await screen.findByText("No disponible")).toBeInTheDocument();
+    expect(screen.queryByText("Acceso habilitado")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Habilitar acceso|Deshabilitar acceso/ })).not.toBeInTheDocument();
+    expect(screen.getByText(/La cuenta está desactivada/)).toBeInTheDocument();
   });
 
   it("names the affected user in the revocation confirmation", async () => {

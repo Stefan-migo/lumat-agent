@@ -380,9 +380,12 @@ connections.
 
 - Only `admin` and `operador` can hold an MCP connection, so for a `tecnico` the control is
   omitted and the copy names the rule, instead of rendering an action the server must refuse.
-- The block shows the current eligibility as text (`Acceso habilitado` / `Acceso deshabilitado`)
-  beside the control, and explains that enabling the flag does not connect anything: the user
-  still authorizes each client inside OAuth.
+- The block shows the server's verdict, not the flag alone: `Acceso habilitado` /
+  `Acceso deshabilitado` / `No disponible`. `No disponible` is the third state — the refusal is a
+  rule or the account is deactivated, so no control is rendered — and it is driven by
+  `eligible` plus `denial_reason` from the API, never by comparing the role name in the UI.
+- The block explains that enabling the flag does not connect anything: the user still authorizes
+  each client inside OAuth.
 - The connections table lists client, project (`General` when the connection has no project),
   creation, last use, and a text state (`Activa` / `Revocada`). No token, hash or credential is
   ever a column, a field, or a tooltip.
@@ -402,7 +405,9 @@ revokes their own MCP connections (S10).
 - It never shows another user's connection and never offers the eligibility control, which belongs
   to `Usuarios`.
 - With MCP access disabled for the caller, the block says so and that an administrator must enable
-  it, while any revoked connections stay listed as history.
+  it, while any revoked connections stay listed as history. When the refusal is not the admin's
+  decision — the caller is a `tecnico`, or the account is deactivated — the copy names that
+  instead: sending someone to ask for a flag that cannot help is a dead end (S13).
 - Provide loading, error, empty (`Sin conexiones MCP`) and permission states.
 
 ### Asistente Lumat — chat
