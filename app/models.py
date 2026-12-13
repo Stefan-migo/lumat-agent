@@ -306,6 +306,12 @@ class User(Base):
         server_default="operador",
     )
     active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    # 077 (lumat-mcp S10): an admin toggles MCP eligibility per user; off by default and
+    # never a role-derived shortcut. `admin`/`operador` still need this flag; `tecnico`
+    # never becomes eligible. The gate itself lives in app/services/mcp_connections.py.
+    mcp_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
     failed_logins: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     email: Mapped[str | None] = mapped_column(String(200))
@@ -774,6 +780,79 @@ class PanelSession(Base):
     )
     token_hash: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
     user_agent: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_used_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    replaced_by_hash: Mapped[str | None] = mapped_column(Text)
+
+
+class McpConnection(Base):
+    """One OAuth connection of a user to an MCP client (lumat-mcp S7, S10, S14, S18).
+
+    Data only: no role, whitelist, tool ceiling or cost flag lives here. Permissions are
+    resolved per call from current server state (S7). `project_id` is nullable because
+    `default` is the legacy business namespace without a project row, and its FK cascades
+    on delete so a deleted project removes the connection instead of orphaning it. The
+    partial unique index keeps one live connection per (user, client).
+    """
+
+    __tablename__ = "mcp_connections"
+    __table_args__ = (
+        Index(
+            "uq_mcp_connections_live_identity",
+            "user_id",
+            "client_id",
+            unique=True,
+            postgresql_where=text("revoked_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    client_id: Mapped[str] = mapped_column(Text, nullable=False)
+    client_name: Mapped[str | None] = mapped_column(Text)
+    project_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("projects.id", ondelete="CASCADE")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_used_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class McpCredential(Base):
+    """A hashed access or refresh credential of an MCP connection.
+
+    Never stores the token itself. A rotated credential keeps its row with `revoked_at`
+    and `replaced_by_hash`, exactly like `PanelSession`, so presenting it again is reuse
+    rather than an unknown token (S14).
+    """
+
+    __tablename__ = "mcp_credentials"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('access', 'refresh')", name="ck_mcp_credentials_kind"
+        ),
+        Index("idx_mcp_credentials_connection", "connection_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    connection_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("mcp_connections.id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    token_hash: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

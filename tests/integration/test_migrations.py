@@ -79,6 +79,8 @@ EXPECTED_TABLES = {
     "assistant_artifacts",  # 044_assistant_artifacts.sql (assistant-produced files)
     "panel_secrets",  # 053_panel_secrets.sql (encrypted panel-managed credentials)
     "panel_sessions",  # 069_panel_sessions.sql (revocable per-device remember credentials)
+    "mcp_connections",  # 077_mcp_connections.sql (lumat-mcp S10/S14/S18 connections)
+    "mcp_credentials",  # 077_mcp_connections.sql (hashed access/refresh credentials)
     "schema_migrations",
 }
 
@@ -831,6 +833,7 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("074_notification_preferences",),
         ("075_automation_logical_removal",),
         ("076_customer_state_facts",),
+        ("077_mcp_connections",),
     ]
 
 
