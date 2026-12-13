@@ -422,6 +422,111 @@ PERMISSION_COLUMN = re.compile(
 )
 
 
+def test_issuing_in_a_project_the_user_does_not_own_is_refused_and_stores_nothing():
+    """S18: a foreign project fails closed, exactly like a missing one.
+
+    The refusal happens at issuance, so no connection row is ever written for a project the user
+    cannot read — and the answer cannot be used to learn that the project exists, because the
+    missing-project case below produces the same one.
+    """
+    owner_id = _user("mcp-project-owner")
+    other_id = _user("mcp-project-other")
+    foreign_project = _project(owner_id, slug="mcp-foreign")
+
+    with SessionLocal() as session:
+        with pytest.raises(mcp_connections.McpProjectRefused) as refusal:
+            mcp_connections.issue(
+                session,
+                session.get(User, other_id),
+                client_id="chatgpt",
+                project_id=foreign_project,
+            )
+        session.rollback()
+
+    assert refusal.value.reason == mcp_connections.PROJECT_NOT_OWNED
+    with SessionLocal() as session:
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(McpConnection)
+                .where(McpConnection.user_id == other_id)
+            )
+            == 0
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(McpCredential)
+                .where(
+                    McpCredential.connection_id.in_(
+                        select(McpConnection.id).where(McpConnection.user_id == other_id)
+                    )
+                )
+            )
+            == 0
+        )
+
+
+def test_issuing_in_a_project_that_does_not_exist_is_the_same_refusal():
+    user_id = _user("mcp-project-missing")
+
+    with SessionLocal() as session:
+        with pytest.raises(mcp_connections.McpProjectRefused) as refusal:
+            mcp_connections.issue(
+                session, session.get(User, user_id), client_id="chatgpt", project_id=999_999
+            )
+        session.rollback()
+
+    # Same reason as a foreign project: the answer never confirms which of the two it was.
+    assert refusal.value.reason == mcp_connections.PROJECT_NOT_OWNED
+
+
+def test_a_racing_insert_supersedes_the_row_it_did_not_see(monkeypatch):
+    """The unique index on a live identity is a race, not an error the user should see.
+
+    Two authorizations in flight both read "no open connection" and both insert; the second one
+    hits `uq_mcp_connections_live_identity`. The winner is exactly the row this call was about to
+    supersede, so it gets revoked and the insert retried — one live row, no IntegrityError, and
+    the loser's credentials never coexist with the winner's.
+    """
+    user_id = _user("mcp-race")
+    winner_id, winner_access, winner_refresh = _issue(user_id)
+
+    # The window: this request read before the other one committed. One call blind, then normal.
+    real_open = mcp_connections._open_connection
+    seen = {"calls": 0}
+
+    def blind_once(*args, **kwargs):
+        seen["calls"] += 1
+        return None if seen["calls"] == 1 else real_open(*args, **kwargs)
+
+    monkeypatch.setattr(mcp_connections, "_open_connection", blind_once)
+
+    with SessionLocal() as session:
+        issued = mcp_connections.issue(session, session.get(User, user_id), client_id="chatgpt")
+        session.commit()
+
+    # The race really happened: one blind read, then the retry's read found the winner.
+    assert seen["calls"] == 2, "the insert never collided, so nothing raced here"
+
+    with SessionLocal() as session:
+        rows = session.scalars(
+            select(McpConnection).where(McpConnection.user_id == user_id)
+        ).all()
+        live = [row for row in rows if row.revoked_at is None]
+        assert len(rows) == 2, "the superseded row is kept, never deleted"
+        assert len(live) == 1
+        assert live[0].id == issued.connection.id
+        assert session.get(McpConnection, winner_id).revoked_at is not None
+
+    # The winning pair died with its connection; the racing pair is the one that works.
+    with SessionLocal() as session:
+        assert mcp_connections.resolve_access(session, winner_access) is None
+        assert mcp_connections.rotate_refresh(session, winner_refresh) is None
+        assert mcp_connections.resolve_access(session, issued.access_token) is not None
+        session.commit()
+
+
 def test_connection_tables_store_no_permissions():
     with SessionLocal() as session:
         rows = session.execute(

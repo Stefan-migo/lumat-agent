@@ -155,6 +155,40 @@ def _forge_access(user_id: int) -> tuple[str, int]:
         return raw, connection.id
 
 
+def _forge_project_access(user_id: int, project_id: int) -> str:
+    """A connection pinned to `project_id`, written straight into the database.
+
+    The shape `issue` no longer produces: since T15 the service refuses a project the user does
+    not own, so a foreign-project connection can only arrive by another write path. The server
+    still has to refuse it at call time, which is what this fixture exists to prove.
+    """
+    raw = f"forged-project-{uuid.uuid4().hex}"
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        connection = McpConnection(
+            user_id=user_id,
+            client_id=f"{CLIENT_ID}-forged",
+            project_id=project_id,
+            created_at=now,
+            last_used_at=now,
+            expires_at=now + timedelta(days=1),
+        )
+        session.add(connection)
+        session.flush()
+        session.add(
+            McpCredential(
+                connection_id=connection.id,
+                kind="access",
+                token_hash=mcp_connections.hash_credential(raw),
+                created_at=now,
+                last_used_at=now,
+                expires_at=now + timedelta(minutes=15),
+            )
+        )
+        session.commit()
+        return raw
+
+
 def _rpc(
     client: TestClient,
     token: str | None,
@@ -376,9 +410,9 @@ def test_a_foreign_project_context_fails_the_connection_closed(monkeypatch):
         session.commit()
         foreign_id = foreign.id
 
-    # The connection row is allowed to store it (the service does not validate ownership; T5
-    # declared that debt for T8), so the server is what must fail closed.
-    token = _access_token(owner, project_id=foreign_id)
+    # `issue` refuses this project (T15, S18) so the row is forged directly: the point of the
+    # test is that the server fails closed on a connection that already exists, whatever wrote it.
+    token = _forge_project_access(owner, foreign_id)
     error = _rpc_error(_rpc(client, token, "tools/list"))
 
     assert error["code"] == -32603

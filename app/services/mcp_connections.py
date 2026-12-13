@@ -30,9 +30,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import McpConnection, McpCredential, User, UserRole
+from app.models import McpConnection, McpCredential, Project, User, UserRole
 
 # S13: only the two business roles are ever eligible. `tecnico` keeps the assistant only.
 ELIGIBLE_ROLES = frozenset({UserRole.ADMIN, UserRole.OPERADOR})
@@ -48,10 +49,21 @@ NO_USER = "no_user"
 USER_INACTIVE = "user_inactive"
 ROLE_NOT_ELIGIBLE = "role_not_eligible"
 FLAG_DISABLED = "flag_disabled"
+# S18: a missing project and someone else's project are the same refusal, so the answer never
+# confirms that an id exists.
+PROJECT_NOT_OWNED = "project_not_owned"
 
 
 class McpNotEligible(ValueError):
     """The user may not hold an MCP connection (S10, S13, S14)."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"MCP connection refused: {reason}")
+        self.reason = reason
+
+
+class McpProjectRefused(ValueError):
+    """The project the connection would work in is missing or not the user's (S18)."""
 
     def __init__(self, reason: str) -> None:
         super().__init__(f"MCP connection refused: {reason}")
@@ -188,6 +200,77 @@ def revoke(
     _revoke_credentials(session, connection.id, now=moment)
 
 
+def _require_owned_project(session: Session, user: User, project_id: int) -> None:
+    """S18: the connection works in a project the user owns, or not at all.
+
+    A missing project and someone else's project answer the same refusal, and neither falls back
+    to the business `default` space: a fallback would widen the scope silently. Checked here, at
+    issuance, so a bad id never becomes a stored connection; the per-call resolution checks it
+    again, because a project can be deleted afterwards.
+    """
+    owner_id = session.scalar(select(Project.owner_id).where(Project.id == project_id))
+    if owner_id != user.id:
+        raise McpProjectRefused(PROJECT_NOT_OWNED)
+
+
+def _new_connection(
+    user: User,
+    *,
+    client_id: str,
+    client_name: str | None,
+    project_id: int | None,
+    now: datetime,
+) -> McpConnection:
+    return McpConnection(
+        user_id=user.id,
+        client_id=client_id,
+        client_name=client_name,
+        project_id=project_id,
+        created_at=now,
+        last_used_at=now,
+        expires_at=now + REFRESH_LIFETIME,
+    )
+
+
+def _staged_connection(
+    session: Session,
+    user: User,
+    *,
+    client_id: str,
+    client_name: str | None,
+    project_id: int | None,
+    now: datetime,
+) -> McpConnection:
+    """Insert the live row, superseding a row this request did not see.
+
+    Two authorizations for the same (user, client) can both read "no open connection" and both
+    insert; the partial unique index on `revoked_at IS NULL` refuses the second one. That is not
+    a server fault — the row that won is exactly the row this call was about to supersede — so it
+    is revoked and the insert retried once. The first attempt runs inside a savepoint, so the
+    failed flush does not poison the caller's transaction, and the caller still owns the commit.
+    """
+    connection = _new_connection(
+        user, client_id=client_id, client_name=client_name, project_id=project_id, now=now
+    )
+    try:
+        with session.begin_nested():
+            session.add(connection)
+            session.flush()
+    except IntegrityError:
+        winner = _open_connection(session, user.id, client_id)
+        if winner is None:
+            # Not the race this handles: let the real constraint violation surface.
+            raise
+        revoke(session, winner, now=now)
+        session.flush()
+        connection = _new_connection(
+            user, client_id=client_id, client_name=client_name, project_id=project_id, now=now
+        )
+        session.add(connection)
+        session.flush()
+    return connection
+
+
 def issue(
     session: Session,
     user: User,
@@ -198,27 +281,28 @@ def issue(
 ) -> IssuedCredentials:
     """Open a connection for (user, client) and return its one-time plaintext pair.
 
-    Refused unless the single eligibility predicate allows it. An existing connection for
-    the same (user, client) is revoked first: the identity stays one live row per pair, and
-    a re-authorization never revives a revoked one — it supersedes it.
+    Refused unless the single eligibility predicate allows it, and refused when `project_id` is
+    not the user's (S18). An existing connection for the same (user, client) is revoked first:
+    the identity stays one live row per pair, and a re-authorization never revives a revoked one
+    — it supersedes it. Two simultaneous authorizations race on that unique index; the race is
+    resolved in `_staged_connection`, not surfaced as a failure.
     """
     require_eligible(user)
+    if project_id is not None:
+        _require_owned_project(session, user, project_id)
     now = _now()
     previous = _open_connection(session, user.id, client_id)
     if previous is not None:
         revoke(session, previous, now=now)
         session.flush()
-    connection = McpConnection(
-        user_id=user.id,
+    connection = _staged_connection(
+        session,
+        user,
         client_id=client_id,
         client_name=client_name,
         project_id=project_id,
-        created_at=now,
-        last_used_at=now,
-        expires_at=now + REFRESH_LIFETIME,
+        now=now,
     )
-    session.add(connection)
-    session.flush()
     access_token = _new_credential(
         session, connection.id, "access", now=now, expires_at=now + ACCESS_LIFETIME
     )
