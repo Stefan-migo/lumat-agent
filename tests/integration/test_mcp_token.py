@@ -8,7 +8,7 @@ if its code were deleted:
    the right client and the right redirect URI but the wrong verifier must not be able to burn
    the legitimate client's exchange — denial of service against the user who is mid-flow is the
    whole reason the order is pinned here (task doc T4; L22 records the finding that the original
-   `codes.consume` marked first).
+   shorthand marked first, and T14 removed that shortcut entirely).
 2. **Every binding on the code is re-checked at the exchange**: client, exact redirect URI, the
    RFC 8707 resource, expiry and single use. Eligibility is re-checked too (S14): losing the
    admin flag, the role or the account between consent and exchange yields no credentials.
@@ -553,6 +553,49 @@ def test_reusing_a_rotated_refresh_revokes_the_connection_and_the_revocation_per
         assert mcp_connections.resolve_access(session, second["access_token"]) is None
         session.commit()
     _assert_error(_refresh(client, second["refresh_token"]), "invalid_grant")
+
+
+def test_reuse_of_a_rotated_refresh_revokes_without_any_access_resolution(monkeypatch):
+    """S14 through the refresh path alone: nothing in this test ever resolves an access token.
+
+    A connection whose only traffic is rotating would otherwise never pass through
+    `resolve_access`, so the revocation must be caused and persisted by the rotation itself — and
+    the caller's commit is what makes it durable, exactly as the module contract says.
+    """
+    client = _client(monkeypatch)
+    user_id = _user()
+    first = _issue_pair(client, user_id)
+
+    with SessionLocal() as session:
+        rotated = mcp_connections.rotate_refresh(session, first["refresh_token"])
+        assert rotated is not None
+        session.commit()
+        successor = rotated.refresh_token
+
+    # Reuse, at the layer that owns the rule, with no access token involved either side.
+    with SessionLocal() as session:
+        assert mcp_connections.rotate_refresh(session, first["refresh_token"]) is None
+        session.commit()
+
+    with SessionLocal() as session:
+        connection = session.scalars(
+            select(McpConnection).where(McpConnection.user_id == user_id)
+        ).one()
+        assert connection.revoked_at is not None
+        assert (
+            session.scalars(
+                select(McpCredential).where(
+                    McpCredential.connection_id == connection.id,
+                    McpCredential.revoked_at.is_(None),
+                )
+            ).all()
+            == []
+        )
+
+    # And the pair the rotation minted is worth nothing: revocation is terminal.
+    with SessionLocal() as session:
+        assert mcp_connections.rotate_refresh(session, successor) is None
+        session.commit()
 
 
 def test_a_revoked_connection_cannot_refresh(monkeypatch):
