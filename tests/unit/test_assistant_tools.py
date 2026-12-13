@@ -543,7 +543,7 @@ def test_memory_args_reject_unknown_scope_and_expose_canonical_scope_schema():
         MemoryArgs.model_validate({"scope": "banana", "entity_id": "whatever"})
 
     assert sorted(MemoryArgs.model_json_schema()["discriminator"]["mapping"]) == [
-        "customer", "own"
+        "customer", "own", "personal"
     ]
 
 
