@@ -35,7 +35,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from authlib.common.urls import add_params_to_uri
 from authlib.oauth2 import AuthorizationServer
@@ -408,7 +408,7 @@ def _authorize(
     cookie_carrier = Response()
     user = restore_panel_user(request, session, cookie_carrier)
     if user is None:
-        return _carry(cookie_carrier, _login_redirect(request))
+        return _carry(cookie_carrier, _login_redirect(request, items))
 
     client = _configured_client(settings)
     if client is None:
@@ -547,17 +547,24 @@ def _render_consent(
     return HTMLResponse(body, status_code=200, headers=_HTML_HEADERS)
 
 
-def _login_redirect(request: Request) -> RedirectResponse:
+def _login_redirect(
+    request: Request, items: list[tuple[str, str]]
+) -> RedirectResponse:
     """Send the browser to the panel's own login, carrying the whole authorize request.
 
     There is no second login (S9): the panel session is the identity. `next` is the exact
-    request — path and query — so the panel login receives the authorize URL and resumes it
+    request — path and parameters — so the panel login receives the authorize URL and resumes it
     after a successful sign-in (the panel gate honours only a same-origin absolute path, which
     is exactly what this value is).
+
+    The parameters come from the caller's `items`, not from `request.url.query`, because the
+    consent step is a POST and carries them in its body: reading the query built a bare
+    `/oauth/authorize`, so a user who signed in and approved in one go came back to a request
+    with no parameters at all. The `decision` field never travels back — after signing in the
+    screen is rendered again and the user decides then.
     """
-    next_path = request.url.path
-    if request.url.query:
-        next_path = f"{next_path}?{request.url.query}"
+    query = urlencode(items)
+    next_path = f"{request.url.path}?{query}" if query else request.url.path
     return RedirectResponse(
         f"{LOGIN_PATH}?next={quote(next_path, safe='')}", status_code=303
     )

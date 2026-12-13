@@ -17,9 +17,10 @@ authorization endpoint:
 
 **Order is a security property, not a style.** The code is looked up (`codes.lookup`), the
 verifier is compared, and only then is it spent (`codes.mark_consumed`). Marking first — the
-shape T3's review found in `codes.consume` — would let whoever steals a code deny the legitimate
-exchange by presenting it with the right client and redirect URI and a wrong verifier. The
-lookup holds the row `FOR UPDATE`, so the window between "found" and "spent" is single-writer.
+shape T3's review found and T14 removed, together with the one-call shorthand that made it
+possible — would let whoever steals a code deny the legitimate exchange by presenting it with
+the right client and redirect URI and a wrong verifier. The lookup holds the row `FOR UPDATE`,
+so the window between "found" and "spent" is single-writer.
 
 **A refusal is not a read-only outcome.** Presenting a rotated refresh token revokes the whole
 connection (S14), and `mcp_connections` flushes that change so it is visible inside this
