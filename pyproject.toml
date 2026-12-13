@@ -18,6 +18,14 @@ dependencies = [
     "httpx>=0.27",
     "cryptography>=42",
     "fastembed>=0.3",
+    # MCP resource server (lumat-mcp S7-S9): the OAuth *protocol* surface of the MCP server
+    # comes from Authlib — RFC 8414 metadata validation here (`AuthorizationServerMetadata`),
+    # and the PKCE S256 (`rfc7636`), RFC 9207 `iss` (`IssuerParameter`) and token endpoints of
+    # T3/T4 later. Note what 1.9.11 does *not* ship: there is no `authlib.oauth2.rfc9728`, so
+    # the protected-resource document and its `WWW-Authenticate` challenge are written by this
+    # application (see `app/mcp/oauth/metadata.py`). The pin is exact because this is the one
+    # dependency whose version decides which OAuth specs the server can lean on.
+    "authlib==1.9.11",
     # Panel stack (design D7): Jinja2 templates, signed-cookie sessions,
     # bcrypt password hashing (AP-1). itsdangerous is Starlette's cookie
     # signer; python-multipart parses the login/upload forms.

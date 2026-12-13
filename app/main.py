@@ -20,6 +20,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app.config import get_settings
 from app.db import SessionLocal
+from app.mcp.oauth import router as mcp_oauth_router
 from app.panel.routes import panel_router
 from app.services.agent_chat import reap_orphaned_runs
 from app.webhook.ingest import reset_stale_processing, sweep_received
@@ -111,6 +112,11 @@ def create_app() -> FastAPI:
 
     app.include_router(webhook_router)
     app.include_router(panel_router)
+    # MCP resource server (lumat-mcp S7): the two discovery documents and the protected path's
+    # 401 challenge. Mounted here rather than under the panel router because the audience is a
+    # remote MCP client, not a panel session — and mounted last so a panel route can never be
+    # shadowed by the placeholder at `/mcp`.
+    app.include_router(mcp_oauth_router)
     return app
 
 
