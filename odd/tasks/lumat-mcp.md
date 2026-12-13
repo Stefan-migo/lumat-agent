@@ -153,10 +153,13 @@ Requisitos que el servidor cumple:
   que un token emitido para otro recurso se rechaza;
 - **`iss` en toda respuesta de autorización** (RFC 9207), incluida la de error, para que ChatGPT pueda usar
   el redirect estable;
-- verificación en **cada** petición: firma/registro del token, `iss`, `aud`, expiración y scopes, más la
-  resolución de permisos de negocio de S12;
-- rechazo con `401` + challenge cuando falta el token o el scope; un error de herramienta con
-  `_meta["mcp/www_authenticate"]` cuando el problema es de autorización en mitad de la conversación.
+- verificación en **cada** petición: el token es **opaco**, no un JWT, así que lo que se comprueba es registro
+  vivo, expiración, conexión no revocada y elegibilidad vigente, más la resolución de permisos de negocio de
+  S12. La audiencia **no** se verifica como claim porque no hay claims: se ata en la emisión, con el `resource`
+  que lleva el código, y existe un solo recurso, así que un token no puede ser válido para otro;
+- rechazo con `401` + challenge cuando falta el token o el scope. **No** se implementa
+  `_meta["mcp/www_authenticate"]`: con un scope único validado en la emisión, el caso de «autorización
+  insuficiente a mitad de conversación» no existe, y prometerlo sería describir código que no está.
 
 S10. **Modelo de autoridad: el admin habilita, el usuario consiente, el admin revoca.** Decisión del dueño:
 *«Flag del admin por usuario + consentimiento en OAuth»*, bajo la restricción *«Preserve admin control over
@@ -356,7 +359,10 @@ puede apuntar en silencio a otro proyecto; uno apoyado en `project_id` no.
 
 - **`default` es la excepción heredada declarada**: es la memoria compartida del negocio, no tiene fila de
   proyecto, se representa como `project_id = NULL` más `proyecto="default"`, y es el único caso donde no hay
-  proyecto que validar (`registry.py:761-762`).
+  proyecto que validar (`registry.py:761-762`). **En v1 toda conexión nace en ese namespace**: el flujo de
+  autorización no transporta proyecto, así que la emisión usa `project_id = NULL` y ninguna ruta del panel lo
+  cambia. El camino por proyecto existe y está probado a nivel de modelo, pero queda **inerte** hasta que una
+  versión lo alimente; esta ficha no debe leerse como si v1 ya eligiera proyecto.
 - **rename**: la conexión sigue funcionando; el nombre cambia, la identidad no.
 - **archive**: es `status = ARCHIVED` (`models.py:186-188`); no hay `archived_at` y el MCP no lo inventa. La
   lectura sigue permitida y la escritura la corta la capa compartida (S21).
@@ -919,6 +925,32 @@ migraciones (077, 078, 079).
 Lo que **no** queda cubierto por ninguna suite y no se presenta como hecho: la compatibilidad real con ChatGPT
 (A1-A4), que necesita una cuenta con «Add custom MCP server», el conector creado para obtener su redirect URI, y
 el despliegue en `panel.lumat.cl` con `MCP_PUBLIC_BASE_URL` y las rutas `/mcp` + `/.well-known/*` en nginx.
+
+L30 — **Unidad de cierre (T12, 2026-12-13)**: no estaba en la tabla original; nació de la verificación de cierre.
+
+- **`resource` pasa a opcional en el canje** (RFC 8707): si viene, tiene que coincidir con el binding del código
+  —si no, sigue siendo `invalid_grant`—; si no viene, se usa el binding guardado en el código y se ecoa. El
+  binding nunca se toma del pedido, así que la ausencia no puede ampliarlo. Antes, el canje exigía `resource`
+  mientras la autorización lo aceptaba ausente: una inconsistencia entre nuestros dos endpoints y un modo de
+  falla plausible en A1.
+- **Contrato actualizado con pin sustituto, no test debilitado**: el caso `[resource]` de
+  `test_mcp_token.py` afirmaba justo lo que esta unidad cambió a propósito. Salió de la lista de parámetros
+  requeridos, y la conducta nueva queda fijada por
+  `test_mcp_closure_seams.py::test_an_exchange_without_resource_uses_the_binding_stored_on_the_code`. `code`,
+  `redirect_uri` y `code_verifier` siguen exigidos y probados como antes.
+- **Suite de costuras** (30 tests, 11 costuras): el recorrido completo de punta a punta, cliente sin configurar
+  fallando cerrado, el default de loopback rompiendo el flujo, identidad rechazada por HTTP y directo, memoria
+  personal vs. regresión de `customer`, aislamiento de la búsqueda, revocación sobre conexión saturada, reuso de
+  refresh rotado, forma y grants de las migraciones, scope fuera de v1, y las dos ramas de `resource`.
+- **Corrección de hecho sobre mi propia instrucción**: pedí probar que una revocación sobrevive a un `429`, y el
+  escenario no existe — la autorización se evalúa **antes** que la cuota, así que devuelve **401**. La revocación
+  se commitea igual, que es lo que S14 exige. El test quedó como se escribió, con esa razón adentro.
+- **nginx**: cinco `location` exactos en `panel.lumat.cl` (`/mcp` con tope de 64k, los dos well-known,
+  `/oauth/authorize`, `/oauth/token`), sin tocar TLS, ACME, redirects ni `/panel/...`. La sintaxis se validó con
+  la imagen local neutralizando certificados; **el bloque 443 con TLS real no se validó aquí**, y el host
+  `agente.lumat.cl` queda fuera de alcance por decisión (el resource identifier es `MCP_PUBLIC_BASE_URL` +
+  `/mcp`).
+- Verde: 58 tests entre costuras y token, `gate` 0, y los diez suites MCP más matriz y migraciones en verde.
 
 L20 — **T5 cerrado (2026-12-13)** con una ronda de corrección que nació de verificación independiente, no
 del worker:

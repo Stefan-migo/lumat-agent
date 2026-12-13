@@ -23,10 +23,11 @@ the in-process limiter the webhook uses resets on restart and is per worker, whi
 S20 forbids. The check and the counted row are serialized per bucket with a transaction-scoped
 advisory lock, so two workers cannot both spend the sixtieth slot.
 
-`limit` is clamped to a per-tool ceiling, a tool result is capped by a byte budget that says
-so in the payload, and the request body has its own bound. The caller must still be able to
-tell a partial answer from a complete one — that is why truncation is a field, not a
-silently shorter list.
+`limit` above the per-tool ceiling is **refused** (`limit_violation`), never clamped: a clamped
+page is a silently different answer, and the refusal names both numbers so the client learns
+the ceiling. A tool result is capped by a byte budget that says so in the payload, and the
+request body has its own bound. The caller must still be able to tell a partial answer from a
+complete one — that is why truncation is a field, not a silently shorter list.
 """
 
 from __future__ import annotations
