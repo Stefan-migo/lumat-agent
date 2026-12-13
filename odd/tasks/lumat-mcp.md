@@ -1040,3 +1040,34 @@ barrido completo, ninguno causado por el código. El `.pth` se restauró al work
 estado documentado del entorno (L28, L29) y lo que hace que esos tests pasen acá. Queda anotado: ese archivo
 es la razón por la que `full` sólo es verde en el worktree al que apunta, y un agente que copia el venv lo
 rompe para todos.
+
+L33 — **Entrega (2026-12-13)**: el feature entró a `main` en cinco PRs encadenados, `#950` → `#954`, mergeados
+en orden.
+
+- **La cadena vieja no podía entrar.** `#945`, `#946`, `#947` y `#949` fallaban el check `test` con
+  `ModuleNotFoundError: No module named 'app.mcp.adapter'`: el slice 1 traía los tests de contrato de T1
+  (`test_isolation_matrix.py`, `test_mcp_catalog.py`, `test_mcp_isolation.py`) y esos importan módulos que
+  recién existen en el slice 5. Con `test` obligatorio en `main`, ningún PR intermedio podía mergearse sin
+  `--admin`, que la disciplina del repo prohíbe. El único verde era el tope, porque contenía todo.
+- **Qué se movió**: los tests de contrato al slice 5, donde existen sus imports, y `test_assistant_memory_personal.py`
+  al slice 2, donde existe `scope="personal"`. Los cinco slices colectan limpio (`pytest tests/ --collect-only -q`
+  verde en los cinco) y cada uno corre sus suites verdes antes de publicarse.
+- **Cómo se publicó**: el guard del runtime bloqueó el `force-push`, así que los branches reescritos salieron con
+  nombres nuevos (`odd/mcp-1-spec` … `odd/mcp-5-server-limits`) y PRs nuevos; `#945`-`#949` quedaron cerrados con
+  un comentario que apunta a su reemplazo. Decisión del dueño: publicar como PRs nuevos en vez de insistir.
+- **Evidencia de CI**: `test` (suite completa, `uv run pytest tests/`, contra pgvector Postgres) y `panel`
+  (`npm ci` → `npm run build` → `npm test`) en verde en los cinco merges. El `test` de `#954` corre sobre el árbol
+  exacto que aterriza, así que cubre la obligación de `full` en el cierre.
+- **GitGuardian**: en `#953` marcó «1 secret» por un literal de test que un commit agregó y el siguiente eliminó
+  (`Authorization: Basic Y2xpZW50OnNlY3JldA==`, que es `client:secret`). No es una credencial y no queda ninguna
+  ocurrencia en el árbol (`git grep` sobre el head: vacío). Decisión del dueño: mergear con el hallazgo como
+  historia; en `#954` el mismo escaneo pasó.
+- **Review nativo del tramo final: no corrido, y no se disimula.** `#949` y `#948` nunca tuvieron review nativo:
+  el intento sobre el candidato del tope se detuvo con `lens_context_budget_exceeded` (cada branch de la cadena
+  mide ~9.2k líneas contra `main` y el tope ~12.1k, por encima del presupuesto del revisor) y **no se creó
+  autoridad**, así que no hay nada que abandonar ni que reparar. Las aprobaciones de `#946` y `#947` se dieron
+  sobre los heads viejos y no cubren estos. Lo que sí hay: las nueve correcciones de los reviews anteriores con
+  RED/GREEN, 5018 tests en la suite completa local, `tsc -b` en verde y la suite del panel completa.
+- **Pendiente y bloqueante del cierre**: A1-A4. Nada de esto se declara compatible con ChatGPT hasta que un
+  cliente real se conecte a `panel.lumat.cl` con `MCP_PUBLIC_BASE_URL` y se registre la revisión de protocolo que
+  negocie (S3). El primer paso es la cuenta: `chatgpt.com/plugins` → *Add custom MCP server* en el plan disponible.
