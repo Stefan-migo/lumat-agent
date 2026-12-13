@@ -8,7 +8,10 @@ filtered listing and a rejected direct access are different results:
     owners own, which is what makes the filter load-bearing instead of vacuous,
 (b) direct access by id answers 404/403, never 200 and never B's data,
 (c) rejected mutations leave B's rows and bytes exactly as they were,
-(d) A's own resources — including a twin project with the same structure — stay usable.
+(d) A's own resources — including a twin project with the same structure — stay usable,
+(e) the same matrix over the MCP surface (S17): both connections read the business, and
+    neither reads the other's projects or personal memory — not by listing, not by a
+    direct call by name carrying the other user's id.
 """
 
 from __future__ import annotations
@@ -22,6 +25,8 @@ from sqlalchemy import func, select
 from app.db import SessionLocal
 from app.models import (
     AssistantArtifact,
+    Conversation,
+    Customer,
     InternalChatMessage,
     InternalChatThread,
     Memory,
@@ -372,3 +377,121 @@ def test_block_d_the_owners_own_resources_stay_reachable(client, make_user, worl
     assert deleted.status_code == 200, deleted.text
     with SessionLocal() as session:
         assert session.scalar(select(func.count()).select_from(Project).where(Project.slug == "iso-a-project")) == 0
+
+
+# --- (e) MCP: two connections on one business, two private spaces ------------
+
+
+def _mcp_call(owner_id: int, name: str, arguments: dict) -> dict:
+    """One `tools/call` as the connection owned by `owner_id`, and nothing else.
+
+    The adapter is imported inside the call on purpose: this block is the MCP surface of
+    the matrix, and a missing `app.mcp` module must fail these three tests without taking
+    blocks (a)-(d) — the pre-existing isolation proof — out of collection.
+    """
+    from app.mcp.adapter import call_tool
+
+    with SessionLocal() as session:
+        return call_tool(session, name, arguments, owner_id=owner_id, role=ROLE)
+
+
+@pytest.fixture
+def mcp_world(world, make_user):
+    """A second operator connection. B's rows come from `world`; A's are created here."""
+    owner_a = make_user("iso-a", PASSWORD, role=ROLE)
+    content_a = "A personal fact"
+    with SessionLocal() as session:
+        session.add(Project(
+            owner_id=owner_a, slug="iso-a-mcp", name="A MCP Project",
+            purpose="A private working folder", purpose_embedding=[0.0] * 384,
+        ))
+        memory_a = tukulpan.upsert(
+            session, scope="user", entity_id=f"user:{owner_a}", owner_id=owner_a,
+            proyecto="default", topic_key="a-private-fact", tipo=MemoryType.PREFERENCE,
+            titulo="a-private-fact", contenido=content_a, visibility=MemoryVisibility.GLOBAL,
+            producer=MemoryProducer.SYSTEM,
+        )
+        customer = Customer(phone_e164="+56911110000", name="Cliente Compartido")
+        session.add(customer)
+        session.flush()
+        conversation = Conversation(
+            customer_id=customer.id, wa_phone=customer.phone_e164, summary="Consulta por calefont",
+        )
+        session.add(conversation)
+        session.flush()
+        payload = {
+            "owner_a": owner_a,
+            "memory_a": memory_a.id,
+            "content_a": content_a,
+            "customer_id": customer.id,
+            "conversation_id": conversation.id,
+        }
+        session.commit()
+    return payload
+
+
+def test_block_e_mcp_connections_read_the_same_business_data(mcp_world, world):
+    a_customers = _mcp_call(mcp_world["owner_a"], "customers.list", {"limit": 10})
+    b_customers = _mcp_call(world["owner_id"], "customers.list", {"limit": 10})
+
+    assert a_customers["status"] == "completed"
+    assert [row["id"] for row in a_customers["result"]] == [mcp_world["customer_id"]]
+    # Same role, same business: identical listings, not merely non-empty ones (S15).
+    assert b_customers == a_customers
+
+    a_conversations = _mcp_call(mcp_world["owner_a"], "conversations.list", {"limit": 10})
+    b_conversations = _mcp_call(world["owner_id"], "conversations.list", {"limit": 10})
+
+    assert [row[0] for row in a_conversations["result"]["rows"]] == [mcp_world["conversation_id"]]
+    assert b_conversations == a_conversations
+
+
+def test_block_e_mcp_connections_never_read_the_other_operators_private_rows(mcp_world, world):
+    a_memory = _mcp_call(mcp_world["owner_a"], "memory.read", {"scope": "personal", "limit": 20})
+    b_memory = _mcp_call(world["owner_id"], "memory.read", {"scope": "personal", "limit": 20})
+
+    assert [row["id"] for row in a_memory["result"]] == [mcp_world["memory_a"]]
+    assert [row["id"] for row in b_memory["result"]] == [world["memory_id"]]
+
+    a_projects = _mcp_call(mcp_world["owner_a"], "project.list", {})["result"]
+    b_projects = _mcp_call(world["owner_id"], "project.list", {})["result"]
+
+    assert {row["slug"] for row in a_projects} == {"iso-a-mcp"}
+    assert {row["slug"] for row in b_projects} == {"iso-b-project"}
+
+    from app.chat.assistant.tools.registry import ToolValidationError
+
+    other = f"user:{world['owner_id']}"
+    # Direct call by name carrying B's id: refused, never resolved to A's own space.
+    for name, arguments in (
+        ("memory.read", {"scope": "personal", "entity_id": other, "limit": 20}),
+        ("memory.search", {"scope": "personal", "entity_id": other, "query": mcp_world["content_a"]}),
+        ("memory.read", {"scope": "personal", "owner_id": world["owner_id"], "limit": 20}),
+    ):
+        with pytest.raises(ToolValidationError):
+            _mcp_call(mcp_world["owner_a"], name, arguments)
+
+
+def test_block_e_mcp_does_not_advertise_or_execute_a_tool_outside_the_catalog(mcp_world):
+    from app.chat.assistant.tools.registry import ToolValidationError
+    from app.mcp.catalog import list_tools
+
+    advertised = {entry["name"] for entry in list_tools()}
+    assert len(advertised) == 17
+    assert "project_file.save" not in advertised
+    assert "memory.write" not in advertised
+
+    with pytest.raises(ToolValidationError) as refused:
+        _mcp_call(mcp_world["owner_a"], "memory.write", {
+            "titulo": "MCP door",
+            "contenido": "This row must never be written by an out-of-catalog call.",
+            "topic_key": "agent:mcp-isolation-door",
+            "tipo": "discovery",
+            "visibility": "global",
+        })
+    assert "memory.write" in str(refused.value)
+
+    with SessionLocal() as session:
+        assert session.scalar(
+            select(func.count()).select_from(Memory).where(Memory.topic_key == "agent:mcp-isolation-door")
+        ) == 0
