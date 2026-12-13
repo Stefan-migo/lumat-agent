@@ -8,14 +8,14 @@ remote URL, authenticated with OAuth. Two roles are separated on purpose (S7):
 * **authorization server** — Lumat itself (S9), which is why the issuer in the metadata is a
   Lumat URL and not a third party's.
 
-`app/mcp/oauth/` holds the resource server's OAuth plumbing. `app/mcp/server.py` (transport,
-`server/discover`, `tools/list`, `tools/call`) and `app/mcp/catalog.py` / `adapter.py` are T7/T8
-and do not exist yet; nothing here may depend on them, and the tests that import them are
-expected to stay red until then.
+`app/mcp/oauth/` holds the resource server's OAuth plumbing. `app/mcp/server.py` is the
+Streamable HTTP + JSON-RPC transport (`server/discover`, `tools/list`, `tools/call`),
+`app/mcp/catalog.py` projects the closed S11 catalog (and its per-connection view), and
+`app/mcp/adapter.py` translates a call into the shared `execute_tool` signature. The server
+router is mounted before the OAuth router, so the real transport at this path shadows the
+T2 `401` placeholder without a second route being defined.
 """
 
-# The one protected path of the MCP server, and the placeholder that answers it in this unit.
-# T7 owns the real transport at this path: it replaces the placeholder route in
-# `app/mcp/oauth/__init__.py` and keeps reading the identifier from
-# `metadata.resource_identifier()`, so the URL a client sees never moves.
+# The one protected path of the MCP server. It is also the path of the RFC 9728 resource
+# identifier, so a client that sees this value in a document or a challenge can call it.
 MCP_PATH = "/mcp"
