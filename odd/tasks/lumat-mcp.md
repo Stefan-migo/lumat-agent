@@ -707,3 +707,31 @@ L14 — Consecuencias de L13:
   ninguno se declara pasado por esta aprobación.
 - **Worktree**: el proyecto exige consentimiento humano explícito por feature antes de `rapso worktree
   create`; se pidió en esta misma sesión y T1 no arranca hasta tenerlo.
+
+L15 — **T1 ejecutado (2026-12-13)**, evidencia observada por el orquestador, no reportada por el worker:
+
+- `bash scripts/test.sh gate` → **exit 0**, 332 líneas de colección, y el único delta contra la línea base
+  (329) son los cuatro archivos nuevos. El branch queda coleccionable para T2-T6.
+- Los cuatro archivos de T1 juntos: **25 failed, 6 passed**. Los 6 verdes son los bloques (a)-(d) de la
+  matriz y las **dos regresiones de memoria de cliente** de S16; los 25 rojos son 16 del MCP
+  (`ModuleNotFoundError: No module named 'app.mcp'`, dentro del test), 6 de memoria personal (el esquema no
+  acepta `Input tag 'personal'`, esperado `'own', 'customer'`) y 3 del bloque (e).
+- **Fixture corregido durante la tarea, con causa real**: el seeding manual violaba
+  `CHECK ((visibility = 'global') = (scope IN ('agent', 'user')))` (`db/migrations/059_memory_user_scope.sql:10`).
+  Ahora siembra por `tukulpan.upsert` con la visibilidad que cada scope exige, como el precedente
+  `tests/integration/test_assistant_tool_owner_isolation.py:70-88`. Sin ese arreglo los 8 tests de memoria
+  eran errores de fixture, no RED.
+- **Contrato de API que T1 fija** (T7/T8 deben adoptarlo): `app.mcp.catalog.list_tools()` síncrono, devuelve
+  `{"name","description","inputSchema","annotations":{"title","readOnlyHint"}}`; y
+  `app.mcp.adapter.call_tool(session, name, arguments, *, owner_id, role, …)` que delega en `execute_tool` y
+  devuelve su dict tal cual, nombrando la herramienta en el rechazo cuando está fuera del catálogo.
+- **Deuda declarada para T6**: los mensajes de error son contrato probado. Un `entity_id` en scope personal
+  debe nombrar `entity_id`, y la falta de `owner_id` positivo debe nombrar `owner`; hoy el error genérico
+  `invalid arguments for memory.<tool>` no los nombra, y por eso esos tests están en rojo.
+- **Slice**: la spec entró en `dbda26c0e` con 709 líneas, y T1 suma ~1.027 entre cuatro archivos. Las dos
+  unidades superan el slice de ~400 líneas; al publicar se propone **PRs encadenados** (spec+contrato /
+  OAuth / servidor y adaptador), no un PR único.
+
+L16 — Forma de T1: los imports de `app.mcp.*` van dentro de helpers, no a nivel de módulo, para que el T0
+no quede roto entre T1 y T7. El RED es el mismo (`ModuleNotFoundError` del módulo que nombra la spec), sólo
+que ahora se observa por test en vez de por colección.
