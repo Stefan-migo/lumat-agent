@@ -124,7 +124,7 @@ def _advertised_scope_variants(schema: dict) -> dict:
 def test_memory_read_schema_advertises_each_scope_entity_contract():
     variants = _advertised_scope_variants(registry.MemoryArgs.model_json_schema())
 
-    assert set(variants) == {"own", "customer"}
+    assert set(variants) == {"own", "customer", "personal"}
     assert variants["own"]["properties"]["entity_id"]["type"] == "null"
     assert variants["customer"]["properties"]["entity_id"]["pattern"] == r"^(?:customer:\d+|\d+)$"
 
@@ -134,7 +134,7 @@ def test_planner_catalog_advertises_the_memory_read_scope_contract():
 
     for entry in catalog:
         variants = _advertised_scope_variants(entry["arguments"])
-        assert set(variants) == {"own", "customer"}
+        assert set(variants) == {"own", "customer", "personal"}
 
 
 def test_planner_catalog_drops_titles_without_weakening_memory_read_schema():
@@ -154,7 +154,7 @@ def test_planner_catalog_drops_titles_without_weakening_memory_read_schema():
     memory_read = next(entry for entry in catalog if entry["name"] == "memory.read")
     variants = _advertised_scope_variants(memory_read["arguments"])
 
-    assert set(variants) == {"own", "customer"}
+    assert set(variants) == {"own", "customer", "personal"}
     assert variants["customer"]["properties"]["entity_id"]["pattern"] == r"^(?:customer:\d+|\d+)$"
     assert variants["own"]["properties"]["entity_id"]["type"] == "null"
     assert {

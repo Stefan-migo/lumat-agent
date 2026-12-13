@@ -14,11 +14,14 @@ this tool writes only assistant-owned memory.
 
 - `scope="own"` is the default for `memory.read` and `memory.search`. It combines
   this trusted thread's `panel` memories with `agent` memories in the bound project.
+- `scope="personal"` is the authenticated user's own memory. The server derives the
+  identity from the signed-in user; never pass an `entity_id` here.
 - `scope="customer"` addresses one customer's memory only. Supply that customer's
   explicit `entity_id` (`"customer:<id>"` or the numeric id as a string); never
   guess or derive a customer id from unrelated context.
-- The storage scopes are `panel` (thread), `agent` (project), and `customer`.
-  The read/search tools accept `own` or `customer`, not `panel` or `agent` directly.
+- The storage scopes are `panel` (thread), `agent` (project), `customer`, and `user`.
+  The read/search tools accept `own`, `personal`, or `customer`, not `panel`, `agent`
+  or `user` directly.
 - Every memory tool call requires an authenticated owner, supplied by the runtime,
   not by the model. Own-axis access is bound to the trusted thread/project; own
   reads/searches use the project's owner, and writes/updates/deletes enforce it.
@@ -40,7 +43,10 @@ Use these JSON shapes (include only the shown optional fields when needed):
 
 `memory.read`: `scope` defaults to `own`; optional `topic`, `limit`. For customer
 memory use `{"scope":"customer","entity_id":"customer:42"}` with optional
-`topic` and `limit`. For own memory, omit `entity_id` or set it to `null`.
+`topic` and `limit`. For own memory, omit `entity_id` or set it to `null`. For the
+signed-in user's own memory use `{"scope":"personal"}`: identity comes from the
+server, so an `entity_id` there is an error, and rows come back as a short digest
+(`id`, `tipo`, `titulo`, `contenido`, `topic_key`, `updated_at`).
 
 ```json
 {"query":"deployment decision","limit":5}
@@ -49,7 +55,8 @@ memory use `{"scope":"customer","entity_id":"customer:42"}` with optional
 `memory.search`: `scope` defaults to `own`; required `query`, optional `limit`.
 For a customer search use `{"scope":"customer","entity_id":"customer:42",
 "query":"service preference"}`. Own search must omit `entity_id` or set it to
-`null`.
+`null`. A personal search is `{"scope":"personal","query":"..."}`: the same
+server-derived identity, no `entity_id`.
 
 ```json
 {"titulo":"Release choice","contenido":"...","topic_key":"agent:release",

@@ -50,6 +50,9 @@ USER_AXIS_LIMIT = 2
 # Own reads are a compact recall digest, so legacy rows cannot expose unbounded
 # content; 500 characters keeps enough context for the assistant without adding a config knob.
 MEMORY_READ_DIGEST_CONTENT_LIMIT = 500
+# A personal read is a plain recall digest. Its row travels to a caller that reads prose, so
+# the embedding vector and the internal bookkeeping columns are left behind.
+PERSONAL_MEMORY_READ_FIELDS = ("id", "tipo", "titulo", "contenido", "topic_key", "updated_at")
 # The customer id shape is a contract value the planner cannot derive from prose.
 _CUSTOMER_ENTITY_PATTERN = r"^(?:customer:\d+|\d+)$"
 
@@ -173,6 +176,18 @@ class _CustomerMemoryArgs(_MemoryReadBase):
     entity_id: str = Field(min_length=1, max_length=100, pattern=_CUSTOMER_ENTITY_PATTERN)
 
 
+class _PersonalMemoryArgs(_MemoryReadBase):
+    """The authenticated user's own memory axis (S16).
+
+    `entity_id` is declared only so the handler — not the generic argument wrapper — can
+    refuse caller-supplied identity with a message that names it; the entity is always
+    derived from the authenticated `owner_id`.
+    """
+
+    scope: Literal["personal"]
+    entity_id: str | None = None
+
+
 class _OwnMemorySearchArgs(_MemorySearchBase):
     scope: Literal["own"]
     entity_id: None = None
@@ -183,12 +198,18 @@ class _CustomerMemorySearchArgs(_MemorySearchBase):
     entity_id: str = Field(min_length=1, max_length=100, pattern=_CUSTOMER_ENTITY_PATTERN)
 
 
+class _PersonalMemorySearchArgs(_MemorySearchBase):
+    scope: Literal["personal"]
+    entity_id: str | None = None
+    limit: int = Field(default=5, ge=1, le=MAX_ITEMS)
+
+
 _MemoryRead = Annotated[
-    _OwnMemoryArgs | _CustomerMemoryArgs,
+    _OwnMemoryArgs | _CustomerMemoryArgs | _PersonalMemoryArgs,
     Field(discriminator="scope"),
 ]
 _MemorySearch = Annotated[
-    _OwnMemorySearchArgs | _CustomerMemorySearchArgs,
+    _OwnMemorySearchArgs | _CustomerMemorySearchArgs | _PersonalMemorySearchArgs,
     Field(discriminator="scope"),
 ]
 
@@ -753,6 +774,24 @@ def _revert_setting(session, args: SettingsRevertArgs):
     return {"key": args.key, "version": args.version, "value": value, "reverted": True}
 
 
+def _personal_memory_entity(parsed, *, owner_id: int | None, operation: str) -> str:
+    """S16: the personal axis derives its identity server-side or fails closed.
+
+    The caller chooses the axis, never the identity: an `entity_id` in this scope is
+    refused (naming the argument, so the refusal is not mistaken for a schema typo), and
+    the entity is the canonical user entity of the authenticated owner.
+    """
+    if parsed.entity_id is not None:
+        raise ToolValidationError(
+            f"personal memory {operation} does not accept entity_id: the identity comes from the authenticated owner"
+        )
+    if type(owner_id) is not int or owner_id <= 0:
+        raise ToolValidationError(
+            f"personal memory {operation} requires a positive authenticated owner_id"
+        )
+    return memory.user_memory_entity(owner_id)
+
+
 def _read_memory(session, args: MemoryArgs, *, trusted_thread_id: int | None, proyecto: str = "default", owner_id: int | None = None):
     parsed = args.root
     if parsed.scope == "own":
@@ -805,6 +844,17 @@ def _read_memory(session, args: MemoryArgs, *, trusted_thread_id: int | None, pr
             }
             for row in rows[: parsed.limit]
         ]
+    if parsed.scope == "personal":
+        entity_id = _personal_memory_entity(parsed, owner_id=owner_id, operation="read")
+        rows = memory.list_for_entity(
+            session, scope="user", entity_id=entity_id, proyecto="default", owner_id=owner_id
+        )
+        if parsed.topic:
+            rows = [row for row in rows if row.topic_key == parsed.topic]
+        return [
+            {field: getattr(row, field) for field in PERSONAL_MEMORY_READ_FIELDS}
+            for row in rows[: parsed.limit]
+        ]
     entity_id = parsed.entity_id
     rows = memory.list_for_entity(session, scope=parsed.scope, entity_id=entity_id)
     if parsed.topic:
@@ -851,6 +901,16 @@ def _search_memory(session, args: MemorySearchArgs, *, trusted_thread_id: int | 
         return [
             {**row, "contenido": row.get("contenido", "")[:MEMORY_SEARCH_CONTENT_LIMIT]}
             for row in rows[: parsed.limit]
+        ]
+    if parsed.scope == "personal":
+        personal_entity = _personal_memory_entity(parsed, owner_id=owner_id, operation="search")
+        rows = memory.hybrid_search(
+            session, parsed.query, scope="user", entity_id=personal_entity, proyecto="default",
+            owner_id=owner_id, top_k=parsed.limit,
+        )
+        return [
+            {**row, "contenido": row.get("contenido", "")[:MEMORY_SEARCH_CONTENT_LIMIT]}
+            for row in rows
         ]
     entity_id = parsed.entity_id
     rows = memory.hybrid_search(
