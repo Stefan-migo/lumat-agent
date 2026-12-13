@@ -160,6 +160,30 @@ def _consent_ready_client(monkeypatch, **user_kwargs) -> tuple[TestClient, int]:
     return client, user_id
 
 
+def _present(
+    session,
+    raw_code: str,
+    *,
+    client_id: str = CLIENT_ID,
+    redirect_uri: str = REDIRECT_URI,
+    now: "datetime | None" = None,
+):
+    """Present a code the way the token endpoint does: look it up, then spend it.
+
+    Two calls on purpose (T14). The PKCE comparison that `tokens.py` runs between them is what
+    keeps a badly-presented code redeemable, so the tests spell the order instead of hiding it
+    behind a shorthand that would spend the code before comparing anything.
+    """
+    codes = _codes_module()
+    row = codes.lookup(
+        session, raw_code, client_id=client_id, redirect_uri=redirect_uri, now=now
+    )
+    if row is None:
+        return None
+    codes.mark_consumed(session, row, now=now)
+    return row
+
+
 def _stored_codes(user_id: int) -> list:
     code_model = _code_model()
     with SessionLocal() as session:
@@ -292,7 +316,7 @@ def test_authorization_code_is_single_use_and_expires(monkeypatch):
         session.commit()
 
     with SessionLocal() as session:
-        first = codes.consume(
+        first = _present(
             session, "one-shot-code", client_id=CLIENT_ID, redirect_uri=REDIRECT_URI
         )
         assert first is not None
@@ -304,7 +328,7 @@ def test_authorization_code_is_single_use_and_expires(monkeypatch):
     # single-use guarantee that only holds inside one session is not one.
     with SessionLocal() as session:
         assert (
-            codes.consume(
+            _present(
                 session, "one-shot-code", client_id=CLIENT_ID, redirect_uri=REDIRECT_URI
             )
             is None
@@ -327,7 +351,7 @@ def test_authorization_code_is_single_use_and_expires(monkeypatch):
 
     with SessionLocal() as session:
         assert (
-            codes.consume(
+            _present(
                 session, "expired-code", client_id=CLIENT_ID, redirect_uri=REDIRECT_URI
             )
             is None
@@ -355,13 +379,13 @@ def test_code_is_bound_to_its_client_and_redirect_uri(monkeypatch):
 
     with SessionLocal() as session:
         assert (
-            codes.consume(
+            _present(
                 session, "bound-code", client_id="another-client", redirect_uri=REDIRECT_URI
             )
             is None
         )
         assert (
-            codes.consume(
+            _present(
                 session,
                 "bound-code",
                 client_id=CLIENT_ID,
@@ -374,7 +398,7 @@ def test_code_is_bound_to_its_client_and_redirect_uri(monkeypatch):
     # Neither refusal burned the code for the client it was issued to.
     with SessionLocal() as session:
         assert (
-            codes.consume(
+            _present(
                 session, "bound-code", client_id=CLIENT_ID, redirect_uri=REDIRECT_URI
             )
             is not None
@@ -486,6 +510,29 @@ def test_without_a_panel_session_it_sends_the_user_to_the_panel_login(monkeypatc
     # authorize URL that lost a parameter and the connector flow breaks on the way back.
     assert next_path == f"{AUTHORIZE_PATH}?{urlencode(_params())}"
     assert 'name="decision" value="approve"' not in response.text
+    assert _stored_codes(user_id) == []
+
+
+def test_without_a_panel_session_a_consent_post_resumes_with_its_parameters(monkeypatch):
+    """The consent form carries the OAuth parameters in its body, not in the query string.
+
+    `next` used to be rebuilt from `request.url.query`, which the POST does not have: the login
+    hop then resumed a bare `/oauth/authorize` and the flow the user was approving ended in a
+    400. The parameters come from the request items, so both verbs round-trip the same way.
+    """
+    client = _client(monkeypatch)
+    user_id = _user()
+
+    response = client.post(AUTHORIZE_PATH, data=_approve_form(), follow_redirects=False)
+
+    assert response.status_code == 303, response.text
+    location = urlsplit(response.headers["location"])
+    assert location.path == "/panel/login"
+    resumed = urlsplit(parse_qs(location.query)["next"][0])
+    assert resumed.path == AUTHORIZE_PATH
+    # Every parameter survives the login hop, and the decision does not: after signing in the
+    # user sees the screen again and decides then.
+    assert parse_qs(resumed.query) == {key: [value] for key, value in _params().items()}
     assert _stored_codes(user_id) == []
 
 

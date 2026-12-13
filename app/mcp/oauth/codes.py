@@ -17,7 +17,9 @@ make a code safe are here and are enforced in one place:
   Marking on lookup would let a stolen code be burned by an attacker who presents it with the
   right client and redirect URI but the wrong PKCE verifier: the legitimate client's exchange
   is then denied, and the refusal itself becomes the damage (task doc T4, log entry L22).
-  `consume` remains as the one-call shorthand, and its order is the same: look up, then mark.
+  There is deliberately no one-call shorthand: an API that spends without a comparison is an
+  API whose safety depends on a comment (T14), so `lookup` + `mark_consumed` is the only way
+  to spend a code.
 * it is bound to the client, the exact redirect URI, the consenting user, the PKCE challenge
   and the resource (`aud`), so the token exchange never has to re-derive any of them.
 
@@ -138,27 +140,3 @@ def mark_consumed(
     row.consumed_at = now or _now()
     session.flush()
     return True
-
-
-def consume(
-    session: Session,
-    raw_code: str,
-    *,
-    client_id: str,
-    redirect_uri: str,
-    now: datetime | None = None,
-) -> McpAuthorizationCode | None:
-    """`lookup` then `mark_consumed`, for a caller with nothing left to compare.
-
-    Same order as the two-call form: a code that fails a binding is refused without being
-    touched, and only the presentation that passes is marked, so no second call can win. The
-    token endpoint uses the separated pair instead, because it must compare the PKCE verifier
-    before this marker is written.
-    """
-    row = lookup(
-        session, raw_code, client_id=client_id, redirect_uri=redirect_uri, now=now
-    )
-    if row is None:
-        return None
-    mark_consumed(session, row, now=now)
-    return row
