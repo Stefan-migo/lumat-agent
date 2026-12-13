@@ -135,6 +135,36 @@ export function putJson<T>(path: string, body: unknown): Promise<T> {
   return apiFetch<T>(path, { method: 'PUT', body: JSON.stringify(body) });
 }
 
+/** MCP connections, as the panel reads them (lumat-mcp T10, S10, S19).
+ *
+ * Mirror of `to_mcp_connection_dict`: data about a connection, never a token or a hash. There
+ * is deliberately no field for one, so a shape that leaked a credential could not type-check.
+ */
+export interface McpConnectionOwner { id: number; username: string; name: string | null; }
+export interface McpConnectionProject { id: number; slug: string; name: string; }
+export interface McpConnection {
+  id: number;
+  client_id: string;
+  client_name: string | null;
+  project: McpConnectionProject | null;
+  owner: McpConnectionOwner | null;
+  created_at: string;
+  last_used_at: string;
+  revoked_at: string | null;
+  state: 'live' | 'revoked';
+}
+export interface McpConnectionsResponse { connections: McpConnection[]; }
+export interface OwnMcpConnectionsResponse extends McpConnectionsResponse { mcp_enabled: boolean; }
+export interface UserMcpAccessResponse extends McpConnectionsResponse { user_id: number; role: Role; mcp_enabled: boolean; eligible: boolean; }
+/** Every connection in the business, with its owner — admin only. */
+export const listMcpConnections = () => apiFetch<McpConnectionsResponse>('/panel/api/mcp/connections');
+/** The caller's own connections, whatever the role. */
+export const listOwnMcpConnections = () => apiFetch<OwnMcpConnectionsResponse>('/panel/api/mcp/connections/mine');
+export const revokeMcpConnection = (id: number) => apiFetch<{ connection: McpConnection }>(`/panel/api/mcp/connections/${id}`, { method: 'DELETE' });
+/** One user's eligibility flag plus its connections — admin only. */
+export const getUserMcpAccess = (userId: number) => apiFetch<UserMcpAccessResponse>(`/panel/api/users/${userId}/mcp`);
+export const setUserMcpEnabled = (userId: number, enabled: boolean) => putJson<UserMcpAccessResponse>(`/panel/api/users/${userId}/mcp`, { enabled });
+
 import type { DocsResponse, KbDocument, KbMutationResponse, KbSearchResponse, KbVisibility, CustomerCreateRequest, CustomerProfileUpdateRequest, CustomerMutationResponse, ClientFichaResponse, CustomerEquipment, ClientMergePreview, ClientMergeResponse, ProjectFile, ProjectFilesResponse, ProjectFolder, ProjectFoldersResponse, SmtpEmailSettings } from './types';
 export const uploadKbDocument = (title: string, file: File, visibility: KbVisibility, projectId?: number) => {
   const body = new FormData();
@@ -160,7 +190,7 @@ export function searchKb({ q, topK, minSim }: { q: string; topK: number; minSim:
   return apiFetch<KbSearchResponse>(`/panel/api/kb/search?${params.toString()}`);
 }
 
-import type { ActiveConversationsResponse, ActiveRunsResponse, AdminUser, AdminUserProfileUpdate, AdminUsersResponse, AdvancedDashboardData, AgendaResponse, AppointmentCreateRequest, AppointmentDetail, AppointmentMutationResponse, AssistantAttachment, AssistantCapabilities, AutomationInstallationResponse, AutomationInstallationsResponse, AutomationRecipesResponse, AutomationRuleResponse, AutomationRulesResponse, CasesResponse, ChatbotMetrics, ChatbotSignalConversations, Conversation, ConversationsResponse, ConversationState, ConversationThread, Customer, Message, NotificationsResponse, PanelNotification, PanelSessionsResponse, InternalChatResponse, InternalChatMessage, InternalChatThread, InternalChatThreadSummary, InternalChatThreadsResponse, AssistantEvent, Rule, ClientNoteMutationResponse, ClientStateMutationResponse, CustomerState, DashboardDrilldownRow, DashboardTrendBucket, DashboardToday, Kpis, BulkAppointmentCloseResponse, AppointmentClosureOutcome, OverdueAppointmentsResponse, TechnicianAgendaResponse, TechnicianAppointmentDetail, TechnicianVisitState, ProjectsResponse, ProjectDetailResponse, ProjectCreateRequest, ProjectCreateResponse, ProjectAgentsResponse, MemoryRelation, MemoryRelationKind, Case, ManualCaseRequest, TechniciansResponse, TechnicianScheduleEntry, TechnicianScheduleResponse, SelfPasswordChange, SelfProfile, SelfProfileUpdate, SelfProfileUpdateResponse, SkillsCatalogResponse, ThreadToolPolicy, ThreadResources, ThreadResourcesSelection, StopThreadRunResponse } from './types';
+import type { ActiveConversationsResponse, ActiveRunsResponse, AdminUser, AdminUserProfileUpdate, AdminUsersResponse, AdvancedDashboardData, AgendaResponse, AppointmentCreateRequest, AppointmentDetail, AppointmentMutationResponse, AssistantAttachment, AssistantCapabilities, AutomationInstallationResponse, AutomationInstallationsResponse, AutomationRecipesResponse, AutomationRuleResponse, AutomationRulesResponse, CasesResponse, ChatbotMetrics, ChatbotSignalConversations, Conversation, ConversationsResponse, ConversationState, ConversationThread, Customer, Message, NotificationsResponse, PanelNotification, PanelSessionsResponse, InternalChatResponse, InternalChatMessage, InternalChatThread, InternalChatThreadSummary, InternalChatThreadsResponse, AssistantEvent, Role, Rule, ClientNoteMutationResponse, ClientStateMutationResponse, CustomerState, DashboardDrilldownRow, DashboardTrendBucket, DashboardToday, Kpis, BulkAppointmentCloseResponse, AppointmentClosureOutcome, OverdueAppointmentsResponse, TechnicianAgendaResponse, TechnicianAppointmentDetail, TechnicianVisitState, ProjectsResponse, ProjectDetailResponse, ProjectCreateRequest, ProjectCreateResponse, ProjectAgentsResponse, MemoryRelation, MemoryRelationKind, Case, ManualCaseRequest, TechniciansResponse, TechnicianScheduleEntry, TechnicianScheduleResponse, SelfPasswordChange, SelfProfile, SelfProfileUpdate, SelfProfileUpdateResponse, SkillsCatalogResponse, ThreadToolPolicy, ThreadResources, ThreadResourcesSelection, StopThreadRunResponse } from './types';
 export interface ConversationFilters { state?: ConversationState; responsible_id?: number; q?: string; exclude_closed?: boolean; emergency?: boolean; has_case?: boolean; limit?: number; offset?: number; }
 const requestId = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
 const command = <T>(path: string, body: unknown) => postJson<T>(path, body);

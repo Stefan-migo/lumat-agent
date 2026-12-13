@@ -44,6 +44,7 @@ def build_api_router() -> APIRouter:
         project_files,
         skills,
         assistant_memories,
+        mcp,
     )
 
     router = APIRouter(prefix="/api")
@@ -69,6 +70,7 @@ def build_api_router() -> APIRouter:
     router.include_router(project_files.router)
     router.include_router(skills.router)
     router.include_router(assistant_memories.router)
+    router.include_router(mcp.router)
     return router
 
 

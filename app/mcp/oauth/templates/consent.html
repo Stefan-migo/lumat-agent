@@ -1,0 +1,115 @@
+{#- Consent screen for the MCP connection (lumat-mcp S9, S10, S18).
+
+    Server-rendered on purpose: this page is not part of the SPA build and must work for a
+    browser that arrived from ChatGPT's connector flow. It is self-contained (no stylesheet
+    request, no JavaScript), and the colours below mirror `web/src/tokens/tokens.css` so the
+    owner does not see a foreign product at acceptance. Raw values are duplicated because this
+    page cannot consume the token file; changing one without the other is the known cost of a
+    page outside the SPA.
+-#}
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Autorizar {{ client_name }} — Lumat</title>
+  <style>
+    :root {
+      --primary-800: #143c2c;
+      --primary-700: #256f51;
+      --bg: #dbe1d6;
+      --surface: #e8ebe4;
+      --border: #d5dad1;
+      --border-strong: #7e858f;
+      --text: #111a2e;
+      --text-muted: #5a6469;
+      --lime-500: #c6d529;
+      --danger: #b71c1c;
+      --radius-md: 8px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 16px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 1rem;
+      line-height: 1.5;
+    }
+    main {
+      max-width: 44rem;
+      margin: 0 auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 24px;
+    }
+    h1 { margin: 0 0 8px; font-size: 1.5rem; color: var(--primary-800); }
+    h2 { margin: 24px 0 8px; font-size: 1.125rem; color: var(--primary-800); }
+    p { margin: 8px 0; }
+    ul { margin: 8px 0; padding-left: 1.25rem; }
+    li { margin: 4px 0; }
+    .identity { color: var(--text-muted); font-size: 0.9rem; }
+    .limits { border-top: 1px solid var(--border); margin-top: 24px; padding-top: 8px; }
+    .actions { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 24px; }
+    button {
+      font: inherit;
+      padding: 10px 20px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-strong);
+      cursor: pointer;
+    }
+    button[value="approve"] {
+      background: var(--primary-700);
+      border-color: var(--primary-800);
+      color: #ffffff;
+    }
+    button[value="deny"] { background: #ffffff; color: var(--danger); }
+    button:focus-visible { outline: 3px solid var(--lime-500); outline-offset: 2px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Autorizar {{ client_name }} en Lumat</h1>
+    <p>
+      <strong>{{ client_name }}</strong> podrá leer datos de Lumat en tu nombre. No podrá
+      escribir, borrar ni cambiar nada.
+    </p>
+    <p class="identity">Sesión: {{ username }} ({{ role }})</p>
+
+    <h2>Qué se autoriza</h2>
+    <ul>
+      <li>
+        Datos de negocio según tu rol (clientes, conversaciones, agenda, casos y base de
+        conocimiento)
+      </li>
+      <li>Tus memorias personales (lectura y búsqueda)</li>
+      <li>Tus propios proyectos</li>
+    </ul>
+
+    <div class="limits">
+      <h2>Qué no se autoriza</h2>
+      <ul>
+        <li>No se concede escritura ni ninguna acción que modifique datos</li>
+        <li>No se accede a proyectos ni memorias personales de otras personas</li>
+        <li>No se modifican permisos, roles ni allowlists</li>
+      </ul>
+    </div>
+
+    <p class="identity">
+      Puedes revocar este acceso cuando quieras desde el panel, y el administrador también.
+    </p>
+
+    <form method="post" action="{{ action }}">
+      {%- for name, value in params %}
+      <input type="hidden" name="{{ name }}" value="{{ value }}">
+      {%- endfor %}
+      <div class="actions">
+        <button type="submit" name="decision" value="approve">Autorizar</button>
+        <button type="submit" name="decision" value="deny">Cancelar</button>
+      </div>
+    </form>
+  </main>
+</body>
+</html>

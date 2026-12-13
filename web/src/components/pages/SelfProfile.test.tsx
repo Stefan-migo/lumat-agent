@@ -1,13 +1,13 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, changePassword, fetchMe, updateMe } from "../../api";
+import { ApiError, changePassword, fetchMe, listOwnMcpConnections, updateMe } from "../../api";
 import { SelfProfile } from "./SelfProfile";
 import { ToastProvider } from "../primitives/Toast";
 
 vi.mock("../../api", async (importActual) => ({
   ...(await importActual<typeof import("../../api")>()),
-  changePassword: vi.fn(), fetchMe: vi.fn(), updateMe: vi.fn(),
+  changePassword: vi.fn(), fetchMe: vi.fn(), updateMe: vi.fn(), listOwnMcpConnections: vi.fn(),
 }));
 
 const profile = { id: 9, username: "teo", role: "tecnico" as const, email: null, name: "Teodoro", phone: "+56912345678", position: null };
@@ -17,6 +17,7 @@ beforeEach(() => {
   vi.mocked(fetchMe).mockResolvedValue(profile);
   vi.mocked(updateMe).mockResolvedValue({ user: { name: "Teodoro", phone: "+56912345678" } });
   vi.mocked(changePassword).mockResolvedValue({ ok: true });
+  vi.mocked(listOwnMcpConnections).mockResolvedValue({ mcp_enabled: false, connections: [] });
 });
 
 describe("SelfProfile", () => {

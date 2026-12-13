@@ -864,6 +864,44 @@ class McpCredential(Base):
     replaced_by_hash: Mapped[str | None] = mapped_column(Text)
 
 
+class McpAuthorizationCode(Base):
+    """A single-use, short-lived OAuth authorization code (lumat-mcp S9, S14).
+
+    The digest is stored, never the code, and every binding the token exchange must verify
+    lives on the row: client, exact redirect URI, consenting user, the PKCE (S256) challenge,
+    and the RFC 8707 resource that becomes the token's `aud`. `consumed_at` is what makes the
+    code single-use across processes; `expires_at` is minutes out. No role, whitelist or tool
+    ceiling is stored (S7, S12): permissions resolve per call from current server state.
+    """
+
+    __tablename__ = "mcp_authorization_codes"
+    __table_args__ = (
+        CheckConstraint(
+            "code_challenge_method = 'S256'",
+            name="ck_mcp_authorization_codes_method",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    code_hash: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
+    client_id: Mapped[str] = mapped_column(Text, nullable=False)
+    redirect_uri: Mapped[str] = mapped_column(Text, nullable=False)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    code_challenge: Mapped[str] = mapped_column(Text, nullable=False)
+    code_challenge_method: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="S256"
+    )
+    resource: Mapped[str] = mapped_column(Text, nullable=False)
+    scope: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
 

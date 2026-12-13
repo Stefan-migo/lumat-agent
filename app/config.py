@@ -144,6 +144,12 @@ class Settings(BaseSettings):
     # The single pre-registered OAuth client (S9). Public client, no secret: ChatGPT stores no
     # per-client secret, so this is identification, not authentication. Consumed by T3/T4.
     mcp_client_id: str | None = None
+    # The client's registered redirect URI, compared by exact string equality (S9: one static
+    # client, no dynamic registration). Unset means no client is registered: the authorization
+    # endpoint refuses locally instead of guessing a callback.
+    mcp_client_redirect_uri: str | None = None
+    # Only a display name — it appears on the consent screen, never in the protocol.
+    mcp_client_name: str = "ChatGPT"
 
     # Memoria (design "fines de detalle fino"; S3 close observations).
     # Product values pending sanity before merge (open design question), so

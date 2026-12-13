@@ -435,14 +435,14 @@ Ninguno de estos chequeos se declara pasado por adelantado.
 |---|---|---|---|---|
 | T1 | Tests RED: matriz de aislamiento MCP (dos `operador`, datos poblados, permitido/denegado, llamada directa por nombre), catálogo cerrado, memoria personal A/B/negocio en `memory.read` **y** `memory.search`, inyección de identidad rechazada, y regresión del asistente | S11, S15, S16, S17 | `tests/functional/test_isolation_matrix.py`, `tests/integration/test_mcp_*.py`, `tests/integration/test_assistant_memory_personal.py` | `beaccff08` |
 | T2 | Resource server sobre **Authlib**: Protected Resource Metadata (helper `get_well_known_url`), `401` + `WWW-Authenticate` con `ResourceMetadataExtension`, `iss` (`IssuerParameter`), `as` metadata RFC 8414 escrita a mano, eco de `resource` y binding al `aud` | S6, S7, S8, S9 | `app/mcp/oauth/metadata.py`, `app/mcp/oauth/policy.py`, `pyproject.toml` (dependencia `authlib`) | `f57925af8` |
-| T3 | Authorization endpoint + consentimiento reusando el login del panel; elegibilidad por flag de admin | S9, S10, S13 | `app/mcp/oauth/authorize.py`, `app/panel/api/routes/` | |
-| T4 | Token endpoint: PKCE S256, code exchange, access token corto, refresh rotativo con detección de reuso | S6, S7, S14 | `app/mcp/oauth/tokens.py` | |
+| T3 | Authorization endpoint + consentimiento reusando el login del panel; elegibilidad por flag de admin | S9, S10, S13 | `app/mcp/oauth/authorize.py`, `app/panel/api/routes/` | `6c1c30447` |
+| T4 | Token endpoint: PKCE S256, code exchange, access token corto, refresh rotativo con detección de reuso. **El verificador de PKCE se compara ANTES de marcar el código como consumido**: hoy `codes.consume` marca primero, así que un código robado presentado con el cliente y el redirect correctos pero un verificador inválido quemaría el intercambio legítimo | S6, S7, S14 | `app/mcp/oauth/tokens.py`, `app/mcp/oauth/codes.py` | |
 | T5 | Modelo y migración: conexión por (usuario, cliente, `project_id`) con estado, hash de refresh, `last_used_at`, `revoked_at`; flag de elegibilidad en `users` | S10, S14, S18 | `app/models.py`, `db/migrations/*`, `app/services/mcp_connections.py` | `4693cd0ec` |
 | T6 | Extensión aditiva de memoria personal: literal `personal` en los esquemas de `memory.read|search`, rama en ambos handlers con identidad derivada del `owner_id` (nunca del argumento) y `entity_id` prohibido; ninguna semántica existente cambia | S16 | `app/chat/assistant/tools/registry.py` | `0d1a747b6` |
 | T7 | Servidor MCP: Streamable HTTP; `server/discover` y metadata por petición de 2026-07-28 con `UnsupportedProtocolVersionError` ante versión no soportada; `tools/list` con `readOnlyHint`; `tools/call` por `execute_tool`; sin estado de protocolo como autorización. La rama legada sólo si A1 la demuestra | S1, S2, S3, S11, S12 | `app/mcp/server.py`, `app/mcp/catalog.py` | |
 | T8 | Adaptador: `project_id` desde la conexión, `default` heredado, memoria personal vía `scope="personal"` sin `entity_id` y `scope="customer"` intacto, rechazo de argumentos que intenten cambiar identidad o scope, archivado heredado sin reimplementar | S16, S18, S21 | `app/mcp/adapter.py` | |
 | T9 | Auditoría con actor `mcp:user:{id}:conn:{id}`, límite por conexión en base, topes de tamaño y `429` | S19, S20 | `app/mcp/limits.py`, `app/services/audit.py` (sin cambiar su firma) | |
-| T10 | Panel: habilitar MCP por usuario, listar conexiones con `last_used_at` y revocar; sin rediseño | S10, S14 | `app/panel/api/routes/`, `web/src/components/pages/` | |
+| T10 | Panel: habilitar MCP por usuario, listar conexiones con `last_used_at` y revocar; sin rediseño | S10, S14 | `app/panel/api/routes/`, `web/src/components/pages/` | `ce9b7b27b` |
 | T11 | Verificación: `bash scripts/test.sh quick` al iterar y `full` en el cierre; `npm ci && npm run build && npm test` por tocar `web/`; más A1-A4 manual con ChatGPT, incluida la revisión de protocolo observada | todas | — | |
 
 **Orden de ejecución real (dependencias, no el orden de la tabla):** T1 → T2 → T5 → T6 → T3 → T4 → T7 →
@@ -799,6 +799,76 @@ L19 — Consecuencias de L18:
   workspace de negocio — no un segundo cliente, y no cerrar el feature sin A1.
 - **Orden del conector**: ChatGPT muestra el redirect URI de **su** conector, y ese valor es lo que el cliente
   pre-registrado de T3/T4 necesita. Primero se crea el conector, después se configura Lumat.
+
+L22 — **T3 verificado de forma independiente (2026-12-13)**: 10 afirmaciones confirmadas con sondas propias del
+verificador, no con los tests del implementador.
+
+- **Sin open redirect**: probó 10 variantes de `redirect_uri` (host ajeno, barra final, query agregada,
+  fragmento, cambio de mayúsculas en el host, `..`, `http://`, `user:pw@`, `javascript:`, ausente) en GET **y**
+  en el camino de denegación: ninguna produjo `Location` salvo al host configurado. La razón es que Authlib
+  asigna `error.redirect_uri` recién después de pasar `check_redirect_uri`, y `authorize.py:465-471` rechaza
+  localmente cuando es falsy.
+- **PKCE S256 obligatorio, aceptado y almacenado** (8 variantes rechazadas, incluidos `plain`, `s256` y
+  "S256 " con espacio). La comparación del verificador es T4.
+- **Código de un solo uso y atado**: un cliente o redirect ajenos lo rechazan **sin marcarlo**, así que el
+  intercambio legítimo sigue vivo; `expires_at` se evalúa en la presentación (rechaza exactamente en el borde,
+  acepta un segundo antes).
+- **Formulario de consentimiento no confiable**: 7 campos manipulados, 0 códigos emitidos; el POST revalida
+  toda la cadena en vez de creer los campos ocultos.
+- **Sin fugas**: ni la página de rechazo, ni el error local, ni los logs exponen `state`, challenge, URI del
+  atacante ni traceback. `_carry` copia sólo `Set-Cookie` de una respuesta privada, y una cookie
+  `lumat_remember` forjada no se devuelve.
+- **Hallazgo para T4, ya anotado en la tabla**: `codes.consume` marca `consumed_at` **antes** de que el llamador
+  compare el verificador PKCE. Un código robado con cliente y redirect correctos y verificador inválido quemaría
+  el intercambio legítimo. T4 debe verificar primero, o partir la API en lookup + mark.
+- **Dos tests del implementador pasan con la conducta borrada**
+  (`test_an_inactive_user_never_reaches_consent` y el de ausencia de sesión): el camino de sesión inactiva vive
+  en `panel/deps.py`, y el segundo lo pasa cualquier stub que redirija siempre. Se cubren con una suite de
+  endurecimiento aportada por el verificador, con sondas durables para: redirect inválido en el camino de
+  denegación, fuga en páginas, borde de expiración, parámetros duplicados y cookie `remember` forjada.
+- **Ruido de entorno**: una corrida dio 6 failed/14 passed por otro agente ejecutando suites contra la misma
+  base (5986); no reproducible en dos corridas limpias. Los conteos válidos son 20 passed y 44 passed.
+
+L23 — **Endurecimiento de T3 (2026-12-13)**, con un cambio de comportamiento, no sólo de tests:
+
+- **`redirect_uri` pasa a ser obligatorio.** Antes, omitirlo consentía contra el URI registrado y el
+  intercambio nunca podía completarse, porque el token endpoint sí lo compara. Ahora se rechaza localmente con
+  400 y sin `Location` (RFC 9700 §2.1, RFC 6749 §3.1.2). ChatGPT siempre lo manda, así que A1 no se afecta;
+  queda anotado porque es una decisión, no un detalle.
+- **24 tests nuevos** de endurecimiento: 8 formas hostiles de `redirect_uri` × GET y POST de denegación, los
+  tres redirects de error clavados con `iss`, borde de expiración, presentación ajena que no quema el código,
+  7 POST de consentimiento manipulados, `redirect_uri` duplicado, cookie `remember` forjada y páginas de
+  rechazo sin eco.
+- **Anti-vacuidad probada por mutación**, fuera del árbol: 7 mutaciones y cada una pone en rojo el test que le
+  corresponde (borrar el gate de elegibilidad → 4 tests rojos; truncar el `next` → test rojo por la igualdad
+  exacta; `consume` sin binding → rojo; expiración con `<` → rojo en el borde; `_error_response` redirigiendo
+  igual → 7 de 8 casos rojos). Eso es más fuerte que «el test pasa»: prueba que el test **puede fallar**.
+- **Dos tests vacuos endurecidos y un tercero encontrado por el worker**: el de `redirect_uri` duplicado pasaba
+  porque la segunda copia era hostil y el rechazo lo daba la comparación exacta, no la regla de repetición;
+  ahora usa dos copias del URI registrado.
+
+L24 — **T10 cerrado (2026-12-13)**:
+
+- API de admin (habilitar por usuario con rechazo de `tecnico`, listar todas las conexiones, revocar) y de
+  usuario (las propias), sin material de credencial en ninguna respuesta. Deshabilitar revoca las conexiones
+  vivas de ese usuario en la misma request (S14) y audita.
+- UI en `Usuarios` y `Perfil` con las entradas de arquitectura de página agregadas a `web/DESIGN_SYSTEM.md`
+  (`### Usuarios`, `### Perfil`), y eliminada la frase que decía que Usuarios no tenía sección — esa frase era
+  justamente lo que impedía improvisar.
+- **Round trip del login cerrado**: el gate del SPA ahora respeta `next` después de un login exitoso, con
+  guarda contra destino externo. Es lo que hace que A1 no requiera renavegar a mano.
+- **Regresión real encontrada por el worker y corregida**: montar el bloque nuevo en `Perfil` agregaba un
+  segundo `role="alert"` y rompía el test de «contraseñas no coinciden» de esa página.
+- Verificado por el orquestador: `npm ci` 0 · `npm run build` (con `tsc -b`) 0 · `npm test` 0 con **1645 tests**;
+  backend 58 tests verdes entre autorización, endurecimiento y admin.
+- **Deuda**: A1 sigue sin verificar, y el render a los cuatro anchos de referencia no se miró — no hay
+  navegador en esa unidad. Es deuda de aceptación, no de test.
+
+L25 — **Slice y entrega**: el branch acumula **6792 líneas en 8 commits** entre spec, contratos, OAuth, memoria
+personal y panel. Muy por encima del slice de ~400. La entrega propuesta, a decidir al publicar, es **PRs
+encadenados**: (1) spec y contratos, (2) OAuth y núcleo de conexiones, (3) servidor y adaptador, (4) panel.
+Ninguna se publica sin `bash scripts/test.sh full` y `shape` resueltos, porque `app/config.py`, `app/models.py`,
+`app/panel/api/serializers.py` y `db/migrations/*` están entre las superficies de forma.
 
 L20 — **T5 cerrado (2026-12-13)** con una ronda de corrección que nació de verificación independiente, no
 del worker:

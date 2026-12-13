@@ -15,6 +15,7 @@ import { StatusBadge } from "../primitives/StatusBadge";
 import { PageFrame } from "../shared/PageFrame";
 import { StateMessage } from "../shared/StateMessage";
 import { ResetPasswordDialog } from "../shared/ResetPasswordDialog";
+import { McpConnections } from "./McpConnections";
 
 const fields = ["name", "phone", "email", "position"] as const;
 type FormFields = Record<(typeof fields)[number], string>;
@@ -109,6 +110,7 @@ export function UserFicha({ userId }: { userId: number }) {
               : <StatusBadge status="closed" label="Desbloqueada" />}
           </div>
         </Card>
+        <McpConnections userId={userId} userLabel={displayName} />
         <Card title="Acciones de la cuenta" className="user-ficha__actions-card">
           <div className="user-ficha__account-actions">
             <Button variant="secondary" disabled={busy} onClick={() => setResetOpen(true)}><Icon icon={KeyRound} />Restablecer contraseña</Button>
