@@ -1,0 +1,709 @@
+# MCP para los agentes personales de dueños y operadores
+
+Un servidor MCP expone, a los agentes personales de los usuarios de negocio, las herramientas de lectura que
+el asistente Lumat ya tiene. No es una segunda implementación: es un adaptador delgado sobre `execute_tool`.
+La conexión se autentica con OAuth, porque ChatGPT no acepta otra cosa. Nada de escrituras en v1.
+
+## Specs
+
+### Superficie
+
+S1. El MCP **no reimplementa permisos**. Toda llamada entra por `execute_tool`
+(`app/chat/assistant/tools/registry.py:1533`), que ya recibe y aplica `role`, `owner_id`, `proyecto`,
+`project_id`, `whitelist`, `approval`, `cost_allowed` y `trusted_thread_id`. El adaptador traduce el
+protocolo MCP a esa firma y nada más: allowlist por rol, techo de proyecto y de hilo, gateo de escrituras y
+auditoría siguen viviendo en la capa compartida. Una segunda implementación de permisos es un defecto de
+diseño, no una variante.
+
+S2. El MCP es la **primera superficie que ejecuta herramientas sin un hilo de chat**. Hoy no existe ninguna
+ruta HTTP que lo haga (`grep execute_tool app/panel app/services` → vacío), así que la superficie se abre
+con las guardas de la capa compartida ya activas: sin rol válido no hay ejecución, y ningún camino del
+adaptador puede saltarse `execute_tool`.
+
+### Cliente y transporte
+
+S3. **El cliente de v1 es ChatGPT**, y la compatibilidad se afirma sobre su superficie real, no sobre «MCP
+genérico». Hechos verificados en la documentación oficial de OpenAI y del protocolo:
+
+- ChatGPT se conecta a un servidor MCP remoto por **URL**, desde `chatgpt.com/plugins` → *Add custom MCP
+  server*; los protocolos soportados son **SSE y streaming HTTP** (Streamable HTTP).
+- **La revisión actual del protocolo es 2026-07-28**; las anteriores siguen publicadas como *Final*. Es
+  *stateless*: `initialize` fue **eliminado** y cada petición lleva su propia versión y capacidades.
+- **Lo que 2026-07-28 exige y el servidor implementa**: `server/discover` obligatorio, que devuelve
+  versiones soportadas, capacidades e identidad; metadata por petición en `params._meta`
+  (`io.modelcontextprotocol/protocolVersion`, `…/clientCapabilities`, `…/clientInfo`); el mismo valor en la
+  cabecera `MCP-Protocol-Version`. Una versión no soportada se responde con `UnsupportedProtocolVersionError`
+  (-32022), nunca con un fallback silencioso.
+- **La revisión que habla ChatGPT no está documentada por OpenAI.** Ninguna página de OpenAI declara qué
+  revisión implementa su cliente, si hace `initialize`, ni cómo trata `MCP-Protocol-Version`; sólo enlaza la
+  página de ciclo de vida de 2025-06-18 al hablar del campo `instructions`. Es **evidencia pendiente**, no un
+  supuesto: la resuelven A1 y A2 con un cliente real, y hasta entonces no se declara compatibilidad.
+- **Si A1 muestra que el cliente negocia una revisión anterior, el ciclo legado exigido es exactamente**
+  `initialize` como primera interacción (con `protocolVersion`, `capabilities`, `clientInfo`),
+  `notifications/initialized` después, y `MCP-Protocol-Version` en toda petición posterior (ausente ⇒ se
+  asume 2025-03-26; inválida ⇒ 400). Esa rama **no se implementa por si acaso**: se agrega cuando A1 la
+  demuestre y se registra en este documento.
+- ChatGPT respeta la anotación **`readOnlyHint`**; una herramienta sin esa anotación se trata como
+  escritura y pide confirmación en cada llamada. Las 17 herramientas de S11 llevan `readOnlyHint: true` y
+  `title`, o el catálogo de sólo lectura se comporta como catálogo de escritura en la interfaz del cliente.
+- **Descubrimiento, llamadas y errores**: `tools/list` y `tools/call` en JSON-RPC; un error de herramienta
+  se responde con `isError: true` y el motivo, un error de protocolo con su código JSON-RPC, y ninguno filtra
+  trazas, credenciales ni filas ajenas al usuario autenticado.
+- La autenticación **no depende de estado de protocolo**: en 2026-07-28 no hay sesión de protocolo que la
+  sostenga, y en el ciclo legado el estado de sesión no sustituye la verificación del token (S14).
+
+S4. **Qué no es esta feature.** No hay publicación en marketplace ni listado público, no hay interfaz
+personalizada dentro de ChatGPT, y no se construye una plataforma de identidad de propósito general. El
+servidor MCP no necesita exponer `search`/`fetch`, y no se inventa un protocolo propio.
+
+S5. **Otros harnesses: fuera de v1.** El único cliente identificado con nombre y requisitos verificados es
+ChatGPT. Un segundo cliente exige su propia verificación de flujo y de identificación de cliente antes de
+prometer nada; «soporta MCP» no es una prueba de compatibilidad.
+
+### Autenticación y modelo de autoridad
+
+S6. **OAuth es el único mecanismo de autorización de v1.** Decisión confirmada del dueño: *«Lumat must
+support OAuth authorization so ChatGPT can connect as an MCP client»* y *«Users authenticate with Lumat and
+authorize access to Lumat. This is NOT "Sign in with ChatGPT."»* La documentación de OpenAI es explícita en
+que ChatGPT **no** soporta *client credentials*, *service accounts*, *JWT bearer assertions* ni claves de
+API provistas por el cliente; el «static credentials» que ofrece la pantalla de conexión son las
+credenciales del **cliente OAuth pre-registrado**, no un token que el usuario pegue. Por eso un token manual
+no es un camino alternativo para ChatGPT: sería un camino que el cliente no puede recorrer.
+
+S7. **El servidor MCP es resource server; Lumat es el authorization server.** Decisión confirmada: *«This
+confirms the integration goal, not a decision to implement an OAuth authorization server from scratch.»* La
+evaluación de alternativas queda en S8 y la elección en S9. OAuth y autorización de negocio son capas
+distintas: un scope OAuth **no** puede habilitar una herramienta que los permisos Lumat del usuario niegan,
+y un permiso Lumat no se concede por venir en un scope.
+
+S8. **Qué existe hoy, separando mecanismos de protocolo de código de integración.** Capacidades locales
+verificadas: autenticación de usuario con contraseña (`bcrypt`, `app/services/users.py:62-70`), bloqueo por
+intentos (`users.py:47-49`, `94-119`), sesión de panel por cookie (`app/main.py:98-107`), tokens opacos en
+base con rotación y detección de reuso (`PanelSession`, `app/models.py:761-786`; `panel/deps.py:83-140`) y
+auditoría (`app/services/audit.py:18-38`). **OAuth/OIDC no existe**: sin `authlib`, `oauthlib`, `pyjwt` ni
+`python-jose`; sin `/authorize`, `/token` ni `/.well-known/*`. Cualquier opción escribe código nuevo; lo que
+se elige es **qué escribe la aplicación y qué aporta una librería mantenida**.
+
+Capacidades verificadas de **Authlib 1.9.11** (publicada el 2026-12-02, con correcciones de seguridad en
+noviembre y diciembre de 2026 — librería mantenida):
+
+| Mecanismo | ¿Lo aporta la librería? |
+|---|---|
+| Authorization code + PKCE S256 | **Sí**: `authlib.oauth2.rfc6749.AuthorizationServer` + `AuthorizationCodeGrant`, y la extensión `authlib.oauth2.rfc7636.CodeChallenge` |
+| `iss` en toda respuesta, incluida la de error (RFC 9207) | **Sí**: extensión `IssuerParameter` |
+| Protected Resource Metadata (RFC 9728) | **Sí**: `ProtectedResourceMetadata`, `get_well_known_url()` y `ResourceMetadataExtension`, que agrega `resource_metadata` al `WWW-Authenticate` |
+| Client registration dinámico (RFC 7591) | **Sí**, `ClientRegistrationEndpoint` — no se usa en v1 (S9) |
+| Authorization Server Metadata (RFC 8414) | **Sólo validación** (`AuthorizationServerMetadata.validate_*`): el documento `/.well-known/oauth-authorization-server` **lo escribe la aplicación** |
+| Client ID Metadata Documents (CIMD) | **Ausente**: sin página en la lista de specs |
+| Perfil «OAuth 2.1» | **No** es un perfil publicado: se compone de RFC 6749 + 7636 + 9207 |
+
+Del lado de la aplicación queda, en cualquier caso: la vista de autorización y su consentimiento, el registro
+del cliente ChatGPT, la persistencia de códigos y tokens, el JSON de RFC 8414 y el documento de RFC 9728. El
+**eco del parámetro `resource` y su binding al `aud`** también es código de integración: no aparece
+documentado en la lista de specs de la librería consultada. La distinción es lo que importa: la verificación
+de PKCE y la semántica de errores las aporta la librería; lo que escribiríamos es plomería de integración, no
+criptografía casera.
+
+S9. **Decisión aprobada (2026-12-13): AS dentro de Lumat sobre Authlib, con cliente ChatGPT
+pre-registrado.** Se registra **un** cliente OAuth estático, con `client_id`, método de
+autenticación y redirect URI exactos en configuración, y el consentimiento usa como `end_user` la sesión de
+panel ya existente —Authlib delega la autenticación en la aplicación por diseño (`get_consent_grant(...)` y
+`grant.interactions` → redirección al login propio)—, así que no se reimplementa autenticación de usuario.
+
+Dos ejes **separados**, que la versión anterior de esta spec mezclaba:
+
+**Eje 1 — decisión aprobada.** Se implementa el AS **dentro de Lumat sobre Authlib**, reusando el login
+existente y con el cliente ChatGPT **pre-registrado**. Alternativas evaluadas y descartadas para v1, con
+capacidades verificadas, no supuestos:
+
+| Opción | Verificado a favor | Verificado en contra |
+|---|---|---|
+| **AS en Lumat sobre Authlib** (propuesta) | PKCE, `iss`, PRM y semántica de errores vienen de la librería; identidad = usuarios Lumat, sin directorio paralelo; revocación en la misma base; el consentimiento es una pantalla del panel | Escribimos la vista de autorización, la persistencia de grants y tokens, el JSON de RFC 8414 y el eco de `resource` |
+| **WorkOS AuthKit** | Se declara AS compatible con MCP para servidores MCP arbitrarios; publica RFC 8414 con `iss`, `S256` y `registration_endpoint`; CIMD disponible (apagado por defecto); revocación documentada | Directorio propio con Organizations/SSO; CIMD hay que habilitarlo; el PRM de RFC 9728 lo sirve **igual** el servidor MCP |
+| **Keycloak** | Matriz de cumplimiento explícita: RFC 8414, 7591 y 9207 «Supported» | CIMD y RFC 8707 «Experimental»; las revisiones MCP 2025-06-18, 2025-11-25 y 2026-07-28 figuran como «Experimental»; realm propio; excluye RFC 9728 porque «es para un servidor MCP» |
+| **Descope** | Publica discovery con CIMD y DCR (toggleables), `S256` y `revocation_endpoint` | Usuarios del proyecto Descope; el PRM lo sirve el servidor MCP; RFC 9207 no documentado |
+| **Auth0** | AS para MCP arbitrario; DCR documentado; PKCE documentado | CIMD sólo «manual»; RFC 9207 no documentado en su página de MCP; store de usuarios propio con IdPs upstream; revocación no documentada |
+| **Stytch** | AS para MCP remoto; DCR documentado; `S256` | Usuarios en el directorio de Stytch; CIMD y RFC 9207 no documentados; revocación no documentada |
+
+Hecho transversal que ninguna opción evita: **todo proveedor exige que el servidor MCP sirva su propio
+documento RFC 9728**, así que ese código existe igual. Y todos los proveedores externos implican un
+**segundo directorio de identidad** junto a `users` de Lumat (documentado en cada uno), con federación como
+mecanismo aparte, no gratis.
+
+**Eje 2 — cómo se identifica el cliente.** CIMD, DCR y cliente pre-registrado son tres formas de lo mismo y
+ninguna define la arquitectura del AS. **No soportar DCR/CIMD no es «construir una plataforma de
+identidad»**: es no correr registro abierto. Con Authlib, además, DCR es un endpoint ya provisto, así que la
+decisión es de **política**, no de arquitectura, y se puede revisar sin rehacer nada.
+
+Propuesta convertida en **decisión aprobada**: **Authlib + cliente pre-registrado, sin DCR ni CIMD en v1**,
+porque con un solo cliente conocido el registro abierto agrega superficie sin agregar valor y porque S4 y L5
+prohíben convertirlo en plataforma de identidad. Esta elección **no autoriza escribir a mano PKCE, emisión de
+tokens ni validación de redirect**: eso lo aporta la librería y se usa tal como viene. Aprobación del dueño
+verbatim en L13; la aprobación cubre el eje 1 y el eje 2 tal como están escritos, y **no** adelanta ninguna
+conclusión sobre compatibilidad real con ChatGPT, que sigue siendo aceptación (A1-A4).
+
+Requisitos que el servidor cumple:
+
+- **Protected Resource Metadata** (RFC 9728) en `/.well-known/oauth-protected-resource` con
+  `authorization_servers`, y el `WWW-Authenticate: Bearer resource_metadata="…", scope="…"` en los `401`;
+- **Authorization Server Metadata** (RFC 8414) con `authorization_endpoint`, `token_endpoint`,
+  `code_challenge_methods_supported: ["S256"]` y `authorization_response_iss_parameter_supported: true`;
+- **PKCE S256 obligatorio**; `plain` no se acepta;
+- **eco del parámetro `resource`** en la autorización y el token, y su valor atado al token (`aud`), de modo
+  que un token emitido para otro recurso se rechaza;
+- **`iss` en toda respuesta de autorización** (RFC 9207), incluida la de error, para que ChatGPT pueda usar
+  el redirect estable;
+- verificación en **cada** petición: firma/registro del token, `iss`, `aud`, expiración y scopes, más la
+  resolución de permisos de negocio de S12;
+- rechazo con `401` + challenge cuando falta el token o el scope; un error de herramienta con
+  `_meta["mcp/www_authenticate"]` cuando el problema es de autorización en mitad de la conversación.
+
+S10. **Modelo de autoridad: el admin habilita, el usuario consiente, el admin revoca.** Decisión del dueño:
+*«Flag del admin por usuario + consentimiento en OAuth»*, bajo la restricción *«Preserve admin control over
+connection eligibility and revocation. Do not assume OAuth grants users unrestricted self-service
+authorization.»* Concretamente:
+
+- la elegibilidad es un **flag por usuario** que un `admin` prende y apaga desde el panel, apagado por
+  defecto; apagado, el endpoint de autorización **rechaza antes de mostrar consentimiento**;
+- el consentimiento ocurre dentro del flujo OAuth, con la sesión de panel ya existente como prueba de
+  identidad del usuario;
+- el admin ve todas las conexiones y puede revocar cualquiera; el usuario ve y revoca las propias;
+- la identidad del cliente OAuth no es la conexión de un usuario. Revocar la conexión de un usuario no
+  toca la de otro usuario del mismo cliente, ni el cliente registrado (S9);
+- el consentimiento enumera el alcance real de S18 —datos de negocio según su rol, **sus memorias
+  personales** y sus propios proyectos— y no una promesa genérica de «acceso a Lumat».
+
+S11. **Set de v1: sólo lectura.** Decisión del dueño: *«Sólo lectura (recomendado)»*. El catálogo MCP es
+exactamente: `assistant.capabilities`, `customers.search`, `customers.list`,
+`customers.operational_history`, `conversations.search`, `conversations.list`, `conversations.transcript`,
+`appointments.upcoming`, `cases.list`, `kb.retrieve`, `dashboard.summary`, `analytics.chatbot_metrics`,
+`analytics.chatbot_conversations`, `memory.read`, `memory.search`, `project.list`, `project.find`.
+Diecisiete herramientas, las diecisiete con `read_only=True` (`definition.write == False` es su negación
+derivada, `registry.py:1315-1326`) y en `tier="default"`. Cualquier herramienta fuera de esa lista no se
+anuncia en `tools/list` y **no se ejecuta si se pide por nombre**: el catálogo cerrado se prueba por las dos
+puertas, no sólo por la pública.
+
+S12. **Sin hilo, el conjunto resuelto es `rol ∩ techo del proyecto`.** *«El MCP NO puede crear ni modificar
+techos de permisos ni roles (S12): sólo consume el conjunto resuelto; hilo ausente = rol ∩ techo del
+proyecto.»* Consecuencias exigibles:
+
+- el techo se lee con la misma lectura estructural que usa `resolve_effective_config`
+  (`app/services/project_config.py:85`); no se reescribe el lector;
+- ausente no restringe; `{}` y `opt_in_enabled: []` son techo vacío; **ilegible impide la ejecución**;
+- el MCP no escribe `tool_policy`, ni roles, ni allowlists; ninguna herramienta del catálogo puede cambiar
+  permisos.
+
+Nota que la implementación no puede maquillar: el techo resta herramientas **`opt_in`** y las 17 son
+`tier="default"`, así que con el catálogo de v1 el techo no resta nada. Se lee igual, por la misma función
+que el panel, para que una futura herramienta `opt_in` se aplique sin depender de la memoria. La protección
+real de v1 es el rol (S13) y la visibilidad por herramienta (S15), no el techo.
+
+### Elegibilidad, credenciales y ciclo de vida
+
+S13. **Roles.** *«tecnico no tiene token solo puede utilizar el asistente lumat.»* y *«admin y operador (los
+dos roles de negocio)»*. Sólo `admin` y `operador` son elegibles; `tecnico` no, y el intento de habilitarlo
+o de autorizar con él falla cerrado. La guarda se evalúa en la autorización **y** en cada llamada.
+
+S14. **Ciclo de vida de la conexión y de la credencial**, con la ambigüedad de la versión anterior resuelta:
+
+- **ACLARACIÓN de la versión anterior de esta spec**: no se revoca «en cada cambio de rol». La conexión se
+  revoca cuando el usuario **pierde la elegibilidad** (rol fuera de S13, flag de admin apagado, o usuario desactivado o
+  borrado). Un cambio entre roles elegibles no revoca: los permisos se resuelven en cada llamada desde el
+  estado actual del servidor (S17), y las conexiones sobreviven.
+- Revocar una conexión invalida sus access tokens **y** sus refresh tokens, y no hay caché de identidad que
+  retrase la revocación: la siguiente petición falla.
+- **Access token corto** (minutos, no horas) y **refresh token** rotativo con detección de reuso —el mismo
+  patrón que ya usa `PanelSession` para las sesiones de panel (`panel/deps.py:83-140`): reuso ⇒ revocación
+  de la conexión y auditoría.
+- **Revocar una conexión impide que el refresh la restaure.** Un refresh revocado no emite tokens nuevos.
+- El token **no lleva** rol, `whitelist`, techo de herramientas, `cost_allowed`, `owner_id` ni lista de
+  permisos. Un token que declare permisos es un techo paralelo y queda prohibido (S12). Ningún argumento
+  que el cliente envíe puede sobrescribir la identidad ni el contexto de autorización.
+
+### Visibilidad de datos y aislamiento
+
+S15. **La visibilidad se declara por herramienta, y no se afirma de más.** Verificado handler por handler:
+**la mayoría de estas herramientas no filtran por `owner_id`**. Sólo `project.*` filtra por el usuario
+siempre (`models.py:195-224`, filtro `owner_id` en `projects.py:65-77`). `memory.*` **tampoco** filtra por el
+usuario que pregunta cuando el scope es de entidad (S16). El resto es dato compartido del negocio: `Customer` no tiene columna de dueño
+(`models.py:244`), y `customers.*`, `conversations.*`, `cases.list`, `customers.operational_history`,
+`dashboard.summary` y `analytics.*` leen el negocio entero. `appointments.upcoming` tiene una rama por rol:
+`tecnico` lee sólo su agenda (`registry.py:545-553`), el resto lee todas.
+
+| Herramienta | Visibilidad esperada en MCP |
+|---|---|
+| `assistant.capabilities` | catálogo del rol autenticado |
+| `customers.search|list`, `customers.operational_history`, `cases.list` | negocio compartido |
+| `conversations.search|list|transcript` | negocio compartido |
+| `appointments.upcoming` | negocio compartido para `admin`/`operador` |
+| `kb.retrieve` | negocio compartido, particionado por `project_id`; `global_only` cuando no hay proyecto |
+| `dashboard.summary`, `analytics.chatbot_*` | agregados del negocio |
+| `project.list|find` | **privado del usuario** (`owner_id`) |
+| `memory.read|search` | **dos scopes**: `personal` = memoria del usuario autenticado (privada, S16); `customer:…` = memoria de negocio compartida |
+
+S16. **Memoria personal y de negocio: lo verificado, y la decisión confirmada.** El recorrido completo
+—`execute_tool` → handler → servicio— muestra que el eje privado **no es alcanzable** por la herramienta, y
+que el scope de entidad lee el negocio compartido aunque el llamador esté autenticado:
+
+- La rama de entidad de `_read_memory` llama `memory.list_for_entity(session, scope=…, entity_id=…)`
+  (`registry.py:808-811`) y la de búsqueda `memory.hybrid_search(…, scope=…, entity_id=…)`
+  (`registry.py:849-858`): **`owner_id` y `proyecto` se descartan**. Las ramas `own` sí los reenvían
+  (`:764-772`, `:826-846`).
+- El servicio no adivina: `list_for_entity(…, proyecto=WRITABLE_PROYECTO, owner_id=None)`
+  (`app/services/tukulpan.py:528-534`) y `_owner_filter(owner_id)` devuelve
+  `Memory.owner_id.is_(None)` cuando llega `None` (`tukulpan.py:187-188`). Descubrir el kwarg no deja «sin
+  filtro»: deja **`owner_id IS NULL`**, es decir las filas de negocio. Igual en `hybrid_search`
+  (`tukulpan.py:606-618`, filtros `:674-680`).
+- El esquema de la herramienta sólo admite `scope: "own" | "customer"` y `entity_id` con forma
+  `customer:\d+` (`registry.py:167-190`, `:54`, `:173`). **No existe forma de pedir el eje de usuario por la
+  herramienta**, y `scope="own"` sin hilo falla cerrado (`registry.py:759-760`, `:818-819`).
+
+**Se retira la propuesta anterior.** «El adaptador fija `scope="user"`» era imposible: ese scope no está en
+el esquema. Y no hay nada «cerrado por diseño»: con `owner_id` positivo, un `memory.read` de entidad sigue
+devolviendo filas `owner_id IS NULL`; con `owner_id=None`, además, sin chequeo de rol en el handler
+(`registry.py:1443-1444` permite `memory.read|search` a todos los roles). Eso es comportamiento actual de la
+capa compartida, alcanzable hoy por el asistente; no es un exploit reproducido ni una propiedad que el MCP
+mejore.
+
+**Decisión confirmada del dueño (2026-12-13):** *«MCP v1 must support reading and searching the
+authenticated user's personal memory.»* Esto **sustituye** la propuesta de excluir la memoria personal de
+v1. La memoria personal y la de negocio conviven en el catálogo, con dos scopes distintos.
+
+**Extensión aditiva de la capa compartida (diseño propuesto, no implementado).** Se agrega un tercer scope a
+la herramienta, **`scope="personal"`**, en los esquemas de `memory.read` y `memory.search`
+(`registry.py:167-190`, `:54`, `:173`), y una rama nueva en cada handler. Nada más cambia:
+
+1. **La identidad sale de la conexión, nunca del argumento.** Con `scope="personal"` el handler exige un
+   `owner_id` positivo —el que el adaptador deriva del token, no del cliente— y **rechaza `entity_id`**: si
+   el llamador manda uno, es error, no se ignora. La forma de la entidad la calcula el servidor con el helper
+   que ya existe, `user_memory_entity(owner_id)` (`app/services/tukulpan.py:123-125`).
+2. **Se reusa la maquinaria que ya funciona**, sin inventar nada: la rama llama al mismo servicio con
+   `scope="user"`, `entity_id=user_memory_entity(owner_id)`, `proyecto="default"`, `owner_id=owner_id`
+   —exactamente el cuarteto que ya usa la API de memorias del panel
+   (`app/panel/api/routes/assistant_memories.py:33-67`)— sobre `list_for_entity` y `hybrid_search`, que ya
+   aceptan esos parámetros (`tukulpan.py:528-534`, `606-618`). No hay tabla nueva, ni migración, ni cambio de
+   firma.
+3. **Las ramas existentes no se tocan.** `scope="own"` sigue exigiendo hilo positivo y sigue fallando
+   cerrado sin él (`registry.py:759-760`, `:818-819`); `scope="customer"` conserva **su semántica actual**,
+   incluido que lea filas `owner_id IS NULL`.
+
+**Rechazada explícitamente la alternativa fácil:** reenviar `proyecto=proyecto, owner_id=owner_id` en la rama
+de entidad (`registry.py:809`, `:851-857`). No se hace: con `owner_id` positivo esa rama **deja de devolver
+las filas de negocio**, que es el comportamiento que el asistente y sus tests afirman hoy
+(`tests/integration/test_assistant_tool_owner_isolation.py:49-124`, `130-230`). Y tampoco se fabrica un hilo
+para que `scope="own"` haga de memoria personal: un hilo inventado es contexto inventado.
+
+**Lo que el MCP manda:** `scope="personal"` sin `entity_id`, o `scope="customer"` con su `entity_id` de
+cliente. Ningún otro scope. La ejecución sigue entrando por `execute_tool` (S1), y la guarda de identidad
+vive en el handler —falla cerrado si no hay `owner_id` positivo—, no en el adaptador.
+
+**Tests deterministas exigidos** (poblados, sin mocks de la capa de servicio), para `memory.read` **y**
+`memory.search` por separado:
+
+| Fila poblada | Esperado |
+|---|---|
+| memoria personal de A (`scope="user"`, `entity_id="user:A"`, `proyecto="default"`, `owner_id=A`) | **A la recupera** |
+| memoria personal de B (ídem, B) | **A no la recupera** |
+| memoria de negocio (`scope="customer"`, `entity_id="customer:9"`, `owner_id=None`, `proyecto="default"`) | A la recupera vía `scope="customer"`, **igual que antes** (regresión) |
+| fila de entidad con `scope="customer"` y `owner_id=A` | sigue sin aparecer en `scope="customer"`: la rama de entidad no cambió |
+| fila con `proyecto` distinto de `default` | A no la recupera por `scope="personal"` |
+
+Además, los intentos de inyectar identidad deben **fallar**: `scope="personal"` con `entity_id` presente,
+`scope="personal"` sin `owner_id` positivo, y cualquier argumento con forma de `owner_id` (que no existe en
+el esquema). Y la regresión del asistente tiene que seguir verde sin cambios:
+`tests/integration/test_assistant_tool_owner_isolation.py:49-124`, `130-230`;
+`tests/integration/test_memory_user_axis.py:26-77`; `tests/unit/test_memory_tool_axes.py:113-130`.
+
+S17. **Aislamiento probado, no afirmado.** *«Token POR USUARIO, nunca clave de servidor: romper el
+aislamiento entre usuarios del mismo rol es inaceptable (está probado en
+tests/functional/test_isolation_matrix.py)»*. La matriz se extiende al MCP con el mismo escenario que ya
+existe (dos `operador`, datos poblados de ambos, `make_user` en `tests/functional/conftest.py`):
+
+- **permitido**: A lee dato de negocio (clientes, conversaciones), sus propios proyectos y **su propia
+  memoria personal** (`scope="personal"`);
+- **denegado**: A lee proyectos y **memoria personal** de B, por listado **y por llamada directa por nombre**
+  con el id de B, y `scope="personal"` nunca devuelve la memoria de otro;
+- **denegado**: el token de A no sirve con la identidad de B, ni con `owner_id` inyectado como argumento, ni
+  con `entity_id` en un scope personal;
+- **regresión**: el scope `customer` del asistente devuelve lo mismo que antes del cambio de S16;
+- **denegado**: cualquier herramienta fuera de S11, pedida por nombre.
+
+### Proyecto
+
+S18. **El `project_id` es contexto de ejecución, no un límite de datos universal.** La conexión guarda
+`project_id` (FK estable, acotada al dueño), no un slug, y ese `project_id` decide **en qué proyecto
+trabaja la conexión**: particiona las herramientas que aceptan proyecto (`kb.retrieve`, `registry.py:612-619`)
+y selecciona el techo que resta (S12). **No** es la frontera de todo lo que se lee, y decir lo contrario
+contradiría la tabla de S15: los datos de negocio (`customers.*`, `conversations.*`, `cases.list`,
+`dashboard.summary`, `analytics.*`) son del negocio entero y no dependen del proyecto; `memory.*` de entidad
+lee el espacio de negocio (S16); y `project.list|find` enumeran **todos** los proyectos del usuario, no sólo
+el de la conexión.
+
+Las fronteras reales son dos, y ninguna es el proyecto: **`owner_id`** separa lo privado de un usuario de lo
+privado de otro (`project.*`), y **el rol** separa lo que el negocio permite leer de lo que no (S13). El
+proyecto es contexto; quien crea que es una caja estanca leerá como fuga lo que es diseño.
+
+Motivo verificado para no apoyar nada en el slug: el slug es *mutable y reciclable* — el rename lo conserva y
+agrega alias (`app/services/projects.py:374-392`), el borrado lo libera (`projects.py:516-538`) y
+`InternalChatThread.proyecto` es un `String` sin FK (`models.py:1063-1064`). Un límite apoyado en el slug
+puede apuntar en silencio a otro proyecto; uno apoyado en `project_id` no.
+
+- **`default` es la excepción heredada declarada**: es la memoria compartida del negocio, no tiene fila de
+  proyecto, se representa como `project_id = NULL` más `proyecto="default"`, y es el único caso donde no hay
+  proyecto que validar (`registry.py:761-762`).
+- **rename**: la conexión sigue funcionando; el nombre cambia, la identidad no.
+- **archive**: es `status = ARCHIVED` (`models.py:186-188`); no hay `archived_at` y el MCP no lo inventa. La
+  lectura sigue permitida y la escritura la corta la capa compartida (S21).
+- **delete**: el `project_id` deja de resolver y la conexión **falla cerrada entera** —no sólo las
+  herramientas de proyecto—, sin re-resolver por slug ni por nombre. Un proyecto nuevo con el mismo slug no
+  hereda una conexión vieja.
+- **proyecto inexistente o ajeno**: mismo fallo cerrado, sin fallback al «general» del usuario ni a
+  `default`; la degradación parcial sería una ampliación silenciosa del alcance.
+- `project.list` y `project.find` devuelven **todos** los proyectos del dueño del token, con el mismo filtro
+  que el panel (`projects.py:65-77`); no ven proyectos de otros ni el espacio de negocio de `owner_id IS
+  NULL`. Enumerar los proyectos propios no es una fuga: es la misma vista que ya tiene en el panel.
+- **Consentimiento**: el texto que el usuario aprueba enumera este alcance real —datos de negocio según su
+  rol, y sus propios proyectos— y no promete «todos los datos» ni «sólo este proyecto».
+
+### Auditoría y límites operativos
+
+S19. **Auditoría con identidad confiable y sin secretos.** *«Rate limit por token, cost_allowed, y auditoría
+con actor = usuario + cliente.»* `record_audit` guarda `actor` como texto libre
+(`app/services/audit.py:18-38`; `AuditLog` no tiene columna `user_id`, `models.py:778-793`), así que la
+forma del actor es un requisito, no una preferencia:
+
+- **Actor de una conexión válida**: `mcp:user:{user_id}:conn:{conexion_id}`, donde `conexion_id` es el
+  identificador interno estable de la conexión. El nombre visible del cliente va como metadata, nunca como
+  identidad: dos conexiones del mismo cliente son dos filas distintas.
+- **Credencial inválida o ausente**: `actor="mcp:unauthenticated"`, sin inventar identidad, con la acción de
+  rechazo y el motivo. Una petición sin token válido no tiene usuario y no se registra como si lo tuviera.
+- Metadata en `after`: herramienta, resultado (`ok`/`denied`/`error`), motivo del rechazo, `project_id` y
+  nombre de cliente. Se registran las llamadas exitosas y los rechazos.
+- **Nunca** se registran credenciales, códigos de autorización, refresh tokens, cabeceras de autorización ni
+  resultados completos de herramientas: se registran tamaños, conteos e identificadores.
+- `cost_allowed` sigue vigente y por defecto es **falso** para las herramientas de proveedor de pago
+  (`chatbot.simulate`, `chatbot.eval_regression`, `web.search`, `web.fetch`), que además están fuera de S11.
+
+S20. **Límites con número, ventana y rechazo definidos.** Hoy **no hay ningún limitador HTTP** en el
+servidor: sin `slowapi`, `limits` ni `redis`, y nginx no tiene `limit_req` (sólo `client_max_body_size`). No
+se puede invocar «rate limiting» como etiqueta.
+
+- **Cuota por conexión**: 60 llamadas de herramienta por minuto por conexión; al excederse, `429` con
+  `Retry-After` y **ninguna** ejecución, auditado como rechazo.
+- **Estado compartido, no por proceso**: los contadores van en base (ventana deslizante), porque el patrón
+  in-process que usa el webhook (`app/webhook/ingest.py:331-362`) se resetea en cada reinicio y no se
+  comparte entre workers. Si se decide aceptar límites por proceso, se declara explícitamente y se prueba
+  con dos procesos; no se deja implícito.
+- **Límites de tamaño**: `limit` acotado por herramienta y resultado truncado por bytes (un
+  `conversations.transcript` o un `customers.list` grande no puede inflar la respuesta); cuerpo de petición
+  acotado. El recorte se reporta como recorte, no como resultado completo.
+- **Peticiones no autenticadas**: se acotan por IP con su propio cubo y ventana; **no** se les asigna una
+  identidad de token que no tienen (S19).
+
+### Herencia
+
+S21. **Proyectos archivados: se hereda, no se duplica.** *«Proyectos archivados ya son de sólo lectura en la
+capa compartida (require_writable_project): el MCP hereda eso, no lo duplica.»* El adaptador no repite la
+guarda ni consulta el estado de archivado por su cuenta.
+
+S22. **No-objetivos.** Sin escrituras; sin hilo técnico ni conversaciones fabricadas; sin tokens para
+`tecnico`; sin tokens manuales para otros harnesses en v1; sin segunda capa de permisos; sin DCR ni CIMD;
+sin marketplace ni interfaz dentro de ChatGPT; sin sincronización con 2Workers; sin rediseño del panel más
+allá de habilitar usuarios y administrar conexiones.
+
+## Acceptance (cierre del feature)
+
+Ninguno de estos chequeos se declara pasado por adelantado.
+
+| ID | Chequeo | Requiere |
+|---|---|---|
+| A1 | Un ChatGPT real se conecta a la URL pública del servidor y completa la autorización | Workspace con MCP personalizado (la documentación de OpenAI se contradice: *Business y Enterprise/Edu* en el Help Center, *Pro/Plus/Business/Enterprise/Edu* en los developer docs); admin del workspace para agregar el servidor; URL HTTPS pública con DNS y TLS |
+| A2 | Descubrimiento: `tools/list` en la conversación devuelve las 17 con `readOnlyHint: true`, **y queda registrada la revisión de protocolo que el cliente negocia** (hoy no documentada por OpenAI) para saber si hace falta la rama legada de S3 | Cuenta con sesión iniciada en ChatGPT |
+| A3 | Lectura autorizada: una llamada real devuelve datos del negocio del usuario que consintió, **y otra devuelve su propia memoria personal** | Datos de prueba en el negocio y al menos una memoria personal del usuario |
+| A4 | Denegación tras revocar: revocada la conexión desde el panel, la siguiente llamada falla y el refresh no la restaura | Panel accesible por el admin |
+| A5 | Aislamiento: dos usuarios `operador` con conexiones propias. A **no** obtiene datos privados de B —proyectos ni memoria personal— ni por listado ni por llamada directa por nombre; **sí** obtiene los mismos datos de negocio que B (clientes, conversaciones, agenda, KB) y **sí** obtiene su propia memoria personal, porque eso es suyo | Suite de integración (A5 corre en CI; A1-A4 no) |
+
+## Tasks
+
+| ID | Qué | Specs | Rutas | Commit |
+|---|---|---|---|---|
+| T1 | Tests RED: matriz de aislamiento MCP (dos `operador`, datos poblados, permitido/denegado, llamada directa por nombre), catálogo cerrado, memoria personal A/B/negocio en `memory.read` **y** `memory.search`, inyección de identidad rechazada, y regresión del asistente | S11, S15, S16, S17 | `tests/functional/test_isolation_matrix.py`, `tests/integration/test_mcp_*.py`, `tests/integration/test_assistant_memory_personal.py` | |
+| T2 | Resource server sobre **Authlib**: Protected Resource Metadata (helper `get_well_known_url`), `401` + `WWW-Authenticate` con `ResourceMetadataExtension`, `iss` (`IssuerParameter`), `as` metadata RFC 8414 escrita a mano, eco de `resource` y binding al `aud` | S6, S7, S8, S9 | `app/mcp/oauth/metadata.py`, `app/mcp/oauth/policy.py`, `pyproject.toml` (dependencia `authlib`) | |
+| T3 | Authorization endpoint + consentimiento reusando el login del panel; elegibilidad por flag de admin | S9, S10, S13 | `app/mcp/oauth/authorize.py`, `app/panel/api/routes/` | |
+| T4 | Token endpoint: PKCE S256, code exchange, access token corto, refresh rotativo con detección de reuso | S6, S7, S14 | `app/mcp/oauth/tokens.py` | |
+| T5 | Modelo y migración: conexión por (usuario, cliente, `project_id`) con estado, hash de refresh, `last_used_at`, `revoked_at`; flag de elegibilidad en `users` | S10, S14, S18 | `app/models.py`, `db/migrations/*`, `app/services/mcp_connections.py` | |
+| T6 | Extensión aditiva de memoria personal: literal `personal` en los esquemas de `memory.read|search`, rama en ambos handlers con identidad derivada del `owner_id` (nunca del argumento) y `entity_id` prohibido; ninguna semántica existente cambia | S16 | `app/chat/assistant/tools/registry.py` | |
+| T7 | Servidor MCP: Streamable HTTP; `server/discover` y metadata por petición de 2026-07-28 con `UnsupportedProtocolVersionError` ante versión no soportada; `tools/list` con `readOnlyHint`; `tools/call` por `execute_tool`; sin estado de protocolo como autorización. La rama legada sólo si A1 la demuestra | S1, S2, S3, S11, S12 | `app/mcp/server.py`, `app/mcp/catalog.py` | |
+| T8 | Adaptador: `project_id` desde la conexión, `default` heredado, memoria personal vía `scope="personal"` sin `entity_id` y `scope="customer"` intacto, rechazo de argumentos que intenten cambiar identidad o scope, archivado heredado sin reimplementar | S16, S18, S21 | `app/mcp/adapter.py` | |
+| T9 | Auditoría con actor `mcp:user:{id}:conn:{id}`, límite por conexión en base, topes de tamaño y `429` | S19, S20 | `app/mcp/limits.py`, `app/services/audit.py` (sin cambiar su firma) | |
+| T10 | Panel: habilitar MCP por usuario, listar conexiones con `last_used_at` y revocar; sin rediseño | S10, S14 | `app/panel/api/routes/`, `web/src/components/pages/` | |
+| T11 | Verificación: `bash scripts/test.sh quick` al iterar y `full` en el cierre; `npm ci && npm run build && npm test` por tocar `web/`; más A1-A4 manual con ChatGPT, incluida la revisión de protocolo observada | todas | — | |
+
+**No-objetivos sin tarea (S4, S5, S22):** no llevan implementación y su comprobación es negativa — catálogo
+cerrado en A2, y en la revisión de cierre: sin publicación en marketplace, sin interfaz dentro de ChatGPT,
+sin tokens manuales, sin un segundo cliente, sin DCR ni CIMD.
+
+## Risks
+
+| Riesgo | Ítem | Verificación proporcional |
+|---|---|---|
+| Escribimos un authorization server: PKCE, redirect, metadata y emisión de tokens son superficie de seguridad nueva | 2 (security) | Revisión nativa con lente de riesgo; tests de PKCE inválido, redirect no registrado, `resource` ausente, `aud` ajeno, reuso de código y de refresh |
+| La extensión de memoria toca código compartido que el asistente ya usa: esquemas de dos herramientas y dos handlers (`registry.py`) | 3 (shared contract) y 6 | Tests de regresión del asistente en el mismo commit: `test_assistant_tool_owner_isolation.py:49-230`, `test_memory_user_axis.py:26-77`, `test_memory_tool_axes.py:113-130`; y el caso nuevo de A/B/negocio en `memory.read` y `memory.search` |
+| Migración de modelo: conexiones, hashes y flag de elegibilidad en `users` | 1 (data) | Migración aditiva y reversible; test de migración sobre base derivada; sin borrado de columnas |
+| Aislamiento entre usuarios del mismo rol | 2 (security) | S17 en CI, verde antes de T6 |
+| Concurrencia: refresh rotativo, reuso en paralelo, revocación durante una llamada | 4 (concurrency) | Test con dos refresh simultáneos: uno gana, el otro revoca; la llamada en vuelo termina según su propia resolución |
+| Entrega y entorno: ruta nueva en nginx, TLS, DNS público, cookie `Secure` (hoy `https_only=False` en `app/main.py:98-107`) | 5 (delivery) | Cambio de nginx con ruta `/mcp` y `/.well-known/*`; A1 como prueba real |
+| Sin test automático que capture A1-A4 | 6 | A5 en CI y A1-A4 declarados como manuales; el feature no cierra sin ellos |
+| La revisión de protocolo que habla ChatGPT no está documentada: el servidor podría no interoperar | 6 | A1/A2 la registran; hasta entonces la compatibilidad no se declara y el ciclo de S3 no se implementa «por si acaso» |
+| El grafo estaba stale (`9228e753` frente a `81e1c9af6`) | 6 | **Resuelto antes de implementar**: `graphify . --update` + `graphify cluster-only .`; `GRAPH_REPORT.md:12` declara el commit real y 16350 nodos |
+
+## Evidence (verified 2026-12-13)
+
+Lo local se verificó **por lectura directa del árbol** en `81e1c9af6`; lo de cliente, librería y protocolo,
+contra la documentación oficial citada. Nada de esta tabla afirma que un test, una conexión con ChatGPT o una
+propiedad de seguridad hayan pasado: no se observaron.
+
+### Graph Check (satisfecho el 2026-12-13)
+
+El grafo estaba **stale** (`GRAPH_REPORT.md:13` decía «Built from commit: `9228e753`» con HEAD en
+`81e1c9af6`) y se refrescó **antes** de la primera tarea, no al cierre: `graphify . --update`
+(290 archivos re-extraídos) y después `graphify cluster-only .` para reconstruir el reporte. Estado
+verificado: `GRAPH_REPORT.md:12` declara **«Built from commit: `81e1c9af`»**, que es el HEAD de este
+worktree, con **16350 nodos · 41739 edges · 1062 comunidades**.
+
+Nodos consultados en el grafo, y luego confirmados en fuente: `execute_tool()` (`registry.py:1533`),
+`list_for_entity()` (`tukulpan.py:528`), `Memory` (`models.py:625`), `_resolve_owner_id()`
+(`projects.py:196`), `issue_approval()` (`approval.py:134`), más los módulos `models.py`, `nodes.py`,
+`tukulpan.py`, `customers.py` y las suites `tests/unit/test_assistant_tools.py` y
+`tests/integration/test_assistant_chat.py`. El grafo se usó para **navegar**; cada afirmación de esta tabla
+se verificó leyendo la fuente, y ese sigue siendo el criterio: el grafo actual localiza, no prueba.
+
+| Hecho | Dónde |
+|---|---|
+| Punto único de entrada con rol, techos, owner y coste | `app/chat/assistant/tools/registry.py:1533` |
+| `owner_scoped` sólo cubre `project.*` y `memory.*` con hilo positivo | `app/chat/assistant/tools/registry.py:1546-1552` |
+| `memory.*` falla cerrado sin hilo (`scope="own"`) | `app/chat/assistant/tools/registry.py:758-760`, `818-819` |
+| `BUSINESS_MEMORY_ROLES` y su guarda fuera del handler | `registry.py:1468`; `agent_chat.py:271-277`; `panel/api/routes/assistant_memories.py:24-67` |
+| Allowlist por rol | `app/chat/assistant/tools/registry.py:1414-1465` |
+| `ToolDefinition.read_only`, `write` derivado, `tier` | `app/chat/assistant/tools/registry.py:1315-1326` |
+| `appointments.upcoming` con rama por rol | `app/chat/assistant/tools/registry.py:545-553` |
+| `kb.retrieve`: `audience` en `tecnico`, partición por proyecto | `app/chat/assistant/tools/registry.py:612-619` |
+| `Project` sin `archived_at`; archivado = `status` | `app/models.py:186-188`, `195-224` |
+| Slug único por dueño; rename conserva slug + alias | `app/models.py:197-206`; `app/services/projects.py:374-392` |
+| Borrado libera slug; hilos con `proyecto` sin FK | `app/services/projects.py:516-538`; `app/models.py:1063-1064` |
+| Espacio de negocio `owner_id IS NULL` | `app/services/projects.py:65-77`, `282-283` |
+| Sesión de panel: cookie, tokens opacos, rotación y detección de reuso | `app/main.py:98-107`; `app/models.py:761-786`; `panel/deps.py:83-140` |
+| Login con `bcrypt` y bloqueo | `app/panel/api/routes/auth.py:66-130`; `app/services/users.py:47-70`, `94-119` |
+| Auditoría: `actor` texto libre, sin `user_id` | `app/services/audit.py:18-38`; `app/models.py:778-793` |
+| Sin OAuth/OIDC en el repo (`authlib`, `oauthlib`, `pyjwt`, `python-jose`, `/authorize`, `/token`, `/.well-known`) | búsqueda en `app/`, `pyproject.toml`, `uv.lock`, `web/src`, `infra/nginx` → ausente |
+| Sin limitador HTTP; nginx sin `limit_req` | `pyproject.toml`; `infra/nginx/panel.lumat.cl.conf` |
+| Patrón de ventana in-process del webhook | `app/webhook/ingest.py:331-362` |
+| Montaje de routers; sin CORS ni `TrustedHost` | `app/main.py:110-111`; `app/panel/api/__init__.py:1-8` |
+| Matriz de aislamiento existente (dos `operador`) y base derivada por worktree | `tests/functional/test_isolation_matrix.py`; `tests/_testdb.py:10-79` |
+| ChatGPT: OAuth sí, claves/API keys y service accounts no; CIMD/DCR/cliente predefinido; PKCE S256; eco de `resource` y `aud`; `iss` RFC 9207; redirect estable vs `callback_id` | developers.openai.com/plugins/build/auth |
+| ChatGPT: transporte SSE y streaming HTTP; opciones de auth; `readOnlyHint` respetado y sin él se trata como escritura | developers.openai.com/api/docs/guides/custom-mcp-server |
+| Disponibilidad por plan (Business/Enterprise/Edu vs developer docs) — **contradicción declarada** | help.openai.com/en/articles/12584461 |
+| MCP 2026-07-28 estable y stateless (sin `initialize`, sin sesiones de protocolo); 2025-11-25 con PRM obligatorio y PKCE S256 | modelcontextprotocol.io/specification/2026-07-28; /2025-11-25/basic/authorization |
+| 2026-07-28: `server/discover` obligatorio, metadata por petición en `params._meta`, `UnsupportedProtocolVersionError` (-32022) | modelcontextprotocol.io/specification/2026-07-28/server/discover y /changelog |
+| Ciclo legado 2025-06-18/2025-11-25: `initialize` → `notifications/initialized` → `MCP-Protocol-Version` en peticiones posteriores (ausente ⇒ 2025-03-26; inválida ⇒ 400) | modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle y /basic/transports |
+| **OpenAI no documenta qué revisión MCP habla ChatGPT**, ni si hace `initialize`, ni `MCP-Protocol-Version` | developers.openai.com/plugins/build/mcp-server; /api/docs/guides/tools-connectors-mcp → no documentado |
+| Authlib 1.9.11 (2026-12-02): PKCE S256, `IssuerParameter`, RFC 9728 con helpers, RFC 7591 provisto, RFC 8414 sólo validación, CIMD ausente, OAuth 2.1 no es perfil | docs.authlib.org/en/latest/oauth2/specs/{rfc7636,rfc9207,rfc9728,rfc7591,rfc8414}.html; pypi.org/project/Authlib |
+| Proveedores MCP documentados: WorkOS (RFC 8414 + `iss` + CIMD off by default + revocación), Keycloak (matriz: 9207 supported, CIMD y 8707 experimental, revisiones MCP 2026-07-28 experimental, excluye 9728), Descope (CIMD/DCR toggleables + revocación), Auth0 (CIMD sólo manual), Stytch (CIMD y 9207 no documentados); **todos** dejan el PRM en el servidor MCP y usan directorio de usuarios propio | workos.com/docs/authkit/mcp; keycloak.org/securing-apps/mcp-authz-server; docs.descope.com/…/mcp-servers/discovery-url; auth0.com/ai/docs/mcp/why-auth-for-mcp; stytch.com/docs/connected-apps/guides/mcp-auth-overview |
+
+## Log
+
+L1 — Pedido del dueño (verbatim):
+
+> Continuamos en lumat-agent (/home/stefan/repos/lumat-agent). Objetivo de esta sesión:
+> explorar y ESCRIBIR la spec `odd/tasks/lumat-mcp.md` para exponer las herramientas del
+> asistente Lumat a los agentes personales de dueños/admins (ChatGPT, otros harnesses), y
+> sus decisiones de producto. NO implementar nada en esta sesión.
+
+y sus restricciones (verbatim):
+
+> - Token POR USUARIO, nunca clave de servidor: romper el aislamiento entre usuarios del
+>   mismo rol es inaceptable (está probado en tests/functional/test_isolation_matrix.py).
+> - El MCP NO puede crear ni modificar techos de permisos ni roles (S12): sólo consume el
+>   conjunto resuelto; hilo ausente = rol ∩ techo del proyecto.
+> - Rate limit por token, cost_allowed, y auditoría con actor = usuario + cliente.
+> - Proyectos archivados ya son de sólo lectura en la capa compartida
+>   (require_writable_project): el MCP hereda eso, no lo duplica.
+
+L2 — Decisiones de producto del dueño (verbatim, respuestas del formulario):
+
+> 1. ¿Quién emite y revoca los tokens MCP, y con qué granularidad? — Dueño/admin emite y revoca; token por usuario + conexión
+> 2. ¿Qué set de herramientas expone el MCP en v1? — Sólo lectura (recomendado)
+> 3. ¿Qué pasa con las herramientas que exigen hilo (project_file.* y artefactos)? — Se excluyen del set MCP (recomendado)
+> 4. ¿Un técnico (u otro rol) con token MCP ve exactamente lo que ve en el panel? — tecnico no tiene token solo puede utilizar el asistente lumat.
+
+L3 — Roles con token (verbatim): *«admin y operador (los dos roles de negocio)»*.
+
+L4 — Estado del repositorio al escribir la primera versión (2026-12-12): worktree principal en `9228e7533`,
+detrás de `origin/main` (`81e1c9af6`). `odd/tasks/proyectos-organizativos.md` sin trackear **no** era
+idéntico a main (229 líneas frente a 396: borrador anterior), se respaldó en
+`/tmp/lumat-proyectos-organizativos-pre-pull.md` y se retiró antes de `git pull --ff-only`. Los dos
+`SKILL.md` ajenos (`.agents/skills/component-adapter/SKILL.md`, `.agents/skills/design-agent-lead/SKILL.md`)
+quedaron sin tocar. La spec no se commiteó.
+
+L5 — **Dirección confirmada por el dueño (2026-12-13), verbatim**:
+
+> - Lumat must support OAuth authorization so ChatGPT can connect as an MCP client.
+> - Users authenticate with Lumat and authorize access to Lumat. This is NOT “Sign in with ChatGPT.”
+> - This confirms the integration goal, not a decision to implement an OAuth authorization server from scratch.
+> - Evaluate existing authentication capabilities and a compatible provider before recommending a custom implementation. Explain the relevant tradeoffs.
+> - Preserve admin control over connection eligibility and revocation. Do not assume OAuth grants users unrestricted self-service authorization.
+> - Clarify how admin approval and user consent interact. Ask before changing the original authority model.
+> - Manual tokens for other harnesses are not automatically an additional deliverable.
+
+y los límites de alcance (verbatim):
+
+> Do not expand this into public marketplace publication, a custom ChatGPT UI, or a general-purpose identity platform.
+
+> Distinguish OAuth client identity from an individual user's connection. Revoking one user's connection must not revoke every user of the same client.
+
+L6 — Decisión de autoridad (verbatim, respuesta del formulario, 2026-12-13): *«Flag del admin por usuario +
+consentimiento en OAuth»*. Se elige frente a «sólo rol + revocación posterior», «aprobación por conexión» y
+«doble control». No cambia L2.1: el admin sigue siendo quien habilita y quien revoca; lo que cambia es que
+la habilitación es por usuario y el consentimiento ocurre dentro del flujo OAuth.
+
+L7 — Qué cambió en esta revisión y por qué (2026-12-13):
+
+- **Token manual → conexión OAuth.** L2.1 hablaba de «token». ChatGPT no acepta tokens pegados por el
+  usuario ni claves de API, así que el camino manual no es ejecutable para el cliente confirmado. Los tokens
+  manuales para otros harnesses **no se eliminan como decisión**: quedan fuera de v1 por L5 («not
+  automatically an additional deliverable») y no se inventa un puente OAuth↔token manual. Si el dueño los
+  quiere, reusan la misma tabla de conexiones y el mismo modelo de credencial, y esa es una decisión nueva.
+- **Corrección de hecho, no de redacción.** La versión anterior afirmaba que `execute_tool` «ya aplica
+  filtrado por `owner_id`» como guarda general. Es falso: sólo `project.*` y `memory.*` con hilo positivo
+  son owner-scoped; el resto lee el negocio entero. S15 lo declara por herramienta y S16 fija la memoria al
+  eje privado.
+- **Riesgo real encontrado, y el diagnóstico anterior era incompleto (ver L9)**: `memory.*` sin hilo y con
+  `owner_id=None` alcanza filas de
+  `owner_id IS NULL` sin chequeo de rol (`registry.py:1546-1552`). El adaptador nunca pasa `owner_id=None`.
+- **Ambigüedad de S5 resuelta** (S14): se revoca al perder elegibilidad, no en cada cambio de rol.
+- **Proyecto por identidad estable** (S18): `project_id`, no slug, porque el slug se renombra, se recicla al
+  borrar y no tiene FK desde los hilos.
+- **Protocolo al día** (S3): MCP 2026-07-28 es estable y stateless, así que la autorización no puede depender
+  de estado de protocolo — que es justo lo que el dueño exigió.
+- **`readOnlyHint` como requisito, no adorno**: sin la anotación, ChatGPT trata las herramientas como
+  escritura y pide confirmación por llamada.
+- **Límites con número** (S20) porque hoy no existe ningún limitador y «rate limiting» sería una etiqueta.
+
+L8 — **Segunda revisión (2026-12-13), verbatim del dueño**:
+
+> Scope: specification corrections only. Do not implement application code, create a worktree, install dependencies, commit, push, or deploy. Preserve unrelated changes.
+
+> The current comparison mixes authorization-server architecture with DCR/CIMD, which are client identification/registration mechanisms, not alternative authorization servers.
+
+> Do not equate DCR/CIMD support with building a general-purpose identity platform.
+
+> A pre-registered ChatGPT client remains a candidate simplification, not approval to hand-write OAuth primitives.
+
+> Keep the architecture recommendation explicitly proposed until approved.
+
+> In the inspected _read_memory implementation, the explicit-scope branch calls memory.list_for_entity without forwarding owner_id or proyecto. Verify the effective behavior rather than assuming arguments passed to execute_tool reach the query.
+
+> Do not describe this as a reproduced exploit or as “closed by design” without corresponding evidence.
+
+> If a shared-layer change is necessary, describe the smallest required change and regression coverage for existing panel/assistant behavior. Do not implement it.
+
+> S18 currently calls project_id an access boundary, while other specs allow business-wide reads, user-global memory, and enumeration of the user's other projects.
+
+> Do not silently narrow existing business access or broaden private-data access.
+
+> Remove ambiguous wording such as “initialize or its stateless form.”
+
+> Do not add dual-version support without a demonstrated need.
+
+> Mark unverified client-version compatibility as pending and retain the real ChatGPT acceptance test.
+
+> The inspected GRAPH_REPORT.md still states “Built from commit: 9228e753”, whereas the spec claims freshness against 81e1c9af6.
+
+> Do not present direct source inspection as proof that the graph is current.
+
+L9 — Qué cambió en L8, y qué se admite como corrección de hecho:
+
+- **S8-S9 reescritos** (finding 1): se separaron los dos ejes. Eje 1 es dónde corre el AS (Lumat+Authlib frente a
+  WorkOS, Keycloak, Descope, Auth0, Stytch, con capacidades verificadas y no supuestos). Eje 2 es cómo se
+  identifica el cliente (CIMD / DCR / pre-registrado), que **no** define la arquitectura. Se retiró la
+  equiparación DCR/CIMD ⇔ plataforma de identidad, se documentó qué aporta la librería y qué escribe la
+  aplicación, y la recomendación queda **propuesta**. Se aclara que el cliente pre-registrado no autoriza
+  escribir a mano PKCE ni emisión de tokens.
+- **S15-S16 corregidos por evidencia** (finding 2): se retiró la propuesta de fijar `scope="user"`, que el
+  esquema de la herramienta no admite, y la afirmación de que el riesgo estaba «cerrado por diseño». Lo
+  verificado: la rama de entidad descarta `owner_id` y `proyecto`, `_owner_filter(None)` equivale a
+  `owner_id IS NULL`, y el alcance privado no es alcanzable sin cambiar la capa compartida. v1 expone memoria
+  sólo de entidad, sin memorias privadas, marcado como **propuesta**; el cambio mínimo en la capa compartida
+  queda descrito con sus tests y su regresión, sin implementarse.
+- **S18 y A5 resueltos** (finding 3): `project_id` es **contexto de ejecución**, no límite universal; las
+  fronteras son `owner_id` (privado) y el rol (negocio). Se añadió el texto de consentimiento, se aclaró que
+  enumerar los proyectos propios es la misma vista del panel, y A5 ahora prohíbe datos privados de B sin
+  contradecir las lecturas de negocio compartidas.
+- **S3 reescrito** (finding 4): se distingue la revisión actual del protocolo (2026-07-28, con `server/discover`,
+  metadata por petición y `UnsupportedProtocolVersionError`) de la revisión que habla ChatGPT, que **OpenAI no
+  documenta**: queda pendiente de A1/A2. El ciclo legado está descrito exactamente y **no** se implementa sin
+  necesidad demostrada; se eliminó la fórmula ambigua que presentaba 2026-07-28 como «initialize sin estado».
+- **Evidencia corregida** (finding 5): se declara que el grafo está stale (`9228e753` frente a `81e1c9af6`), se
+  listan los nodos efectivamente consultados y se aclara que la verificación fue lectura directa. Nada se
+  declara pasado: ni tests, ni conexión con ChatGPT, ni propiedad de seguridad.
+
+L10 — **Decisión de producto confirmada (2026-12-13), verbatim del dueño**:
+
+> Confirmed product decision: MCP v1 must support reading and searching the authenticated user's personal memory.
+
+> Design an additive shared-layer extension that preserves existing customer/business-memory behavior. Do not indiscriminately forward owner_id into existing entity queries or accept breaking their current semantics.
+
+> Derive personal-memory identity from the authenticated connection, never caller-supplied identity.
+
+> Do not fabricate threads.
+
+> Preserve execution through execute_tool.
+
+> Test both read and search with populated personal memories for users A and B, plus shared business memories. Prove A can retrieve their own personal memory and cannot retrieve B's. Preserve existing customer-memory behavior with regression tests.
+
+> This supersedes the proposal to exclude personal memory from v1. It does not approve S9 or authorize implementation yet.
+
+L11 — Qué cambió con L10:
+
+- **S16 reescrito**: la memoria personal entra en v1 por una **extensión aditiva** (tercer literal
+  `scope="personal"` con identidad derivada por el servidor vía `user_memory_entity(owner_id)`, `entity_id`
+  prohibido en ese scope). Se rechaza explícitamente la alternativa de reenviar `owner_id` a la rama de
+  entidad, porque cambiaría la semántica de memoria de cliente que el asistente ya tiene y prueba.
+- **Superado**: la propuesta de excluir la memoria personal queda marcada como sustituida; S9 sigue **sin
+  aprobar**.
+- **Alineado**: tabla de visibilidad (dos scopes), S17 (A recupera la suya y no la de B, más regresión del
+  scope `customer`), consentimiento (menciona las memorias personales del usuario), A3 y A5, y T1.
+- **Tareas renumeradas**: la extensión de memoria pasa a ser T6, y el servidor, el adaptador, la auditoría,
+  el panel y la verificación se corren a T7-T11. El adaptador (T8) envía `scope="personal"` sin `entity_id` y
+  deja `scope="customer"` como está.
+- **Riesgo nuevo**: tocar código compartido que el asistente usa (esquemas de dos herramientas y dos
+  handlers) es ítem 3 y 6 de la lista de riesgo; su verificación son los tests de regresión del asistente en
+  el mismo commit.
+
+L12 — Nota de alcance: esta revisión **no** aprueba S9 (Authlib + cliente pre-registrado) ni autoriza
+implementar. Sigue pendiente de aprobación el eje 1 de S9; la extensión de memoria de S16 es diseño
+propuesto, no código escrito.
+
+L13 — **Aprobación de S9 (2026-12-13), verbatim del dueño**:
+
+> S9 is approved: authorization server inside Lumat using Authlib, reusing the existing login, with ChatGPT pre-registered and no DCR/CIMD in v1.
+
+> Record this approval in the spec and Log. Preserve the additive personal-memory design in S16 and existing customer-memory behavior.
+
+> Before implementation, satisfy the Graph Check by refreshing the stale graph. Do not defer it until implementation closure.
+
+> Follow the project's explicit worktree-consent requirement, then begin T1 in RED. Actual ChatGPT compatibility remains an acceptance check, not an assumed result.
+
+L14 — Consecuencias de L13:
+
+- **S9 pasa de propuesta a decisión aprobada**: AS dentro de Lumat sobre Authlib, login existente reusado,
+  cliente ChatGPT pre-registrado, sin DCR ni CIMD en v1. L12 queda superado en ese punto.
+- **S16 no se toca**: la memoria personal aditiva y el comportamiento actual de memoria de cliente siguen
+  como están escritos.
+- **Graph Check**: el refresco del grafo (`graphify . --update`) deja de estar diferido al cierre de sesión y
+  se ejecuta **antes** de la primera tarea. Cuando termine, la fila de grafo de la tabla de evidencia pasa a
+  reflejar el commit real desde el que se construyó; hasta entonces sigue marcado como stale.
+- **Compatibilidad con ChatGPT**: no se asume. A1-A4 siguen siendo chequeos de aceptación con cliente real y
+  ninguno se declara pasado por esta aprobación.
+- **Worktree**: el proyecto exige consentimiento humano explícito por feature antes de `rapso worktree
+  create`; se pidió en esta misma sesión y T1 no arranca hasta tenerlo.
