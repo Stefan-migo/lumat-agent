@@ -4,6 +4,35 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses CalVer in the `YYYY.MM.N` format.
 
+## [2026.12.4] - 2026-12-13
+
+### Agregado
+
+- **Servidor MCP** en `panel.lumat.cl/mcp` para los agentes personales de dueños y operadores: un adaptador
+  delgado sobre `execute_tool`, así que los permisos, el techo de proyecto y la auditoría siguen viviendo en la
+  capa compartida y el catálogo de v1 es de sólo lectura (#950-#954). El transporte habla la revisión 2026-07-28
+  del protocolo con `server/discover` y metadata por petición.
+- **OAuth propio, sin segundo login**: `/oauth/authorize` reusa la sesión del panel, muestra el alcance real que
+  se concede y emite códigos de un solo uso atados a cliente, redirect, PKCE y `resource`; `/oauth/token` compara
+  el verificador **antes** de gastar el código y rota el refresh con detección de reuso. El conector se registra
+  desde configuración: no hay registro dinámico de clientes.
+- **Memoria personal por MCP**: `memory.read` y `memory.search` aceptan `scope="personal"`, con la identidad
+  derivada del token y `entity_id` rechazado; `limit` y `topic` se aplican en la consulta.
+- **Superficie del panel**: el bloque `Acceso MCP` habilita por usuario, lista conexiones y revoca, y reporta el
+  veredicto real del servidor (`eligible` con su motivo) en vez del flag solo. Los `tecnico` no son elegibles y
+  la pantalla lo dice.
+- **Límites y auditoría**: cuota de 60 llamadas por minuto por conexión en base, topes de tamaño con marca de
+  truncado, y auditoría con actor `mcp:user:{id}:conn:{id}` — nunca credenciales ni resultados completos.
+
+### Corregido
+
+- El consentimiento de OAuth ya no pierde los parámetros en el POST sin sesión: el `next` del login los conserva
+  y el flujo reanuda donde estaba.
+- `issue` rechaza un `project_id` que no es del dueño y resuelve la carrera del índice único de conexiones vivas
+  revocando a la que ganó, en vez de fallar con un error de integridad.
+- El bloque del panel ya no muestra `Acceso habilitado` sobre una cuenta desactivada ni ofrece una habilitación
+  que el servidor rechaza, y una conexión nunca usada se lee `—` en vez de 1 de enero de 1970.
+
 ## [2026.12.3] - 2026-12-08
 
 ### Agregado
