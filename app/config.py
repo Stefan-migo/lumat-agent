@@ -126,6 +126,25 @@ class Settings(BaseSettings):
     # db/seed.sh); with them it fails at boot, where a bad value belongs.
     panel_bcrypt_rounds: int = Field(default=12, ge=4, le=31)
 
+    # MCP resource server (lumat-mcp S6-S9). The OAuth surface has exactly three inputs, and
+    # every document and challenge that names a URL is built from them — never from a literal
+    # and never from the request's own base_url, because nginx terminates TLS in front of the
+    # app (`https_only=False` above) and the derived scheme would be `http`.
+    #
+    # All three are optional at boot on purpose: the values are wrong for production until an
+    # operator sets them, but a missing value must not stop the panel, the webhook or the
+    # assistant from booting. The loopback default is valid per RFC 8414 (`authlib` treats
+    # `http://localhost` as a secure transport) and unusable from the internet, which is the
+    # failure mode we want: the documents look obviously wrong instead of plausibly wrong.
+    # A1 — a real ChatGPT connection against the public URL — is what catches a wrong value.
+    mcp_public_base_url: str = "http://localhost:8000"  # public URL of the MCP resource
+    # Lumat as authorization server (S7). Empty or unset means "the same host as the resource",
+    # which is the v1 deployment where the AS lives inside Lumat itself.
+    mcp_authorization_server_url: str | None = None
+    # The single pre-registered OAuth client (S9). Public client, no secret: ChatGPT stores no
+    # per-client secret, so this is identification, not authentication. Consumed by T3/T4.
+    mcp_client_id: str | None = None
+
     # Memoria (design "fines de detalle fino"; S3 close observations).
     # Product values pending sanity before merge (open design question), so
     # they ship as env-configurable constants with the design defaults.

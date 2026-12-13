@@ -91,7 +91,7 @@ noviembre y diciembre de 2026 — librería mantenida):
 |---|---|
 | Authorization code + PKCE S256 | **Sí**: `authlib.oauth2.rfc6749.AuthorizationServer` + `AuthorizationCodeGrant`, y la extensión `authlib.oauth2.rfc7636.CodeChallenge` |
 | `iss` en toda respuesta, incluida la de error (RFC 9207) | **Sí**: extensión `IssuerParameter` |
-| Protected Resource Metadata (RFC 9728) | **Sí**: `ProtectedResourceMetadata`, `get_well_known_url()` y `ResourceMetadataExtension`, que agrega `resource_metadata` al `WWW-Authenticate` |
+| Protected Resource Metadata (RFC 9728) | **No en 1.9.11**: verificado en el paquete instalado, no existe `authlib.oauth2.rfc9728` y la cadena `resource_metadata` no aparece en la librería. El documento y el `WWW-Authenticate` los escribe a mano la aplicación |
 | Client registration dinámico (RFC 7591) | **Sí**, `ClientRegistrationEndpoint` — no se usa en v1 (S9) |
 | Authorization Server Metadata (RFC 8414) | **Sólo validación** (`AuthorizationServerMetadata.validate_*`): el documento `/.well-known/oauth-authorization-server` **lo escribe la aplicación** |
 | Client ID Metadata Documents (CIMD) | **Ausente**: sin página en la lista de specs |
@@ -456,6 +456,7 @@ sin tokens manuales, sin un segundo cliente, sin DCR ni CIMD.
 | Sin test automático que capture A1-A4 | 6 | A5 en CI y A1-A4 declarados como manuales; el feature no cierra sin ellos |
 | La revisión de protocolo que habla ChatGPT no está documentada: el servidor podría no interoperar | 6 | A1/A2 la registran; hasta entonces la compatibilidad no se declara y el ciclo de S3 no se implementa «por si acaso» |
 | El grafo estaba stale (`9228e753` frente a `81e1c9af6`) | 6 | **Resuelto antes de implementar**: `graphify . --update` + `graphify cluster-only .`; `GRAPH_REPORT.md:12` declara el commit real y 16350 nodos |
+| Producción olvida `MCP_PUBLIC_BASE_URL` y publica URLs de loopback en el resource identifier y en el `401` | 5 (delivery) | El default es sólo para tests; lo atrapa A1 con un cliente real. Se registra como obligación de despliegue, no como comentario en el código |
 
 ## Evidence (verified 2026-12-13)
 
@@ -507,7 +508,7 @@ se verificó leyendo la fuente, y ese sigue siendo el criterio: el grafo actual 
 | 2026-07-28: `server/discover` obligatorio, metadata por petición en `params._meta`, `UnsupportedProtocolVersionError` (-32022) | modelcontextprotocol.io/specification/2026-07-28/server/discover y /changelog |
 | Ciclo legado 2025-06-18/2025-11-25: `initialize` → `notifications/initialized` → `MCP-Protocol-Version` en peticiones posteriores (ausente ⇒ 2025-03-26; inválida ⇒ 400) | modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle y /basic/transports |
 | **OpenAI no documenta qué revisión MCP habla ChatGPT**, ni si hace `initialize`, ni `MCP-Protocol-Version` | developers.openai.com/plugins/build/mcp-server; /api/docs/guides/tools-connectors-mcp → no documentado |
-| Authlib 1.9.11 (2026-12-02): PKCE S256, `IssuerParameter`, RFC 9728 con helpers, RFC 7591 provisto, RFC 8414 sólo validación, CIMD ausente, OAuth 2.1 no es perfil | docs.authlib.org/en/latest/oauth2/specs/{rfc7636,rfc9207,rfc9728,rfc7591,rfc8414}.html; pypi.org/project/Authlib |
+| Authlib 1.9.11: PKCE S256, `IssuerParameter`, RFC 7591 provisto, RFC 8414 sólo validación, CIMD ausente, OAuth 2.1 no es perfil, **RFC 9728 ausente** | docs.authlib.org/en/latest/oauth2/specs/; y verificación en el paquete instalado 1.9.11 (`pkgutil.iter_modules`), que **corrige** la lectura previa de la documentación |
 | Proveedores MCP documentados: WorkOS (RFC 8414 + `iss` + CIMD off by default + revocación), Keycloak (matriz: 9207 supported, CIMD y 8707 experimental, revisiones MCP 2026-07-28 experimental, excluye 9728), Descope (CIMD/DCR toggleables + revocación), Auth0 (CIMD sólo manual), Stytch (CIMD y 9207 no documentados); **todos** dejan el PRM en el servidor MCP y usan directorio de usuarios propio | workos.com/docs/authkit/mcp; keycloak.org/securing-apps/mcp-authz-server; docs.descope.com/…/mcp-servers/discovery-url; auth0.com/ai/docs/mcp/why-auth-for-mcp; stytch.com/docs/connected-apps/guides/mcp-auth-overview |
 
 ## Log
@@ -735,3 +736,29 @@ L15 — **T1 ejecutado (2026-12-13)**, evidencia observada por el orquestador, n
 L16 — Forma de T1: los imports de `app.mcp.*` van dentro de helpers, no a nivel de módulo, para que el T0
 no quede roto entre T1 y T7. El RED es el mismo (`ModuleNotFoundError` del módulo que nombra la spec), sólo
 que ahora se observa por test en vez de por colección.
+
+L17 — **T2 ejecutado (2026-12-13)**, verificado por el orquestador:
+
+- `tests/integration/test_mcp_oauth.py`: **23 passed**; `bash scripts/test.sh gate` → **exit 0**.
+- Entregado: PRM en `/.well-known/oauth-protected-resource`, metadata de AS en
+  `/.well-known/oauth-authorization-server` (validada con `AuthorizationServerMetadata` de la librería),
+  `401` con `WWW-Authenticate` para `/mcp`, y `app/mcp/oauth/policy.py` con el contrato de audiencia
+  (`require_resource_audience`, `resolve_requested_resource`). Todas las URLs salen de settings, nunca del
+  request, porque nginx termina TLS delante de la app.
+- **Corrección de hecho contra mi propia spec**: Authlib 1.9.11 **no trae RFC 9728**. Lo verifiqué en el
+  paquete instalado (`authlib.oauth2.rfc9728` no existe; `resource_metadata` aparece 0 veces). Mi tabla de
+  S8 decía que sí, leyendo la documentación; queda corregida y el PRM se escribe a mano.
+- **Obligación de despliegue**: `MCP_PUBLIC_BASE_URL` (y `MCP_AUTHORIZATION_SERVER_URL` si el AS no comparte
+  origen). El default `http://localhost:8000` es para tests; un despliegue que lo olvide publica un
+  identifier de loopback y sólo A1 lo detecta. Fila agregada a la tabla de riesgos.
+- **Deuda declarada**: `/oauth/authorize` y `/oauth/token` son constantes de `metadata.py` hasta que T3/T4
+  las monten; el placeholder de `/mcp` en `app/mcp/oauth/__init__.py` lo reemplaza T7 (no se agrega una
+  segunda ruta); no se sirve la variante con path sufijo del PRM, porque ambos documentos y el challenge
+  nombran la raíz.
+- **Shape surface**: `app/config.py` cambió (tres campos con default no fatal), así que
+  `bash scripts/test.sh shape` sale **3** y `bash scripts/test.sh full` es obligatorio al cierre (T11).
+  `unit` en verde con el env del worktree principal; la base derivada de este worktree (5793) no existe y
+  `db <file>` no corre aquí porque `infra/.env` no está en el worktree.
+- **Efecto lateral de entorno**: el venv es compartido por symlink, así que `uv sync` dejó `authlib`
+  instalado y el editable `lumatagent` apuntando a este worktree. Nada del árbol principal cambió;
+  revertirlo exigiría `uv sync` allá, que se llevaría `authlib` hasta que esta rama mergee.
