@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses CalVer in the `YYYY.MM.N` format.
 
+## [2026.12.5] - 2026-12-13
+
+### Corregido
+
+- El release anterior no propagaba `MCP_PUBLIC_BASE_URL` al contenedor del api: los documentos de
+  descubrimiento anunciaban `http://localhost:8000`, una dirección que ningún cliente remoto puede usar.
+  Ahora la base pública, el servidor de autorización y las dos variables del conector llegan al proceso.
+
 ## [2026.12.4] - 2026-12-13
 
 ### Agregado
