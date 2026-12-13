@@ -417,7 +417,13 @@ def test_a_resource_that_is_not_the_one_bound_to_the_code_is_refused(monkeypatch
     assert _connection_count(user_id) == 0
 
 
-@pytest.mark.parametrize("missing", ["code", "redirect_uri", "code_verifier", "resource"])
+# `resource` is deliberately absent from this list: RFC 8707 makes it optional at the token
+# endpoint and `/oauth/authorize` already accepts its absence, so an exchange without it uses
+# the binding stored on the code. That branch is pinned by
+# `tests/integration/test_mcp_closure_seams.py::test_an_exchange_without_resource_uses_the_binding_stored_on_the_code`,
+# which substitutes for the case this parametrization used to carry; the parameter is no longer
+# missing-and-refused, it is optional-and-bound.
+@pytest.mark.parametrize("missing", ["code", "redirect_uri", "code_verifier"])
 def test_a_missing_required_parameter_is_an_invalid_request(monkeypatch, missing):
     client = _client(monkeypatch)
     code = _issue_code(_user())
