@@ -846,14 +846,21 @@ def _read_memory(session, args: MemoryArgs, *, trusted_thread_id: int | None, pr
         ]
     if parsed.scope == "personal":
         entity_id = _personal_memory_entity(parsed, owner_id=owner_id, operation="read")
+        # `topic` and `limit` are part of the query, not a filter applied afterwards: a bounded
+        # digest that first loads the whole space and slices it is not a bound on what the
+        # database reads, and the tool's `limit` would be formatting (T16).
         rows = memory.list_for_entity(
-            session, scope="user", entity_id=entity_id, proyecto="default", owner_id=owner_id
+            session,
+            scope="user",
+            entity_id=entity_id,
+            proyecto="default",
+            owner_id=owner_id,
+            topic_key=parsed.topic,
+            limit=parsed.limit,
         )
-        if parsed.topic:
-            rows = [row for row in rows if row.topic_key == parsed.topic]
         return [
             {field: getattr(row, field) for field in PERSONAL_MEMORY_READ_FIELDS}
-            for row in rows[: parsed.limit]
+            for row in rows
         ]
     entity_id = parsed.entity_id
     rows = memory.list_for_entity(session, scope=parsed.scope, entity_id=entity_id)
