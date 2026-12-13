@@ -214,7 +214,13 @@ S14. **Ciclo de vida de la conexión y de la credencial**, con la ambigüedad de
   retrase la revocación: la siguiente petición falla.
 - **Access token corto** (minutos, no horas) y **refresh token** rotativo con detección de reuso —el mismo
   patrón que ya usa `PanelSession` para las sesiones de panel (`panel/deps.py:83-140`): reuso ⇒ revocación
-  de la conexión y auditoría.
+  de la conexión y auditoría. La vigencia del access es de 15 minutos exactos y la de la conexión y su
+  refresh de 30 días; rotar no extiende ninguna de las dos.
+- **Un rechazo que revoca tiene que persistirse.** Cuando la pérdida de elegibilidad o el reuso de un refresh
+  revocan la conexión, el llamador **debe commitear aunque la respuesta sea un rechazo**: el servicio no
+  commitea por su cuenta (lo compone el llamador), y con `autoflush=False` (`app/db.py:46`) un 401 que
+  retorna sin commit descarta la revocación. T4, T7 y T9 tienen que commitear en ese camino, y hay test que
+  lo prueba.
 - **Revocar una conexión impide que el refresh la restaure.** Un refresh revocado no emite tokens nuevos.
 - El token **no lleva** rol, `whitelist`, techo de herramientas, `cost_allowed`, `owner_id` ni lista de
   permisos. Un token que declare permisos es un techo paralelo y queda prohibido (S12). Ningún argumento
@@ -417,7 +423,7 @@ Ninguno de estos chequeos se declara pasado por adelantado.
 
 | ID | Chequeo | Requiere |
 |---|---|---|
-| A1 | Un ChatGPT real se conecta a la URL pública del servidor y completa la autorización | Workspace con MCP personalizado (la documentación de OpenAI se contradice: *Business y Enterprise/Edu* en el Help Center, *Pro/Plus/Business/Enterprise/Edu* en los developer docs); admin del workspace para agregar el servidor; URL HTTPS pública con DNS y TLS |
+| A1 | Un ChatGPT real se conecta a la URL pública del servidor y completa la autorización. **Host decidido (2026-12-13): el VPS de producción, `panel.lumat.cl`**, con `MCP_PUBLIC_BASE_URL` seteada ahí y rutas nuevas en nginx para `/mcp` y `/.well-known/*` | Admin de la cuenta para agregar el conector; URL HTTPS con DNS y TLS; **plan que permita MCP personalizado** — la documentación de OpenAI se contradice (*Business y Enterprise/Edu* en el Help Center, *Pro/Plus/Business/Enterprise/Edu* en los developer docs) y la cuenta disponible es **Plus/Pro personal**, así que la elegibilidad se verifica empíricamente antes de prometer el cierre |
 | A2 | Descubrimiento: `tools/list` en la conversación devuelve las 17 con `readOnlyHint: true`, **y queda registrada la revisión de protocolo que el cliente negocia** (hoy no documentada por OpenAI) para saber si hace falta la rama legada de S3 | Cuenta con sesión iniciada en ChatGPT |
 | A3 | Lectura autorizada: una llamada real devuelve datos del negocio del usuario que consintió, **y otra devuelve su propia memoria personal** | Datos de prueba en el negocio y al menos una memoria personal del usuario |
 | A4 | Denegación tras revocar: revocada la conexión desde el panel, la siguiente llamada falla y el refresh no la restaura | Panel accesible por el admin |
@@ -427,17 +433,21 @@ Ninguno de estos chequeos se declara pasado por adelantado.
 
 | ID | Qué | Specs | Rutas | Commit |
 |---|---|---|---|---|
-| T1 | Tests RED: matriz de aislamiento MCP (dos `operador`, datos poblados, permitido/denegado, llamada directa por nombre), catálogo cerrado, memoria personal A/B/negocio en `memory.read` **y** `memory.search`, inyección de identidad rechazada, y regresión del asistente | S11, S15, S16, S17 | `tests/functional/test_isolation_matrix.py`, `tests/integration/test_mcp_*.py`, `tests/integration/test_assistant_memory_personal.py` | |
-| T2 | Resource server sobre **Authlib**: Protected Resource Metadata (helper `get_well_known_url`), `401` + `WWW-Authenticate` con `ResourceMetadataExtension`, `iss` (`IssuerParameter`), `as` metadata RFC 8414 escrita a mano, eco de `resource` y binding al `aud` | S6, S7, S8, S9 | `app/mcp/oauth/metadata.py`, `app/mcp/oauth/policy.py`, `pyproject.toml` (dependencia `authlib`) | |
+| T1 | Tests RED: matriz de aislamiento MCP (dos `operador`, datos poblados, permitido/denegado, llamada directa por nombre), catálogo cerrado, memoria personal A/B/negocio en `memory.read` **y** `memory.search`, inyección de identidad rechazada, y regresión del asistente | S11, S15, S16, S17 | `tests/functional/test_isolation_matrix.py`, `tests/integration/test_mcp_*.py`, `tests/integration/test_assistant_memory_personal.py` | `beaccff08` |
+| T2 | Resource server sobre **Authlib**: Protected Resource Metadata (helper `get_well_known_url`), `401` + `WWW-Authenticate` con `ResourceMetadataExtension`, `iss` (`IssuerParameter`), `as` metadata RFC 8414 escrita a mano, eco de `resource` y binding al `aud` | S6, S7, S8, S9 | `app/mcp/oauth/metadata.py`, `app/mcp/oauth/policy.py`, `pyproject.toml` (dependencia `authlib`) | `f57925af8` |
 | T3 | Authorization endpoint + consentimiento reusando el login del panel; elegibilidad por flag de admin | S9, S10, S13 | `app/mcp/oauth/authorize.py`, `app/panel/api/routes/` | |
 | T4 | Token endpoint: PKCE S256, code exchange, access token corto, refresh rotativo con detección de reuso | S6, S7, S14 | `app/mcp/oauth/tokens.py` | |
-| T5 | Modelo y migración: conexión por (usuario, cliente, `project_id`) con estado, hash de refresh, `last_used_at`, `revoked_at`; flag de elegibilidad en `users` | S10, S14, S18 | `app/models.py`, `db/migrations/*`, `app/services/mcp_connections.py` | |
-| T6 | Extensión aditiva de memoria personal: literal `personal` en los esquemas de `memory.read|search`, rama en ambos handlers con identidad derivada del `owner_id` (nunca del argumento) y `entity_id` prohibido; ninguna semántica existente cambia | S16 | `app/chat/assistant/tools/registry.py` | |
+| T5 | Modelo y migración: conexión por (usuario, cliente, `project_id`) con estado, hash de refresh, `last_used_at`, `revoked_at`; flag de elegibilidad en `users` | S10, S14, S18 | `app/models.py`, `db/migrations/*`, `app/services/mcp_connections.py` | `4693cd0ec` |
+| T6 | Extensión aditiva de memoria personal: literal `personal` en los esquemas de `memory.read|search`, rama en ambos handlers con identidad derivada del `owner_id` (nunca del argumento) y `entity_id` prohibido; ninguna semántica existente cambia | S16 | `app/chat/assistant/tools/registry.py` | `0d1a747b6` |
 | T7 | Servidor MCP: Streamable HTTP; `server/discover` y metadata por petición de 2026-07-28 con `UnsupportedProtocolVersionError` ante versión no soportada; `tools/list` con `readOnlyHint`; `tools/call` por `execute_tool`; sin estado de protocolo como autorización. La rama legada sólo si A1 la demuestra | S1, S2, S3, S11, S12 | `app/mcp/server.py`, `app/mcp/catalog.py` | |
 | T8 | Adaptador: `project_id` desde la conexión, `default` heredado, memoria personal vía `scope="personal"` sin `entity_id` y `scope="customer"` intacto, rechazo de argumentos que intenten cambiar identidad o scope, archivado heredado sin reimplementar | S16, S18, S21 | `app/mcp/adapter.py` | |
 | T9 | Auditoría con actor `mcp:user:{id}:conn:{id}`, límite por conexión en base, topes de tamaño y `429` | S19, S20 | `app/mcp/limits.py`, `app/services/audit.py` (sin cambiar su firma) | |
 | T10 | Panel: habilitar MCP por usuario, listar conexiones con `last_used_at` y revocar; sin rediseño | S10, S14 | `app/panel/api/routes/`, `web/src/components/pages/` | |
 | T11 | Verificación: `bash scripts/test.sh quick` al iterar y `full` en el cierre; `npm ci && npm run build && npm test` por tocar `web/`; más A1-A4 manual con ChatGPT, incluida la revisión de protocolo observada | todas | — | |
+
+**Orden de ejecución real (dependencias, no el orden de la tabla):** T1 → T2 → T5 → T6 → T3 → T4 → T7 →
+T8 → T9 → T10 → T11. T5 va antes de T3/T4 porque sin conexión persistida no hay nada que emitir ni
+revocar; T6 es independiente y se hizo en paralelo.
 
 **No-objetivos sin tarea (S4, S5, S22):** no llevan implementación y su comprobación es negativa — catálogo
 cerrado en A2, y en la revisión de cierre: sin publicación en marketplace, sin interfaz dentro de ChatGPT,
@@ -457,6 +467,7 @@ sin tokens manuales, sin un segundo cliente, sin DCR ni CIMD.
 | La revisión de protocolo que habla ChatGPT no está documentada: el servidor podría no interoperar | 6 | A1/A2 la registran; hasta entonces la compatibilidad no se declara y el ciclo de S3 no se implementa «por si acaso» |
 | El grafo estaba stale (`9228e753` frente a `81e1c9af6`) | 6 | **Resuelto antes de implementar**: `graphify . --update` + `graphify cluster-only .`; `GRAPH_REPORT.md:12` declara el commit real y 16350 nodos |
 | Producción olvida `MCP_PUBLIC_BASE_URL` y publica URLs de loopback en el resource identifier y en el `401` | 5 (delivery) | El default es sólo para tests; lo atrapa A1 con un cliente real. Se registra como obligación de despliegue, no como comentario en el código |
+| La cuenta disponible es **Plus/Pro personal** y puede no ofrecer «Add custom MCP server»: A1 quedaría inalcanzable y con ella el cierre del feature | 5 (delivery) y 6 | **Chequeo temprano, antes de T7**: abrir `chatgpt.com/plugins` y ver si existe la opción de agregar un servidor MCP. Si no está, la decisión es un workspace Business/Enterprise/Edu, no un segundo cliente ni un cierre sin A1 |
 
 ## Evidence (verified 2026-12-13)
 
@@ -464,13 +475,19 @@ Lo local se verificó **por lectura directa del árbol** en `81e1c9af6`; lo de c
 contra la documentación oficial citada. Nada de esta tabla afirma que un test, una conexión con ChatGPT o una
 propiedad de seguridad hayan pasado: no se observaron.
 
-### Graph Check (satisfecho el 2026-12-13)
+### Graph Check (satisfecho el 2026-12-13, con una corrección)
 
-El grafo estaba **stale** (`GRAPH_REPORT.md:13` decía «Built from commit: `9228e753`» con HEAD en
-`81e1c9af6`) y se refrescó **antes** de la primera tarea, no al cierre: `graphify . --update`
-(290 archivos re-extraídos) y después `graphify cluster-only .` para reconstruir el reporte. Estado
-verificado: `GRAPH_REPORT.md:12` declara **«Built from commit: `81e1c9af`»**, que es el HEAD de este
-worktree, con **16350 nodos · 41739 edges · 1062 comunidades**.
+El grafo estaba **stale** (`GRAPH_REPORT.md:13` decía «Built from commit: `9228e753`») y se refrescó antes de
+implementar, no al cierre: `graphify . --update` y después `graphify cluster-only .` para reconstruir el
+reporte.
+
+**Corrección de alcance:** `graphify-out/` es **por árbol** y está fuera del control de versiones, así que
+refrescar el worktree principal **no** refresca el del feature. Pasó exactamente eso: el principal quedó en
+`81e1c9af` (16350 nodos · 41739 edges · 1062 comunidades) y el worktree de implementación seguía en
+`9228e753` hasta que se refrescó por su cuenta a **`f57925af`** (16545 nodos · 42217 edges · 1087
+comunidades), que es su HEAD. La afirmación anterior —«`81e1c9af`, HEAD de este worktree»— era falsa y queda
+sustituida por esta. Regla para adelante: se refresca el grafo **en el árbol donde se trabaja**, y se
+verifica contra el HEAD de ese árbol.
 
 Nodos consultados en el grafo, y luego confirmados en fuente: `execute_tool()` (`registry.py:1533`),
 `list_for_entity()` (`tukulpan.py:528`), `Memory` (`models.py:625`), `_resolve_owner_id()`
@@ -762,3 +779,68 @@ L17 — **T2 ejecutado (2026-12-13)**, verificado por el orquestador:
 - **Efecto lateral de entorno**: el venv es compartido por symlink, así que `uv sync` dejó `authlib`
   instalado y el editable `lumatagent` apuntando a este worktree. Nada del árbol principal cambió;
   revertirlo exigiría `uv sync` allá, que se llevaría `authlib` hasta que esta rama mergee.
+
+L18 — **Decisiones de aceptación (2026-12-13), verbatim del dueño**:
+
+> ¿Dónde va a correr la prueba de aceptación con ChatGPT? — El VPS de producción (panel.lumat.cl)
+
+> ¿Qué plan o workspace de ChatGPT vas a usar para A1? — Tengo Plus o Pro (cuenta personal)
+
+L19 — Consecuencias de L18:
+
+- **Host**: `panel.lumat.cl` en producción, no un túnel ni un host aparte. Eso vuelve concreta la obligación
+  de `MCP_PUBLIC_BASE_URL=https://panel.lumat.cl` y de las rutas `/mcp` + `/.well-known/*` en nginx. La
+  aceptación implica **desplegar la rama en producción**, que es una decisión de release del dueño, no un
+  paso automático del orchestrator.
+- **Riesgo de plan, declarado con nombre**: la cuenta es Plus/Pro personal. El Help Center documenta MCP
+  completo sólo para Business y Enterprise/Edu; los developer docs incluyen Pro y Plus. Hasta no intentarlo
+  no se sabe. **Chequeo temprano propuesto, sin servidor**: abrir `chatgpt.com/plugins` y ver si existe «Add
+  custom MCP server». Si no existe, A1 queda inalcanzable con esta cuenta y la decisión es conseguir un
+  workspace de negocio — no un segundo cliente, y no cerrar el feature sin A1.
+- **Orden del conector**: ChatGPT muestra el redirect URI de **su** conector, y ese valor es lo que el cliente
+  pre-registrado de T3/T4 necesita. Primero se crea el conector, después se configura Lumat.
+
+L20 — **T5 cerrado (2026-12-13)** con una ronda de corrección que nació de verificación independiente, no
+del worker:
+
+- **Bloqueante encontrado por el verificador**: la migración 077 agregó dos tablas y rompió
+  `tests/integration/test_migrations.py::test_all_tables_exist`, que compara el conjunto exacto de tablas de
+  `public`. También `test_schema_migrations_records_version` exigía listar 077. Ambas corregidas; el archivo
+  completo pasa 44 tests.
+- **Cuatro tests vacuos, corregidos**: el rechazo se afirmaba con un `count == 0` **después de un rollback**
+  (una fila escrita antes también estaría borrada) → ahora se afirma sobre `session.new`/`session.dirty`
+  antes de cualquier rollback; la vigencia se probaba con una desigualdad que pasaba con un token de doce
+  horas → ahora se fijan los deltas exactos (15 min acceso, 30 días conexión/refresh, rotar no extiende);
+  `last_used_at` sólo se ejercitaba con un token desconocido → ahora con credencial vencida, revocada y
+  usuario inelegible; la guarda de «sin permisos» miraba nombres → ahora fija el **conjunto exacto de
+  columnas**, así que cualquier columna nueva obliga a revisión deliberada.
+- **Hallazgo de seguridad incorporado a la spec**: las dos rutas que revocan (pérdida de elegibilidad y reuso
+  de refresh) no hacían `flush`, y con `autoflush=False` un 401 sin commit descartaba la revocación. Ahora
+  hace `flush` y el docstring del servicio declara el contrato duro: **el llamador debe commitear aunque la
+  respuesta sea un rechazo**. S14 lo exige y T4/T7/T9 lo heredan.
+- **Confirmado por el verificador** (no re-hecho): un solo predicado de elegibilidad sin caminos que lo
+  salteen; credenciales hasheadas con test no vacuo; la detección de reuso se apoya en `SELECT … FOR UPDATE`
+  bajo READ COMMITTED, no en el update; revocación terminal; `last_used_at` sólo después de los chequeos;
+  modelo ≡ migración; FK con `ON DELETE CASCADE` probada por la desaparición de la fila; contrato de
+  «el llamador commitea» verificado con rollbacks.
+- **Deuda declarada**: la base acepta un `project_id` de otro usuario —S18 dice «acotada al dueño»— y eso lo
+  tiene que imponer **T8**, no el esquema. Rotación concurrente con una revocación administrativa puede dejar
+  una credencial inerte sobre una conexión revocada: inocua, porque toda resolución rechaza primero por
+  `connection.revoked_at`.
+
+L21 — **T6 cerrado (2026-12-13)**:
+
+- `scope="personal"` añadido a `memory.read` y `memory.search` con identidad **derivada por el servidor**
+  (`user_memory_entity(owner_id)`), `entity_id` rechazado con mensaje que lo nombra, y fallo cerrado sin
+  `owner_id` positivo nombrando `owner_id`. Las ramas `own` y `customer` quedaron intactas: el diff inserta
+  al lado, no edita adentro.
+- **Decisión del orquestador**: la lectura personal proyecto un digest curado (`id`, `tipo`, `titulo`,
+  `contenido`, `topic_key`, `updated_at`) sin `embedding` ni columnas de contabilidad. El worker lo había
+  señalado como pendiente; veinte floats de embedding rumbo a un LLM son ruido y filtran estructura interna.
+  La rama `customer` conserva su forma, porque S16 manda no tocarla.
+- **Cinco aserciones preexistentes** de `unit` fijaban dos scopes; se actualizaron al contrato de tres, sin
+  tocar las otras aserciones de esos tests (los rechazos de `banana`, `agent`, `panel` y de `own` +
+  `entity_id` siguen). Los dos documentos de consumo describen el scope nuevo, como exige `AGENTS.md`.
+- Verde observado por el orquestador: **211 passed** entre los cinco archivos implicados, `unit` exit 0 y
+  `gate` exit 0. Los RED de T1 bajaron de 25/6 a 19/13, y los 19 restantes siguen siendo
+  `app.mcp.catalog`/`app.mcp.adapter` (T7/T8), no este cambio.
