@@ -902,6 +902,36 @@ class McpAuthorizationCode(Base):
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class McpRateEvent(Base):
+    """One counted request in the MCP surface's rolling quota window (lumat-mcp S20).
+
+    The quota is data on purpose: a counter held in the process resets on restart and is
+    not shared between workers, which is exactly what S20 forbids. The row carries the
+    bucket key (a connection or an IP) and when it happened, nothing else — no tool name,
+    no credential, no client identity.
+
+    `connection_id` is nullable because the unauthenticated bucket is keyed by IP and has no
+    connection. When it is present it exists to make the row die with the connection (a
+    revoked and deleted connection leaves no quota history behind) and to let the test
+    harness's `TRUNCATE users CASCADE` reach this table at all.
+    """
+
+    __tablename__ = "mcp_rate_events"
+    __table_args__ = (
+        Index("idx_mcp_rate_events_bucket", "bucket", "occurred_at"),
+        Index("idx_mcp_rate_events_expiry", "occurred_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    bucket: Mapped[str] = mapped_column(Text, nullable=False)
+    connection_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("mcp_connections.id", ondelete="CASCADE")
+    )
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
 
