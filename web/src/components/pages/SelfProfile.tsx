@@ -12,6 +12,7 @@ import { Icon } from "../primitives/Icon";
 import { Input } from "../primitives/Input";
 import { PageFrame } from "../shared/PageFrame";
 import { StateMessage } from "../shared/StateMessage";
+import { McpConnections } from "./McpConnections";
 
 export function SelfProfile() {
   const toast = useToast();
@@ -121,6 +122,7 @@ export function SelfProfile() {
               </footer>
             </form>
           </Card>
+          <McpConnections />
         </div>
       </div>}
     </PageFrame>

@@ -1,12 +1,13 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import App from './app';
+import App, { appNavigation } from './app';
 
 // App mounts → GET /panel/api/me via apiFetch (native fetch, credentials:include).
 // All three SPA auth states are exercised by stubbing global fetch (PDW-AUTH-1/2).
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   window.history.replaceState({}, '', '/');
 });
 
@@ -193,5 +194,70 @@ describe('App /me auth gate (T6.4)', () => {
     expect(await screen.findByLabelText(/usuario/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/usuario/i)).toBeInTheDocument();
     expect(fetchMock).toHaveBeenLastCalledWith('/panel/api/logout', expect.objectContaining({ method: 'POST' }));
+  });
+});
+
+// lumat-mcp T10/A1: `GET /oauth/authorize` sends an unauthenticated browser to
+// `/panel/login?next=<the whole authorize request>`, so the gate must resume it. The same
+// parameter is an open-redirect surface, so both directions are pinned here.
+describe('App login gate honours and vets `next` (T10, A1)', () => {
+  const authorize = '/oauth/authorize?response_type=code&client_id=chatgpt&state=abc';
+
+  function json(body: unknown, status = 200) {
+    return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  }
+
+  /** `/me` answers 401 until the login succeeds, then the shell's own requests get answers. */
+  function stubGateFetch() {
+    let loggedIn = false;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input), 'http://localhost').pathname;
+      if (path.endsWith('/panel/api/login')) {
+        loggedIn = true;
+        return json({ ok: true, id: 7, role: 'admin' });
+      }
+      if (path.endsWith('/panel/api/me')) {
+        return loggedIn ? json({ username: 'ana', role: 'admin' }) : json({ detail: 'unauthorized' }, 401);
+      }
+      if (path.endsWith('/panel/api/notifications')) return json({ notifications: [] });
+      if (path.endsWith('/panel/api/conversations')) return json({ conversations: [] });
+      return json({ contacts: 0, motivos: [], derived: 0, visit_requests: 0, window_days: 7, window_start: '2026-08-25' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+
+  async function signIn() {
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText(/usuario/i), 'ana');
+    await user.type(screen.getByLabelText(/contraseña/i), 'secret');
+    await user.click(screen.getByRole('button', { name: /iniciar sesión/i }));
+  }
+
+  it('resumes the authorize request the gate was sent with', async () => {
+    window.history.replaceState({}, '', `/panel/login?next=${encodeURIComponent(authorize)}`);
+    // jsdom's `location.assign` is unforgeable (`Cannot redefine property: assign`), so the
+    // gate navigates through `appNavigation`, whose body is the real `window.location.assign`.
+    const resume = vi.spyOn(appNavigation, 'resume').mockImplementation(() => {});
+    stubGateFetch();
+    render(<App />);
+
+    await signIn();
+
+    await waitFor(() => expect(resume).toHaveBeenCalledWith(authorize));
+    expect(resume).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not navigate away when next points at another origin', async () => {
+    window.history.replaceState({}, '', `/panel/login?next=${encodeURIComponent('https://evil.example/steal')}`);
+    const resume = vi.spyOn(appNavigation, 'resume').mockImplementation(() => {});
+    stubGateFetch();
+    const { container } = render(<App />);
+
+    await signIn();
+
+    // The login completed (the panel shell replaced the gate) and no navigation was attempted.
+    await waitFor(() => expect(sidebar(container).getByText('ana')).toBeInTheDocument());
+    expect(resume).not.toHaveBeenCalled();
   });
 });
