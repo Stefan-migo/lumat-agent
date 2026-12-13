@@ -439,9 +439,9 @@ Ninguno de estos chequeos se declara pasado por adelantado.
 | T4 | Token endpoint: PKCE S256, code exchange, access token corto, refresh rotativo con detección de reuso. **El verificador de PKCE se compara ANTES de marcar el código como consumido**: hoy `codes.consume` marca primero, así que un código robado presentado con el cliente y el redirect correctos pero un verificador inválido quemaría el intercambio legítimo | S6, S7, S14 | `app/mcp/oauth/tokens.py`, `app/mcp/oauth/codes.py` | |
 | T5 | Modelo y migración: conexión por (usuario, cliente, `project_id`) con estado, hash de refresh, `last_used_at`, `revoked_at`; flag de elegibilidad en `users` | S10, S14, S18 | `app/models.py`, `db/migrations/*`, `app/services/mcp_connections.py` | `4693cd0ec` |
 | T6 | Extensión aditiva de memoria personal: literal `personal` en los esquemas de `memory.read|search`, rama en ambos handlers con identidad derivada del `owner_id` (nunca del argumento) y `entity_id` prohibido; ninguna semántica existente cambia | S16 | `app/chat/assistant/tools/registry.py` | `0d1a747b6` |
-| T7 | Servidor MCP: Streamable HTTP; `server/discover` y metadata por petición de 2026-07-28 con `UnsupportedProtocolVersionError` ante versión no soportada; `tools/list` con `readOnlyHint`; `tools/call` por `execute_tool`; sin estado de protocolo como autorización. La rama legada sólo si A1 la demuestra | S1, S2, S3, S11, S12 | `app/mcp/server.py`, `app/mcp/catalog.py` | |
-| T8 | Adaptador: `project_id` desde la conexión, `default` heredado, memoria personal vía `scope="personal"` sin `entity_id` y `scope="customer"` intacto, rechazo de argumentos que intenten cambiar identidad o scope, archivado heredado sin reimplementar | S16, S18, S21 | `app/mcp/adapter.py` | |
-| T9 | Auditoría con actor `mcp:user:{id}:conn:{id}`, límite por conexión en base, topes de tamaño y `429` | S19, S20 | `app/mcp/limits.py`, `app/services/audit.py` (sin cambiar su firma) | |
+| T7 | Servidor MCP: Streamable HTTP; `server/discover` y metadata por petición de 2026-07-28 con `UnsupportedProtocolVersionError` ante versión no soportada; `tools/list` con `readOnlyHint`; `tools/call` por `execute_tool`; sin estado de protocolo como autorización. La rama legada sólo si A1 la demuestra | S1, S2, S3, S11, S12 | `app/mcp/server.py`, `app/mcp/catalog.py` | `e0b254c9a` |
+| T8 | Adaptador: `project_id` desde la conexión, `default` heredado, memoria personal vía `scope="personal"` sin `entity_id` y `scope="customer"` intacto, rechazo de argumentos que intenten cambiar identidad o scope, archivado heredado sin reimplementar | S16, S18, S21 | `app/mcp/adapter.py` | `e0b254c9a` |
+| T9 | Auditoría con actor `mcp:user:{id}:conn:{id}`, límite por conexión en base, topes de tamaño y `429` | S19, S20 | `app/mcp/limits.py`, `app/services/audit.py` (sin cambiar su firma) | `62854f9e2` |
 | T10 | Panel: habilitar MCP por usuario, listar conexiones con `last_used_at` y revocar; sin rediseño | S10, S14 | `app/panel/api/routes/`, `web/src/components/pages/` | `ce9b7b27b` |
 | T11 | Verificación: `bash scripts/test.sh quick` al iterar y `full` en el cierre; `npm ci && npm run build && npm test` por tocar `web/`; más A1-A4 manual con ChatGPT, incluida la revisión de protocolo observada | todas | — | |
 
@@ -869,6 +869,56 @@ personal y panel. Muy por encima del slice de ~400. La entrega propuesta, a deci
 encadenados**: (1) spec y contratos, (2) OAuth y núcleo de conexiones, (3) servidor y adaptador, (4) panel.
 Ninguna se publica sin `bash scripts/test.sh full` y `shape` resueltos, porque `app/config.py`, `app/models.py`,
 `app/panel/api/serializers.py` y `db/migrations/*` están entre las superficies de forma.
+
+L26 — **T7+T8 cerrados (2026-12-13) en un solo commit (`e0b254c9a`), a propósito**: el transporte no se puede
+probar sin el adaptador, así que separarlos obligaba a inventar un límite que después había que deshacer.
+
+- **Transporte escrito a mano, con evidencia**: el SDK instalado (`mcp==1.27.0`) habla la revisión 2025-11-25;
+el que soporta 2026-07-28 (`mcp==2.3.0`) no es dependencia del proyecto. El worker bajó los wheels y verificó en
+los tipos del SDK `MODERN_PROTOCOL_VERSIONS`, `server/discover`, `-32022` y `-32020`, y escribió los cuatro
+métodos requeridos alineados a esos modelos, **sin rama legada**. Es la decisión correcta por ahora: transporte
+propio y chico contra un protocolo ya verificado, antes que meter una dependencia que hable un protocolo viejo
+mientras los documentos publicados dicen 2026-07-28.
+- **La suite T1 completa pasó a verde**: 32 tests. Los contratos escritos seis commits antes ahora los cumple
+el código, sin editar ni uno.
+- **Deuda declarada del transporte**: sólo POST JSON-RPC — sin stream GET/SSE, sin batching, sin paginación.
+Si A1 muestra que ChatGPT necesita el stream, ahí sí toca adoptar `mcp==2.3.0`, y eso se decide con evidencia.
+
+L27 — **T9 cerrado (2026-12-13)**, con dos deudas que el worker reportó y el orquestador tomó en el mismo
+commit en vez de dejarlas para después:
+
+- **Auditoría**: `actor="mcp:user:{id}:conn:{id}"` para conexión válida y `mcp:unauthenticated` para credencial
+inválida. `after` lleva herramienta, resultado, motivo, `project_id`, cliente y tamaños — nunca credenciales,
+códigos, verificadores ni resultados completos.
+- **Cuota de 60 llamadas por minuto por conexión, en base** (no hay Redis en el repo), con `pg_advisory_xact_lock`
+por bucket y filas contadas en `mcp_rate_events`; `429` con `Retry-After`, sin ejecución, auditado. Los pedidos
+sin credencial se acotan por IP y se auditan como tales, sin inventarles identidad.
+- **Topes**: `limit` por encima del techo se **rechaza** (no se recorta), y el resultado se corta por bytes con
+marca explícita de truncado en el payload. El worker encontró que recortar rompía un contrato ya fijado en
+`test_mcp_server.py:485` y cambió el diseño en vez de debilitar el test.
+- **Placeholder de `/mcp` de T2 eliminado**: ahora `/mcp` tiene un solo dueño y hay test que lo fija.
+- **`cost_allowed` al fin viaja**: `execute_tool` lo defaultea en `True` (`registry.py:1562`), así que agregué
+`cost_allowed=cost_allowed_for(name)` en la llamada del adaptador. Sin eso, la garantía de «nada de herramientas
+paga» vivía sólo en el borde del servidor, no en la capa compartida.
+- **Comentarios obsoletos corregidos** en `app/main.py` y `app/mcp/__init__.py`, que seguían describiendo el
+placeholder ya borrado.
+- Verde observado: 88 tests en las cuatro suites del área, `gate` 0 y `unit` 0.
+
+L28 — **El runner de tiers no corre en este worktree**: `bash scripts/test.sh full` aborta con «Missing
+…/infra/.env», y copiar ese archivo es copiar un secreto, cosa que esta sesión no hace. La suite completa se
+corrió por `.venv/bin/python -m pytest tests/` con el env exportado desde el worktree principal y el exit code
+capturado sin tubería — la misma suite, sin el envoltorio. Además queda anotado que `… | tail` devuelve el exit
+de `tail`, no el de pytest: un `exit 0` así no es un pase.
+
+L29 — **Suite completa (2026-12-13)**: `.venv/bin/python -m pytest tests/` con el entorno exportado desde el
+worktree principal → **4981 passed, 2 warnings, exit 0, 13m12s**. Cero fallos, cero errores. Los dos warnings son
+preexistentes y ajenos al feature (fastembed usando mean pooling en lugar de CLS). Con esto queda cubierta la
+obligación de `full` que arrastraban `app/config.py`, `app/models.py`, `app/panel/api/serializers.py` y las tres
+migraciones (077, 078, 079).
+
+Lo que **no** queda cubierto por ninguna suite y no se presenta como hecho: la compatibilidad real con ChatGPT
+(A1-A4), que necesita una cuenta con «Add custom MCP server», el conector creado para obtener su redirect URI, y
+el despliegue en `panel.lumat.cl` con `MCP_PUBLIC_BASE_URL` y las rutas `/mcp` + `/.well-known/*` en nginx.
 
 L20 — **T5 cerrado (2026-12-13)** con una ronda de corrección que nació de verificación independiente, no
 del worker:
