@@ -149,13 +149,26 @@ export interface McpConnection {
   project: McpConnectionProject | null;
   owner: McpConnectionOwner | null;
   created_at: string;
-  last_used_at: string;
+  last_used_at: string | null;
   revoked_at: string | null;
   state: 'live' | 'revoked';
 }
 export interface McpConnectionsResponse { connections: McpConnection[]; }
-export interface OwnMcpConnectionsResponse extends McpConnectionsResponse { mcp_enabled: boolean; }
-export interface UserMcpAccessResponse extends McpConnectionsResponse { user_id: number; role: Role; mcp_enabled: boolean; eligible: boolean; }
+/**
+ * Why the server would refuse an MCP connection, mirroring `eligibility_denial`. `null` means
+ * the user is eligible. `flag_disabled` is the admin's decision and the only one an admin can
+ * reverse from this surface; the others are rules a control must not pretend to lift.
+ */
+export type McpDenialReason = 'no_user' | 'user_inactive' | 'role_not_eligible' | 'flag_disabled';
+export interface McpEligibility {
+  role: Role;
+  mcp_enabled: boolean;
+  /** `denial_reason === null`. Both travel: the surface reports the state, the reason explains it. */
+  eligible: boolean;
+  denial_reason: McpDenialReason | null;
+}
+export interface OwnMcpConnectionsResponse extends McpConnectionsResponse, McpEligibility {}
+export interface UserMcpAccessResponse extends McpConnectionsResponse, McpEligibility { user_id: number; }
 /** Every connection in the business, with its owner — admin only. */
 export const listMcpConnections = () => apiFetch<McpConnectionsResponse>('/panel/api/mcp/connections');
 /** The caller's own connections, whatever the role. */

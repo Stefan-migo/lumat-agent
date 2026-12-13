@@ -17,7 +17,7 @@ beforeEach(() => {
   vi.mocked(fetchMe).mockResolvedValue(profile);
   vi.mocked(updateMe).mockResolvedValue({ user: { name: "Teodoro", phone: "+56912345678" } });
   vi.mocked(changePassword).mockResolvedValue({ ok: true });
-  vi.mocked(listOwnMcpConnections).mockResolvedValue({ mcp_enabled: false, connections: [] });
+  vi.mocked(listOwnMcpConnections).mockResolvedValue({ role: "tecnico", mcp_enabled: false, eligible: false, denial_reason: "role_not_eligible", connections: [] });
 });
 
 describe("SelfProfile", () => {

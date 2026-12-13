@@ -199,6 +199,49 @@ def test_enabling_a_tecnico_is_refused_and_changes_nothing(client, make_user):
     assert _flag(technician_id) is False
 
 
+def test_the_own_block_carries_the_same_verdict_so_a_tecnico_is_told_the_rule(client, make_user):
+    """S13 in the self view: a `tecnico` is not sent to ask for a flag that cannot help."""
+    _user(make_user, "mcp-self-technician", role="tecnico")
+    _login(client, "mcp-self-technician")
+
+    mine = client.get("/panel/api/mcp/connections/mine").json()
+
+    assert mine["role"] == "tecnico"
+    assert mine["eligible"] is False
+    assert mine["denial_reason"] == "role_not_eligible"
+    assert mine["connections"] == []
+
+
+def test_the_block_reports_why_access_is_denied_and_not_only_the_flag(client, make_user):
+    """The flag is not the state: an inactive account with the flag on is not 'enabled'.
+
+    `eligible` alone cannot be acted on — the surface has to know whether the refusal is the
+    admin's decision (reversible here) or a rule (not reversible here), so the reason travels.
+    """
+    _admin(client, make_user)
+    inactive_id = _user(make_user, "mcp-inactive", mcp_enabled=True)
+    with SessionLocal() as session:
+        session.get(User, inactive_id).active = False
+        session.commit()
+
+    inactive = client.get(f"/panel/api/users/{inactive_id}/mcp").json()
+    assert inactive["mcp_enabled"] is True
+    assert inactive["eligible"] is False
+    assert inactive["denial_reason"] == "user_inactive"
+
+    technician_id = _user(make_user, "mcp-technician-reason", role="tecnico")
+    technician = client.get(f"/panel/api/users/{technician_id}/mcp").json()
+    assert technician["denial_reason"] == "role_not_eligible"
+
+    flag_off_id = _user(make_user, "mcp-flag-off")
+    flag_off = client.get(f"/panel/api/users/{flag_off_id}/mcp").json()
+    assert (flag_off["eligible"], flag_off["denial_reason"]) == (False, "flag_disabled")
+
+    eligible_id = _user(make_user, "mcp-eligible", mcp_enabled=True)
+    eligible = client.get(f"/panel/api/users/{eligible_id}/mcp").json()
+    assert (eligible["eligible"], eligible["denial_reason"]) == (True, None)
+
+
 def test_only_an_admin_reaches_the_eligibility_control(client, make_user):
     user_a = _user(make_user, OWNER_A)
     _login(client, OWNER_A)

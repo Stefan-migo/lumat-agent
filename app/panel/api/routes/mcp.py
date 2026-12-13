@@ -97,15 +97,19 @@ def _serialize(
 def _user_access(session: Session, user: User) -> dict:
     """One user's block: the flag, whether it would even be honoured, and its connections.
 
-    `role` is included so the admin surface can omit the control for a `tecnico` instead of
-    offering one that must fail (S13), and `eligible` states what the service would decide.
+    `eligible` states what the service would decide and `denial_reason` says why when it
+    refuses — `flag_disabled`, `role_not_eligible` or `user_inactive`. The reason travels so the
+    surface can name the real state instead of reading the flag alone: a user whose flag is on
+    but whose account is inactive is *not* "access enabled", and `tecnico` never can be (S13).
     """
     rows = _connections(session, user_id=user.id)
+    denial = mcp_connections.eligibility_denial(user)
     return {
         "user_id": user.id,
         "role": user.role.value,
         "mcp_enabled": user.mcp_enabled,
-        "eligible": mcp_connections.eligibility_denial(user) is None,
+        "eligible": denial is None,
+        "denial_reason": denial,
         "connections": _serialize(session, rows, with_owner=False),
     }
 
@@ -178,10 +182,19 @@ def list_own_mcp_connections(
     session: Session = Depends(get_db),
     current: User = Depends(get_current_user_json),
 ) -> dict:
-    """The caller's own connections. Role does not widen this list (S10, S17)."""
+    """The caller's own connections. Role does not widen this list (S10, S17).
+
+    It carries the same eligibility trio the admin block gets, so a `tecnico` reading their own
+    profile is told the rule applies to them instead of being sent to ask an admin for a flag
+    that would never help (S13).
+    """
     rows = _connections(session, user_id=current.id)
+    denial = mcp_connections.eligibility_denial(current)
     return {
+        "role": current.role.value,
         "mcp_enabled": current.mcp_enabled,
+        "eligible": denial is None,
+        "denial_reason": denial,
         "connections": _serialize(session, rows, with_owner=False),
     }
 
