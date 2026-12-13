@@ -372,7 +372,38 @@ Breakpoints respond to content, not device names. Never hide emergency, handoff,
 - `Quitar` logically removes the installation and preserves execution history and attribution. Say this explicitly and note that the recipe can be installed again.
 - Configuration editing remains separate from enable/disable and removal.
 
-`Usuarios` does not yet have a page-architecture section here; its absence is not permission to improvise.
+### Usuarios
+
+The user ficha groups identity, contact data, account security, MCP access, and account actions.
+Its `Acceso MCP` block carries the per-user eligibility control and, under it, that user's
+connections.
+
+- Only `admin` and `operador` can hold an MCP connection, so for a `tecnico` the control is
+  omitted and the copy names the rule, instead of rendering an action the server must refuse.
+- The block shows the current eligibility as text (`Acceso habilitado` / `Acceso deshabilitado`)
+  beside the control, and explains that enabling the flag does not connect anything: the user
+  still authorizes each client inside OAuth.
+- The connections table lists client, project (`General` when the connection has no project),
+  creation, last use, and a text state (`Activa` / `Revocada`). No token, hash or credential is
+  ever a column, a field, or a tooltip.
+- Revoking is destructive and confirmed. The dialog names the client and the affected user, and
+  says the access ends immediately and that the connection is not reactivated: connecting again
+  requires a new authorization and creates a new connection.
+- Provide loading, error, empty (`Sin conexiones MCP`) and permission states. The block sits in
+  the ficha's detail column with the other cards; it is not a second page.
+
+### Perfil
+
+`Mi perfil` is the only profile surface an `operador` can reach, so it is where a user sees and
+revokes their own MCP connections (S10).
+
+- `Conexiones MCP` lists only the caller's own connections, with the same columns, the same text
+  states, and the same confirmed revoke action as the admin block.
+- It never shows another user's connection and never offers the eligibility control, which belongs
+  to `Usuarios`.
+- With MCP access disabled for the caller, the block says so and that an administrator must enable
+  it, while any revoked connections stay listed as history.
+- Provide loading, error, empty (`Sin conexiones MCP`) and permission states.
 
 ### Asistente Lumat — chat
 

@@ -1,13 +1,13 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, getAdminUser, resetUserPassword, toggleUserActive, unlockUser, updateAdminUser } from "../../api";
+import { ApiError, getAdminUser, getUserMcpAccess, resetUserPassword, setUserMcpEnabled, toggleUserActive, unlockUser, updateAdminUser } from "../../api";
 import { UserFicha } from "./UserFicha";
 import { ToastProvider } from "../primitives/Toast";
 
 vi.mock("../../api", async (importActual) => ({
   ...(await importActual<typeof import("../../api")>()),
-  getAdminUser: vi.fn(), resetUserPassword: vi.fn(), toggleUserActive: vi.fn(), unlockUser: vi.fn(), updateAdminUser: vi.fn(),
+  getAdminUser: vi.fn(), getUserMcpAccess: vi.fn(), resetUserPassword: vi.fn(), revokeMcpConnection: vi.fn(), setUserMcpEnabled: vi.fn(), toggleUserActive: vi.fn(), unlockUser: vi.fn(), updateAdminUser: vi.fn(),
 }));
 
 const lockedUser = { id: 8, username: "carlos", role: "tecnico" as const, active: true, name: "Carlos", phone: "+56912345678", email: "carlos@example.cl", position: "Técnico", locked_until: "2026-10-01T14:00:00Z", failed_logins: 5 };
@@ -19,6 +19,8 @@ beforeEach(() => {
   vi.mocked(unlockUser).mockResolvedValue({ user: { ...lockedUser, locked_until: null, failed_logins: 0 } });
   vi.mocked(toggleUserActive).mockResolvedValue({ user: { ...lockedUser, active: false } });
   vi.mocked(resetUserPassword).mockResolvedValue({ user: lockedUser });
+  vi.mocked(getUserMcpAccess).mockResolvedValue({ user_id: 8, role: "tecnico", mcp_enabled: false, eligible: false, connections: [] });
+  vi.mocked(setUserMcpEnabled).mockResolvedValue({ user_id: 8, role: "tecnico", mcp_enabled: false, eligible: false, connections: [] });
 });
 
 describe("UserFicha", () => {

@@ -21,6 +21,7 @@ from app.models import (
     CustomerNote,
     CustomerEquipment,
     KbDocument,
+    McpConnection,
     Memory,
     Message,
     MessageType,
@@ -234,6 +235,39 @@ def to_admin_user_dict(user: User) -> dict:
         "position": user.position,
         "locked_until": _iso(user.locked_until),
         "failed_logins": user.failed_logins,
+    }
+
+
+def to_mcp_connection_dict(
+    connection: McpConnection,
+    *,
+    owner: User | None = None,
+    project: Project | None = None,
+) -> dict:
+    """MCP connection -> the allow-listed admin/self shape (lumat-mcp S10, S14, S19).
+
+    Data about a connection, never the means to use it: the row stores only credential
+    hashes and they live in `mcp_credentials`, which this serializer does not reach. The
+    state is derived from `revoked_at` so a client never has to infer it.
+    """
+    return {
+        "id": connection.id,
+        "client_id": connection.client_id,
+        "client_name": connection.client_name,
+        "project": (
+            None
+            if project is None
+            else {"id": project.id, "slug": project.slug, "name": project.name}
+        ),
+        "owner": (
+            None
+            if owner is None
+            else {"id": owner.id, "username": owner.username, "name": owner.name}
+        ),
+        "created_at": _iso(connection.created_at),
+        "last_used_at": _iso(connection.last_used_at),
+        "revoked_at": _iso(connection.revoked_at),
+        "state": "revoked" if connection.revoked_at is not None else "live",
     }
 
 
