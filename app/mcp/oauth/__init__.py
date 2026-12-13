@@ -9,9 +9,11 @@ Routes, and no more:
 * `GET|POST /oauth/authorize` — the authorization endpoint and its consent step (`authorize.py`,
   T3). The path is `metadata.AUTHORIZATION_ENDPOINT_PATH`, the same constant the RFC 8414
   document advertises, so discovery and routing cannot drift apart.
+* `POST /oauth/token` — the token endpoint (`tokens.py`, T4): the authorization-code exchange with
+  PKCE S256 and the rotating refresh grant, at `metadata.TOKEN_ENDPOINT_PATH`.
 * the protected path (`app.mcp.MCP_PATH`) — a **placeholder** that answers `401` with the
   RFC 9728 challenge. It is not the MCP transport: T7 replaces this handler with the real
-  Streamable HTTP endpoint, and T4/T9 add the token check that decides between 401 and 200.
+  Streamable HTTP endpoint, and T9 adds the token check that decides between 401 and 200.
 
 Settings are read per request (`get_settings()`), not captured at import: the documents are
 configuration, and a value that only applies after a restart is a value an operator will get
@@ -38,13 +40,14 @@ from app.mcp.oauth.metadata import (
     bearer_challenge,
     protected_resource_metadata,
 )
+from app.mcp.oauth.tokens import router as tokens_router
 
 router = APIRouter(tags=["mcp-oauth"])
 
-# T3: the authorization endpoint and its consent step, mounted at the path the metadata
-# document advertises. Included before the `/mcp` placeholder so route order never matters
-# between unrelated paths.
+# T3/T4: the two grant endpoints, mounted at the paths the metadata document advertises.
+# Included before the `/mcp` placeholder so route order never matters between unrelated paths.
 router.include_router(authorize_router)
+router.include_router(tokens_router)
 
 
 @router.get(PROTECTED_RESOURCE_METADATA_PATH)
