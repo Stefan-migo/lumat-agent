@@ -82,6 +82,7 @@ EXPECTED_TABLES = {
     "mcp_connections",  # 077_mcp_connections.sql (lumat-mcp S10/S14/S18 connections)
     "mcp_credentials",  # 077_mcp_connections.sql (hashed access/refresh credentials)
     "mcp_authorization_codes",  # 078_mcp_authorization_codes.sql (single-use, hashed codes)
+    "mcp_rate_events",  # 079_mcp_rate_events.sql (lumat-mcp S20 rolling quota window)
     "schema_migrations",
 }
 
@@ -836,6 +837,7 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("076_customer_state_facts",),
         ("077_mcp_connections",),
         ("078_mcp_authorization_codes",),
+        ("079_mcp_rate_events",),
     ]
 
 

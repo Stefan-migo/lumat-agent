@@ -153,10 +153,13 @@ Requisitos que el servidor cumple:
   que un token emitido para otro recurso se rechaza;
 - **`iss` en toda respuesta de autorización** (RFC 9207), incluida la de error, para que ChatGPT pueda usar
   el redirect estable;
-- verificación en **cada** petición: firma/registro del token, `iss`, `aud`, expiración y scopes, más la
-  resolución de permisos de negocio de S12;
-- rechazo con `401` + challenge cuando falta el token o el scope; un error de herramienta con
-  `_meta["mcp/www_authenticate"]` cuando el problema es de autorización en mitad de la conversación.
+- verificación en **cada** petición: el token es **opaco**, no un JWT, así que lo que se comprueba es registro
+  vivo, expiración, conexión no revocada y elegibilidad vigente, más la resolución de permisos de negocio de
+  S12. La audiencia **no** se verifica como claim porque no hay claims: se ata en la emisión, con el `resource`
+  que lleva el código, y existe un solo recurso, así que un token no puede ser válido para otro;
+- rechazo con `401` + challenge cuando falta el token o el scope. **No** se implementa
+  `_meta["mcp/www_authenticate"]`: con un scope único validado en la emisión, el caso de «autorización
+  insuficiente a mitad de conversación» no existe, y prometerlo sería describir código que no está.
 
 S10. **Modelo de autoridad: el admin habilita, el usuario consiente, el admin revoca.** Decisión del dueño:
 *«Flag del admin por usuario + consentimiento en OAuth»*, bajo la restricción *«Preserve admin control over
@@ -356,7 +359,10 @@ puede apuntar en silencio a otro proyecto; uno apoyado en `project_id` no.
 
 - **`default` es la excepción heredada declarada**: es la memoria compartida del negocio, no tiene fila de
   proyecto, se representa como `project_id = NULL` más `proyecto="default"`, y es el único caso donde no hay
-  proyecto que validar (`registry.py:761-762`).
+  proyecto que validar (`registry.py:761-762`). **En v1 toda conexión nace en ese namespace**: el flujo de
+  autorización no transporta proyecto, así que la emisión usa `project_id = NULL` y ninguna ruta del panel lo
+  cambia. El camino por proyecto existe y está probado a nivel de modelo, pero queda **inerte** hasta que una
+  versión lo alimente; esta ficha no debe leerse como si v1 ya eligiera proyecto.
 - **rename**: la conexión sigue funcionando; el nombre cambia, la identidad no.
 - **archive**: es `status = ARCHIVED` (`models.py:186-188`); no hay `archived_at` y el MCP no lo inventa. La
   lectura sigue permitida y la escritura la corta la capa compartida (S21).
@@ -436,17 +442,23 @@ Ninguno de estos chequeos se declara pasado por adelantado.
 | T1 | Tests RED: matriz de aislamiento MCP (dos `operador`, datos poblados, permitido/denegado, llamada directa por nombre), catálogo cerrado, memoria personal A/B/negocio en `memory.read` **y** `memory.search`, inyección de identidad rechazada, y regresión del asistente | S11, S15, S16, S17 | `tests/functional/test_isolation_matrix.py`, `tests/integration/test_mcp_*.py`, `tests/integration/test_assistant_memory_personal.py` | `beaccff08` |
 | T2 | Resource server sobre **Authlib**: Protected Resource Metadata (helper `get_well_known_url`), `401` + `WWW-Authenticate` con `ResourceMetadataExtension`, `iss` (`IssuerParameter`), `as` metadata RFC 8414 escrita a mano, eco de `resource` y binding al `aud` | S6, S7, S8, S9 | `app/mcp/oauth/metadata.py`, `app/mcp/oauth/policy.py`, `pyproject.toml` (dependencia `authlib`) | `f57925af8` |
 | T3 | Authorization endpoint + consentimiento reusando el login del panel; elegibilidad por flag de admin | S9, S10, S13 | `app/mcp/oauth/authorize.py`, `app/panel/api/routes/` | `6c1c30447` |
-| T4 | Token endpoint: PKCE S256, code exchange, access token corto, refresh rotativo con detección de reuso. **El verificador de PKCE se compara ANTES de marcar el código como consumido**: hoy `codes.consume` marca primero, así que un código robado presentado con el cliente y el redirect correctos pero un verificador inválido quemaría el intercambio legítimo | S6, S7, S14 | `app/mcp/oauth/tokens.py`, `app/mcp/oauth/codes.py` | |
+| T4 | Token endpoint: PKCE S256, code exchange, access token corto, refresh rotativo con detección de reuso. **El verificador de PKCE se compara ANTES de marcar el código como consumido**: el atajo `codes.consume` marcaba primero (lo eliminó T14), así que un código robado presentado con el cliente y el redirect correctos pero un verificador inválido quemaba el intercambio legítimo | S6, S7, S14 | `app/mcp/oauth/tokens.py`, `app/mcp/oauth/codes.py` | |
 | T5 | Modelo y migración: conexión por (usuario, cliente, `project_id`) con estado, hash de refresh, `last_used_at`, `revoked_at`; flag de elegibilidad en `users` | S10, S14, S18 | `app/models.py`, `db/migrations/*`, `app/services/mcp_connections.py` | `4693cd0ec` |
 | T6 | Extensión aditiva de memoria personal: literal `personal` en los esquemas de `memory.read|search`, rama en ambos handlers con identidad derivada del `owner_id` (nunca del argumento) y `entity_id` prohibido; ninguna semántica existente cambia | S16 | `app/chat/assistant/tools/registry.py` | `0d1a747b6` |
-| T7 | Servidor MCP: Streamable HTTP; `server/discover` y metadata por petición de 2026-07-28 con `UnsupportedProtocolVersionError` ante versión no soportada; `tools/list` con `readOnlyHint`; `tools/call` por `execute_tool`; sin estado de protocolo como autorización. La rama legada sólo si A1 la demuestra | S1, S2, S3, S11, S12 | `app/mcp/server.py`, `app/mcp/catalog.py` | |
-| T8 | Adaptador: `project_id` desde la conexión, `default` heredado, memoria personal vía `scope="personal"` sin `entity_id` y `scope="customer"` intacto, rechazo de argumentos que intenten cambiar identidad o scope, archivado heredado sin reimplementar | S16, S18, S21 | `app/mcp/adapter.py` | |
-| T9 | Auditoría con actor `mcp:user:{id}:conn:{id}`, límite por conexión en base, topes de tamaño y `429` | S19, S20 | `app/mcp/limits.py`, `app/services/audit.py` (sin cambiar su firma) | |
+| T7 | Servidor MCP: Streamable HTTP; `server/discover` y metadata por petición de 2026-07-28 con `UnsupportedProtocolVersionError` ante versión no soportada; `tools/list` con `readOnlyHint`; `tools/call` por `execute_tool`; sin estado de protocolo como autorización. La rama legada sólo si A1 la demuestra | S1, S2, S3, S11, S12 | `app/mcp/server.py`, `app/mcp/catalog.py` | `e0b254c9a` |
+| T8 | Adaptador: `project_id` desde la conexión, `default` heredado, memoria personal vía `scope="personal"` sin `entity_id` y `scope="customer"` intacto, rechazo de argumentos que intenten cambiar identidad o scope, archivado heredado sin reimplementar | S16, S18, S21 | `app/mcp/adapter.py` | `e0b254c9a` |
+| T9 | Auditoría con actor `mcp:user:{id}:conn:{id}`, límite por conexión en base, topes de tamaño y `429` | S19, S20 | `app/mcp/limits.py`, `app/services/audit.py` (sin cambiar su firma) | `62854f9e2` |
 | T10 | Panel: habilitar MCP por usuario, listar conexiones con `last_used_at` y revocar; sin rediseño | S10, S14 | `app/panel/api/routes/`, `web/src/components/pages/` | `ce9b7b27b` |
 | T11 | Verificación: `bash scripts/test.sh quick` al iterar y `full` en el cierre; `npm ci && npm run build && npm test` por tocar `web/`; más A1-A4 manual con ChatGPT, incluida la revisión de protocolo observada | todas | — | |
+| T12 | Unidad de cierre: `resource` opcional en el canje con eco del binding, suite de costuras de punta a punta, rutas nginx | S6, S7, S9, S14 | `app/mcp/oauth/tokens.py`, `tests/integration/test_mcp_closure_seams.py`, `infra/nginx/panel.lumat.cl.conf` | `d8327f909` |
+| T13 | Panel: el bloque de `Acceso MCP` deja de afirmar de más — usa `eligible`, dice por qué una cuenta no puede conectarse, no le pide a un `tecnico` una habilitación que el servidor rechaza y no renderiza `last_used_at` nulo como 1970 | S10, S13, S14 | `app/panel/api/routes/mcp.py`, `web/src/api.ts`, `web/src/components/pages/McpConnections.tsx` | |
+| T14 | OAuth: el redirect al login conserva los parámetros OAuth también en el POST del consentimiento, y se elimina `codes.consume`, que gastaba el código antes de comparar PKCE | S9, S14 | `app/mcp/oauth/authorize.py`, `app/mcp/oauth/codes.py` | |
+| T15 | Conexiones: `issue` valida que el `project_id` sea del dueño, la carrera del índice único deja de propagarse como `IntegrityError` y queda probada la revocación por reuso de refresh sin un `resolve_access` previo | S14, S18 | `app/services/mcp_connections.py` | |
+| T16 | Memoria personal: `limit` y `topic` se aplican en la consulta, no filtrando en Python lo que la consulta trajo entero | S16, S20 | `app/services/tukulpan.py`, `app/chat/assistant/tools/registry.py` | |
 
 **Orden de ejecución real (dependencias, no el orden de la tabla):** T1 → T2 → T5 → T6 → T3 → T4 → T7 →
-T8 → T9 → T10 → T11. T5 va antes de T3/T4 porque sin conexión persistida no hay nada que emitir ni
+T8 → T9 → T10 → T11 → T12 → T13 → T14 → T15 → T16. T13-T16 son las correcciones que salieron de los
+reviews de los slices 2, 3 y 4 (L31); van al final del branch, no reescriben commits ya revisados. T5 va antes de T3/T4 porque sin conexión persistida no hay nada que emitir ni
 revocar; T6 es independiente y se hizo en paralelo.
 
 **No-objetivos sin tarea (S4, S5, S22):** no llevan implementación y su comprobación es negativa — catálogo
@@ -870,6 +882,82 @@ encadenados**: (1) spec y contratos, (2) OAuth y núcleo de conexiones, (3) serv
 Ninguna se publica sin `bash scripts/test.sh full` y `shape` resueltos, porque `app/config.py`, `app/models.py`,
 `app/panel/api/serializers.py` y `db/migrations/*` están entre las superficies de forma.
 
+L26 — **T7+T8 cerrados (2026-12-13) en un solo commit (`e0b254c9a`), a propósito**: el transporte no se puede
+probar sin el adaptador, así que separarlos obligaba a inventar un límite que después había que deshacer.
+
+- **Transporte escrito a mano, con evidencia**: el SDK instalado (`mcp==1.27.0`) habla la revisión 2025-11-25;
+el que soporta 2026-07-28 (`mcp==2.3.0`) no es dependencia del proyecto. El worker bajó los wheels y verificó en
+los tipos del SDK `MODERN_PROTOCOL_VERSIONS`, `server/discover`, `-32022` y `-32020`, y escribió los cuatro
+métodos requeridos alineados a esos modelos, **sin rama legada**. Es la decisión correcta por ahora: transporte
+propio y chico contra un protocolo ya verificado, antes que meter una dependencia que hable un protocolo viejo
+mientras los documentos publicados dicen 2026-07-28.
+- **La suite T1 completa pasó a verde**: 32 tests. Los contratos escritos seis commits antes ahora los cumple
+el código, sin editar ni uno.
+- **Deuda declarada del transporte**: sólo POST JSON-RPC — sin stream GET/SSE, sin batching, sin paginación.
+Si A1 muestra que ChatGPT necesita el stream, ahí sí toca adoptar `mcp==2.3.0`, y eso se decide con evidencia.
+
+L27 — **T9 cerrado (2026-12-13)**, con dos deudas que el worker reportó y el orquestador tomó en el mismo
+commit en vez de dejarlas para después:
+
+- **Auditoría**: `actor="mcp:user:{id}:conn:{id}"` para conexión válida y `mcp:unauthenticated` para credencial
+inválida. `after` lleva herramienta, resultado, motivo, `project_id`, cliente y tamaños — nunca credenciales,
+códigos, verificadores ni resultados completos.
+- **Cuota de 60 llamadas por minuto por conexión, en base** (no hay Redis en el repo), con `pg_advisory_xact_lock`
+por bucket y filas contadas en `mcp_rate_events`; `429` con `Retry-After`, sin ejecución, auditado. Los pedidos
+sin credencial se acotan por IP y se auditan como tales, sin inventarles identidad.
+- **Topes**: `limit` por encima del techo se **rechaza** (no se recorta), y el resultado se corta por bytes con
+marca explícita de truncado en el payload. El worker encontró que recortar rompía un contrato ya fijado en
+`test_mcp_server.py:485` y cambió el diseño en vez de debilitar el test.
+- **Placeholder de `/mcp` de T2 eliminado**: ahora `/mcp` tiene un solo dueño y hay test que lo fija.
+- **`cost_allowed` al fin viaja**: `execute_tool` lo defaultea en `True` (`registry.py:1562`), así que agregué
+`cost_allowed=cost_allowed_for(name)` en la llamada del adaptador. Sin eso, la garantía de «nada de herramientas
+paga» vivía sólo en el borde del servidor, no en la capa compartida.
+- **Comentarios obsoletos corregidos** en `app/main.py` y `app/mcp/__init__.py`, que seguían describiendo el
+placeholder ya borrado.
+- Verde observado: 88 tests en las cuatro suites del área, `gate` 0 y `unit` 0.
+
+L28 — **El runner de tiers no corre en este worktree**: `bash scripts/test.sh full` aborta con «Missing
+…/infra/.env», y copiar ese archivo es copiar un secreto, cosa que esta sesión no hace. La suite completa se
+corrió por `.venv/bin/python -m pytest tests/` con el env exportado desde el worktree principal y el exit code
+capturado sin tubería — la misma suite, sin el envoltorio. Además queda anotado que `… | tail` devuelve el exit
+de `tail`, no el de pytest: un `exit 0` así no es un pase.
+
+L29 — **Suite completa (2026-12-13)**: `.venv/bin/python -m pytest tests/` con el entorno exportado desde el
+worktree principal → **4981 passed, 2 warnings, exit 0, 13m12s**. Cero fallos, cero errores. Los dos warnings son
+preexistentes y ajenos al feature (fastembed usando mean pooling en lugar de CLS). Con esto queda cubierta la
+obligación de `full` que arrastraban `app/config.py`, `app/models.py`, `app/panel/api/serializers.py` y las tres
+migraciones (077, 078, 079).
+
+Lo que **no** queda cubierto por ninguna suite y no se presenta como hecho: la compatibilidad real con ChatGPT
+(A1-A4), que necesita una cuenta con «Add custom MCP server», el conector creado para obtener su redirect URI, y
+el despliegue en `panel.lumat.cl` con `MCP_PUBLIC_BASE_URL` y las rutas `/mcp` + `/.well-known/*` en nginx.
+
+L30 — **Unidad de cierre (T12, 2026-12-13)**: no estaba en la tabla original; nació de la verificación de cierre.
+
+- **`resource` pasa a opcional en el canje** (RFC 8707): si viene, tiene que coincidir con el binding del código
+  —si no, sigue siendo `invalid_grant`—; si no viene, se usa el binding guardado en el código y se ecoa. El
+  binding nunca se toma del pedido, así que la ausencia no puede ampliarlo. Antes, el canje exigía `resource`
+  mientras la autorización lo aceptaba ausente: una inconsistencia entre nuestros dos endpoints y un modo de
+  falla plausible en A1.
+- **Contrato actualizado con pin sustituto, no test debilitado**: el caso `[resource]` de
+  `test_mcp_token.py` afirmaba justo lo que esta unidad cambió a propósito. Salió de la lista de parámetros
+  requeridos, y la conducta nueva queda fijada por
+  `test_mcp_closure_seams.py::test_an_exchange_without_resource_uses_the_binding_stored_on_the_code`. `code`,
+  `redirect_uri` y `code_verifier` siguen exigidos y probados como antes.
+- **Suite de costuras** (30 tests, 11 costuras): el recorrido completo de punta a punta, cliente sin configurar
+  fallando cerrado, el default de loopback rompiendo el flujo, identidad rechazada por HTTP y directo, memoria
+  personal vs. regresión de `customer`, aislamiento de la búsqueda, revocación sobre conexión saturada, reuso de
+  refresh rotado, forma y grants de las migraciones, scope fuera de v1, y las dos ramas de `resource`.
+- **Corrección de hecho sobre mi propia instrucción**: pedí probar que una revocación sobrevive a un `429`, y el
+  escenario no existe — la autorización se evalúa **antes** que la cuota, así que devuelve **401**. La revocación
+  se commitea igual, que es lo que S14 exige. El test quedó como se escribió, con esa razón adentro.
+- **nginx**: cinco `location` exactos en `panel.lumat.cl` (`/mcp` con tope de 64k, los dos well-known,
+  `/oauth/authorize`, `/oauth/token`), sin tocar TLS, ACME, redirects ni `/panel/...`. La sintaxis se validó con
+  la imagen local neutralizando certificados; **el bloque 443 con TLS real no se validó aquí**, y el host
+  `agente.lumat.cl` queda fuera de alcance por decisión (el resource identifier es `MCP_PUBLIC_BASE_URL` +
+  `/mcp`).
+- Verde: 58 tests entre costuras y token, `gate` 0, y los diez suites MCP más matriz y migraciones en verde.
+
 L20 — **T5 cerrado (2026-12-13)** con una ronda de corrección que nació de verificación independiente, no
 del worker:
 
@@ -914,3 +1002,41 @@ L21 — **T6 cerrado (2026-12-13)**:
 - Verde observado por el orquestador: **211 passed** entre los cinco archivos implicados, `unit` exit 0 y
   `gate` exit 0. Los RED de T1 bajaron de 25/6 a 19/13, y los 19 restantes siguen siendo
   `app.mcp.catalog`/`app.mcp.adapter` (T7/T8), no este cambio.
+
+L31 — **T13-T16 cerrados (2026-12-13)**: las nueve correcciones que salieron de los reviews de los slices 2,
+3 y 4. Cinco commits al final del branch (`d8327f909..3ead92c02`); ningún commit ya revisado se reescribió.
+
+- **T13 panel** (`def0b097e`): el servidor manda `denial_reason` junto a `eligible` en el bloque por usuario
+  **y** en la lista propia, y la UI renderiza lo que el servicio decidió en vez de comparar `role ===
+  "tecnico"`. Estado nuevo `No disponible` para los rechazos que ningún control levanta. `last_used_at` nulo
+  ya no se renderiza como 1970 (`new Date(null)` es la época). `web/DESIGN_SYSTEM.md` documenta el tercer
+  estado en las entradas de `Usuarios` y `Perfil`.
+- **T14 oauth** (`c26e9f336`): `next` se arma desde los `items` del request, así el POST del consentimiento
+  sobrevive el login — antes reanudaba un `/oauth/authorize` sin parámetros y moría en 400. Se eliminó
+  `codes.consume`, que gastaba el código antes de comparar PKCE; `lookup` + `mark_consumed` es la única forma.
+- **T15 conexiones** (`f938a373c`): `issue` valida que el `project_id` sea del dueño, con el mismo motivo
+  (`project_not_owned`) para inexistente y ajeno, y la carrera del índice parcial se resuelve en un savepoint
+  revocando al ganador y reintentando una vez. `test_mcp_server.py` pasa a forjar su fila: montaba la conexión
+  con `project_id` ajeno **usando `issue`**, que es justo lo que ahora se rechaza.
+- **T16 memoria** (`3ead92c02`): `limit` y `topic` van en el SQL; el test captura las sentencias y exige
+  `LIMIT` y el predicado de `topic_key`, así que un filtro en Python vuelve a fallar.
+- **RED observado en las cuatro**: el POST devolvía `next` sin parámetros (`{}`), el índice único levantaba
+  `IntegrityError` sobre `uq_mcp_connections_live_identity`, el componente viejo fallaba 4 aserciones y el SQL
+  viejo no tenía ni `LIMIT` ni el predicado de `topic`.
+- **Evidencia**: 172 tests de MCP + panel admin, 79 de memoria y asistente, 2451 de `unit`, frontend
+  `npm run build` (con `tsc -b`) exit 0 y **1648 tests** en 128 archivos. Suite completa de backend: **5015
+  passed**, más los 3 de seed que el primer barrido marcó por el entorno (L32) y que pasan por separado.
+- **Diferencial de `list_for_entity`**: los otros callers (`app/panel/api/routes/clients.py:641`,
+  `tukulpan.py:724`) pasan exactamente las mismas suites antes y después; el único fallo diferencial es el
+  test nuevo de T16 corriendo contra el código viejo.
+- **Slice**: 19 commits y 12.1k líneas en el branch. La entrega sigue siendo PRs encadenados como decidió
+  L25, y esta unidad es la última: entra al PR del tope de la cadena.
+
+L32 — **Incidente de entorno, reparado**: el verificador de esta sesión copió el `.venv` compartido (symlink a
+`lumat-agent/.venv`) a su scratch y reescribió el `_editable_impl_lumatagent.pth` **del venv real** para que
+apuntara a su árbol temporal. Efecto: los tests que lanzan un subproceso (`test_seed_admin_*`,
+`test_dev_seed_*`) fallaban con `ModuleNotFoundError: No module named 'app'` — fueron los 3 fallos del primer
+barrido completo, ninguno causado por el código. El `.pth` se restauró al worktree `odd/lumat-mcp`, que es el
+estado documentado del entorno (L28, L29) y lo que hace que esos tests pasen acá. Queda anotado: ese archivo
+es la razón por la que `full` sólo es verde en el worktree al que apunta, y un agente que copia el venv lo
+rompe para todos.

@@ -17,9 +17,10 @@ authorization endpoint:
 
 **Order is a security property, not a style.** The code is looked up (`codes.lookup`), the
 verifier is compared, and only then is it spent (`codes.mark_consumed`). Marking first — the
-shape T3's review found in `codes.consume` — would let whoever steals a code deny the legitimate
-exchange by presenting it with the right client and redirect URI and a wrong verifier. The
-lookup holds the row `FOR UPDATE`, so the window between "found" and "spent" is single-writer.
+shape T3's review found and T14 removed, together with the one-call shorthand that made it
+possible — would let whoever steals a code deny the legitimate exchange by presenting it with
+the right client and redirect URI and a wrong verifier. The lookup holds the row `FOR UPDATE`,
+so the window between "found" and "spent" is single-writer.
 
 **A refusal is not a read-only outcome.** Presenting a rotated refresh token revokes the whole
 connection (S14), and `mcp_connections` flushes that change so it is visible inside this
@@ -34,9 +35,10 @@ promised one.
 
 **The binding of an opaque credential.** Access tokens are opaque rows (`McpCredential`), not
 JWTs, so `aud` cannot travel inside them. The binding is enforced where it is observable: the
-exchange requires the request's `resource` to equal the resource stored on the code, and v1
-issues for exactly one resource (`metadata.resource_identifier`), so every credential this
-endpoint mints is bound to it by construction.
+resource compared at the exchange is the one stored on the code, and a `resource` the client
+repeats must equal it. v1 issues for exactly one resource (`metadata.resource_identifier`), so
+every credential this endpoint mints is bound to it by construction — and the binding is never
+taken from the request, which is why omitting the parameter cannot widen it.
 """
 
 from __future__ import annotations
@@ -67,16 +69,18 @@ _NO_STORE_HEADERS = {
     "Pragma": "no-cache",
 }
 
-# The required parameters per grant (RFC 6749 §4.1.3, §6). `resource` is required by the
-# delegated contract, not by RFC 6749: RFC 8707 says a client that asked for a resource must
-# name it again here, and the code is bound to the value it was approved for.
+# The required parameters per grant (RFC 6749 §4.1.3, §6). `resource` is **not** among them:
+# RFC 8707 §2 makes it optional at the token endpoint (a client names it again only if it asked
+# for one), and `/oauth/authorize` already accepts its absence. Requiring it here made the two
+# halves of the same flow disagree. What is never optional is the *binding* — see
+# `_exchange_code`, which compares the code's value when the client sends one and uses the
+# code's value when it does not.
 _REQUIRED_PARAMS = {
     GRANT_AUTHORIZATION_CODE: (
         "client_id",
         "code",
         "redirect_uri",
         "code_verifier",
-        "resource",
     ),
     GRANT_REFRESH_TOKEN: ("client_id", "refresh_token"),
 }
@@ -202,8 +206,12 @@ def _exchange_code(session: Session, data: dict[str, str], settings: Settings) -
         return _error("invalid_grant")
 
     # RFC 8707: the credential is for the resource the code was approved for, compared with the
-    # same normalization the resource server applies to an audience.
-    if not matches_resource(data["resource"], row.resource):
+    # same normalization the resource server applies to an audience. An absent parameter is not
+    # a wider binding: the code's value is what the exchange already holds, so there is nothing
+    # to compare and nothing to skip. A present one must match it, or the client is asking for
+    # a credential it never got consent for.
+    requested_resource = data.get("resource")
+    if requested_resource and not matches_resource(requested_resource, row.resource):
         return _error("invalid_grant")
 
     user = session.get(User, row.user_id)

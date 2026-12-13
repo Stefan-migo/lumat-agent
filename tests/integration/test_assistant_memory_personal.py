@@ -26,6 +26,7 @@ cannot, because `personal` is not in the tool schema yet.
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import event
 
 from app.chat.assistant.tools.registry import ToolValidationError, execute_tool
 from app.db import SessionLocal
@@ -146,6 +147,42 @@ def test_personal_read_returns_a_curated_digest_without_internal_columns(populat
     assert set(row) == {"id", "tipo", "titulo", "contenido", "topic_key", "updated_at"}
     assert "embedding" not in row
     assert row["contenido"] == populated_memory["content"]["personal_a"]
+
+
+def test_personal_read_applies_topic_and_limit_in_the_query(populated_memory):
+    """T16: the bound and the topic filter are SQL, not a slice over everything.
+
+    The returned rows would look identical either way, so the statements are captured while the
+    tool runs — a `LIMIT` and the `topic_key` predicate have to be in the query itself.
+    """
+    seen: list[tuple[str, object]] = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if "FROM memories" in statement:
+            seen.append((statement, parameters))
+
+    with SessionLocal() as session:
+        connection = session.connection()
+        event.listen(connection, "before_cursor_execute", capture)
+        try:
+            result = _execute(
+                session, "memory.read",
+                {"scope": "personal", "topic": "personal:a", "limit": 1},
+                owner_id=populated_memory["owner_a"],
+            )
+        finally:
+            event.remove(connection, "before_cursor_execute", capture)
+
+    assert result["status"] == "completed"
+    # One row: A's personal memory with that topic, and nothing else to slice down from.
+    assert [row["id"] for row in result["result"]] == [populated_memory["ids"]["personal_a"]]
+
+    reads = [entry for entry in seen if "FROM memories" in entry[0]]
+    assert reads, "the personal read did not query `memories` at all"
+    statement, parameters = reads[-1]
+    values = parameters.values() if isinstance(parameters, dict) else parameters
+    assert "LIMIT" in statement.upper(), statement
+    assert "personal:a" in values, (statement, parameters)
 
 
 def test_personal_search_returns_only_the_callers_personal_memory(populated_memory):

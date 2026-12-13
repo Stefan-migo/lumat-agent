@@ -19,8 +19,8 @@ beforeEach(() => {
   vi.mocked(unlockUser).mockResolvedValue({ user: { ...lockedUser, locked_until: null, failed_logins: 0 } });
   vi.mocked(toggleUserActive).mockResolvedValue({ user: { ...lockedUser, active: false } });
   vi.mocked(resetUserPassword).mockResolvedValue({ user: lockedUser });
-  vi.mocked(getUserMcpAccess).mockResolvedValue({ user_id: 8, role: "tecnico", mcp_enabled: false, eligible: false, connections: [] });
-  vi.mocked(setUserMcpEnabled).mockResolvedValue({ user_id: 8, role: "tecnico", mcp_enabled: false, eligible: false, connections: [] });
+  vi.mocked(getUserMcpAccess).mockResolvedValue({ user_id: 8, role: "tecnico", mcp_enabled: false, eligible: false, denial_reason: "role_not_eligible", connections: [] });
+  vi.mocked(setUserMcpEnabled).mockResolvedValue({ user_id: 8, role: "tecnico", mcp_enabled: false, eligible: false, denial_reason: "role_not_eligible", connections: [] });
 });
 
 describe("UserFicha", () => {

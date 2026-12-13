@@ -155,6 +155,30 @@ def _consent_ready_client(monkeypatch, **user_kwargs) -> tuple[TestClient, int]:
     return client, user_id
 
 
+def _present(
+    session,
+    raw_code: str,
+    *,
+    client_id: str = CLIENT_ID,
+    redirect_uri: str = REDIRECT_URI,
+    now: "datetime | None" = None,
+):
+    """Present a code the way the token endpoint does: look it up, then spend it.
+
+    Two calls on purpose (T14). The PKCE comparison that `tokens.py` runs between them is what
+    keeps a badly-presented code redeemable, so the tests spell the order instead of hiding it
+    behind a shorthand that would spend the code before comparing anything.
+    """
+    codes = _codes_module()
+    row = codes.lookup(
+        session, raw_code, client_id=client_id, redirect_uri=redirect_uri, now=now
+    )
+    if row is None:
+        return None
+    codes.mark_consumed(session, row, now=now)
+    return row
+
+
 def _stored_codes(user_id: int) -> list:
     code_model = _code_model()
     with SessionLocal() as session:
@@ -290,7 +314,7 @@ def test_a_code_is_accepted_one_second_before_expiry_and_refused_at_it(monkeypat
         session.commit()
 
     with SessionLocal() as session:
-        accepted = codes.consume(
+        accepted = _present(
             session,
             "accepted-before-expiry",
             client_id=CLIENT_ID,
@@ -316,7 +340,7 @@ def test_a_code_is_accepted_one_second_before_expiry_and_refused_at_it(monkeypat
 
     with SessionLocal() as session:
         assert (
-            codes.consume(
+            _present(
                 session,
                 "refused-at-expiry",
                 client_id=CLIENT_ID,
@@ -360,7 +384,7 @@ def test_a_foreign_presentation_never_burns_the_legitimate_code(monkeypatch):
 
     with SessionLocal() as session:
         assert (
-            codes.consume(
+            _present(
                 session,
                 "legitimate-code",
                 client_id="another-client",
@@ -369,7 +393,7 @@ def test_a_foreign_presentation_never_burns_the_legitimate_code(monkeypatch):
             is None
         )
         assert (
-            codes.consume(
+            _present(
                 session,
                 "legitimate-code",
                 client_id=CLIENT_ID,
@@ -386,7 +410,7 @@ def test_a_foreign_presentation_never_burns_the_legitimate_code(monkeypatch):
 
     with SessionLocal() as session:
         assert (
-            codes.consume(
+            _present(
                 session, "legitimate-code", client_id=CLIENT_ID, redirect_uri=REDIRECT_URI
             )
             is not None
@@ -396,7 +420,7 @@ def test_a_foreign_presentation_never_burns_the_legitimate_code(monkeypatch):
     # And now it is spent: the guarantee survives the successful exchange.
     with SessionLocal() as session:
         assert (
-            codes.consume(
+            _present(
                 session, "legitimate-code", client_id=CLIENT_ID, redirect_uri=REDIRECT_URI
             )
             is None

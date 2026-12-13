@@ -532,19 +532,27 @@ def list_for_entity(
     entity_id: str,
     proyecto: str = WRITABLE_PROYECTO,
     owner_id: int | None = None,
+    topic_key: str | None = None,
+    limit: int | None = None,
 ) -> list[Memory]:
-    """All memories for one (scope, entity_id), newest first (MEM-2)."""
-    rows = session.execute(
-        select(Memory)
-        .where(
-            Memory.proyecto == proyecto,
-            Memory.scope == scope,
-            Memory.entity_id == entity_id,
-            _owner_filter(owner_id),
-        )
-        .order_by(Memory.updated_at.desc())
-    ).scalars().all()
-    return list(rows)
+    """Memories for one (scope, entity_id), newest first (MEM-2).
+
+    `topic_key` and `limit` are optional and applied by the query. A caller that needs a bounded
+    digest says so here instead of slicing the result: the slice would hide that the whole space
+    travelled from the database to be thrown away (T16).
+    """
+    statement = select(Memory).where(
+        Memory.proyecto == proyecto,
+        Memory.scope == scope,
+        Memory.entity_id == entity_id,
+        _owner_filter(owner_id),
+    )
+    if topic_key is not None:
+        statement = statement.where(Memory.topic_key == topic_key)
+    statement = statement.order_by(Memory.updated_at.desc())
+    if limit is not None:
+        statement = statement.limit(limit)
+    return list(session.execute(statement).scalars().all())
 
 
 def delete(session: Session, memory_id: int) -> Memory:
