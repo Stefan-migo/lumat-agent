@@ -130,6 +130,24 @@ def test_personal_read_returns_only_the_callers_personal_memory(populated_memory
         assert populated_memory["ids"][foreign] not in returned, foreign
 
 
+def test_personal_read_returns_a_curated_digest_without_internal_columns(populated_memory):
+    """The row is read by a language model over MCP: the embedding vector and the internal
+    bookkeeping columns are noise there, not context."""
+    with SessionLocal() as session:
+        result = _execute(
+            session, "memory.read", {"scope": "personal", "limit": 20},
+            owner_id=populated_memory["owner_a"],
+        )
+
+    row = next(
+        item for item in result["result"]
+        if item["id"] == populated_memory["ids"]["personal_a"]
+    )
+    assert set(row) == {"id", "tipo", "titulo", "contenido", "topic_key", "updated_at"}
+    assert "embedding" not in row
+    assert row["contenido"] == populated_memory["content"]["personal_a"]
+
+
 def test_personal_search_returns_only_the_callers_personal_memory(populated_memory):
     with SessionLocal() as session:
         result = _execute(
