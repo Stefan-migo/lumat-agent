@@ -475,6 +475,20 @@ falls back to the simple default.
   badge beside it names the state and says that conversations cannot be created there while its
   conversations and files remain readable. The action returns to normal as soon as an active project —
   General included — is the selection.
+- The `Memoria` link opens one `Card` titled `Memoria` with two labelled groups, `Sobre ti` and
+  `Memorias del proyecto · <name>`, so a fact about the person and a fact about the selected project
+  never read as the same thing. It follows the rail's selected project, and a committed memory change
+  arrives on the existing `sidebar` refresh envelope (`kind: "memories"`, with the project slug or no
+  slug for the person's axis), so the section updates in place without a page reload. The active
+  project's group distinguishes its rows at the API boundary (`axis: "project"` plus `proyecto`); the
+  person's group keeps the existing user-axis row shape. Reuse the shared `Card`, `EmptyState`,
+  `StateMessage`, `Badge` and `Button` primitives and the existing spacing, border and text tokens — no
+  new palette, no per-row color channel.
+- The memory groups carry honest empty states instead of looking broken: `Sin proyecto activo` with
+  `Selecciona un proyecto para ver sus memorias.` when there is no selection, and
+  `Sin memorias del proyecto todavía` when the selected project has none. The person's group keeps
+  `Sin memorias todavía`. A load failure is a `StateMessage` with a `Reintentar` action; deletion keeps
+  its confirmation-free row action and only ever removes rows the caller owns.
 - No project keeps an archive, merge or configure affordance in this mode: those live in the classic
   administration page and are not reachable from the rail. Rename and delete live in the row's overflow
   menu through the existing project clients and confirmation, and `Contexto y archivos` keeps its

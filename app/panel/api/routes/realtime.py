@@ -24,7 +24,10 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["panel-realtime"])
 
 SIDEBAR_CHANGE = "sidebar"
-SIDEBAR_CHANGE_KINDS = frozenset({"files", "projects"})
+# `memories` carries the project slug whose project axis changed, or no slug for the
+# person's own axis. It is the same envelope the rail already listens to (T6, S2), so
+# the Memoria section refetches without a reload instead of opening a second channel.
+SIDEBAR_CHANGE_KINDS = frozenset({"files", "projects", "memories"})
 
 
 def _sidebar_payload(kind: str, project_slug: str | None) -> dict[str, str]:
@@ -37,8 +40,8 @@ def _sidebar_envelope(kind: str, project_slug: str | None) -> RealtimeEnvelope:
     """The validated sidebar invalidation envelope (T6, S2).
 
     ``conversation_id`` stays ``None``: every panel client owns its own sidebar, and
-    the payload names what changed (``kind`` and, for files, the project ``slug``)
-    so a client refetches only what that change touched.
+    the payload names what changed (``kind`` and, for files or project memories, the
+    project ``slug``) so a client refetches only what that change touched.
     """
     return RealtimeEnvelope(
         type=SIDEBAR_CHANGE,

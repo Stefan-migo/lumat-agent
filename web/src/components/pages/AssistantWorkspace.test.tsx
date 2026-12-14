@@ -1419,10 +1419,57 @@ describe("AssistantWorkspace", () => {
     render(<AssistantWorkspace onCreateThread={vi.fn()} role="admin"><p>Thread</p></AssistantWorkspace>);
 
     fireEvent.click(screen.getByRole("button", { name: "Abrir navegación del asistente" }));
-    fireEvent.click(await screen.findByRole("button", { name: /Memorias sobre ti/ }));
-    const memoriesDialog = await screen.findByRole("dialog", { name: "Memorias sobre ti" });
+    fireEvent.click(await screen.findByRole("button", { name: /Memoria/ }));
+    const memoriesDialog = await screen.findByRole("dialog", { name: "Memoria" });
     expect(await within(memoriesDialog).findByText("Prefiere mensajes breves")).toBeInTheDocument();
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/panel/api/assistant/memories", expect.anything()));
+  });
+
+  it("lists the active project's memories, follows the rail selection and refreshes on the sidebar channel", async () => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
+    window.history.replaceState({}, "", "/panel/app/chat?modo=simple");
+    const personal = { id: 5, titulo: "Prefiere mensajes breves", contenido: "Directo y claro.", tipo: "preference", topic_key: "style", created_at: "2026-10-29T12:00:00Z", updated_at: "2026-10-29T12:00:00Z", review_after: null };
+    const projectMemory = (id: number, titulo: string, contenido: string, slug: string) => ({ id, titulo, contenido, tipo: "decision", topic_key: `${slug}-${id}`, created_at: "2026-10-28T12:00:00Z", updated_at: "2026-10-28T12:00:00Z", review_after: null, axis: "project" as const, proyecto: slug });
+    let projectRows: Record<string, ReturnType<typeof projectMemory>[]> = {
+      ops: [projectMemory(31, "Usa el plan de octubre", "El proyecto sigue el plan de octubre.", "ops")],
+      ventas: [projectMemory(42, "Meta de ventas", "La meta es mensual.", "ventas")],
+    };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/panel/api/projects") return new Response(JSON.stringify({ projects: [
+        { id: 1, slug: "general", name: "General", purpose: "Personal", status: "active" },
+        { id: 5, slug: "ops", name: "Operaciones", purpose: "Trabajo", status: "active" },
+        { id: 6, slug: "ventas", name: "Ventas", purpose: "Comercial", status: "active" },
+      ] }), { status: 200 });
+      if (url.startsWith("/panel/api/assistant/memories")) {
+        const slug = new URL(url, "http://localhost").searchParams.get("project") ?? "ops";
+        const name = slug === "ventas" ? "Ventas" : "Operaciones";
+        return new Response(JSON.stringify({ memories: [personal], project: { slug, name, memories: projectRows[slug] ?? [] } }), { status: 200 });
+      }
+      if (url.endsWith("/files")) return new Response(JSON.stringify({ files: [] }), { status: 200 });
+      if (url.endsWith("/folders")) return new Response(JSON.stringify({ folders: [] }), { status: 200 });
+      if (url.includes("/chat/threads?")) return new Response(JSON.stringify({ threads: [] }), { status: 200 });
+      if (url.includes("/chat/active-runs")) return new Response(JSON.stringify({ active_runs: [] }), { status: 200 });
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    const listeners: Array<(event: RealtimeEnvelope) => void> = [];
+    vi.spyOn(realtimeClient, "subscribe").mockImplementation((listener) => { listeners.push(listener); return () => true; });
+    vi.spyOn(realtimeClient, "connect").mockImplementation(() => undefined);
+
+    render(<AssistantWorkspace onCreateThread={vi.fn()} activeProjectSlug="ops" role="operador"><p>Hilo</p></AssistantWorkspace>);
+    fireEvent.click(await screen.findByRole("button", { name: "Memoria" }));
+    const dialog = await screen.findByRole("dialog", { name: "Memoria" });
+    expect(await within(dialog).findByText("Usa el plan de octubre")).toBeInTheDocument();
+    expect(within(dialog).getByText("Prefiere mensajes breves")).toBeInTheDocument();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Ventas" }));
+    expect(await within(dialog).findByText("Meta de ventas")).toBeInTheDocument();
+    await waitFor(() => expect(within(dialog).queryByText("Usa el plan de octubre")).not.toBeInTheDocument());
+    expect(fetchMock).toHaveBeenCalledWith("/panel/api/assistant/memories?project=ventas", expect.anything());
+
+    projectRows = { ...projectRows, ventas: [...projectRows.ventas, projectMemory(43, "Presupuesto aprobado", "El presupuesto quedó aprobado.", "ventas")] };
+    act(() => { for (const listener of listeners) listener({ type: "sidebar", conversation_id: null, data: { kind: "memories", slug: "ventas" } }); });
+    expect(await within(dialog).findByText("Presupuesto aprobado")).toBeInTheDocument();
   });
 
   it("shows the honest empty state when a thread has no artifacts", async () => {

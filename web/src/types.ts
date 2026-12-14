@@ -180,6 +180,32 @@ export interface MemoriesResponse {
   memories: Memory[];
 }
 
+/** One row of the assistant's owner-scoped memory audit surface. */
+export interface AssistantMemory {
+  id: number;
+  titulo: string;
+  contenido: string;
+  tipo: string;
+  topic_key: string;
+  created_at: string | null;
+  updated_at: string | null;
+  review_after: string | null;
+  /** Present on the project axis; the user axis keeps its historical shape. */
+  axis?: 'project';
+  proyecto?: string;
+}
+
+export interface AssistantProjectMemories {
+  slug: string;
+  name: string;
+  memories: AssistantMemory[];
+}
+
+export interface AssistantMemoriesResponse {
+  memories: AssistantMemory[];
+  project?: AssistantProjectMemories;
+}
+
 export type MemoryRelationKind = 'supersedes' | 'conflicts' | 'related' | 'compatible' | 'scoped' | 'not_conflict';
 export interface MemoryRelation {
   id: number;

@@ -263,12 +263,20 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
   // project's worktree — so nothing refetches on an unrelated event.
   const [projectsRefreshKey, setProjectsRefreshKey] = useState(0);
   const [filesRefreshKeys, setFilesRefreshKeys] = useState<Record<string, number>>({});
+  // T8 (S9): a committed memory change reuses the same `sidebar` channel. The `user`
+  // bucket is the person's axis; a slug bucket is that project's axis.
+  const [memoryRefreshKeys, setMemoryRefreshKeys] = useState<Record<string, number>>({});
   useEffect(() => {
     const unsubscribe = realtimeClient.subscribe((event) => {
       if (event.type !== "sidebar") return;
       const data = event.data as { kind?: unknown; slug?: unknown } | null | undefined;
       if (data?.kind === "projects") {
         setProjectsRefreshKey((current) => current + 1);
+        return;
+      }
+      if (data?.kind === "memories") {
+        const key = typeof data.slug === "string" && data.slug ? data.slug : "user";
+        setMemoryRefreshKeys((current) => ({ ...current, [key]: (current[key] ?? 0) + 1 }));
         return;
       }
       const slug = data?.kind === "files" && typeof data.slug === "string" ? data.slug : null;
@@ -308,6 +316,13 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
   // S6). It stays selected because it is the open thread's own space; the rail never
   // reactivates it, and the projects block keeps listing active projects only.
   const simpleProjectArchived = simpleProject?.status === "archived";
+  // The Memoria section follows the same active project the rail shows. The business
+  // `default` space has no project axis, so in classic mode it means no active project.
+  const memoryProjectSlug = simpleMode
+    ? simpleProjectSlug
+    : panelProjectSlug && panelProjectSlug !== "default" ? panelProjectSlug : undefined;
+  const memoryProjectName = memoryProjectSlug ? projects.find((project) => project.slug === memoryProjectSlug)?.name : undefined;
+  const memoryRefreshKey = (memoryRefreshKeys.user ?? 0) + (memoryProjectSlug ? memoryRefreshKeys[memoryProjectSlug] ?? 0 : 0);
   useEffect(() => {
     let current = true;
     const refresh = async () => {
@@ -628,7 +643,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
       {simpleMode ? null : <Dialog open={navigationOpen} onClose={() => setNavigationOpen(false)} title="Navegación" variant="sheet">
         <div className="assistant-workspace__navigation-sheet">
           {(role === "admin" || role === "operador") ? <Button variant="primary" onClick={() => { setNavigationOpen(false); onCreateDefaultThread?.(); }}>Nueva conversación</Button> : null}
-          <button type="button" className="assistant-workspace__history-trigger" onClick={() => { setNavigationOpen(false); setUserMemoriesOpen(true); }}>Memorias sobre ti <Icon icon={ChevronRight} size="sm" /></button>
+          <button type="button" className="assistant-workspace__history-trigger" onClick={() => { setNavigationOpen(false); setUserMemoriesOpen(true); }}>Memoria <Icon icon={ChevronRight} size="sm" /></button>
           <button type="button" className="assistant-workspace__history-trigger" onClick={() => { setNavigationOpen(false); navigateToHistory(routeProjectSlug ?? "default"); }}>Historial de conversaciones <Icon icon={ChevronRight} size="sm" /></button>
           <section aria-labelledby="assistant-navigation-workspace-title">
             <h3 id="assistant-navigation-workspace-title">Espacio de trabajo</h3>
@@ -636,8 +651,8 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
           </section>
         </div>
       </Dialog>}
-      <Dialog open={userMemoriesOpen} onClose={() => setUserMemoriesOpen(false)} title="Memorias sobre ti" variant="sheet">
-        {userMemoriesOpen ? <UserMemories /> : null}
+      <Dialog open={userMemoriesOpen} onClose={() => setUserMemoriesOpen(false)} title="Memoria" variant="sheet">
+        {userMemoriesOpen ? <UserMemories projectSlug={memoryProjectSlug} projectName={memoryProjectName} refreshKey={memoryRefreshKey} /> : null}
       </Dialog>
       {simpleMode ? null : <Dialog open={projectSheetOpen} onClose={() => setProjectSheetOpen(false)} title="Proyecto" variant="sheet">
         {projectSheetOpen ? <div className="assistant-workspace__project-sheet">

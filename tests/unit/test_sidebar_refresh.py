@@ -29,6 +29,16 @@ EXPECTED_PROJECTS = {
     "conversation_id": None,
     "data": {"kind": "projects"},
 }
+EXPECTED_MEMORIES = {
+    "type": "sidebar",
+    "conversation_id": None,
+    "data": {"kind": "memories", "slug": "ops"},
+}
+EXPECTED_USER_MEMORIES = {
+    "type": "sidebar",
+    "conversation_id": None,
+    "data": {"kind": "memories"},
+}
 
 
 def _capture_published(monkeypatch) -> list:
@@ -46,6 +56,8 @@ def test_sidebar_change_envelope_is_a_validated_realtime_envelope():
     assert isinstance(envelope, RealtimeEnvelope)
     assert envelope.model_dump(mode="json") == EXPECTED_FILES
     assert realtime_routes._sidebar_envelope("projects", None).model_dump(mode="json") == EXPECTED_PROJECTS
+    assert realtime_routes._sidebar_envelope("memories", "ops").model_dump(mode="json") == EXPECTED_MEMORIES
+    assert realtime_routes._sidebar_envelope("memories", None).model_dump(mode="json") == EXPECTED_USER_MEMORIES
 
     # The frame is the shared validated contract: a typo in the event name, an extra
     # field or an unknown change kind fails here instead of reaching a client.
@@ -64,6 +76,18 @@ def test_publish_sidebar_change_goes_through_the_shared_publisher_as_a_real_enve
 
     assert [type(event) for event in published] == [RealtimeEnvelope]
     assert [event.model_dump(mode="json") for event in published] == [EXPECTED_FILES]
+
+
+def test_publish_memories_sidebar_change_carries_the_project_slug_or_no_slug_for_the_user_axis(monkeypatch):
+    published = _capture_published(monkeypatch)
+
+    realtime_routes.publish_sidebar_change("memories", "ops")
+    realtime_routes.publish_sidebar_change("memories")
+
+    assert [event.model_dump(mode="json") for event in published] == [
+        EXPECTED_MEMORIES,
+        EXPECTED_USER_MEMORIES,
+    ]
 
 
 def test_staged_sidebar_change_is_published_only_after_the_commit_dispatch(monkeypatch):

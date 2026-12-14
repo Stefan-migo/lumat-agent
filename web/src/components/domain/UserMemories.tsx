@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
-import { apiFetch } from "../../api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { deleteAssistantMemory, listAssistantMemories } from "../../api";
+import type { AssistantMemory, AssistantProjectMemories } from "../../types";
 import { Badge } from "../primitives/Badge";
 import { Button } from "../primitives/Button";
 import { Card } from "../primitives/Card";
@@ -8,17 +9,6 @@ import { StateMessage } from "../shared/StateMessage";
 import { memoryTypeLabel, memoryTypeTone } from "../shared/toneMaps";
 import "./UserMemories.css";
 
-interface UserMemory {
-  id: number;
-  titulo: string;
-  contenido: string;
-  tipo: string;
-  topic_key: string;
-  created_at: string | null;
-  updated_at: string | null;
-  review_after: string | null;
-}
-
 function formatDate(value: string | null): string {
   if (!value) return "—";
   const date = new Date(value);
@@ -26,31 +16,57 @@ function formatDate(value: string | null): string {
   return date.toLocaleDateString("es-CL", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }).replace(/\./g, "");
 }
 
-export function UserMemories() {
-  const [memories, setMemories] = useState<UserMemory[]>([]);
+function MemoryRows({ memories, deletingId, onDelete }: { memories: AssistantMemory[]; deletingId: number | null; onDelete: (memory: AssistantMemory) => void }) {
+  return <ul className="user-memories__list">
+    {memories.map((memory) => <li key={memory.id}>
+      <article className="user-memories__item">
+        <div className="user-memories__copy">
+          <h3>{memory.titulo || "Sin título"}</h3>
+          <p>{memory.contenido}</p>
+          <div className="user-memories__metadata"><Badge tone={memoryTypeTone(memory.tipo)}>{memoryTypeLabel(memory.tipo)}</Badge><time dateTime={memory.created_at ?? undefined}>{formatDate(memory.created_at)}</time></div>
+        </div>
+        <Button variant="secondary" disabled={deletingId !== null} onClick={() => onDelete(memory)}>{deletingId === memory.id ? "Eliminando…" : "Eliminar"}</Button>
+      </article>
+    </li>)}
+  </ul>;
+}
+
+export function UserMemories({ projectSlug, projectName, refreshKey = 0 }: { projectSlug?: string; projectName?: string; refreshKey?: number }) {
+  const [memories, setMemories] = useState<AssistantMemory[]>([]);
+  const [project, setProject] = useState<AssistantProjectMemories | null>(null);
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
+  // A slow answer for a project the owner already left must not paint under the new one.
+  const requestRef = useRef(0);
 
-  const loadMemories = async () => {
+  const loadMemories = useCallback(async () => {
+    const request = requestRef.current + 1;
+    requestRef.current = request;
     setState("loading");
     try {
-      const result = await apiFetch<{ memories: UserMemory[] }>("/panel/api/assistant/memories");
+      const result = await listAssistantMemories(projectSlug);
+      if (requestRef.current !== request) return;
       setMemories(result.memories);
+      setProject(result.project ?? null);
       setState("ready");
     } catch {
+      if (requestRef.current !== request) return;
       setState("error");
     }
-  };
+  }, [projectSlug]);
 
-  useEffect(() => { void loadMemories(); }, []);
+  // Reopening remounts this component (the dialog only renders it while open), and a
+  // project change or a committed memory change refetches in place: no page reload.
+  useEffect(() => { void loadMemories(); }, [loadMemories, refreshKey]);
 
-  const deleteMemory = async (memory: UserMemory) => {
+  const deleteMemory = async (memory: AssistantMemory) => {
     setDeletingId(memory.id);
     setDeleteError(null);
     try {
-      await apiFetch<void>(`/panel/api/assistant/memories/${memory.id}`, { method: "DELETE" });
+      await deleteAssistantMemory(memory.id);
       setMemories((current) => current.filter((item) => item.id !== memory.id));
+      setProject((current) => current ? { ...current, memories: current.memories.filter((item) => item.id !== memory.id) } : current);
     } catch {
       setDeleteError("No pudimos eliminar esta memoria. Inténtalo nuevamente.");
     } finally {
@@ -58,22 +74,28 @@ export function UserMemories() {
     }
   };
 
-  return <Card title="Memorias sobre ti" className="user-memories">
+  const activeProjectName = project?.name ?? projectName ?? projectSlug;
+  const projectRows = project?.memories ?? [];
+
+  return <Card title="Memoria" className="user-memories">
     {state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando tus memorias" /> : null}
     {state === "error" ? <><StateMessage tone="danger" role="alert" title="No pudimos cargar tus memorias" /><Button variant="secondary" onClick={() => void loadMemories()}>Reintentar</Button></> : null}
     {deleteError ? <StateMessage tone="danger" role="alert" title={deleteError} /> : null}
-    {state === "ready" && memories.length === 0 ? <EmptyState title="Sin memorias todavía" description="Cuando el asistente recuerde algo sobre ti, podrás revisarlo aquí." /> : null}
-    {state === "ready" && memories.length > 0 ? <ul className="user-memories__list">
-      {memories.map((memory) => <li key={memory.id}>
-        <article className="user-memories__item">
-          <div className="user-memories__copy">
-            <h3>{memory.titulo || "Sin título"}</h3>
-            <p>{memory.contenido}</p>
-            <div className="user-memories__metadata"><Badge tone={memoryTypeTone(memory.tipo)}>{memoryTypeLabel(memory.tipo)}</Badge><time dateTime={memory.created_at ?? undefined}>{formatDate(memory.created_at)}</time></div>
-          </div>
-          <Button variant="secondary" disabled={deletingId !== null} onClick={() => void deleteMemory(memory)}>{deletingId === memory.id ? "Eliminando…" : "Eliminar"}</Button>
-        </article>
-      </li>)}
-    </ul> : null}
+    {state === "ready" ? <>
+      <section aria-label="Memorias sobre ti">
+        <h3>Sobre ti</h3>
+        {memories.length === 0
+          ? <EmptyState title="Sin memorias todavía" description="Cuando el asistente recuerde algo sobre ti, podrás revisarlo aquí." />
+          : <MemoryRows memories={memories} deletingId={deletingId} onDelete={(memory) => void deleteMemory(memory)} />}
+      </section>
+      <section aria-label={activeProjectName ? `Memorias del proyecto ${activeProjectName}` : "Memorias del proyecto"}>
+        <h3>{activeProjectName ? `Memorias del proyecto · ${activeProjectName}` : "Memorias del proyecto"}</h3>
+        {!projectSlug
+          ? <EmptyState title="Sin proyecto activo" description="Selecciona un proyecto para ver sus memorias." />
+          : projectRows.length === 0
+            ? <EmptyState title="Sin memorias del proyecto todavía" description="Cuando el asistente recuerde algo sobre este proyecto, podrás revisarlo aquí." />
+            : <MemoryRows memories={projectRows} deletingId={deletingId} onDelete={(memory) => void deleteMemory(memory)} />}
+      </section>
+    </> : null}
   </Card>;
 }
