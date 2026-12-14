@@ -140,6 +140,11 @@ def allow(
     """
     moment = now or datetime.now(timezone.utc)
     cutoff = moment - window
+    # A caller must not wait forever for the bucket. On 2026-12-14 a session that was abandoned
+    # mid-transaction kept this lock for minutes (it stayed `idle in transaction`), every later
+    # MCP request stacked behind it, the thread pool drained and the whole API — panel included —
+    # answered 504. Bounding the wait turns "the surface stops" into "this request is refused".
+    session.execute(text("SET LOCAL lock_timeout = '3s'"))
     session.execute(
         text("SELECT pg_advisory_xact_lock(hashtext(:bucket))"), {"bucket": bucket}
     )
