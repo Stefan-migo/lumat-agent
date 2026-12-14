@@ -60,9 +60,10 @@ poder escribirla (`ASSISTANT_WRITABLE_SETTINGS` no cambia).
 
 ## Tasks
 
-T1 | S1-S3 | writer | por commit
-T2 | S4 | writer | por commit
-T3 | S5 | writer | por commit
+T1 | S1-S3 | writer | 2ed29400a
+T2 | S4 | writer | 27fd79cd3
+T3 | S5 | writer | bba15a712
+Doc | — | — | e645887dd
 
 ## Log
 
@@ -117,3 +118,18 @@ L6: Decisión del owner para S5: «Toggle admin en el panel, excepción al contr
 switch en Configuración (solo admin), ruta POST /settings/simulation, y amplío el contrato con un
 allowlist explícito y documentado para este flag de diagnóstico. Cumple lo que pediste: lo activás
 vos desde el panel."
+
+L7: Entrega del 15-12-2026 en la branch odd/asistente-escritura-sana, desde origin/main a98369f04:
+commits e645887dd (doc), 2ed29400a (T1), 27fd79cd3 (T2), bba15a712 (T3). 1205 líneas autoradas en 4
+slices (T1 ~450, T2 ~330, T3 ~420); para publicar, evaluar PR encadenado por slice.
+
+Verificación: verifier independiente (mxnjy6pd-a-c7q1) devolvió pass/met en S1-S5 sin regresiones.
+Tests observados — funcionales: 25 passed (test_invariant_contract + test_api_settings);
+test_api_projects duplicate slug 1 passed; integración: test_assistant_project_approval_decision 11
+passed, test_assistant_chat -k approv 10 passed, test_assistant_harness_compatibility -k "approval
+or replay" 2 passed, write_chain_reject probes 5 passed; unit+spec: 138 passed; web: tsc -b +
+vite build ok y vitest 192 passed (Settings, Settings.stories, AgentChat). Probes independientes:
+7 passed. Baselines preservados: duplicate-slug 409 y toggle guard.
+Nota de entorno: el worktree no tiene infra/.env local; los tests con DB corrieron contra la DB de
+test del worktree principal con `eval "$(../lumat-agent/infra/test-db.sh env)"` y el python del
+principal. Para el gate estándar falta copiar el env local (bloqueado por la política del harness).
