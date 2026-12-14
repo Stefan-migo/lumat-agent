@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import Path
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from authlib.common.urls import add_params_to_uri
 from authlib.oauth2 import AuthorizationServer
@@ -108,6 +108,30 @@ _HTML_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
 }
+
+
+def _consent_headers(redirect_uri: str) -> dict[str, str]:
+    """`_HTML_HEADERS` with the client's origin allowed as a form target.
+
+    Chrome applies `form-action` to the *redirects* of a form submission, not only to the URL
+    the form posts to. With `form-action 'self'` the approval POST reached this endpoint and the
+    browser then refused to follow our `302` to the client's callback — the page stayed, nothing
+    loaded, and the client never saw a code. On 2026-12-14 that made the ChatGPT connector hang
+    on the consent screen while this server logged a `302` and minted a code per click.
+    """
+    origin = ""
+    try:
+        parts = urlsplit(redirect_uri)
+        if parts.scheme in {"https", "http"} and parts.netloc:
+            origin = f"{parts.scheme}://{parts.netloc}"
+    except ValueError:
+        origin = ""
+    form_action = f"'self' {origin}" if origin else "'self'"
+    headers = dict(_HTML_HEADERS)
+    headers["Content-Security-Policy"] = (
+        f"default-src 'none'; style-src 'unsafe-inline'; form-action {form_action}"
+    )
+    return headers
 
 # Why the request was refused locally. Keyed by the stable OAuth error code (or our own
 # `no_client`), so an operator can match the page against the logs without a stack trace.
@@ -568,7 +592,9 @@ def _render_consent(
         action=AUTHORIZATION_ENDPOINT_PATH,
         params=params,
     )
-    return HTMLResponse(body, status_code=200, headers=_HTML_HEADERS)
+    return HTMLResponse(
+        body, status_code=200, headers=_consent_headers(received.get("redirect_uri", ""))
+    )
 
 
 def _login_redirect(

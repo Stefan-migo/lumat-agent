@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses CalVer in the `YYYY.MM.N` format.
 
+## [2026.12.10] - 2026-12-14
+
+### Corregido
+
+- **La pantalla de consentimiento ya puede devolver el control al cliente.** Enviaba
+  `form-action 'self'` y Chrome aplica esa directiva también a los redireccionamientos de un formulario:
+  el POST de aprobación llegaba, el servidor emitía el código y el navegador se negaba a seguir el redirect
+  al callback del cliente. La pantalla colgaba sin cargar nada, y el conector nunca veía su código. Ahora
+  permite exactamente el origen al que va a redirigir, calculado del `redirect_uri` ya validado.
+
 ## [2026.12.9] - 2026-12-14
 
 ### Corregido
