@@ -53,7 +53,7 @@ const settings = (overrides: Partial<SettingsWithOptions> = {}): SettingsWithOpt
   templates: [],
   hours: { timezone: "America/Santiago", schedule: [{ days: [1], open: "09:00", close: "18:00" }] },
   tarifa: { visita_tecnica: [{ desde_mes: 1, hasta_mes: 12, valor: 30000 }], mantencion_calefont: [{ desde_mes: 1, hasta_mes: 12, valor: 50000 }], mantencion_caldera: [{ desde_mes: 1, hasta_mes: 12, valor: 80000 }], lavado_red: [{ desde_mes: 1, hasta_mes: 12, valor: 140000 }] },
-  coverage: ["Las Condes"], service_durations: {},
+  coverage: ["Las Condes"], service_durations: {}, chatbot: { simulation_enabled: false },
   conversation_limit: 4, daily_limit: 20, meta_cost: 0.05, booking: { lead_hours: 2 },
   persona: { orchestrator: "Eres Max.", orchestrator_brief: "Sé breve.", customized: false },
   emergency: { safety_instructions: ["Corta el gas."], contacts: ["Bomberos 132."], notify_message: "Notificado.", customized: false },
@@ -1165,6 +1165,50 @@ describe("Settings", () => {
       expect(screen.getByLabelText("Mensaje al cliente")).toHaveValue("Sin cobertura en {{comuna}}. {{comuna}}");
       expect(screen.getByText("Sin cobertura en Las Condes. Las Condes")).toBeInTheDocument();
     });
+  });
+
+  it("toggles chatbot simulation from Capacidades, disables while saving, and reflects the saved state", async () => {
+    const user = userEvent.setup();
+    let resolveSave: (response: Response) => void = () => {};
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      if (String(input) === "/panel/api/settings/simulation") {
+        return new Promise<Response>((resolve) => { resolveSave = resolve; });
+      }
+      return Promise.resolve(new Response("{}", { status: 200 }));
+    });
+    renderSettings(<Settings data={settings({ chatbot: { simulation_enabled: false } })} state="ready" capabilities={capabilities} />);
+    await selectSection(user, "Capacidades");
+    const card = screen.getByRole("heading", { name: "Simulación del asistente" }).closest(".card") as HTMLElement;
+    const toggle = within(card).getByRole("checkbox", { name: "Permitir simulación del asistente" });
+    expect(toggle).not.toBeChecked();
+
+    await user.click(toggle);
+
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledWith("/panel/api/settings/simulation", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ enabled: true }),
+    })));
+    expect(toggle).toBeDisabled();
+    expect(within(card).getByRole("status")).toHaveTextContent("Guardando…");
+    resolveSave(new Response(JSON.stringify({ ok: true, chatbot: { simulation_enabled: true } }), { status: 200, headers: { "Content-Type": "application/json" } }));
+
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(toggle).toBeEnabled();
+  });
+
+  it("shows a readable error and keeps the previous simulation state when the save fails", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ detail: "internal error" }), { status: 500, headers: { "Content-Type": "application/json" } }));
+    renderSettings(<Settings data={settings({ chatbot: { simulation_enabled: true } })} state="ready" capabilities={capabilities} />);
+    await selectSection(user, "Capacidades");
+    const card = screen.getByRole("heading", { name: "Simulación del asistente" }).closest(".card") as HTMLElement;
+    const toggle = within(card).getByRole("checkbox", { name: "Permitir simulación del asistente" });
+    expect(toggle).toBeChecked();
+
+    await user.click(toggle);
+
+    expect(await within(card).findByRole("alert")).toHaveTextContent(/No pudimos guardar la simulación/i);
+    expect(toggle).toBeChecked();
+    expect(toggle).toBeEnabled();
   });
 
   it("links to the standalone push settings page instead of mounting push controls here", async () => {

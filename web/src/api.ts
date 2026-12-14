@@ -123,6 +123,9 @@ export const saveSmtpPassword = (password: string) =>
   postJson<SmtpPasswordResponse>('/panel/api/settings/email/password', { password });
 export const deleteSmtpPassword = () =>
   apiFetch<SmtpPasswordResponse>('/panel/api/settings/email/password', { method: 'DELETE' });
+export interface SimulationSettingsResponse { ok: true; chatbot: { simulation_enabled: boolean }; }
+export const saveSimulationEnabled = (enabled: boolean) =>
+  postJson<SimulationSettingsResponse>('/panel/api/settings/simulation', { enabled });
 export const fetchPushConfig = () => apiFetch<{ public_key: string | null }>('/panel/api/push-config');
 export const savePushSubscription = (subscription: { endpoint: string; p256dh: string; auth: string; user_agent?: string }) =>
   postJson('/panel/api/push-subscription', subscription);
