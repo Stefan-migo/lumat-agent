@@ -392,6 +392,120 @@ def test_settings_update_is_a_typed_bounded_write_tool():
     assert "settings.update" in load_assistant_config().tools_whitelist
 
 
+class _SettingsSession:
+    """Minimal stand-in for the settings KV store `settings_service.get_setting` reads."""
+
+    def __init__(self, stored=None):
+        self.stored = dict(stored or {})
+
+    def get(self, _model, key):
+        if key in self.stored:
+            return SimpleNamespace(value=self.stored[key])
+        return None
+
+
+def test_settings_read_is_a_typed_read_only_admin_tool():
+    from app.chat.assistant.tools.registry import (
+        APPROVED_WRITE_ALLOWLIST,
+        AUTONOMOUS_WRITE_ALLOWLIST,
+        is_tool_allowed_for_role,
+    )
+
+    assert "settings.read" in tool_schemas()
+    tool = get_tool("settings.read")
+    assert tool.read_only is True
+    assert tool.tier == "default"
+    assert tool.approval.value == "read_only"
+    assert tool.justification == ""
+
+    # Optional `key`, extra fields forbidden.
+    assert tool.args_model.model_validate({}).key is None
+    assert tool.args_model.model_validate({"key": "tone.style"}).key == "tone.style"
+    with pytest.raises(ValueError):
+        tool.args_model.model_validate({"key": "tone.style", "extra": True})
+    with pytest.raises(ValueError):
+        tool.args_model.model_validate({"key": ""})
+
+    assert "settings.read" not in APPROVED_WRITE_ALLOWLIST
+    assert "settings.read" not in AUTONOMOUS_WRITE_ALLOWLIST
+    assert is_tool_allowed_for_role("settings.read", "admin") is True
+    assert is_tool_allowed_for_role("settings.read", "operador") is False
+    assert is_tool_allowed_for_role("settings.read", "tecnico") is False
+    assert "settings.read" in load_assistant_config().tools_whitelist
+    # The description tells the model this reads current values and that changes use settings.update.
+    assert "settings.update" in tool.description
+
+
+def _rendered_settings(result):
+    """Parse the `key: <json value>` lines `settings.read` renders into a mapping."""
+    parsed = {}
+    for line in result["result"]["settings"].splitlines():
+        key, _, raw = line.partition(": ")
+        parsed[key] = json.loads(raw)
+    return parsed
+
+
+def test_settings_read_returns_effective_value_of_every_writable_key():
+    from app.services import settings as settings_service
+
+    result = execute_tool(_SettingsSession(), "settings.read", {}, role="admin")
+
+    values = _rendered_settings(result)
+    assert result["result"]["count"] == len(settings_service.ASSISTANT_WRITABLE_SETTINGS)
+    assert set(values) == set(settings_service.ASSISTANT_WRITABLE_SETTINGS)
+    assert values == {
+        key: settings_service.get_setting(_SettingsSession(), key)
+        for key in settings_service.ASSISTANT_WRITABLE_SETTINGS
+    }
+    assert values == {
+        key: settings_service.SETTINGS_DEFAULTS.get(key)
+        for key in settings_service.ASSISTANT_WRITABLE_SETTINGS
+    }
+
+
+def test_settings_read_prefers_the_stored_value_over_the_default():
+    from app.services import settings as settings_service
+
+    default = settings_service.SETTINGS_DEFAULTS["tone.style"]
+    session = _SettingsSession({"tone.style": "formal"})
+    result = execute_tool(session, "settings.read", {"key": "tone.style"}, role="admin")
+
+    assert _rendered_settings(result) == {"tone.style": "formal"}
+    assert default != "formal"
+
+
+def test_settings_read_filters_to_the_requested_key():
+    result = execute_tool(_SettingsSession(), "settings.read", {"key": "messages.greeting"}, role="admin")
+
+    assert result["result"]["count"] == 1
+    assert set(_rendered_settings(result)) == {"messages.greeting"}
+
+
+def test_settings_read_refuses_a_key_outside_the_writable_set():
+    for key in ("notify.token", "meta_pricing", "openai.api_key", "unknown.key"):
+        with pytest.raises(ToolValidationError) as excinfo:
+            execute_tool(_SettingsSession(), "settings.read", {"key": key}, role="admin")
+        assert key in str(excinfo.value)
+        assert "read" in str(excinfo.value)
+
+
+def test_settings_read_denies_operador_and_tecnico():
+    for role in ("operador", "tecnico"):
+        with pytest.raises(ToolValidationError, match="not authorized"):
+            execute_tool(_SettingsSession(), "settings.read", {}, role=role)
+
+
+def test_settings_read_response_contains_no_secret_keys():
+    from app.services import settings as settings_service
+
+    result = execute_tool(_SettingsSession(), "settings.read", {}, role="admin")
+    keys = set(_rendered_settings(result))
+
+    assert keys == set(settings_service.ASSISTANT_WRITABLE_SETTINGS)
+    for secret_fragment in ("notify", "meta_pricing", "api_key", "token", "secret", "password"):
+        assert not any(secret_fragment in key for key in keys), secret_fragment
+
+
 def test_skill_propose_is_retired_as_a_user_capability():
     """S15: proposing skills stopped being a user capability.
 
