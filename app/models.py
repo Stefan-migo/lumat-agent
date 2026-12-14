@@ -902,6 +902,33 @@ class McpAuthorizationCode(Base):
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class McpClient(Base):
+    """An OAuth client registered dynamically with Lumat as authorization server (S23).
+
+    Identity only, never a credential: the client is public, so there is no secret column and
+    `token_endpoint_auth_method` is `none` for every row. `redirect_uris` holds the exact
+    strings a request must match — no normalization, no wildcard — and the host of every one of
+    them was checked against `MCP_DCR_REDIRECT_HOSTS` before the row was written.
+
+    `revoked_at` is the per-client switch: a revoked row resolves to nothing, so the client can
+    neither authorize nor exchange a code. `last_used_at` is nullable because "registered but
+    never used" is a real state, and rendering it as the epoch is the mistake T13 fixed.
+    """
+
+    __tablename__ = "mcp_clients"
+    __table_args__ = (Index("idx_mcp_clients_created_at", "created_at"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    client_id: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
+    client_name: Mapped[str | None] = mapped_column(Text)
+    redirect_uris: Mapped[list] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class McpRateEvent(Base):
     """One counted request in the MCP surface's rolling quota window (lumat-mcp S20).
 

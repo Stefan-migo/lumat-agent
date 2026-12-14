@@ -54,7 +54,7 @@ from app.mcp.oauth.metadata import RESOURCE_SCOPE, TOKEN_ENDPOINT_PATH, resource
 from app.mcp.oauth.policy import matches_resource
 from app.models import User
 from app.panel.deps import get_db
-from app.services import mcp_connections
+from app.services import mcp_clients, mcp_connections
 from app.services.mcp_connections import McpNotEligible, eligibility_denial
 
 router = APIRouter(tags=["mcp-oauth"])
@@ -133,9 +133,16 @@ def _credentials_response(
     )
 
 
-def _configured_client_id(settings: Settings) -> str | None:
-    """The one pre-registered client (S9). Unset means nothing can be exchanged."""
-    return settings.mcp_client_id or None
+def _resolved_client(
+    session: Session, settings: Settings, client_id: str | None
+) -> mcp_clients.ResolvedClient | None:
+    """The client this exchange names: configured **or** registered (S23).
+
+    The rule lives in `mcp_clients.resolve`, shared with `/oauth/authorize`, so the two halves
+    of the flow cannot disagree about which clients exist — and a revoked client resolves here
+    to nothing, which is what makes it unable to exchange as well as unable to authorize.
+    """
+    return mcp_clients.resolve(session, settings, client_id)
 
 
 @router.post(TOKEN_ENDPOINT_PATH, include_in_schema=False)
@@ -160,11 +167,6 @@ async def token(request: Request, session: Session = Depends(get_db)) -> JSONRes
     if "client_secret" in data or request.headers.get("authorization"):
         return _error("invalid_client")
 
-    configured = _configured_client_id(settings)
-    if configured is None:
-        # Fail closed: with no registered client there is no legitimate exchange.
-        return _error("invalid_client")
-
     grant_type = (data.get("grant_type") or "").strip()
     if not grant_type:
         return _error("invalid_request")
@@ -174,15 +176,24 @@ async def token(request: Request, session: Session = Depends(get_db)) -> JSONRes
     for name in _REQUIRED_PARAMS[grant_type]:
         if not data.get(name):
             return _error("invalid_request")
-    if data["client_id"] != configured:
+    # S23: the client may be the pre-registered one from configuration or one registered
+    # through `/oauth/register`; a revoked registration resolves to nothing, so it is refused
+    # here with the same answer as an unregistered id.
+    client = _resolved_client(session, settings, data["client_id"])
+    if client is None:
         return _error("invalid_client")
 
     if grant_type == GRANT_AUTHORIZATION_CODE:
-        return _exchange_code(session, data, settings)
+        return _exchange_code(session, data, settings, client)
     return _rotate_refresh(session, data, settings)
 
 
-def _exchange_code(session: Session, data: dict[str, str], settings: Settings) -> JSONResponse:
+def _exchange_code(
+    session: Session,
+    data: dict[str, str],
+    settings: Settings,
+    client: mcp_clients.ResolvedClient,
+) -> JSONResponse:
     """Verify every binding on the code, then spend it and issue a pair."""
     raw_code = data["code"]
     row = codes.lookup(
@@ -221,9 +232,15 @@ def _exchange_code(session: Session, data: dict[str, str], settings: Settings) -
         return _error("invalid_grant")
 
     codes.mark_consumed(session, row)
-    issued = _issue_credentials(session, user, data["client_id"], settings)
+    issued = _issue_credentials(
+        session, user, client.client_id, client.client_name or settings.mcp_client_name
+    )
     if issued is None:
         return _error("invalid_grant")
+    if client.row is not None:
+        # S23 `last_used_at`: a registration that never completes an exchange stays null rather
+        # than being stamped with the epoch, and a code exchange is the use worth recording.
+        mcp_clients.mark_used(client.row)
     return _credentials_response(
         issued,
         scope=row.scope or RESOURCE_SCOPE,
@@ -232,7 +249,7 @@ def _exchange_code(session: Session, data: dict[str, str], settings: Settings) -
 
 
 def _issue_credentials(
-    session: Session, user: User, client_id: str, settings: Settings
+    session: Session, user: User, client_id: str, client_name: str
 ) -> mcp_connections.IssuedCredentials | None:
     """Open the connection, or `None` when eligibility was lost since the check above."""
     try:
@@ -240,7 +257,7 @@ def _issue_credentials(
             session,
             user,
             client_id=client_id,
-            client_name=settings.mcp_client_name,
+            client_name=client_name,
             # S18: the code carries no project, so this connection lives in the legacy
             # `default` namespace (`project_id = NULL`). Not an invented project.
             project_id=None,

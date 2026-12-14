@@ -15,10 +15,13 @@ error taxonomy, `state`/`iss` on responses and the code value itself all come fr
 1.9.11, as S9 requires. `AuthorizationCodeGrant` owns the request validation, `CodeChallenge`
 owns the S256 check (narrowed here to S256-only and made mandatory), `IssuerParameter` appends
 RFC 9207 `iss`. What the application writes is the integration S8 says it must: the client
-record from configuration (no DCR, no CIMD), the consent page, the code store, and the RFC 8707
-`resource` echo — Authlib 1.9.11 has no `resource`/`aud` support at all. A request that omits
-`redirect_uri` is refused locally as malformed rather than defaulted to the registered URI (see
-`_authorize`), so the authorization request and the token exchange always name the same URI.
+record — the pre-registered one from configuration **or** one registered dynamically (S23,
+`app/services/mcp_clients.py` resolves, this module adapts) — the consent page, the code store,
+and the RFC 8707 `resource` echo — Authlib 1.9.11 has no `resource`/`aud` support at all. A
+registered client is not a weaker one: the redirect URI is still compared for exact equality
+against what it registered, and PKCE is still mandatory. A request that omits `redirect_uri` is
+refused locally as malformed rather than defaulted to the registered URI (see `_authorize`), so
+the authorization request and the token exchange always name the same URI.
 
 Authentication is **not** reimplemented. The identity is the panel session (`restore_panel_user`
 in `app.panel.deps`), which means the same signed cookie, the same remember-token rotation and
@@ -66,6 +69,7 @@ from app.mcp.oauth.metadata import (
 from app.mcp.oauth.policy import ResourceMismatch, resolve_requested_resource
 from app.models import User
 from app.panel.deps import LOGIN_PATH, get_db, restore_panel_user
+from app.services import mcp_clients
 from app.services.mcp_connections import (
     FLAG_DISABLED,
     NO_USER,
@@ -205,24 +209,31 @@ class _OAuth2Request(OAuth2Request):
         return dict(self._items)
 
 
-class PreRegisteredClient(ClientMixin):
-    """The one OAuth client of v1, read from configuration (S9 axis 2: no DCR, no CIMD).
+class McpOAuthClient(ClientMixin):
+    """One OAuth client of this authorization server, as Authlib needs to see it.
 
-    Public client: it has no secret, so identification is the whole story. The redirect URI is
+    Built from a resolved client (`mcp_clients.resolve`), which is either the pre-registered
+    client from configuration (S9) or a row registered through `/oauth/register` (S23). Public
+    either way: it has no secret, so identification is the whole story. Every redirect URI is
     compared for exact equality — no normalization, no prefix match, no wildcard — because a
     laxer comparison is how a validated redirect becomes an open one.
     """
 
-    def __init__(self, *, client_id: str, redirect_uri: str, name: str) -> None:
+    def __init__(
+        self, *, client_id: str, redirect_uris: tuple[str, ...], name: str | None
+    ) -> None:
         self.client_id = client_id
-        self.redirect_uri = redirect_uri
-        self.name = name
+        self.redirect_uris = redirect_uris
+        self.name = name or client_id
 
     def get_client_id(self) -> str:
         return self.client_id
 
-    def get_default_redirect_uri(self) -> str:
-        return self.redirect_uri
+    def get_default_redirect_uri(self) -> str | None:
+        # Only reachable when a request omits `redirect_uri`, which `_authorize` refuses
+        # before Authlib sees it. Returning the first registered URI keeps the mixin honest
+        # without ever choosing a callback on the client's behalf.
+        return self.redirect_uris[0] if self.redirect_uris else None
 
     def get_allowed_scope(self, scope: str | None) -> str:
         # The single scope of v1. `AuthorizationServer.validate_requested_scope` has already
@@ -230,7 +241,7 @@ class PreRegisteredClient(ClientMixin):
         return RESOURCE_SCOPE
 
     def check_redirect_uri(self, redirect_uri: str) -> bool:
-        return redirect_uri == self.redirect_uri
+        return redirect_uri in self.redirect_uris
 
     def check_response_type(self, response_type: str | None) -> bool:
         return response_type == "code"
@@ -325,7 +336,7 @@ class _AuthorizationServer(AuthorizationServer):
         *,
         settings: Settings,
         session: Session,
-        client: PreRegisteredClient | None,
+        client: McpOAuthClient | None,
     ) -> None:
         super().__init__(scopes_supported=[RESOURCE_SCOPE])
         self.settings = settings
@@ -334,7 +345,7 @@ class _AuthorizationServer(AuthorizationServer):
         self.register_grant(_AuthorizationCodeGrant, [_S256OnlyCodeChallenge(required=True)])
         self.register_extension(_Issuer(settings))
 
-    def query_client(self, client_id: str) -> PreRegisteredClient | None:
+    def query_client(self, client_id: str) -> McpOAuthClient | None:
         if self._client is None or client_id != self._client.client_id:
             return None
         return self._client
@@ -410,9 +421,17 @@ def _authorize(
     if user is None:
         return _carry(cookie_carrier, _login_redirect(request, items))
 
-    client = _configured_client(settings)
+    client = _resolve_client(settings, session, dict(items).get("client_id"))
     if client is None:
-        return _carry(cookie_carrier, _render_html(503, "no_client"))
+        # Two different absences, two different answers, neither of them a redirect:
+        #
+        # * no client is configured *and* registration is off — nothing could ever authorize
+        #   here, so the answer is the local `no_client` page (S9's fail-closed shape);
+        # * otherwise the request named a client that does not exist or was revoked (S23).
+        #   `invalid_client` says only that, which is all an unauthenticated caller may learn.
+        if mcp_clients.configured_client(settings) is None and not settings.mcp_dcr_enabled:
+            return _carry(cookie_carrier, _render_html(503, "no_client"))
+        return _carry(cookie_carrier, _render_html(400, "invalid_client"))
 
     # Presence, not validation: Authlib owns the exact-match check, and it only allows an error
     # to be redirected *after* that check passes. Requiring the parameter removes the
@@ -463,18 +482,23 @@ def _authorize(
     return _carry(cookie_carrier, _render_html(400, "invalid_request"))
 
 
-def _configured_client(settings: Settings) -> PreRegisteredClient | None:
-    """The pre-registered client, or `None` when the deployment has not configured one.
+def _resolve_client(
+    settings: Settings, session: Session, client_id: object
+) -> McpOAuthClient | None:
+    """The client this request names, or `None` when it resolves to nothing.
 
-    Fail closed: with no client id or redirect URI there is no trusted callback, and inventing
-    one is the failure mode this whole endpoint exists to avoid.
+    `mcp_clients.resolve` owns the rule — configuration first, then a non-revoked registered
+    row, and registration only while `MCP_DCR_ENABLED` is on (S23) — so `authorize` and
+    `token` cannot disagree about which clients exist. This function only adapts the resolved
+    record to the Authlib `ClientMixin` the grant needs.
     """
-    if not settings.mcp_client_id or not settings.mcp_client_redirect_uri:
+    resolved = mcp_clients.resolve(session, settings, client_id)
+    if resolved is None:
         return None
-    return PreRegisteredClient(
-        client_id=settings.mcp_client_id,
-        redirect_uri=settings.mcp_client_redirect_uri,
-        name=settings.mcp_client_name,
+    return McpOAuthClient(
+        client_id=resolved.client_id,
+        redirect_uris=resolved.redirect_uris,
+        name=resolved.client_name,
     )
 
 
@@ -522,7 +546,7 @@ def _render_html(
 
 
 def _render_consent(
-    client: PreRegisteredClient,
+    client: McpOAuthClient,
     user: User,
     items: list[tuple[str, str]],
     resource: str,

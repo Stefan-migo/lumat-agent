@@ -423,6 +423,35 @@ S22. **No-objetivos.** Sin escrituras; sin hilo técnico ni conversaciones fabri
 sin marketplace ni interfaz dentro de ChatGPT; sin sincronización con 2Workers; sin rediseño del panel más
 allá de habilitar usuarios y administrar conexiones.
 
+### Identificación dinámica de clientes (DCR)
+
+S23. **Registro dinámico de clientes (RFC 7591)**, porque ChatGPT no ofrece ningún campo para cargar un
+`client_id` propio: su conector sólo sabe identificarse por DCR o por documento de metadata de cliente (CIMD),
+y el disparador de la decisión fue «Couldn't connect to MCP server "lumat"» con los dos `.well-known` en 200 y
+sin `GET /oauth/authorize` en el log. *(Decisión del dueño, 2026-12-13, L34. Reemplaza la exclusión de DCR y
+CIMD de S22.)*
+
+- **Metadata**: el documento de autorización publica `registration_endpoint` cuando DCR está habilitado.
+- **`POST /oauth/register`**: cliente público. `token_endpoint_auth_method` tiene que ser `none`; uno que
+  declare `client_secret_basic` o `client_secret_post` se rechaza. `redirect_uris`: entre 1 y 5, cada una
+  `https://`, sin fragmento ni wildcard de host, y el host tiene que estar en `MCP_DCR_REDIRECT_HOSTS`. Un host
+  fuera de la lista se rechaza con 400 que **nombra el host** y no crea nada: es el mecanismo para descubrir el
+  callback real de ChatGPT sin abrir el registro.
+- **Respuesta**: 201 con `client_id` opaco y no adivinable, `client_name`, `redirect_uris` y
+  `token_endpoint_auth_method: none`. Nunca un `client_secret`.
+- **Persistencia**: tabla `mcp_clients` con `client_id`, `client_name`, `redirect_uris`, `created_at`,
+  `last_used_at`, `revoked_at`. Un cliente revocado no autoriza.
+- **Límite**: 10 altas por hora por IP, en el mismo mecanismo que los demás límites no autenticados; el exceso
+  responde 429 con `Retry-After` y no crea cliente.
+- **Auditoría**: cada alta y cada rechazo se audita con actor `mcp:dcr`, sin credenciales ni documentos.
+- **Resolución**: `authorize` y `token` resuelven el cliente desde configuración **o** desde `mcp_clients`; el
+  `redirect_uri` se sigue comparando exacto contra el registrado, y PKCE sigue siendo obligatorio.
+- **Apagado**: con `MCP_DCR_ENABLED` en falso el documento no publica `registration_endpoint` y el endpoint
+  responde 404.
+- **Configuración**: `MCP_DCR_ENABLED` y `MCP_DCR_REDIRECT_HOSTS` tienen que viajar al contenedor por el
+  override de producción del compose, como el resto de las variables de MCP (L33: olvidarlas dejó el servidor
+  anunciando `localhost`).
+
 ## Acceptance (cierre del feature)
 
 Ninguno de estos chequeos se declara pasado por adelantado.
@@ -455,6 +484,9 @@ Ninguno de estos chequeos se declara pasado por adelantado.
 | T14 | OAuth: el redirect al login conserva los parámetros OAuth también en el POST del consentimiento, y se elimina `codes.consume`, que gastaba el código antes de comparar PKCE | S9, S14 | `app/mcp/oauth/authorize.py`, `app/mcp/oauth/codes.py` | |
 | T15 | Conexiones: `issue` valida que el `project_id` sea del dueño, la carrera del índice único deja de propagarse como `IntegrityError` y queda probada la revocación por reuso de refresh sin un `resolve_access` previo | S14, S18 | `app/services/mcp_connections.py` | |
 | T16 | Memoria personal: `limit` y `topic` se aplican en la consulta, no filtrando en Python lo que la consulta trajo entero | S16, S20 | `app/services/tukulpan.py`, `app/chat/assistant/tools/registry.py` | |
+| T17 | DCR: modelo `mcp_clients` + migración, alta con validación de `redirect_uris` contra la allowlist, límite por IP y auditoría | S23 | `app/models.py`, `db/migrations/080_mcp_clients.sql`, `app/services/mcp_clients.py` | |
+| T18 | DCR: `registration_endpoint` en la metadata, `POST /oauth/register`, y `authorize`/`token` resolviendo el cliente registrado | S9, S23 | `app/mcp/oauth/metadata.py`, `app/mcp/oauth/register.py`, `app/mcp/oauth/authorize.py`, `app/mcp/oauth/tokens.py`, `app/config.py`, `infra/docker-compose.prod.yml` | |
+| T19 | DCR: tests de alta, rechazo por host, secreto rechazado, límite, cliente revocado y flujo completo con un cliente registrado; verificación en producción | S23, S14 | `tests/integration/`, `tests/functional/` | |
 
 **Orden de ejecución real (dependencias, no el orden de la tabla):** T1 → T2 → T5 → T6 → T3 → T4 → T7 →
 T8 → T9 → T10 → T11 → T12 → T13 → T14 → T15 → T16. T13-T16 son las correcciones que salieron de los
