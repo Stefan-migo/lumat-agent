@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { preserveAssistantModeParam } from "../domain/assistantTabs";
+import { preserveAssistantModeParam, resolveAssistantMode } from "../domain/assistantTabs";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { AgentChat } from "./AgentChat";
@@ -647,7 +647,8 @@ describe("assistant simple mode (operator)", () => {
       return jsonResponse(threadResponse({ thread: { proyecto: "general" } }));
     });
 
-    // A technician previewing the simple mode creates projects too (S9).
+    // A technician in the simple mode creates projects too (S9); the override is explicit
+    // here so the test pins the surface it exercises.
     render(<AgentChat role="tecnico" />);
     fireEvent.click(await screen.findByRole("button", { name: "Nuevo proyecto" }));
     const dialog = await screen.findByRole("dialog", { name: "Crear proyecto" });
@@ -810,5 +811,72 @@ describe("S6 — the rail keeps the open thread's own project", () => {
     fireEvent.click(newConversation);
     await waitFor(() => expect(posts).toEqual([JSON.stringify({ proyecto: "ops" })]));
     expect(fetchMock).toHaveBeenCalledWith("/panel/api/chat/threads", expect.objectContaining({ method: "POST" }));
+  });
+});
+
+// S1 (T7): the simple mode is the default for every role, and `?modo=clasico` is the one
+// way back to the classic experience (S8). The role no longer decides anything.
+describe("S1 — the simple mode is the default for every role", () => {
+  const roles = ["admin", "operador", "tecnico", undefined] as const;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    window.history.replaceState({}, "", "/");
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1024 });
+  });
+
+  const simpleMocks = () => vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = String(input);
+    if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+    if (url.includes("/chat/threads?")) return jsonResponse({ threads: [summary(4, "Hilo general", "general")] });
+    if (url === "/panel/api/projects") return jsonResponse({ projects: [project(1, "general", "General")] });
+    if (url.endsWith("/projects/general/files")) return jsonResponse({ files: [] });
+    if (url.endsWith("/folders")) return jsonResponse({ folders: [] });
+    return jsonResponse(threadResponse({ thread: { proyecto: "general" }, messages: [{ id: 5, author: "agent", content: "Listo, agendé la visita.", status: "processed" }] }));
+  });
+
+  it("resolves every role to the simple mode and honours only a known override", () => {
+    for (const role of roles) {
+      expect(resolveAssistantMode(role, "")).toBe("simple");
+      expect(resolveAssistantMode(role, "?modo=simple")).toBe("simple");
+      expect(resolveAssistantMode(role, "?modo=otro")).toBe("simple");
+      expect(resolveAssistantMode(role, "?modo=clasico")).toBe("classic");
+    }
+  });
+
+  for (const role of ["admin", "tecnico"] as const) {
+    it(`opens ${role} in the simple mode with no override in the URL`, async () => {
+      simpleMocks();
+
+      render(<AgentChat role={role} threadId={4} />);
+
+      expect(await screen.findByText("Listo, agendé la visita.")).toBeInTheDocument();
+      // The simple rail answers instead of the classic project/context panes.
+      expect(await screen.findByRole("button", { name: "Nuevo proyecto" })).toBeInTheDocument();
+      expect(document.querySelector("#assistant-workspace-projects")).toBeNull();
+      expect(document.querySelector("#assistant-workspace-context")).toBeNull();
+      expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+      expect(document.body.textContent ?? "").not.toMatch(FORBIDDEN_CONCEPTS);
+    });
+  }
+
+  it("S8 — ?modo=clasico keeps the classic experience for a role that used to open there", async () => {
+    window.history.pushState({}, "", "/panel/app/chat?modo=clasico");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url.includes("/chat/threads?")) return jsonResponse({ threads: [] });
+      if (url === "/panel/api/projects") return jsonResponse({ projects: [] });
+      return jsonResponse(threadResponse());
+    });
+
+    render(<AgentChat role="admin" threadId={4} />);
+
+    expect(await screen.findByText("Consulta o trabaja en tus proyectos con el asistente Lumat.")).toBeInTheDocument();
+    expect(document.querySelector("#assistant-workspace-projects")).not.toBeNull();
+    expect(document.querySelector("#assistant-workspace-context")).not.toBeNull();
+    expect(document.querySelector(".assistant-chat__tools-summary")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Nuevo proyecto" })).not.toBeInTheDocument();
   });
 });

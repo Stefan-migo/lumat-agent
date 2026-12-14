@@ -427,10 +427,10 @@ The left pane is navigation; project actions live in menus.
 
 #### Asistente Lumat · modo simple
 
-`operador` opens the assistant in the simple mode, `admin` and `tecnico` keep the classic view, and
-`?modo=clasico` restores it for anyone while `?modo=simple` previews the simple one. The mode is
-presentation only: it never changes the tools a thread resolves, it writes no project or assistant
-state, and an unknown value falls back to the role default.
+Every role opens the assistant in the simple mode, and `?modo=clasico` restores the classic view
+for anyone while `?modo=simple` previews the simple one. The mode is presentation only: it never
+changes the tools a thread resolves, it writes no project or assistant state, and an unknown value
+falls back to the simple default.
 
 - Keep the conversation and the thread list, and drop every concept the operator does not administer:
   no context or history tabs, no skills panel, no project configuration, and no tool-selection
@@ -861,7 +861,7 @@ Known convergence work:
 ### Product fit
 
 - [ ] Navigation matches the shipped information architecture and role access.
-- [ ] The assistant's simple mode (`operador`) keeps its three rail sections — threads, organizational
+- [ ] The assistant's simple mode (the default for every role) keeps its three rail sections — threads, organizational
       projects and the selected project's worktree — names no context, skill or policy, and offers no
       project, skills or tool-selection control; an archived project's worktree is read-only and says
       so, and with it selected `Nueva conversación` is disabled with its reason named beside it;
