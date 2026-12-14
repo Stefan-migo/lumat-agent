@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.models import InternalChatThread, Project, User
 from app.panel.api.deps import require_agent_surface_json
+from app.panel.api.routes.realtime import publish_sidebar_change
 from app.panel.api.serializers import to_project_dict
 from app.panel.deps import get_db
 from app.services import projects as project_service
@@ -122,6 +123,7 @@ def project_rename(
     except IntegrityError as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail="project alias already exists") from exc
+    publish_sidebar_change("projects")
     return {"project": to_project_dict(project)}
 
 
@@ -138,6 +140,7 @@ def project_archive(
     except ValueError as exc:
         session.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    publish_sidebar_change("projects")
     return {"project": to_project_dict(project)}
 
 
@@ -150,6 +153,7 @@ def project_reactivate(
         raise HTTPException(status_code=404, detail="project not found")
     project = project_service.reactivate(session, project, owner_id=current.id, actor=current.username)
     session.commit()
+    publish_sidebar_change("projects")
     return {"project": to_project_dict(project)}
 
 
@@ -168,6 +172,9 @@ def project_move_files(
     except ValueError as exc:
         session.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # Both worktrees changed: the source lost its files and the target gained them.
+    publish_sidebar_change("files", slug)
+    publish_sidebar_change("files", payload.target_slug)
     return {"ok": True, **counts}
 
 
@@ -184,6 +191,7 @@ def project_delete(
     except ValueError as exc:
         session.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    publish_sidebar_change("projects")
     return {"ok": True, "deleted": counts}
 
 
@@ -203,7 +211,10 @@ def projects_create(
         })
     try:
         session.flush()
+        created = {"project": to_project_dict(project)}
+        session.commit()
     except IntegrityError as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail="project slug already exists") from exc
-    return {"project": to_project_dict(project)}
+    publish_sidebar_change("projects")
+    return created

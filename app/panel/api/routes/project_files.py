@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.models import Project, User
 from app.panel.api.deps import require_agent_surface_json
+from app.panel.api.routes.realtime import publish_sidebar_change
 from app.panel.api.serializers import to_project_file_dict, to_project_folder_dict
 from app.panel.deps import get_db
 from app.services.project_files import (
@@ -65,6 +66,7 @@ def upload_project_file(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     session.commit()
+    publish_sidebar_change("files", slug)
     return {"file": to_project_file_dict(row)}
 
 
@@ -93,6 +95,7 @@ def remove_project_file(
     if not removed:
         raise HTTPException(status_code=404, detail="file not found")
     session.commit()
+    publish_sidebar_change("files", slug)
 
 
 @router.patch("/projects/{slug}/files/{file_id}")
@@ -111,6 +114,7 @@ def update_project_file(
     if row is None:
         raise HTTPException(status_code=404, detail="file not found")
     session.commit()
+    publish_sidebar_change("files", slug)
     return {"file": to_project_file_dict(row)}
 
 
@@ -151,6 +155,7 @@ def add_project_folder(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     session.commit()
+    publish_sidebar_change("files", slug)
     return {"folder": to_project_folder_dict(row)}
 
 
@@ -170,6 +175,7 @@ def update_project_folder(
     if row is None:
         raise HTTPException(status_code=404, detail="folder not found")
     session.commit()
+    publish_sidebar_change("files", slug)
     return {"folder": to_project_folder_dict(row)}
 
 
@@ -188,3 +194,4 @@ def remove_project_folder(
     if removed is None:
         raise HTTPException(status_code=404, detail="folder not found")
     session.commit()
+    publish_sidebar_change("files", slug)

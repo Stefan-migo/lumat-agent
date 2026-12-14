@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { BookOpen, BrainCircuit, Check, ChevronDown, ChevronRight, Download, ExternalLink, FileText, Folder, History, Info, Lock, Menu as MenuIcon, MessageSquarePlus, MessageSquareText, Paperclip, PanelLeft, PanelRight, Pencil, Plus, Search, Share2, SlidersHorizontal, Trash2, Users, Wrench, X } from "lucide-react";
-import { ApiError, createProject, deleteProject, deleteChatThread, downloadAssistantArtifact, downloadAssistantConversation, getAssistantCapabilities, listActiveRuns, listChatThreads, listProjects, renameChatThread, threadAttachmentContentUrl, assistantArtifactContentUrl } from "../../api";
+import { ApiError, createProject, deleteProject, deleteChatThread, downloadAssistantArtifact, downloadAssistantConversation, getAssistantCapabilities, listActiveRuns, listChatThreads, listProjects, renameChatThread, renameProject, threadAttachmentContentUrl, assistantArtifactContentUrl } from "../../api";
 import type { ActiveRun, AssistantArtifact, AssistantAttachment, AssistantCapabilities, InternalChatThreadSummary, Project, Role } from "../../types";
 import { useAsyncData } from "../../hooks/useAsyncData";
+import { realtimeClient } from "../../realtime";
 import { Button } from "../primitives/Button";
 import { Badge } from "../primitives/Badge";
 import { Card } from "../primitives/Card";
@@ -21,7 +22,7 @@ import { Textarea } from "../primitives/Textarea";
 import { Avatar } from "../primitives/Avatar";
 import { projectStatusLabel, projectStatusTone } from "../shared/toneMaps";
 import { pathForRoute } from "../domain/panelRoutes";
-import { ARCHIVED_PROJECT_NOTE, mergeWorkspaceTabs, preserveAssistantModeParam, readWorkspaceTabState, resolveAssistantMode, GENERAL_PROJECT_SLUG, workspaceTabIdentity, writeWorkspaceTabs } from "../domain/assistantTabs";
+import { ARCHIVED_PROJECT_NOTE, mergeWorkspaceTabs, preserveAssistantModeParam, readWorkspaceTabState, resolveAssistantMode, GENERAL_PROJECT_SLUG, withThreadTab, workspaceTabIdentity, writeWorkspaceTabs } from "../domain/assistantTabs";
 import type { AssistantMode, WorkspaceTab } from "../domain/assistantTabs";
 import { assistantFileIcon } from "./assistantFileIcon";
 import { ProjectDeletionConfirmation, ProjectsPage } from "./ProjectsPage";
@@ -171,7 +172,8 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
   const [renameTarget, setRenameTarget] = useState<{ id: number; title: string | null } | null>(null);
   const [renameTitle, setRenameTitle] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<{ id: number; title: string | null } | null>(null);
-  const [projectAction, setProjectAction] = useState<{ kind: "delete"; project: Project } | null>(null);
+  const [projectAction, setProjectAction] = useState<{ kind: "rename" | "delete"; project: Project } | null>(null);
+  const [projectRenameValue, setProjectRenameValue] = useState("");
   const [projectActionError, setProjectActionError] = useState<string | null>(null);
   const [projectActionBusy, setProjectActionBusy] = useState(false);
   const [threadActionError, setThreadActionError] = useState<string | null>(null);
@@ -256,7 +258,36 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     }
   };
   const loadProjects = useCallback(() => listProjects(), []);
-  const projectsData = useAsyncData(loadProjects, simpleMode || projectsVisible || navigationOpen || projectSheetOpen || projectPickerOpen || Boolean(panelProjectSlug) || Boolean(activeContextSlug));
+  // S2 (T6): the server announces a committed project or file change on the shared
+  // panel WebSocket. Each signal only bumps what it names — the project list, or one
+  // project's worktree — so nothing refetches on an unrelated event.
+  const [projectsRefreshKey, setProjectsRefreshKey] = useState(0);
+  const [filesRefreshKeys, setFilesRefreshKeys] = useState<Record<string, number>>({});
+  // T8 (S9): a committed memory change reuses the same `sidebar` channel. The `user`
+  // bucket is the person's axis; a slug bucket is that project's axis.
+  const [memoryRefreshKeys, setMemoryRefreshKeys] = useState<Record<string, number>>({});
+  useEffect(() => {
+    const unsubscribe = realtimeClient.subscribe((event) => {
+      if (event.type !== "sidebar") return;
+      const data = event.data as { kind?: unknown; slug?: unknown } | null | undefined;
+      if (data?.kind === "projects") {
+        setProjectsRefreshKey((current) => current + 1);
+        return;
+      }
+      if (data?.kind === "memories") {
+        const key = typeof data.slug === "string" && data.slug ? data.slug : "user";
+        setMemoryRefreshKeys((current) => ({ ...current, [key]: (current[key] ?? 0) + 1 }));
+        return;
+      }
+      const slug = data?.kind === "files" && typeof data.slug === "string" ? data.slug : null;
+      if (slug) {
+        setFilesRefreshKeys((current) => ({ ...current, [slug]: (current[slug] ?? 0) + 1 }));
+      }
+    });
+    realtimeClient.connect();
+    return () => { unsubscribe(); };
+  }, []);
+  const projectsData = useAsyncData(loadProjects, simpleMode || projectsVisible || navigationOpen || projectSheetOpen || projectPickerOpen || Boolean(panelProjectSlug) || Boolean(activeContextSlug), projectsRefreshKey, { keepData: true });
   const projects = projectsData.data?.projects ?? EMPTY_PROJECTS;
   const activeProjects = useMemo(() => projects.filter((project) => project.status === "active"), [projects]);
   const activeProject = projects.find((project) => project.slug === panelProjectSlug);
@@ -266,7 +297,8 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
   // falling back to `selectedProject` (which ends in `?? projects[0]`) made the
   // header keep showing an arbitrary project whenever "General" was selected.
   const headerProjectName = activeProjectSlug === "default" ? "General" : (activeProject?.name ?? selectedProject?.name ?? "General");
-  const activeThread = [...threads, ...defaultThreads.threads, ...Object.values(projectThreads).flatMap((entry) => entry.threads)].find((thread) => thread.id === activeThreadId);
+  const findKnownThread = (id: number) => [...threads, ...defaultThreads.threads, ...Object.values(projectThreads).flatMap((entry) => entry.threads)].find((thread) => thread.id === id);
+  const activeThread = findKnownThread(activeThreadId ?? 0);
   const toggleContextSection = (id: string) => setContextSections((current) => ({ ...current, [id]: !(current[id] ?? false) }));
   const visibleProjects = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
@@ -285,6 +317,13 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
   // S6). It stays selected because it is the open thread's own space; the rail never
   // reactivates it, and the projects block keeps listing active projects only.
   const simpleProjectArchived = simpleProject?.status === "archived";
+  // The Memoria section follows the same active project the rail shows. The business
+  // `default` space has no project axis, so in classic mode it means no active project.
+  const memoryProjectSlug = simpleMode
+    ? simpleProjectSlug
+    : panelProjectSlug && panelProjectSlug !== "default" ? panelProjectSlug : undefined;
+  const memoryProjectName = memoryProjectSlug ? projects.find((project) => project.slug === memoryProjectSlug)?.name : undefined;
+  const memoryRefreshKey = (memoryRefreshKeys.user ?? 0) + (memoryProjectSlug ? memoryRefreshKeys[memoryProjectSlug] ?? 0 : 0);
   useEffect(() => {
     let current = true;
     const refresh = async () => {
@@ -337,11 +376,25 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     void refreshThreads();
   }, [activeThreadId, loadThreadTabs, refreshThreads]);
 
+  // S6 (T9): opening a thread — from the rail, the history or a deep link — adds its
+  // own tab without dropping the others, and records the project it belongs to as
+  // soon as its own summary answers. The thread id is the identity, so two threads of
+  // the same project are two tabs, never one; and the project comes from the active
+  // thread's own summary, never from whichever thread happens to be loaded.
+  const activeThreadProject = findKnownThread(activeThreadId ?? 0)?.proyecto;
   useEffect(() => {
-    if (loadThreadTabs && activeThreadId) {
-      setOpenTabs((current) => current.some((tab) => tab.kind === "thread" && tab.threadId === activeThreadId) ? current : [...current, { kind: "thread", threadId: activeThreadId }]);
-    }
-  }, [activeThreadId, loadThreadTabs]);
+    if (!loadThreadTabs || !activeThreadId) return;
+    setOpenTabs((current) => {
+      const next = withThreadTab(current, activeThreadId, activeThreadProject);
+      const unchanged = next.length === current.length && next.every((tab, index) => {
+        const before = current[index];
+        if (tab.kind !== before.kind) return false;
+        if (tab.kind !== "thread" || before.kind !== "thread") return true;
+        return tab.threadId === before.threadId && tab.projectSlug === before.projectSlug;
+      });
+      return unchanged ? current : next;
+    });
+  }, [activeThreadId, activeThreadProject, loadThreadTabs]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -402,20 +455,24 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     ? simpleThreadList
     : { state: "loading" as SimpleThreadState, threads: [] as InternalChatThreadSummary[] };
 
-  const navigateToThread = (threadId: number, projectSlug = routeProjectSlug) => {
-    setOpenTabs((current) => current.some((tab) => tab.kind === "thread" && tab.threadId === threadId) ? current : [...current, { kind: "thread", threadId }]);
+  const navigateToThread = (threadId: number, projectSlug?: string) => {
+    // The thread's own project wins over whatever the caller passed, and an unknown
+    // project stays unnamed instead of inheriting the currently open tab's (S6).
+    const ownProject = findKnownThread(threadId)?.proyecto ?? projectSlug;
+    setOpenTabs((current) => withThreadTab(current, threadId, ownProject));
     window.history.pushState({}, "", preserveAssistantModeParam(pathForRoute({
       view: "chat",
-      ...(projectSlug ? { projectSlug } : {}),
+      ...(ownProject ? { projectSlug: ownProject } : {}),
       threadId,
     })));
     window.dispatchEvent(new PopStateEvent("popstate"));
   };
 
   const navigateToTab = (tab: WorkspaceTab, replace = false) => {
-    const thread = tab.kind === "thread" ? [...threads, ...defaultThreads.threads, ...Object.values(projectThreads).flatMap((entry) => entry.threads)].find((item) => item.id === tab.threadId) : undefined;
+    const thread = tab.kind === "thread" ? findKnownThread(tab.threadId) : undefined;
+    const tabProject = tab.kind === "thread" ? tab.projectSlug ?? thread?.proyecto : undefined;
     const target = tab.kind === "thread"
-      ? pathForRoute({ view: "chat", ...((thread?.proyecto ?? routeProjectSlug) ? { projectSlug: thread?.proyecto ?? routeProjectSlug } : {}), threadId: tab.threadId })
+      ? pathForRoute({ view: "chat", ...(tabProject ? { projectSlug: tabProject } : {}), threadId: tab.threadId })
       : tab.kind === "context"
         ? pathForRoute({ view: "chat", contextProjectSlug: tab.projectSlug })
         : pathForRoute({ view: "chat", historyProjectSlug: tab.projectSlug });
@@ -439,7 +496,11 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     setOpenTabs(remaining);
     const active = tab.kind === "thread" ? tab.threadId === activeThreadId : tab.kind === "context" ? tab.projectSlug === activeContextSlug : tab.projectSlug === activeHistorySlug;
     if (!active) return;
-    if (remaining.length) navigateToTab(remaining[remaining.length - 1]);
+    // The simple surface renders thread tabs only, so it never follows a classic
+    // context or history tab it cannot show. Closing a tab only detaches the view:
+    // a run in it keeps going on the server and stays reachable from the history.
+    const candidates = simpleMode ? remaining.filter((candidate) => candidate.kind === "thread") : remaining;
+    if (candidates.length) navigateToTab(candidates[candidates.length - 1]);
     else {
       setActiveTab(null);
       window.history.pushState({}, "", preserveAssistantModeParam(pathForRoute({ view: "chat" })));
@@ -493,6 +554,36 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
       }
     } catch {
       setThreadActionError("No pudimos eliminar el hilo.");
+    }
+  };
+
+  const requestProjectAction = (kind: "rename" | "delete", project: Project) => {
+    setProjectActionError(null);
+    setProjectRenameValue(kind === "rename" ? project.name : "");
+    setProjectAction({ kind, project });
+  };
+
+  const runProjectAction = async () => {
+    if (!projectAction) return;
+    if (projectAction.kind === "rename" && !projectRenameValue.trim()) return;
+    setProjectActionBusy(true);
+    setProjectActionError(null);
+    try {
+      const { kind, project } = projectAction;
+      if (kind === "rename") {
+        await renameProject(project.slug, projectRenameValue.trim());
+      } else {
+        await deleteProject(project.slug);
+        if (simpleMode && project.slug === simpleProjectSlug) selectSimpleProject(GENERAL_PROJECT_SLUG);
+        if (simpleMode && expandedProjectSlug === project.slug) setExpandedProjectSlug(null);
+      }
+      setProjectAction(null);
+      setProjectRenameValue("");
+      await projectsData.retry();
+    } catch (error: unknown) {
+      setProjectActionError(error instanceof ApiError ? error.detail : projectAction.kind === "rename" ? "No pudimos renombrar el proyecto." : "No pudimos completar la acción.");
+    } finally {
+      setProjectActionBusy(false);
     }
   };
 
@@ -556,6 +647,10 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
   };
 
   const paneStateClass = `${projectsVisible ? " assistant-workspace--projects-visible" : " assistant-workspace--projects-collapsed"}${contextVisible ? " assistant-workspace--context-visible" : " assistant-workspace--context-collapsed"}`;
+  // S6 (T9): the tab bar reaches the simple surface too — the operator's default. Thread
+  // tabs are the same workspace tabs in both modes; context and history tabs are classic
+  // navigation and stay out of the simple surface.
+  const visibleTabs = simpleMode ? openTabs.filter((tab) => tab.kind === "thread") : openTabs;
 
   return (
     <div
@@ -569,13 +664,13 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
             <span>{activeProject?.name ?? (activeProjectSlug === "default" ? "General" : activeProjectSlug ?? "Sin proyecto")}</span>
             <Button variant="tertiary" disabled={projectLocked} onClick={() => { setThreadDetailOpen(false); onChangeProject?.(); }}>Cambiar</Button>
           </div>
-          <ThreadContextSections activeProject={activeProject} onOpenFile={setViewerFile} threadId={activeThreadId} capabilities={effectiveCapabilities} capabilitiesLoading={effectiveCapabilitiesLoading} capabilitiesError={effectiveCapabilitiesError} attachments={attachments} artifacts={artifacts} contextSections={contextSections} toggleContextSection={toggleContextSection} busyArtifactId={busyArtifactId} artifactError={artifactError} downloadArtifact={downloadArtifact} onRequestDeleteArtifact={setPendingArtifactDelete} mobile />
+          <ThreadContextSections activeProject={activeProject} onOpenFile={setViewerFile} threadId={activeThreadId} filesRefreshKeys={filesRefreshKeys} capabilities={effectiveCapabilities} capabilitiesLoading={effectiveCapabilitiesLoading} capabilitiesError={effectiveCapabilitiesError} attachments={attachments} artifacts={artifacts} contextSections={contextSections} toggleContextSection={toggleContextSection} busyArtifactId={busyArtifactId} artifactError={artifactError} downloadArtifact={downloadArtifact} onRequestDeleteArtifact={setPendingArtifactDelete} mobile />
         </div> : null}
       </Dialog>}
       {simpleMode ? null : <Dialog open={navigationOpen} onClose={() => setNavigationOpen(false)} title="Navegación" variant="sheet">
         <div className="assistant-workspace__navigation-sheet">
           {(role === "admin" || role === "operador") ? <Button variant="primary" onClick={() => { setNavigationOpen(false); onCreateDefaultThread?.(); }}>Nueva conversación</Button> : null}
-          <button type="button" className="assistant-workspace__history-trigger" onClick={() => { setNavigationOpen(false); setUserMemoriesOpen(true); }}>Memorias sobre ti <Icon icon={ChevronRight} size="sm" /></button>
+          <button type="button" className="assistant-workspace__history-trigger" onClick={() => { setNavigationOpen(false); setUserMemoriesOpen(true); }}>Memoria <Icon icon={ChevronRight} size="sm" /></button>
           <button type="button" className="assistant-workspace__history-trigger" onClick={() => { setNavigationOpen(false); navigateToHistory(routeProjectSlug ?? "default"); }}>Historial de conversaciones <Icon icon={ChevronRight} size="sm" /></button>
           <section aria-labelledby="assistant-navigation-workspace-title">
             <h3 id="assistant-navigation-workspace-title">Espacio de trabajo</h3>
@@ -583,8 +678,8 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
           </section>
         </div>
       </Dialog>}
-      <Dialog open={userMemoriesOpen} onClose={() => setUserMemoriesOpen(false)} title="Memorias sobre ti" variant="sheet">
-        {userMemoriesOpen ? <UserMemories /> : null}
+      <Dialog open={userMemoriesOpen} onClose={() => setUserMemoriesOpen(false)} title="Memoria" variant="sheet">
+        {userMemoriesOpen ? <UserMemories projectSlug={memoryProjectSlug} projectName={memoryProjectName} refreshKey={memoryRefreshKey} /> : null}
       </Dialog>
       {simpleMode ? null : <Dialog open={projectSheetOpen} onClose={() => setProjectSheetOpen(false)} title="Proyecto" variant="sheet">
         {projectSheetOpen ? <div className="assistant-workspace__project-sheet">
@@ -659,7 +754,6 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
           <section className="assistant-workspace__simple-section assistant-workspace__simple-projects-section" aria-label="Proyectos">
             <header className="assistant-workspace__simple-section-header">
               <h3>Proyectos</h3>
-              {/* S5: creation is an action of the section, never hidden in a row menu. */}
               <Button variant="secondary" onClick={() => { setProjectCreateError(null); setCreateProjectOpen(true); }}><Icon icon={Plus} size="sm" /><span>Nuevo proyecto</span></Button>
             </header>
             {projectsData.state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando proyectos" /> : null}
@@ -670,7 +764,34 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
             {projectsData.state === "ready" && simpleProjects.length === 0 ? <EmptyState title="No hay proyectos" description="Aquí aparecerán tus proyectos." /> : null}
             {simpleProjects.length > 0 ? <ul className="assistant-workspace__simple-projects">{simpleProjects.map((project) => {
               const selected = project.slug === simpleProjectSlug;
-              return <li key={project.slug}><button type="button" className="assistant-workspace__simple-project" aria-pressed={selected} onClick={() => selectSimpleProject(project.slug)}><Icon icon={Folder} size="sm" /><span>{project.name}</span>{selected ? <Icon icon={Check} size="sm" /> : null}</button></li>;
+              return (
+                <li key={project.slug} className="assistant-workspace__simple-project-row">
+                  <button type="button" className="assistant-workspace__simple-project" aria-pressed={selected} onClick={() => selectSimpleProject(project.slug)}><Icon icon={Folder} size="sm" /><span>{project.name}</span>{selected ? <Icon icon={Check} size="sm" /> : null}</button>
+                  <div className="assistant-workspace__simple-project-actions">
+                    <button
+                      type="button"
+                      className="assistant-workspace__simple-project-chat"
+                      aria-label={`Iniciar conversación en ${project.name}`}
+                      title={`Iniciar conversación en ${project.name}`}
+                      onClick={() => { selectSimpleProject(project.slug); onCreateProjectThread?.(project.slug); }}
+                    ><Icon icon={MessageSquarePlus} size="sm" /></button>
+                    <Menu
+                      label={`Acciones de ${project.name}`}
+                      trigger="icon"
+                      align="end"
+                      items={[
+                        { value: "rename", label: "Renombrar", icon: Pencil },
+                        { value: "context", label: "Contexto y archivos", icon: FileText },
+                        ...(project.slug === "default" ? [] : [{ value: "delete", label: "Eliminar proyecto", icon: Trash2, tone: "danger" as const }]),
+                      ]}
+                      onSelect={(value) => {
+                        if (value === "context") navigateToProject(project, "context");
+                        else requestProjectAction(value as "rename" | "delete", project);
+                      }}
+                    />
+                  </div>
+                </li>
+              );
             })}</ul> : null}
           </section>
           <section className="assistant-workspace__simple-section assistant-workspace__simple-worktree" aria-label="Archivos del proyecto">
@@ -685,7 +806,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
             {/* The worktree belongs to the selected project, so it is keyed by it: a slow
                 answer for another project cannot paint its files under this one, the
                 same guarantee the thread list carries with its project (S6). */}
-            {simpleProject ? <ProjectResourcesPanel key={simpleProject.slug} project={simpleProject} expanded variant="files" readOnly={simpleProjectArchived} onOpenFile={setViewerFile} /> : null}
+            {simpleProject ? <ProjectResourcesPanel key={simpleProject.slug} project={simpleProject} expanded variant="files" readOnly={simpleProjectArchived} refreshKey={filesRefreshKeys[simpleProject.slug] ?? 0} onOpenFile={setViewerFile} /> : null}
           </section>
           <button type="button" className="assistant-workspace__simple-link" onClick={() => { setSimpleNavOpen(false); setUserMemoriesOpen(true); }}><Icon icon={BrainCircuit} size="sm" /><span>Memoria</span><Icon icon={ChevronRight} size="sm" /></button>
         </aside>
@@ -769,7 +890,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
                     </button>
                     <div className="assistant-workspace__project-actions">
                       <button type="button" className="assistant-workspace__project-chat" aria-label={`Iniciar chat en ${project.name}`} title={`Iniciar chat en ${project.name}`} onClick={() => navigateToProject(project, "threads")}><Icon icon={MessageSquarePlus} size="sm" /></button>
-                      <Menu label={`Acciones de ${project.name}`} trigger="icon" align="end" items={[{ value: "context", label: "Contexto y archivos", icon: FileText }, ...(project.slug === "default" ? [] : [{ value: "delete", label: "Eliminar proyecto", icon: Trash2, tone: "danger" as const }])]} onSelect={(value) => { if (value === "context") { navigateToProject(project, "context"); return; } setProjectActionError(null); setProjectAction({ kind: "delete", project }); }} />
+                      <Menu label={`Acciones de ${project.name}`} trigger="icon" align="end" items={[{ value: "rename", label: "Renombrar", icon: Pencil }, { value: "context", label: "Contexto y archivos", icon: FileText }, ...(project.slug === "default" ? [] : [{ value: "delete", label: "Eliminar proyecto", icon: Trash2, tone: "danger" as const }])]} onSelect={(value) => { if (value === "context") { navigateToProject(project, "context"); return; } requestProjectAction(value as "rename" | "delete", project); }} />
                     </div>
                   </div>
                   {expanded ? (
@@ -815,7 +936,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
             return <><header><h3>Agentes <span className="assistant-workspace__agent-count">{agentTabs.length}</span></h3><button type="button" className="assistant-workspace__agents-toggle" aria-label={agentsExpanded ? "Contraer Agentes" : "Expandir Agentes"} aria-expanded={agentsExpanded} onClick={() => setAgentsExpanded((expanded) => !expanded)}><Icon icon={agentsExpanded ? ChevronDown : ChevronRight} size="sm" /></button></header>
           {agentsExpanded ? <>
           {agentTabs.length === 0 ? <p className="assistant-workspace__agents-empty">No hay agentes activos</p> : <ul>{agentTabs.map(({threadId: id}) => {
-            const thread = [...threads, ...defaultThreads.threads, ...Object.values(projectThreads).flatMap((entry) => entry.threads)].find((item) => item.id === id);
+            const thread = findKnownThread(id);
             const run = activeRuns.runs.find((item) => item.thread_id === id);
             const slug = thread?.proyecto ?? run?.proyecto ?? (id === activeThreadId ? activeProjectSlug : undefined);
             const projectName = slug === "default" ? projects.find((project) => project.slug === slug)?.name ?? "General" : slug ? projects.find((project) => project.slug === slug)?.name ?? slug : "—";
@@ -826,9 +947,19 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
         </section>
       </aside>}
 
-      {simpleMode ? null : <Dialog open={projectAction !== null} onClose={() => { setProjectAction(null); setProjectActionError(null); }} title="Eliminar proyecto" variant="sheet">
-        {projectAction ? <ProjectDeletionConfirmation project={projectAction.project} busy={projectActionBusy} error={projectActionError} onConfirm={() => void (async () => { setProjectActionBusy(true); setProjectActionError(null); try { await deleteProject(projectAction.project.slug); setProjectAction(null); await projectsData.retry(); } catch (error: unknown) { setProjectActionError(error instanceof ApiError ? error.detail : "No pudimos completar la acción."); } finally { setProjectActionBusy(false); } })()} /> : null}
-      </Dialog>}
+      <Dialog open={projectAction !== null} onClose={() => { setProjectAction(null); setProjectActionError(null); setProjectRenameValue(""); }} title={projectAction?.kind === "rename" ? "Renombrar proyecto" : "Eliminar proyecto"} variant="sheet">
+        {projectAction?.kind === "delete" ? (
+          <ProjectDeletionConfirmation project={projectAction.project} busy={projectActionBusy} error={projectActionError} onConfirm={() => void runProjectAction()} />
+        ) : projectAction?.kind === "rename" ? (
+          <div className="assistant-workspace__thread-dialog">
+            <Input label="Nombre del proyecto" value={projectRenameValue} onChange={(event) => setProjectRenameValue(event.target.value)} autoComplete="off" />
+            {projectActionError ? <p role="alert">{projectActionError}</p> : null}
+            <Button onClick={() => void runProjectAction()} disabled={projectActionBusy || !projectRenameValue.trim()}>
+              {projectActionBusy ? "Procesando…" : "Guardar nombre"}
+            </Button>
+          </div>
+        ) : null}
+      </Dialog>
       <Dialog open={createProjectOpen} onClose={() => { setCreateProjectOpen(false); resetProjectForm(); }} title="Crear proyecto" variant="sheet">
         {simpleMode ? <div className="assistant-workspace__thread-dialog">
           {/* S1, S16: creating is organizational, so the simple surface asks for the
@@ -850,9 +981,9 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
       </Dialog>
 
       <section className="assistant-workspace__thread" aria-label="Área del hilo">
-        {!simpleMode && openTabs.length > 0 ? <nav className="assistant-workspace__thread-tabs" aria-label="Pestañas abiertas">
+        {visibleTabs.length > 0 ? <nav className="assistant-workspace__thread-tabs" aria-label="Pestañas abiertas">
           <div className="assistant-workspace__thread-tab-list">
-            {openTabs.map((tab) => {
+            {visibleTabs.map((tab) => {
               if (tab.kind === "context") {
                 const project = projects.find((item) => item.slug === tab.projectSlug);
                 const active = tab.projectSlug === activeContextSlug;
@@ -871,12 +1002,22 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
                 </div>;
               }
               const id = tab.threadId;
-              const thread = [...threads, ...defaultThreads.threads, ...Object.values(projectThreads).flatMap((entry) => entry.threads)].find((item) => item.id === id);
+              const thread = findKnownThread(id);
+              const label = threadTitles[id] ?? thread?.title ?? "Sin título";
               return <div className="assistant-workspace__thread-tab" key={id} data-active={id === activeThreadId}>
-                <button type="button" aria-current={id === activeThreadId ? "page" : undefined} onClick={() => navigateToThread(id, thread?.proyecto)}>
-                  {threadTitles[id] ?? thread?.title ?? "Sin título"}
+                <button type="button" className="assistant-workspace__thread-tab-select" aria-current={id === activeThreadId ? "page" : undefined} onClick={() => navigateToTab(tab)}>
+                  {label}
                 </button>
-                <Menu
+                {/* Select and close are always-present buttons so both stay reachable
+                    by keyboard and touch, never hover-revealed (S6). */}
+                <button
+                  type="button"
+                  className="assistant-workspace__thread-tab-close"
+                  aria-label={`Cerrar pestaña ${label}`}
+                  title={`Cerrar pestaña ${label}`}
+                  onClick={() => closeTab(tab)}
+                ><Icon icon={X} size="sm" /></button>
+                {simpleMode ? null : <Menu
                   label={`Acciones de ${thread?.title || "hilo"}`}
                   trigger="icon"
                   items={[{ value: "rename", label: "Renombrar", icon: Pencil }, { value: "export", label: "Exportar conversación", icon: Download }, { value: "close", label: "Cerrar pestaña", icon: X }, { value: "delete", label: "Eliminar hilo", icon: Trash2, tone: "danger" }]}
@@ -887,7 +1028,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
                     else if (value === "close") closeTab(tab);
                     else setDeleteTarget({ id, title: thread?.title ?? null });
                   }}
-                />
+                />}
               </div>;
             })}
           </div>
@@ -934,7 +1075,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
           ariaLabel="Panel del hilo"
           tabs={[{ id: "context", label: "Contexto" }]}
         >
-          {() => <ThreadContextSections activeProject={activeProject} projects={projects} activeProjectSlug={activeProjectSlug} projectLocked={threadStarted} onSelectProject={onSelectProject} resourcesSummary={resourcesSummary} onResourcesSummary={setResourcesSummary} onOpenFile={setViewerFile} threadId={activeThreadId} capabilities={effectiveCapabilities} capabilitiesLoading={effectiveCapabilitiesLoading} capabilitiesError={effectiveCapabilitiesError} attachments={attachments} artifacts={artifacts} contextSections={contextSections} toggleContextSection={toggleContextSection} busyArtifactId={busyArtifactId} artifactError={artifactError} downloadArtifact={downloadArtifact} onRequestDeleteArtifact={setPendingArtifactDelete} />}
+          {() => <ThreadContextSections activeProject={activeProject} projects={projects} activeProjectSlug={activeProjectSlug} projectLocked={threadStarted} onSelectProject={onSelectProject} resourcesSummary={resourcesSummary} onResourcesSummary={setResourcesSummary} onOpenFile={setViewerFile} threadId={activeThreadId} filesRefreshKeys={filesRefreshKeys} capabilities={effectiveCapabilities} capabilitiesLoading={effectiveCapabilitiesLoading} capabilitiesError={effectiveCapabilitiesError} attachments={attachments} artifacts={artifacts} contextSections={contextSections} toggleContextSection={toggleContextSection} busyArtifactId={busyArtifactId} artifactError={artifactError} downloadArtifact={downloadArtifact} onRequestDeleteArtifact={setPendingArtifactDelete} />}
         </Tabs>
         </> : null}
       </aside>}
@@ -1018,13 +1159,13 @@ function ArtifactRows({ artifact, busy, onOpenFile, downloadArtifact, onRequestD
   </>;
 }
 
-function ThreadContextSections({ activeProject, projects = [], activeProjectSlug, projectLocked = false, onSelectProject, resourcesSummary, onResourcesSummary, onOpenFile, threadId, capabilities, capabilitiesLoading, capabilitiesError, attachments, artifacts, contextSections, toggleContextSection, busyArtifactId, artifactError, downloadArtifact, onRequestDeleteArtifact, mobile = false }: { activeProject?: Project; projects?: Project[]; activeProjectSlug?: string; projectLocked?: boolean; onSelectProject?: (slug: string) => void; resourcesSummary?: string; onResourcesSummary?: (summary: string) => void; onOpenFile?: (source: ViewerSource) => void; threadId?: number; capabilities?: AssistantCapabilities | null; capabilitiesLoading: boolean; capabilitiesError: boolean; attachments: AssistantAttachment[]; artifacts: AssistantArtifact[]; contextSections: Record<string, boolean>; toggleContextSection: (id: string) => void; busyArtifactId: number | null; artifactError: string | null; downloadArtifact: (artifact: AssistantArtifact) => Promise<void>; onRequestDeleteArtifact?: (artifact: AssistantArtifact) => void; mobile?: boolean }) {
+function ThreadContextSections({ activeProject, projects = [], activeProjectSlug, projectLocked = false, onSelectProject, resourcesSummary, onResourcesSummary, onOpenFile, threadId, filesRefreshKeys = {}, capabilities, capabilitiesLoading, capabilitiesError, attachments, artifacts, contextSections, toggleContextSection, busyArtifactId, artifactError, downloadArtifact, onRequestDeleteArtifact, mobile = false }: { activeProject?: Project; projects?: Project[]; activeProjectSlug?: string; projectLocked?: boolean; onSelectProject?: (slug: string) => void; resourcesSummary?: string; onResourcesSummary?: (summary: string) => void; onOpenFile?: (source: ViewerSource) => void; threadId?: number; filesRefreshKeys?: Record<string, number>; capabilities?: AssistantCapabilities | null; capabilitiesLoading: boolean; capabilitiesError: boolean; attachments: AssistantAttachment[]; artifacts: AssistantArtifact[]; contextSections: Record<string, boolean>; toggleContextSection: (id: string) => void; busyArtifactId: number | null; artifactError: string | null; downloadArtifact: (artifact: AssistantArtifact) => Promise<void>; onRequestDeleteArtifact?: (artifact: AssistantArtifact) => void; mobile?: boolean }) {
   const threadNote = "Los adjuntos y resultados pertenecen a este hilo.";
   return <div className={mobile ? "assistant-workspace__thread-detail-sections" : "assistant-workspace__context-content"}>
     <ContextSection id={mobile ? "mobile-project" : "project"} title={mobile ? "Contexto del proyecto" : "Proyecto"} icon={Folder} summary={activeProject ? activeProject.name : "General / Sin proyecto"} collapsedContent={mobile ? undefined : <ContextProjectPicker mode="static" projects={projects} activeSlug={activeProjectSlug} activeName={activeProject?.name} project={activeProject} onExpand={() => toggleContextSection("project")} />} expanded={contextSections.project ?? true} onToggle={() => toggleContextSection("project")}>
       {mobile ? (activeProject ? <div className="assistant-workspace__context-box"><div className="assistant-workspace__project-summary"><Icon icon={Folder} size="sm" /><strong>{activeProject.name}</strong><Badge tone={projectStatusTone(activeProject.status)}>{projectStatusLabel(activeProject.status)}</Badge></div><p>{activeProject.purpose}</p></div> : <EmptyState title="Elige un proyecto" description="Selecciona un proyecto para ver su contexto." />) : <ContextProjectPicker projects={projects} activeSlug={activeProjectSlug} activeName={activeProject?.name} locked={projectLocked} project={activeProject} onSelect={onSelectProject} />}
     </ContextSection>
-    <ContextSection id={mobile ? "mobile-resources" : "resources"} title="Recursos del proyecto" icon={Share2} summary={resourcesSummary} expanded={contextSections.resources ?? false} onToggle={() => toggleContextSection("resources")}><ProjectResourcesPanel project={activeProject} threadId={threadId} expanded={contextSections.resources ?? false} onSummary={onResourcesSummary} onOpenFile={onOpenFile} /></ContextSection>
+    <ContextSection id={mobile ? "mobile-resources" : "resources"} title="Recursos del proyecto" icon={Share2} summary={resourcesSummary} expanded={contextSections.resources ?? false} onToggle={() => toggleContextSection("resources")}><ProjectResourcesPanel project={activeProject} threadId={threadId} expanded={contextSections.resources ?? false} refreshKey={activeProject ? filesRefreshKeys[activeProject.slug] ?? 0 : 0} onSummary={onResourcesSummary} onOpenFile={onOpenFile} /></ContextSection>
     <ContextSection id={mobile ? "mobile-attachments" : "attachments"} title="Archivos del hilo" icon={Paperclip} count={attachments.length} subtitle={threadNote} summary={threadNote} expanded={contextSections.attachments ?? false} onToggle={() => toggleContextSection("attachments")}>
       {attachments.length ? <ul className="assistant-workspace__file-list">{attachments.map((attachment) => <li key={attachment.id} className="assistant-workspace__file-item" draggable onDragStart={(event) => { event.dataTransfer.setData("application/x-lumat-thread-reference", JSON.stringify({ kind: "attachment", id: attachment.id, filename: attachment.filename })); event.dataTransfer.effectAllowed = "copy"; }}><button type="button" className="assistant-workspace__file-row" aria-label={`Abrir ${attachment.filename}`} title={`Abrir ${attachment.filename}`} onClick={() => onOpenFile?.({ url: threadAttachmentContentUrl(attachment.thread_id, attachment.id), filename: attachment.filename, contentType: attachment.content_type })}><span className={`assistant-workspace__file-tile assistant-workspace__file-tile--${fileTone(attachment.filename)}`}><Icon icon={assistantFileIcon(attachment.filename, attachment.content_type)} size="md" /></span><span className="assistant-workspace__file-copy"><strong>{attachment.filename}</strong><small>{fileTypeLabel(attachment.filename, attachment.content_type)} · Adjunto a este hilo</small></span></button><Menu label={`Acciones de ${attachment.filename}`} trigger="icon" align="end" items={[{ value: "open", label: "Abrir", icon: ExternalLink }, { value: "download", label: "Descargar", icon: Download }]} onSelect={(value) => { const url = threadAttachmentContentUrl(attachment.thread_id, attachment.id); if (value === "download") downloadUrl(url, attachment.filename); else onOpenFile?.({ url, filename: attachment.filename, contentType: attachment.content_type }); }} /></li>)}</ul> : <div className="assistant-workspace__context-box assistant-workspace__context-box--empty"><Icon icon={Paperclip} size="sm" />Aún no hay archivos adjuntos.</div>}
     </ContextSection>

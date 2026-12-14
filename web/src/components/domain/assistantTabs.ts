@@ -42,8 +42,12 @@ export const GENERAL_PROJECT_SLUG = "general";
  *  revived, so offering the action anywhere else would send a predictable rejection. */
 export const ARCHIVED_PROJECT_NOTE = "En un proyecto archivado no se pueden crear conversaciones. Sus conversaciones y sus archivos siguen disponibles.";
 
+/** A thread tab carries the project the thread belongs to (S6): switching tabs
+ *  must never paint another tab's project into its URL, so the context travels
+ *  with the tab once it is known. Identity is still the thread id alone, so two
+ *  tabs of the same project never collapse into one. */
 export type WorkspaceTab =
-  | { kind: "thread"; threadId: number }
+  | { kind: "thread"; threadId: number; projectSlug?: string }
   | { kind: "context"; projectSlug: string }
   | { kind: "history"; projectSlug: string };
 
@@ -69,7 +73,11 @@ export function workspaceTabIdentity(tab: WorkspaceTab): string {
 function parseTab(value: unknown): WorkspaceTab | null {
   if (!isRecord(value)) return null;
   if (value.kind === "thread" && Number.isInteger(value.threadId)) {
-    return { kind: "thread", threadId: value.threadId as number };
+    return {
+      kind: "thread",
+      threadId: value.threadId as number,
+      ...(typeof value.projectSlug === "string" && value.projectSlug.length > 0 ? { projectSlug: value.projectSlug } : {}),
+    };
   }
   if ((value.kind === "context" || value.kind === "history")
     && typeof value.projectSlug === "string" && value.projectSlug.length > 0) {
@@ -127,4 +135,20 @@ export function writeWorkspaceTabs(userId: number, tabs: readonly WorkspaceTab[]
 
 export function mergeWorkspaceTabs(persisted: readonly WorkspaceTab[], routeTabs: readonly WorkspaceTab[]): WorkspaceTab[] {
   return uniqueTabs([...persisted, ...routeTabs]);
+}
+
+/** Adds the thread tab when it is missing, and records the project it belongs to
+ *  once that is known. Threads stay keyed by their own id, so two threads of the
+ *  same project are two tabs and neither inherits the other's project (S6). */
+export function withThreadTab(tabs: readonly WorkspaceTab[], threadId: number, projectSlug?: string): WorkspaceTab[] {
+  if (!Number.isInteger(threadId) || threadId <= 0) return [...tabs];
+  let found = false;
+  const next = tabs.map((tab) => {
+    if (tab.kind !== "thread" || tab.threadId !== threadId) return tab;
+    found = true;
+    const slug = projectSlug ?? tab.projectSlug;
+    return { kind: "thread" as const, threadId, ...(slug ? { projectSlug: slug } : {}) };
+  });
+  if (!found) next.push({ kind: "thread", threadId, ...(projectSlug ? { projectSlug } : {}) });
+  return uniqueTabs(next);
 }

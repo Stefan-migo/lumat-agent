@@ -180,6 +180,32 @@ export interface MemoriesResponse {
   memories: Memory[];
 }
 
+/** One row of the assistant's owner-scoped memory audit surface. */
+export interface AssistantMemory {
+  id: number;
+  titulo: string;
+  contenido: string;
+  tipo: string;
+  topic_key: string;
+  created_at: string | null;
+  updated_at: string | null;
+  review_after: string | null;
+  /** Present on the project axis; the user axis keeps its historical shape. */
+  axis?: 'project';
+  proyecto?: string;
+}
+
+export interface AssistantProjectMemories {
+  slug: string;
+  name: string;
+  memories: AssistantMemory[];
+}
+
+export interface AssistantMemoriesResponse {
+  memories: AssistantMemory[];
+  project?: AssistantProjectMemories;
+}
+
 export type MemoryRelationKind = 'supersedes' | 'conflicts' | 'related' | 'compatible' | 'scoped' | 'not_conflict';
 export interface MemoryRelation {
   id: number;
@@ -245,7 +271,7 @@ export interface AssistantArtifact { id: number; thread_id: number; filename: st
 export interface AssistantCapabilityTool { name: string; description: string; read_only: boolean; write: boolean; }
 export interface AssistantCapabilities { tools: AssistantCapabilityTool[]; personas: string[]; prompts: string[]; kb_available: boolean; memory_available: boolean; }
 
-export type RealtimeEnvelopeType = 'message' | 'conversation' | 'activity' | 'snapshot' | 'notification';
+export type RealtimeEnvelopeType = 'message' | 'conversation' | 'activity' | 'snapshot' | 'notification' | 'sidebar';
 export interface RealtimeEnvelope<T = unknown> { type: RealtimeEnvelopeType; conversation_id?: number | null; data: T; }
 export interface RealtimeActivity { id?: number; conversation_id?: number; event: string; cause?: string | null; actor?: string | null; created_at?: string; }
 export interface RealtimeSnapshot { conversations: Conversation[]; activity: RealtimeActivity[]; }

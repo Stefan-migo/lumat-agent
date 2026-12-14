@@ -24,15 +24,54 @@ def _bound_tool_arguments(plan: dict) -> tuple[str | None, dict]:
     return plan.get("tool"), plan.get("arguments") or {}
 
 
+def canonical_arguments(tool: str | None, arguments: object) -> dict:
+    """The exact argument dict the tool handler receives, or refuse the tool.
+
+    Approval issuance and comparison both go through this one function, which validates
+    the arguments with the tool's own `args_model` and dumps the parsed model. The digest
+    therefore covers the form the handler is actually given -- materialized defaults and
+    modeled coercions included -- instead of the planner's raw representation. A tool
+    whose name or arguments cannot be validated raises `ToolValidationError`, so it can
+    never obtain an approval at all.
+    """
+    from app.chat.assistant.tools.registry import ToolValidationError, get_tool
+
+    if tool is None:
+        # The legacy compatibility pause names no tool, so there is no handler arguments
+        # shape to validate; nothing can execute from it.
+        return {}
+    if not isinstance(tool, str) or not tool:
+        raise ToolValidationError(f"unknown assistant tool: {tool}")
+    definition = get_tool(tool)
+    try:
+        parsed = definition.args_model.model_validate(arguments if arguments is not None else {})
+    except Exception as exc:
+        raise ToolValidationError(f"invalid arguments for {tool}") from exc
+    return parsed.model_dump()
+
+
+def _canonical_plan(plan: dict) -> dict | None:
+    """Return the plan with its arguments in canonical form, or None when invalid."""
+    try:
+        arguments = canonical_arguments(plan.get("tool"), plan.get("arguments") or {})
+    except Exception:
+        return None
+    return {**plan, "arguments": arguments}
+
+
 def canonical_project_payload(payload: dict) -> dict:
     """Select the exact project operation covered by an approval."""
     explicit = payload.get("project_payload")
     if isinstance(explicit, dict):
-        return explicit
+        if "arguments" not in explicit:
+            return explicit
+        operation = explicit.get("operation")
+        tool = f"project.{operation}" if isinstance(operation, str) and operation else payload.get("tool")
+        return {**explicit, "arguments": canonical_arguments(tool, explicit.get("arguments") or {})}
     tool = payload.get("tool") or ""
     return {
         "operation": tool.removeprefix("project.") if tool.startswith("project.") else tool,
-        "arguments": payload.get("arguments") or {},
+        "arguments": canonical_arguments(tool, payload.get("arguments") or {}),
     }
 
 
@@ -137,7 +176,10 @@ def issue_approval(plan: dict, *, expires_at: datetime | None = None, candidates
     if expiry.tzinfo is None:
         expiry = expiry.replace(tzinfo=timezone.utc)
     tool = plan.get("tool")
-    arguments = plan.get("arguments") or {}
+    # Validate once here and hash the validated model dump: the approval digest and the
+    # arguments the execution path hands the handler are the same canonical bytes.
+    arguments = canonical_arguments(tool, plan.get("arguments") or {})
+    canonical_plan = {**plan, "arguments": arguments}
     approval = {
         "token": token,
         "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
@@ -148,8 +190,8 @@ def issue_approval(plan: dict, *, expires_at: datetime | None = None, candidates
         "status": "pending",
     }
     if str(plan.get("tool", "")).startswith("project."):
-        approval["project_payload"] = canonical_project_payload(plan)
-        approval["project_sha256"] = canonical_project_digest(plan)
+        approval["project_payload"] = canonical_project_payload(canonical_plan)
+        approval["project_sha256"] = canonical_project_digest(canonical_plan)
         envelope = project_decision_envelope(plan.get("tool"), candidates)
         if envelope is not None:
             # Outside `project_payload` on purpose: the decision is the answer to this envelope, not
@@ -166,7 +208,10 @@ def validate_approval(plan: dict, approval: dict, token: str) -> bool:
             expires_at = expires_at.replace(tzinfo=timezone.utc)
     except (TypeError, ValueError):
         return False
-    tool, arguments = _bound_tool_arguments(plan)
+    canonical_plan = _canonical_plan(plan)
+    if canonical_plan is None:
+        return False
+    tool, arguments = _bound_tool_arguments(canonical_plan)
     valid = (
         approval.get("status") == "pending"
         and datetime.now(timezone.utc) < expires_at
@@ -176,9 +221,11 @@ def validate_approval(plan: dict, approval: dict, token: str) -> bool:
         approval.get("arguments_sha256", ""), arguments_digest(tool, arguments)
     )
     if str(plan.get("tool", "")).startswith("project."):
-        valid = valid and secrets.compare_digest(
-            approval.get("project_sha256", ""), canonical_project_digest(plan)
-        )
+        try:
+            project_sha256 = canonical_project_digest(canonical_plan)
+        except Exception:
+            return False
+        valid = valid and secrets.compare_digest(approval.get("project_sha256", ""), project_sha256)
     return valid
 
 
@@ -220,15 +267,22 @@ def _execution_project_payload(plan: dict, approval: dict) -> dict:
 
 def validate_execution(plan: dict, approval: dict) -> bool:
     """Require a consumed approval matching the persisted plan exactly."""
-    tool, arguments = _bound_tool_arguments(plan)
+    canonical_plan = _canonical_plan(plan)
+    if canonical_plan is None:
+        return False
+    tool, arguments = _bound_tool_arguments(canonical_plan)
     valid = approval.get("status") == "consumed" and _approval_is_unexpired(approval)
     valid = valid and secrets.compare_digest(
         approval.get("arguments_sha256", ""), arguments_digest(tool, arguments)
     )
     if str(tool or "").startswith("project."):
-        valid = valid and secrets.compare_digest(
-            approval.get("project_sha256", ""), canonical_project_digest(_execution_project_payload(plan, approval))
-        )
+        try:
+            project_sha256 = canonical_project_digest(
+                _execution_project_payload(canonical_plan, approval)
+            )
+        except Exception:
+            return False
+        valid = valid and secrets.compare_digest(approval.get("project_sha256", ""), project_sha256)
     return valid
 
 

@@ -57,7 +57,8 @@ use the exact argument shape the catalog gives you.
 
 - Set `follow_up: true` on the plan to run one more tool step after reading this
   result -- a read-only follow-up, or a later step that depends on this result. A write
-  step pauses for the owner's approval before it runs. The loop is bounded, so plan only
+  step that needs approval pauses for the owner's approval before it runs;
+  `project_file.*`, `memory.*` and `artifact.*` do not. The loop is bounded, so plan only
   the steps you actually need.
 - Read large files in chunks: `read_project_file(file_id, offset, limit)` returns
   `next_offset`; continue from it until `next_offset` is `null`. Each page is at most

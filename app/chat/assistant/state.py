@@ -34,6 +34,8 @@ class PlannerOutput(BaseModel):
     arguments: dict = Field(default_factory=dict)
     summary: str = Field(min_length=1, max_length=200)
     success_criterion: str | None = Field(default=None, min_length=1, max_length=300)
+    # The planner's own opinion about its plan. Model output, never authority: the approval gate
+    # reads the tool definition's `approval` class (`tools/registry.py`), not this field.
     requires_approval: bool = False
     follow_up: bool = False
     skills: list[str] = Field(default_factory=list)
@@ -91,6 +93,8 @@ class AssistantState(TypedDict, total=False):
     tool_result: dict | None
     tool_results: list[dict]
     tool_steps: int
+    # Set by `execute` on a failed tool step: one planner continuation is still allowed.
+    tool_failure_retryable: bool
     cap_reached: bool
     evidence: list[dict]
     status: str

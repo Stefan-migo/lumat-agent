@@ -29,6 +29,7 @@ from app.chat.assistant.state import estimate_tokens, merge_assistant_state
 from app.chat.assistant.recovery import claim_execution, recover_events
 from app.config import get_settings
 from app.models import AssistantAttachment, InternalChatMessage, InternalChatThread, User
+from app.panel.api.routes.realtime import publish_sidebar_change, stage_sidebar_change
 from app.services.audit import record_audit
 from app.services.realtime import stage_event
 from app.services import tukulpan
@@ -82,6 +83,53 @@ FAILED_RUN_REASON_LIMIT = 240
 
 class _StopRequested(Exception):
     """Internal control flow for a persisted cooperative stop request."""
+
+
+# Sidebar invalidations (T6, S2). The signal is derived from the tool results the run
+# already persisted, never from a hook inside the agent nodes: the graph's writes are
+# not committed until the run's own transaction commits, so the run is where the change
+# is known to have happened.
+_SIDEBAR_FILE_TOOLS = frozenset({"project_file.save", "project_file.update"})
+_SIDEBAR_PROJECT_TOOLS = frozenset({"project.create", "project.rename", "project.archive", "project.merge"})
+
+
+def sidebar_changes(tool_results: object, project_slug: str | None) -> list[tuple[str, str | None]]:
+    """Sidebar invalidations a finished step list must announce (T6, S2).
+
+    Only a completed write counts: an errored or paused step changed nothing it can
+    announce. Project writes refresh the rail's project list; file writes carry the
+    project whose worktree changed so only that tree refetches.
+    """
+    changes: list[tuple[str, str | None]] = []
+    if not isinstance(tool_results, list):
+        return changes
+    for entry in tool_results:
+        if not isinstance(entry, dict) or entry.get("status") != "completed":
+            continue
+        tool = entry.get("tool")
+        if tool in _SIDEBAR_FILE_TOOLS:
+            found: list[tuple[str, str | None]] = [("files", project_slug)]
+        elif tool == "project.merge":
+            arguments = entry.get("arguments")
+            arguments = arguments if isinstance(arguments, dict) else {}
+            found = [("projects", None)]
+            for key in ("source", "target"):
+                slug = arguments.get(key)
+                if isinstance(slug, str) and slug:
+                    found.append(("files", slug))
+        elif tool in _SIDEBAR_PROJECT_TOOLS:
+            found = [("projects", None)]
+        else:
+            continue
+        for change in found:
+            if change not in changes:
+                changes.append(change)
+    return changes
+
+
+def _announce_sidebar_changes(changes: list[tuple[str, str | None]]) -> None:
+    for kind, slug in changes:
+        publish_sidebar_change(kind, slug)
 
 
 def _now_iso() -> str:
@@ -422,8 +470,9 @@ def publish_live(session_factory, thread_id: int, run_id: str, *, stage=None, pr
 def _run_agent_turn_session(
     session: Session, thread: InternalChatThread, user: User, message: InternalChatMessage,
     attachment_ids: list[int], sdb_requested: bool | None,
-) -> None:
+) -> list[tuple[str, str | None]]:
     run_id = message.assistant_metadata["run_id"]
+    changes: list[tuple[str, str | None]] = []
     try:
         project_authorization = _thread_project_authorization(session, thread)
         preview: list[str] = []
@@ -467,6 +516,9 @@ def _run_agent_turn_session(
             project_authorization=project_authorization,
             on_stage=lambda stage: _publish_stage_or_stop(thread.id, run_id, stage),
         )
+        # Derived before this transaction commits; `run_agent_turn` announces them after
+        # its commit lands, so the sidebar never refetches a state older than the write.
+        changes = sidebar_changes(result.get("tool_results"), thread.proyecto)
         publish_live(_session_factory(), thread.id, run_id, preview="".join(preview))
         stop_state = session.execute(
             text("SELECT assistant_state -> 'stop_request' FROM internal_chat_threads WHERE id = :tid FOR UPDATE"),
@@ -584,6 +636,7 @@ def _run_agent_turn_session(
                  entity="internal_chat_message", entity_id=str(message.id),
                  after={"status": message.status})
     session.flush()
+    return changes
 
 
 def _session_factory():
@@ -618,8 +671,9 @@ def run_agent_turn(*, thread_id: int, run_id: str, user_id: int,
             return
         # `_run_agent_turn_session` records `message_sent` itself, unconditionally
         # and with the final status — recording it again here duplicated the row.
-        _run_agent_turn_session(session, thread, user, message, attachment_ids, sdb_requested)
+        changes = _run_agent_turn_session(session, thread, user, message, attachment_ids, sdb_requested)
         session.commit()
+        _announce_sidebar_changes(changes)
         publish_live(_session_factory(), thread_id, run_id,
                      status=(thread.assistant_state or {}).get("live", {}).get("status"),
                      preview=(thread.assistant_state or {}).get("live", {}).get("preview"))
@@ -641,7 +695,11 @@ def submit_message(
 ) -> InternalChatMessage:
     """Compatibility wrapper retaining the historical synchronous service API."""
     message = create_run_message(session, thread, user, content, attachment_ids, sdb_requested=sdb_requested)
-    _run_agent_turn_session(session, thread, user, message, attachment_ids or [], sdb_requested)
+    changes = _run_agent_turn_session(session, thread, user, message, attachment_ids or [], sdb_requested)
+    # This wrapper leaves the commit to its caller: staging keeps the announcement behind
+    # that commit, exactly like the other request-scoped writers.
+    for kind, slug in changes:
+        stage_sidebar_change(session, kind, slug)
     return message
 
 
@@ -1026,6 +1084,9 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
     status = _persist_resumed_result(thread, result, run_id)
     if status == "approval_pending":
         return _park_chain_on_next_approval(session, thread, message, result, run_id, reported=already_reported)
+    # Only the steps this approval executed can have changed files or projects; the
+    # request commits later, so they are staged for the post-commit dispatch.
+    approved_changes = sidebar_changes((result.get("tool_results") or [])[already_reported:], thread.proyecto)
     message.status = "processed" if status == "completed" else "failed"
     message.completed_at = datetime.now(timezone.utc)
     response_message = InternalChatMessage(
@@ -1045,6 +1106,8 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
         ],
     }
     session.flush()
+    for kind, slug in approved_changes:
+        stage_sidebar_change(session, kind, slug)
     return message
 
 
@@ -1268,6 +1331,7 @@ def resume_thread(session: Session, thread: InternalChatThread, user: User) -> b
     already_reported = len((thread.assistant_state or {}).get("tool_results") or [])
     result = _run_approved_plan(session, thread, user, message, run_id, thread.current_plan or {}, actor_role)
     status = _persist_resumed_result(thread, result, run_id)
+    resumed_changes = sidebar_changes((result.get("tool_results") or [])[already_reported:], thread.proyecto)
     if status == "approval_pending":
         _park_chain_on_next_approval(session, thread, message, result, run_id, reported=already_reported)
         return True
@@ -1288,6 +1352,8 @@ def resume_thread(session: Session, thread: InternalChatThread, user: User) -> b
         ],
     }
     session.flush()
+    for kind, slug in resumed_changes:
+        stage_sidebar_change(session, kind, slug)
     return True
 
 
