@@ -3,6 +3,7 @@ import { BookOpen, BrainCircuit, Check, ChevronDown, ChevronRight, Download, Ext
 import { ApiError, createProject, deleteProject, deleteChatThread, downloadAssistantArtifact, downloadAssistantConversation, getAssistantCapabilities, listActiveRuns, listChatThreads, listProjects, renameChatThread, renameProject, threadAttachmentContentUrl, assistantArtifactContentUrl } from "../../api";
 import type { ActiveRun, AssistantArtifact, AssistantAttachment, AssistantCapabilities, InternalChatThreadSummary, Project, Role } from "../../types";
 import { useAsyncData } from "../../hooks/useAsyncData";
+import { realtimeClient } from "../../realtime";
 import { Button } from "../primitives/Button";
 import { Badge } from "../primitives/Badge";
 import { Card } from "../primitives/Card";
@@ -257,7 +258,28 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     }
   };
   const loadProjects = useCallback(() => listProjects(), []);
-  const projectsData = useAsyncData(loadProjects, simpleMode || projectsVisible || navigationOpen || projectSheetOpen || projectPickerOpen || Boolean(panelProjectSlug) || Boolean(activeContextSlug));
+  // S2 (T6): the server announces a committed project or file change on the shared
+  // panel WebSocket. Each signal only bumps what it names — the project list, or one
+  // project's worktree — so nothing refetches on an unrelated event.
+  const [projectsRefreshKey, setProjectsRefreshKey] = useState(0);
+  const [filesRefreshKeys, setFilesRefreshKeys] = useState<Record<string, number>>({});
+  useEffect(() => {
+    const unsubscribe = realtimeClient.subscribe((event) => {
+      if (event.type !== "sidebar") return;
+      const data = event.data as { kind?: unknown; slug?: unknown } | null | undefined;
+      if (data?.kind === "projects") {
+        setProjectsRefreshKey((current) => current + 1);
+        return;
+      }
+      const slug = data?.kind === "files" && typeof data.slug === "string" ? data.slug : null;
+      if (slug) {
+        setFilesRefreshKeys((current) => ({ ...current, [slug]: (current[slug] ?? 0) + 1 }));
+      }
+    });
+    realtimeClient.connect();
+    return () => { unsubscribe(); };
+  }, []);
+  const projectsData = useAsyncData(loadProjects, simpleMode || projectsVisible || navigationOpen || projectSheetOpen || projectPickerOpen || Boolean(panelProjectSlug) || Boolean(activeContextSlug), projectsRefreshKey, { keepData: true });
   const projects = projectsData.data?.projects ?? EMPTY_PROJECTS;
   const activeProjects = useMemo(() => projects.filter((project) => project.status === "active"), [projects]);
   const activeProject = projects.find((project) => project.slug === panelProjectSlug);
@@ -600,7 +622,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
             <span>{activeProject?.name ?? (activeProjectSlug === "default" ? "General" : activeProjectSlug ?? "Sin proyecto")}</span>
             <Button variant="tertiary" disabled={projectLocked} onClick={() => { setThreadDetailOpen(false); onChangeProject?.(); }}>Cambiar</Button>
           </div>
-          <ThreadContextSections activeProject={activeProject} onOpenFile={setViewerFile} threadId={activeThreadId} capabilities={effectiveCapabilities} capabilitiesLoading={effectiveCapabilitiesLoading} capabilitiesError={effectiveCapabilitiesError} attachments={attachments} artifacts={artifacts} contextSections={contextSections} toggleContextSection={toggleContextSection} busyArtifactId={busyArtifactId} artifactError={artifactError} downloadArtifact={downloadArtifact} onRequestDeleteArtifact={setPendingArtifactDelete} mobile />
+          <ThreadContextSections activeProject={activeProject} onOpenFile={setViewerFile} threadId={activeThreadId} filesRefreshKeys={filesRefreshKeys} capabilities={effectiveCapabilities} capabilitiesLoading={effectiveCapabilitiesLoading} capabilitiesError={effectiveCapabilitiesError} attachments={attachments} artifacts={artifacts} contextSections={contextSections} toggleContextSection={toggleContextSection} busyArtifactId={busyArtifactId} artifactError={artifactError} downloadArtifact={downloadArtifact} onRequestDeleteArtifact={setPendingArtifactDelete} mobile />
         </div> : null}
       </Dialog>}
       {simpleMode ? null : <Dialog open={navigationOpen} onClose={() => setNavigationOpen(false)} title="Navegación" variant="sheet">
@@ -742,7 +764,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
             {/* The worktree belongs to the selected project, so it is keyed by it: a slow
                 answer for another project cannot paint its files under this one, the
                 same guarantee the thread list carries with its project (S6). */}
-            {simpleProject ? <ProjectResourcesPanel key={simpleProject.slug} project={simpleProject} expanded variant="files" readOnly={simpleProjectArchived} onOpenFile={setViewerFile} /> : null}
+            {simpleProject ? <ProjectResourcesPanel key={simpleProject.slug} project={simpleProject} expanded variant="files" readOnly={simpleProjectArchived} refreshKey={filesRefreshKeys[simpleProject.slug] ?? 0} onOpenFile={setViewerFile} /> : null}
           </section>
           <button type="button" className="assistant-workspace__simple-link" onClick={() => { setSimpleNavOpen(false); setUserMemoriesOpen(true); }}><Icon icon={BrainCircuit} size="sm" /><span>Memoria</span><Icon icon={ChevronRight} size="sm" /></button>
         </aside>
@@ -1001,7 +1023,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
           ariaLabel="Panel del hilo"
           tabs={[{ id: "context", label: "Contexto" }]}
         >
-          {() => <ThreadContextSections activeProject={activeProject} projects={projects} activeProjectSlug={activeProjectSlug} projectLocked={threadStarted} onSelectProject={onSelectProject} resourcesSummary={resourcesSummary} onResourcesSummary={setResourcesSummary} onOpenFile={setViewerFile} threadId={activeThreadId} capabilities={effectiveCapabilities} capabilitiesLoading={effectiveCapabilitiesLoading} capabilitiesError={effectiveCapabilitiesError} attachments={attachments} artifacts={artifacts} contextSections={contextSections} toggleContextSection={toggleContextSection} busyArtifactId={busyArtifactId} artifactError={artifactError} downloadArtifact={downloadArtifact} onRequestDeleteArtifact={setPendingArtifactDelete} />}
+          {() => <ThreadContextSections activeProject={activeProject} projects={projects} activeProjectSlug={activeProjectSlug} projectLocked={threadStarted} onSelectProject={onSelectProject} resourcesSummary={resourcesSummary} onResourcesSummary={setResourcesSummary} onOpenFile={setViewerFile} threadId={activeThreadId} filesRefreshKeys={filesRefreshKeys} capabilities={effectiveCapabilities} capabilitiesLoading={effectiveCapabilitiesLoading} capabilitiesError={effectiveCapabilitiesError} attachments={attachments} artifacts={artifacts} contextSections={contextSections} toggleContextSection={toggleContextSection} busyArtifactId={busyArtifactId} artifactError={artifactError} downloadArtifact={downloadArtifact} onRequestDeleteArtifact={setPendingArtifactDelete} />}
         </Tabs>
         </> : null}
       </aside>}
@@ -1085,13 +1107,13 @@ function ArtifactRows({ artifact, busy, onOpenFile, downloadArtifact, onRequestD
   </>;
 }
 
-function ThreadContextSections({ activeProject, projects = [], activeProjectSlug, projectLocked = false, onSelectProject, resourcesSummary, onResourcesSummary, onOpenFile, threadId, capabilities, capabilitiesLoading, capabilitiesError, attachments, artifacts, contextSections, toggleContextSection, busyArtifactId, artifactError, downloadArtifact, onRequestDeleteArtifact, mobile = false }: { activeProject?: Project; projects?: Project[]; activeProjectSlug?: string; projectLocked?: boolean; onSelectProject?: (slug: string) => void; resourcesSummary?: string; onResourcesSummary?: (summary: string) => void; onOpenFile?: (source: ViewerSource) => void; threadId?: number; capabilities?: AssistantCapabilities | null; capabilitiesLoading: boolean; capabilitiesError: boolean; attachments: AssistantAttachment[]; artifacts: AssistantArtifact[]; contextSections: Record<string, boolean>; toggleContextSection: (id: string) => void; busyArtifactId: number | null; artifactError: string | null; downloadArtifact: (artifact: AssistantArtifact) => Promise<void>; onRequestDeleteArtifact?: (artifact: AssistantArtifact) => void; mobile?: boolean }) {
+function ThreadContextSections({ activeProject, projects = [], activeProjectSlug, projectLocked = false, onSelectProject, resourcesSummary, onResourcesSummary, onOpenFile, threadId, filesRefreshKeys = {}, capabilities, capabilitiesLoading, capabilitiesError, attachments, artifacts, contextSections, toggleContextSection, busyArtifactId, artifactError, downloadArtifact, onRequestDeleteArtifact, mobile = false }: { activeProject?: Project; projects?: Project[]; activeProjectSlug?: string; projectLocked?: boolean; onSelectProject?: (slug: string) => void; resourcesSummary?: string; onResourcesSummary?: (summary: string) => void; onOpenFile?: (source: ViewerSource) => void; threadId?: number; filesRefreshKeys?: Record<string, number>; capabilities?: AssistantCapabilities | null; capabilitiesLoading: boolean; capabilitiesError: boolean; attachments: AssistantAttachment[]; artifacts: AssistantArtifact[]; contextSections: Record<string, boolean>; toggleContextSection: (id: string) => void; busyArtifactId: number | null; artifactError: string | null; downloadArtifact: (artifact: AssistantArtifact) => Promise<void>; onRequestDeleteArtifact?: (artifact: AssistantArtifact) => void; mobile?: boolean }) {
   const threadNote = "Los adjuntos y resultados pertenecen a este hilo.";
   return <div className={mobile ? "assistant-workspace__thread-detail-sections" : "assistant-workspace__context-content"}>
     <ContextSection id={mobile ? "mobile-project" : "project"} title={mobile ? "Contexto del proyecto" : "Proyecto"} icon={Folder} summary={activeProject ? activeProject.name : "General / Sin proyecto"} collapsedContent={mobile ? undefined : <ContextProjectPicker mode="static" projects={projects} activeSlug={activeProjectSlug} activeName={activeProject?.name} project={activeProject} onExpand={() => toggleContextSection("project")} />} expanded={contextSections.project ?? true} onToggle={() => toggleContextSection("project")}>
       {mobile ? (activeProject ? <div className="assistant-workspace__context-box"><div className="assistant-workspace__project-summary"><Icon icon={Folder} size="sm" /><strong>{activeProject.name}</strong><Badge tone={projectStatusTone(activeProject.status)}>{projectStatusLabel(activeProject.status)}</Badge></div><p>{activeProject.purpose}</p></div> : <EmptyState title="Elige un proyecto" description="Selecciona un proyecto para ver su contexto." />) : <ContextProjectPicker projects={projects} activeSlug={activeProjectSlug} activeName={activeProject?.name} locked={projectLocked} project={activeProject} onSelect={onSelectProject} />}
     </ContextSection>
-    <ContextSection id={mobile ? "mobile-resources" : "resources"} title="Recursos del proyecto" icon={Share2} summary={resourcesSummary} expanded={contextSections.resources ?? false} onToggle={() => toggleContextSection("resources")}><ProjectResourcesPanel project={activeProject} threadId={threadId} expanded={contextSections.resources ?? false} onSummary={onResourcesSummary} onOpenFile={onOpenFile} /></ContextSection>
+    <ContextSection id={mobile ? "mobile-resources" : "resources"} title="Recursos del proyecto" icon={Share2} summary={resourcesSummary} expanded={contextSections.resources ?? false} onToggle={() => toggleContextSection("resources")}><ProjectResourcesPanel project={activeProject} threadId={threadId} expanded={contextSections.resources ?? false} refreshKey={activeProject ? filesRefreshKeys[activeProject.slug] ?? 0 : 0} onSummary={onResourcesSummary} onOpenFile={onOpenFile} /></ContextSection>
     <ContextSection id={mobile ? "mobile-attachments" : "attachments"} title="Archivos del hilo" icon={Paperclip} count={attachments.length} subtitle={threadNote} summary={threadNote} expanded={contextSections.attachments ?? false} onToggle={() => toggleContextSection("attachments")}>
       {attachments.length ? <ul className="assistant-workspace__file-list">{attachments.map((attachment) => <li key={attachment.id} className="assistant-workspace__file-item" draggable onDragStart={(event) => { event.dataTransfer.setData("application/x-lumat-thread-reference", JSON.stringify({ kind: "attachment", id: attachment.id, filename: attachment.filename })); event.dataTransfer.effectAllowed = "copy"; }}><button type="button" className="assistant-workspace__file-row" aria-label={`Abrir ${attachment.filename}`} title={`Abrir ${attachment.filename}`} onClick={() => onOpenFile?.({ url: threadAttachmentContentUrl(attachment.thread_id, attachment.id), filename: attachment.filename, contentType: attachment.content_type })}><span className={`assistant-workspace__file-tile assistant-workspace__file-tile--${fileTone(attachment.filename)}`}><Icon icon={assistantFileIcon(attachment.filename, attachment.content_type)} size="md" /></span><span className="assistant-workspace__file-copy"><strong>{attachment.filename}</strong><small>{fileTypeLabel(attachment.filename, attachment.content_type)} · Adjunto a este hilo</small></span></button><Menu label={`Acciones de ${attachment.filename}`} trigger="icon" align="end" items={[{ value: "open", label: "Abrir", icon: ExternalLink }, { value: "download", label: "Descargar", icon: Download }]} onSelect={(value) => { const url = threadAttachmentContentUrl(attachment.thread_id, attachment.id); if (value === "download") downloadUrl(url, attachment.filename); else onOpenFile?.({ url, filename: attachment.filename, contentType: attachment.content_type }); }} /></li>)}</ul> : <div className="assistant-workspace__context-box assistant-workspace__context-box--empty"><Icon icon={Paperclip} size="sm" />Aún no hay archivos adjuntos.</div>}
     </ContextSection>

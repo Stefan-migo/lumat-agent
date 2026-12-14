@@ -28,7 +28,7 @@ _STAGED_EVENTS_KEY = "realtime_events"
 class RealtimeEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    type: Literal["message", "conversation", "activity", "snapshot", "notification"]
+    type: Literal["message", "conversation", "activity", "snapshot", "notification", "sidebar"]
     conversation_id: int | None = None
     data: Any
 

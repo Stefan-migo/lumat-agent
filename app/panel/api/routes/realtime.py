@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
@@ -12,9 +13,69 @@ from app.models import ConversationEvent, User
 from app.panel.api.deps import get_current_user_json
 from app.panel.api.routes.conversations import _queue_response
 from app.panel.deps import get_db
-from app.services.realtime import ACTIVITY_EVENTS, publisher
+from app.services.realtime import (
+    ACTIVITY_EVENTS,
+    RealtimeEnvelope,
+    publisher,
+    stage_event,
+)
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["panel-realtime"])
+
+SIDEBAR_CHANGE = "sidebar"
+SIDEBAR_CHANGE_KINDS = frozenset({"files", "projects"})
+
+
+def _sidebar_payload(kind: str, project_slug: str | None) -> dict[str, str]:
+    if kind not in SIDEBAR_CHANGE_KINDS:
+        raise ValueError(f"unsupported sidebar change kind: {kind}")
+    return {"kind": kind, **({"slug": project_slug} if project_slug else {})}
+
+
+def _sidebar_envelope(kind: str, project_slug: str | None) -> RealtimeEnvelope:
+    """The validated sidebar invalidation envelope (T6, S2).
+
+    ``conversation_id`` stays ``None``: every panel client owns its own sidebar, and
+    the payload names what changed (``kind`` and, for files, the project ``slug``)
+    so a client refetches only what that change touched.
+    """
+    return RealtimeEnvelope(
+        type=SIDEBAR_CHANGE,
+        conversation_id=None,
+        data=_sidebar_payload(kind, project_slug),
+    )
+
+
+def publish_sidebar_change(kind: str, project_slug: str | None = None) -> None:
+    """Announce a sidebar change the caller has already committed.
+
+    Best-effort by design: a missing subscriber must never fail the mutation that
+    already landed. Called after ``session.commit()`` so a client that refetches
+    on the signal never reads a state older than the change it announces.
+    """
+    envelope = _sidebar_envelope(kind, project_slug)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    try:
+        if loop is not None:
+            loop.create_task(publisher.publish(envelope))
+        else:
+            asyncio.run(publisher.publish(envelope))
+    except Exception:
+        logger.exception("sidebar change publication failed")
+
+
+def stage_sidebar_change(session: Session, kind: str, project_slug: str | None = None) -> None:
+    """Queue a sidebar change for publication after this session commits.
+
+    The request dependency dispatches staged events only after its commit lands,
+    which is what keeps paths whose commit is the request's own (an approved plan
+    resuming a run) from announcing a write the transaction could still roll back.
+    """
+    stage_event(session, type=SIDEBAR_CHANGE, data=_sidebar_payload(kind, project_slug))
 
 
 async def _peer_disconnected(websocket: WebSocket) -> None:
