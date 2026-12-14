@@ -79,15 +79,16 @@ def test_save_stores_text_at_project_root_and_existing_root_folder():
 def test_save_rejects_non_text_missing_project_and_missing_folder():
     with SessionLocal() as session:
         owner, project, thread = _setup(session)
-        for args in (
-            {"filename": "image.png", "content": "x"},
-            {"filename": "missing.md", "content": "x", "folder": "absent"},
-        ):
-            approval = issue_approval({"tool": "project_file.save", "arguments": args})
-            assert consume_approval(approval, approval["token"])
-            with pytest.raises(ToolValidationError):
-                execute_tool(session, "project_file.save", args, approval=approval, owner_id=owner.id,
-                             trusted_thread_id=thread.id, role="admin")
+        # A non-text filename is refused by the args model where the approval is issued.
+        with pytest.raises(ToolValidationError, match="invalid arguments for project_file.save"):
+            issue_approval({"tool": "project_file.save", "arguments": {"filename": "image.png", "content": "x"}})
+        # A missing folder is valid arguments, so the handler refuses it after the approval.
+        args = {"filename": "missing.md", "content": "x", "folder": "absent"}
+        approval = issue_approval({"tool": "project_file.save", "arguments": args})
+        assert consume_approval(approval, approval["token"])
+        with pytest.raises(ToolValidationError):
+            execute_tool(session, "project_file.save", args, approval=approval, owner_id=owner.id,
+                         trusted_thread_id=thread.id, role="admin")
         no_project_owner, _workspace, no_project_thread = _setup(session, "projectless", project=False)
         args = {"filename": "notes.md", "content": "x"}
         approval = _approval("project_file.save", args)
