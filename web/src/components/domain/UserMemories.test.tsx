@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { UserMemories } from "./UserMemories";
 
 afterEach(() => vi.restoreAllMocks());
@@ -135,5 +135,60 @@ describe("UserMemories", () => {
     ));
     await waitFor(() => expect(screen.queryByText("Usa el plan de octubre")).not.toBeInTheDocument());
     expect(screen.getByText("Prefiere mensajes breves")).toBeInTheDocument();
+  });
+
+  it("clears a failed delete error after a successful reload shows fresh rows", async () => {
+    let loads = 0;
+    const fetchMock = mockFetch((_, init) => {
+      if (init?.method === "DELETE") return new Response(JSON.stringify({ detail: "failure" }), { status: 500 });
+      loads += 1;
+      if (loads === 1) return new Response(JSON.stringify({ memories }), { status: 200 });
+      return new Response(JSON.stringify({
+        memories: [{ ...memories[0], id: 13, titulo: "Memoria fresca", contenido: "Recién cargada." }],
+      }), { status: 200 });
+    });
+    const { rerender } = render(<UserMemories />);
+
+    const row = await screen.findByText("Prefiere mensajes breves");
+    fireEvent.click(within(row.closest("article")!).getByRole("button", { name: "Eliminar" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("No pudimos eliminar esta memoria. Inténtalo nuevamente.");
+
+    rerender(<UserMemories refreshKey={1} />);
+
+    expect(await screen.findByText("Memoria fresca")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(fetchMock.mock.calls.filter(([input]) => String(input) === "/panel/api/assistant/memories")).toHaveLength(2);
+  });
+
+  it("keeps a delete error that failed while a reload was already in flight", async () => {
+    let loads = 0;
+    let failDelete: (() => void) | null = null;
+    let releaseReload: (() => void) | null = null;
+    mockFetch((_, init) => {
+      if (init?.method === "DELETE") {
+        return new Promise<Response>((resolve) => {
+          failDelete = () => resolve(new Response(JSON.stringify({ detail: "failure" }), { status: 500 }));
+        });
+      }
+      loads += 1;
+      if (loads === 1) return new Response(JSON.stringify({ memories }), { status: 200 });
+      return new Promise<Response>((resolve) => {
+        releaseReload = () => resolve(new Response(JSON.stringify({
+          memories: [{ ...memories[0], id: 13, titulo: "Memoria fresca", contenido: "Recién cargada." }],
+        }), { status: 200 }));
+      });
+    });
+    const { rerender } = render(<UserMemories />);
+    const row = await screen.findByText("Prefiere mensajes breves");
+
+    fireEvent.click(within(row.closest("article")!).getByRole("button", { name: "Eliminar" }));
+    rerender(<UserMemories refreshKey={1} />);
+    await act(async () => { failDelete?.(); });
+    expect(await screen.findByRole("alert")).toHaveTextContent("No pudimos eliminar esta memoria. Inténtalo nuevamente.");
+
+    await act(async () => { releaseReload?.(); });
+
+    expect(await screen.findByText("Memoria fresca")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("No pudimos eliminar esta memoria. Inténtalo nuevamente.");
   });
 });

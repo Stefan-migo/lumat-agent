@@ -175,5 +175,5 @@ def assistant_memory_delete(
         logger.exception("assistant memory delete failed for memory %s", memory_id)
         raise HTTPException(status_code=500, detail="failed to delete memory")
     # After the commit: a client that refetches on the signal must see the deletion.
-    publish_sidebar_change("memories", project_slug)
+    publish_sidebar_change("memories", project_slug, recipient=current.id)
     return Response(status_code=204)
