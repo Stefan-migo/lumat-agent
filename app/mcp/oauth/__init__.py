@@ -11,6 +11,9 @@ Routes, and no more:
   document advertises, so discovery and routing cannot drift apart.
 * `POST /oauth/token` — the token endpoint (`tokens.py`, T4): the authorization-code exchange with
   PKCE S256 and the rotating refresh grant, at `metadata.TOKEN_ENDPOINT_PATH`.
+* `POST /oauth/register` — RFC 7591 dynamic client registration (`register.py`, T18), at
+  `metadata.REGISTRATION_ENDPOINT_PATH` and advertised by the RFC 8414 document only while
+  `MCP_DCR_ENABLED` is on.
 
 The protected path (`app.mcp.MCP_PATH`) is **not** here. It belongs to
 `app/mcp/server.py`, the Streamable HTTP transport, which answers its own RFC 9728 `401` for an
@@ -36,13 +39,16 @@ from app.mcp.oauth.metadata import (
     authorization_server_metadata,
     protected_resource_metadata,
 )
+from app.mcp.oauth.register import router as register_router
 from app.mcp.oauth.tokens import router as tokens_router
 
 router = APIRouter(tags=["mcp-oauth"])
 
-# T3/T4: the two grant endpoints, mounted at the paths the metadata document advertises.
+# T3/T4/T18: the grant and registration endpoints, mounted at the paths the metadata document
+# advertises.
 router.include_router(authorize_router)
 router.include_router(tokens_router)
+router.include_router(register_router)
 
 
 @router.get(PROTECTED_RESOURCE_METADATA_PATH)

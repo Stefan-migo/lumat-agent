@@ -59,6 +59,12 @@ services:
       MCP_AUTHORIZATION_SERVER_URL: ${MCP_AUTHORIZATION_SERVER_URL:-}
       MCP_CLIENT_ID: ${MCP_CLIENT_ID:-}
       MCP_CLIENT_REDIRECT_URI: ${MCP_CLIENT_REDIRECT_URI:-}
+      # lumat-mcp S23: dynamic client registration. Both names are listed here for the same
+      # reason the block above exists (L33): a capability whose variables never reach the
+      # container is a capability that silently stays off, and `MCP_DCR_REDIRECT_HOSTS` empty
+      # means the allowlist accepts no host at all. Off by default.
+      MCP_DCR_ENABLED: ${MCP_DCR_ENABLED:-false}
+      MCP_DCR_REDIRECT_HOSTS: ${MCP_DCR_REDIRECT_HOSTS:-}
     networks:
       - internal
       - default
