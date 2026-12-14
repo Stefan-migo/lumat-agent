@@ -7,7 +7,7 @@ import { parsePanelPath, pathForRoute } from "../domain/panelRoutes";
 import { AgentChat } from "./AgentChat";
 import { AssistantWorkspace } from "./AssistantWorkspace";
 import { groupThreadsByDate } from "./threadDateGroups";
-import { writeWorkspaceTabs } from "../domain/assistantTabs";
+import { readWorkspaceTabState, writeWorkspaceTabs } from "../domain/assistantTabs";
 
 /** The classic assistant is opt-in since S1/T7: it is reached with `?modo=clasico`,
  *  so every test in this file asks for it through the same override a user would. */
@@ -1892,5 +1892,255 @@ describe("sidebar refresh after file and project changes (S2, T6)", () => {
 
     expect(await screen.findByRole("button", { name: "Contraer Operaciones Norte" })).toHaveAttribute("aria-expanded", "true");
     expect(screen.queryByText("Cargando proyectos")).not.toBeInTheDocument();
+  });
+});
+
+describe("S6 — varios hilos en pestañas", () => {
+  const projectRowFor = (id: number, slug: string, name: string) => ({ id, slug, name, purpose: name, status: "active" as const, created_at: null, updated_at: null });
+  const threadSummary = (id: number, title: string, proyecto: string): InternalChatThreadSummary => ({ id, title, proyecto, created_at: null, updated_at: null, run_status: null, approval_status: null, preview: null });
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  const policy = { available: [], opt_in_enabled: [], inherited: true };
+  // The shell turns `onThreadOpened` into a route change; the rendered surface has to
+  // follow the URL it announces, exactly as it does inside AppShell.
+  const navigateToThread = (id: number) => {
+    window.history.pushState({}, "", `/panel/app/chat?thread_id=${id}`);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  };
+
+  beforeEach(() => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
+    window.history.replaceState({}, "", "/panel/app/chat");
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    localStorage.clear();
+    window.history.replaceState({}, "", "/");
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1024 });
+  });
+
+  const mockWorkspaceApi = (threads: () => InternalChatThreadSummary[]) => vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = String(input);
+    if (url === "/panel/api/projects") return json({ projects: [projectRowFor(1, "general", "General"), projectRowFor(5, "ops", "Operaciones")] });
+    if (url.startsWith("/panel/api/chat/threads?")) {
+      const proyecto = new URL(url, "http://localhost").searchParams.get("proyecto");
+      const all = threads();
+      return json({ threads: proyecto ? all.filter((thread) => thread.proyecto === proyecto) : all });
+    }
+    const threadMatch = url.match(/\/panel\/api\/chat\/threads\/(\d+)$/);
+    if (threadMatch) {
+      const id = Number(threadMatch[1]);
+      const found = threads().find((thread) => thread.id === id);
+      return json({ thread: { id, proyecto: found?.proyecto ?? "general", status: "open" }, messages: [] });
+    }
+    if (url.endsWith("/tool-policy")) return json(policy);
+    if (url.endsWith("/active-runs")) return json({ active_runs: [] });
+    if (url.endsWith("/files")) return json({ files: [] });
+    if (url.endsWith("/folders")) return json({ folders: [] });
+    if (url.includes("/kb?")) return json({ docs: [] });
+    if (url.includes("/resources")) return json({ resources: { project_files: [], skills: [] }, available: { project_files: [], skills: [] }, inherited: true });
+    return json({});
+  });
+
+  const twoThreadTabs = [
+    { kind: "thread" as const, threadId: 1, projectSlug: "ops" },
+    { kind: "thread" as const, threadId: 2, projectSlug: "general" },
+  ];
+  const twoThreads = () => [threadSummary(1, "Hilo uno", "ops"), threadSummary(2, "Hilo dos", "general")];
+
+  it("opens two threads of different projects and one more of the same project from the simple rail", async () => {
+    const threads: InternalChatThreadSummary[] = [];
+    let nextId = 42;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/panel/api/projects") return json({ projects: [projectRowFor(1, "general", "General"), projectRowFor(5, "ops", "Operaciones")] });
+      if (url === "/panel/api/chat/threads" && init?.method === "POST") {
+        const slug = JSON.parse(String(init.body)).proyecto as string;
+        const id = nextId++;
+        const title = id === 42 ? "Hilo de Operaciones" : id === 43 ? "Hilo de General" : "Hilo nuevo de General";
+        threads.push(threadSummary(id, title, slug));
+        return json({ thread: { id, proyecto: slug, status: "open" }, messages: [] }, 201);
+      }
+      if (url.startsWith("/panel/api/chat/threads?")) {
+        const proyecto = new URL(url, "http://localhost").searchParams.get("proyecto");
+        return json({ threads: proyecto ? threads.filter((thread) => thread.proyecto === proyecto) : threads });
+      }
+      const threadMatch = url.match(/\/panel\/api\/chat\/threads\/(\d+)$/);
+      if (threadMatch) {
+        const id = Number(threadMatch[1]);
+        return json({ thread: { id, proyecto: threads.find((thread) => thread.id === id)?.proyecto ?? "general", status: "open" }, messages: [] });
+      }
+      if (url.endsWith("/tool-policy")) return json(policy);
+      if (url.endsWith("/active-runs")) return json({ active_runs: [] });
+      if (url.endsWith("/files")) return json({ files: [] });
+      if (url.endsWith("/folders")) return json({ folders: [] });
+      if (url.includes("/kb?")) return json({ docs: [] });
+      if (url.includes("/resources")) return json({ resources: { project_files: [], skills: [] }, available: { project_files: [], skills: [] }, inherited: true });
+      return json({});
+    });
+
+    render(<AgentChat role="operador" userId={9} onThreadOpened={navigateToThread} />);
+
+    // The operator's default surface is simple mode: no ?modo override anywhere here.
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Iniciar conversación en Operaciones" }));
+    await waitFor(() => expect(window.location.search).toContain("thread_id=42"));
+    const firstNav = await screen.findByRole("navigation", { name: "Pestañas abiertas" });
+    expect(within(firstNav).getByRole("button", { name: "Hilo de Operaciones" })).toHaveAttribute("aria-current", "page");
+
+    // A second thread in another project keeps the first tab open.
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Iniciar conversación en General" }));
+    await waitFor(() => expect(window.location.search).toContain("thread_id=43"));
+    await within(screen.getByRole("navigation", { name: "Pestañas abiertas" })).findByRole("button", { name: "Hilo de General" });
+    const secondNav = screen.getByRole("navigation", { name: "Pestañas abiertas" });
+    expect(within(secondNav).getByRole("button", { name: "Hilo de Operaciones" })).toBeInTheDocument();
+    expect(within(secondNav).getByRole("button", { name: "Hilo de General" })).toHaveAttribute("aria-current", "page");
+
+    // The rail's section header starts a conversation too, and a thread of the same
+    // project is its own tab.
+    await userEvent.setup().click(screen.getByRole("button", { name: "Nueva conversación" }));
+    await waitFor(() => expect(window.location.search).toContain("thread_id=44"));
+    await within(screen.getByRole("navigation", { name: "Pestañas abiertas" })).findByRole("button", { name: "Hilo nuevo de General" });
+    const thirdNav = screen.getByRole("navigation", { name: "Pestañas abiertas" });
+    for (const label of ["Hilo de Operaciones", "Hilo de General", "Hilo nuevo de General"]) {
+      expect(within(thirdNav).getByRole("button", { name: label })).toBeInTheDocument();
+    }
+    expect(within(thirdNav).getByRole("button", { name: "Hilo nuevo de General" })).toHaveAttribute("aria-current", "page");
+    // Tab select and tab close are always-present buttons, never hover-revealed.
+    for (const label of ["Hilo de Operaciones", "Hilo de General", "Hilo nuevo de General"]) {
+      expect(within(thirdNav).getByRole("button", { name: `Cerrar pestaña ${label}` })).toBeInTheDocument();
+    }
+  });
+
+  it("keeps each tab's composer draft when switching between them", async () => {
+    writeWorkspaceTabs(9, twoThreadTabs, twoThreadTabs[0]);
+    window.history.replaceState({}, "", "/panel/app/chat?thread_id=1");
+    mockWorkspaceApi(twoThreads);
+
+    render(<AgentChat role="operador" userId={9} onThreadOpened={navigateToThread} />);
+
+    const tabs = () => within(screen.getByRole("navigation", { name: "Pestañas abiertas" }));
+    expect(await screen.findByLabelText("Mensaje")).toBeInTheDocument();
+    await userEvent.setup().type(screen.getByLabelText("Mensaje"), "borrador del hilo uno");
+
+    await userEvent.setup().click(tabs().getByRole("button", { name: "Hilo dos" }));
+    await waitFor(() => expect(window.location.search).toContain("thread_id=2"));
+    expect(await screen.findByLabelText("Mensaje")).toHaveValue("");
+    await userEvent.setup().type(screen.getByLabelText("Mensaje"), "borrador del hilo dos");
+
+    await userEvent.setup().click(tabs().getByRole("button", { name: "Hilo uno" }));
+    await waitFor(() => expect(window.location.search).toContain("thread_id=1"));
+    expect(await screen.findByLabelText("Mensaje")).toHaveValue("borrador del hilo uno");
+
+    await userEvent.setup().click(tabs().getByRole("button", { name: "Hilo dos" }));
+    await waitFor(() => expect(window.location.search).toContain("thread_id=2"));
+    expect(await screen.findByLabelText("Mensaje")).toHaveValue("borrador del hilo dos");
+  });
+
+  it("restores two distinct threads from localStorage without merging them into one", async () => {
+    writeWorkspaceTabs(9, twoThreadTabs, twoThreadTabs[1]);
+    window.history.replaceState({}, "", "/panel/app/chat?thread_id=2");
+    mockWorkspaceApi(twoThreads);
+
+    const first = render(<AgentChat role="operador" userId={9} onThreadOpened={navigateToThread} />);
+    const nav = await screen.findByRole("navigation", { name: "Pestañas abiertas" });
+    expect(within(nav).getByRole("button", { name: "Hilo uno" })).toBeInTheDocument();
+    expect(within(nav).getByRole("button", { name: "Hilo dos" })).toHaveAttribute("aria-current", "page");
+    expect(readWorkspaceTabState(9).tabs).toEqual(twoThreadTabs);
+
+    first.unmount();
+    window.history.replaceState({}, "", "/panel/app/chat?thread_id=1");
+    render(<AgentChat role="operador" userId={9} onThreadOpened={navigateToThread} />);
+
+    const restored = await screen.findByRole("navigation", { name: "Pestañas abiertas" });
+    expect(within(restored).getByRole("button", { name: "Hilo uno" })).toHaveAttribute("aria-current", "page");
+    expect(within(restored).getByRole("button", { name: "Hilo dos" })).toBeInTheDocument();
+    expect(readWorkspaceTabState(9).tabs.map((tab) => tab.kind === "thread" ? tab.threadId : null)).toEqual([1, 2]);
+  });
+
+  it("selects the neighbour when the active tab closes and keeps the active one when another closes", async () => {
+    const threeTabs = [
+      { kind: "thread" as const, threadId: 1, projectSlug: "ops" },
+      { kind: "thread" as const, threadId: 2, projectSlug: "general" },
+      { kind: "thread" as const, threadId: 3, projectSlug: "ops" },
+    ];
+    writeWorkspaceTabs(9, threeTabs, threeTabs[2]);
+    window.history.replaceState({}, "", "/panel/app/chat?thread_id=3");
+    mockWorkspaceApi(() => [threadSummary(1, "Hilo uno", "ops"), threadSummary(2, "Hilo dos", "general"), threadSummary(3, "Hilo tres", "ops")]);
+
+    render(<AgentChat role="operador" userId={9} onThreadOpened={navigateToThread} />);
+    const nav = () => within(screen.getByRole("navigation", { name: "Pestañas abiertas" }));
+    expect(await screen.findByRole("button", { name: "Cerrar pestaña Hilo tres" })).toBeInTheDocument();
+
+    // Closing a background tab never steals the active thread.
+    await userEvent.setup().click(nav().getByRole("button", { name: "Cerrar pestaña Hilo uno" }));
+    expect(window.location.search).toContain("thread_id=3");
+    expect(nav().getByRole("button", { name: "Hilo tres" })).toHaveAttribute("aria-current", "page");
+    expect(nav().queryByRole("button", { name: "Hilo uno" })).not.toBeInTheDocument();
+
+    // Closing the active tab selects the neighbour and keeps that tab's own project.
+    await userEvent.setup().click(nav().getByRole("button", { name: "Cerrar pestaña Hilo tres" }));
+    await waitFor(() => expect(window.location.search).toContain("thread_id=2"));
+    expect(nav().getByRole("button", { name: "Hilo dos" })).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("button", { name: "Cerrar pestaña Hilo tres" })).not.toBeInTheDocument();
+  });
+
+  it("keeps a run visible after switching away from its tab and back", async () => {
+    writeWorkspaceTabs(9, twoThreadTabs, twoThreadTabs[0]);
+    window.history.replaceState({}, "", "/panel/app/chat?thread_id=1");
+    const runId = "run-a";
+    const streamUrl = `/panel/api/chat/threads/1/stream?run_id=${runId}`;
+    const threadMessages: Record<number, Array<Record<string, unknown>>> = { 1: [], 2: [] };
+    const streamResponse = () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: "response", thread_id: 1, run_id: runId, sequence: 0, content: "Avanzando en el hilo A" })}\n\n`));
+      },
+    }), { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/panel/api/projects") return json({ projects: [projectRowFor(1, "general", "General"), projectRowFor(5, "ops", "Operaciones")] });
+      if (url.startsWith("/panel/api/chat/threads?")) return json({ threads: twoThreads() });
+      if (url === streamUrl) return streamResponse();
+      if (url === "/panel/api/chat/threads/1/messages" && init?.method === "POST") {
+        const message = { id: 501, thread_id: 1, author: "operador", content: JSON.parse(String(init.body)).content, status: "processing", assistant_metadata: { run_id: runId }, created_at: new Date().toISOString() };
+        threadMessages[1] = [message];
+        return json({ message });
+      }
+      const threadMatch = url.match(/\/panel\/api\/chat\/threads\/(\d+)$/);
+      if (threadMatch) {
+        const id = Number(threadMatch[1]);
+        const found = twoThreads().find((thread) => thread.id === id);
+        const messages = threadMessages[id] ?? [];
+        const activeRun = messages.some((message) => message.status === "processing") ? runId : null;
+        return json({ thread: { id, proyecto: found?.proyecto ?? "general", status: "open", active_run_id: activeRun }, messages });
+      }
+      if (url.endsWith("/tool-policy")) return json(policy);
+      if (url.endsWith("/active-runs")) return json({ active_runs: [] });
+      if (url.endsWith("/files")) return json({ files: [] });
+      if (url.endsWith("/folders")) return json({ folders: [] });
+      if (url.includes("/kb?")) return json({ docs: [] });
+      if (url.includes("/resources")) return json({ resources: { project_files: [], skills: [] }, available: { project_files: [], skills: [] }, inherited: true });
+      return json({});
+    });
+
+    render(<AgentChat role="operador" userId={9} onThreadOpened={navigateToThread} />);
+    const tabs = () => within(screen.getByRole("navigation", { name: "Pestañas abiertas" }));
+
+    const composer = await screen.findByLabelText("Mensaje");
+    await userEvent.setup().type(composer, "hola hilo A");
+    await userEvent.setup().click(screen.getByRole("button", { name: "Enviar" }));
+    expect(await screen.findByText("Avanzando en el hilo A")).toBeInTheDocument();
+
+    await userEvent.setup().click(tabs().getByRole("button", { name: "Hilo dos" }));
+    await waitFor(() => expect(window.location.search).toContain("thread_id=2"));
+    await waitFor(() => expect(screen.queryByText("Avanzando en el hilo A")).not.toBeInTheDocument());
+    expect(await screen.findByLabelText("Mensaje")).toBeInTheDocument();
+
+    await userEvent.setup().click(tabs().getByRole("button", { name: "Hilo uno" }));
+    await waitFor(() => expect(window.location.search).toContain("thread_id=1"));
+
+    // The run of tab A is still visible after coming back: the surface reattaches to
+    // the persisted run instead of showing an idle thread.
+    expect(await screen.findByText("Avanzando en el hilo A")).toBeInTheDocument();
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([input]) => String(input) === streamUrl)).toHaveLength(2));
   });
 });

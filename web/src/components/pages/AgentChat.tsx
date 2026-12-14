@@ -394,6 +394,16 @@ type ReferenceKind = "attachment" | "artifact" | "project";
 export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: AgentChatProps) {
   const assistantMode = resolveAssistantMode(role);
   const simpleMode = assistantMode === "simple";
+  // S6 (T9): the shell re-renders this page on a route change, but the page follows the
+  // URL by itself too. Switching workspace tabs dispatches `popstate` and the active
+  // thread is read from the URL, so without this listener a page mounted outside the
+  // shell would keep painting the previous tab.
+  const [, setRouteRevision] = useState(() => globalThis.location.search);
+  useEffect(() => {
+    const onPopState = () => setRouteRevision(globalThis.location.search);
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
   const requestedProject = new URLSearchParams(globalThis.location.search).get("proyecto") || undefined;
   const requestedId =
     threadId ??
@@ -401,7 +411,21 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   const humanAuthorLabel = roleLabels[role];
   const [thread, setThread] = useState<InternalChatThread | null>(null);
   const [messages, setMessages] = useState<InternalChatMessage[]>([]);
-  const [content, setContent] = useState("");
+  // S6 (T9): the composer draft belongs to the tab that names the thread, never to the
+  // page. Each open thread keeps its own text here, so switching tabs shows that thread's
+  // draft and never carries the previous one over. The map lives as long as the page,
+  // which is exactly as long as the tabs themselves; a reload starts clean.
+  const draftTabKey = requestedId ?? 0;
+  const [drafts, setDrafts] = useState<Record<number, string>>({});
+  const content = drafts[draftTabKey] ?? "";
+  const setContent = (value: string | ((current: string) => string)) => {
+    setDrafts((current) => {
+      const previous = current[draftTabKey] ?? "";
+      const next = typeof value === "function" ? value(previous) : value;
+      if (next === previous) return current;
+      return { ...current, [draftTabKey]: next };
+    });
+  };
   const [loading, setLoading] = useState(true);
   const [processing, setProcessing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -548,6 +572,25 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
     setProcessing(false);
     setStream("");
     setRecoverable(false);
+    // S6 (T9): the surface is reused across tabs, so nothing a thread held in memory may
+    // survive into the next one: errors, dragged references, pending selections, previews
+    // and the previous run's plan, approval and evidence all belong to their own thread.
+    setError(null);
+    setStopping(false);
+    setStopMessage(null);
+    setReferences([]);
+    setSelectedAttachmentIds([]);
+    setPreviewAttachment(null);
+    setProjectPickerOpen(false);
+    setUploading(false);
+    setAttachmentDeletingId(null);
+    setArtifactDownloadErrors({});
+    setProjectActionError(null);
+    setHandoff(null);
+    setPlan(null);
+    setApproval(null);
+    setEvidence([]);
+    setMessagesExpanded(false);
     const request = requestedId
       ? getChatThread(requestedId)
       : requestedProject
@@ -1413,6 +1456,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
               {references.length ? <ul className="assistant-chat__references" aria-label="Referencias del mensaje">{references.map((item) => <li key={`${item.kind}-${item.id}`} className="assistant-chat__reference"><Icon icon={item.kind === "artifact" ? Download : item.kind === "project" ? Folder : Paperclip} size="sm" /><span>{item.filename}</span><button type="button" aria-label={`Quitar referencia ${item.filename}`} onClick={() => setReferences((current) => current.filter((ref) => !(ref.kind === item.kind && ref.id === item.id)))}><Icon icon={X} size="sm" /></button></li>)}</ul> : null}
               <input className="assistant-chat__file-picker" id="assistant-chat-file-picker" aria-label="Adjuntar archivo" type="file" accept="image/*,.pdf,.csv,.txt,.docx,.xlsx,.md" onChange={handleAttachmentChange} disabled={!thread || isRunActive || uploading || blockedByStoredTools} />
               <Textarea
+                key={draftTabKey}
                 label="Mensaje"
                 value={content}
                 onChange={(event) => {

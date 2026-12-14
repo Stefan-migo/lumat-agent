@@ -22,7 +22,7 @@ import { Textarea } from "../primitives/Textarea";
 import { Avatar } from "../primitives/Avatar";
 import { projectStatusLabel, projectStatusTone } from "../shared/toneMaps";
 import { pathForRoute } from "../domain/panelRoutes";
-import { ARCHIVED_PROJECT_NOTE, mergeWorkspaceTabs, preserveAssistantModeParam, readWorkspaceTabState, resolveAssistantMode, GENERAL_PROJECT_SLUG, workspaceTabIdentity, writeWorkspaceTabs } from "../domain/assistantTabs";
+import { ARCHIVED_PROJECT_NOTE, mergeWorkspaceTabs, preserveAssistantModeParam, readWorkspaceTabState, resolveAssistantMode, GENERAL_PROJECT_SLUG, withThreadTab, workspaceTabIdentity, writeWorkspaceTabs } from "../domain/assistantTabs";
 import type { AssistantMode, WorkspaceTab } from "../domain/assistantTabs";
 import { assistantFileIcon } from "./assistantFileIcon";
 import { ProjectDeletionConfirmation, ProjectsPage } from "./ProjectsPage";
@@ -297,7 +297,8 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
   // falling back to `selectedProject` (which ends in `?? projects[0]`) made the
   // header keep showing an arbitrary project whenever "General" was selected.
   const headerProjectName = activeProjectSlug === "default" ? "General" : (activeProject?.name ?? selectedProject?.name ?? "General");
-  const activeThread = [...threads, ...defaultThreads.threads, ...Object.values(projectThreads).flatMap((entry) => entry.threads)].find((thread) => thread.id === activeThreadId);
+  const findKnownThread = (id: number) => [...threads, ...defaultThreads.threads, ...Object.values(projectThreads).flatMap((entry) => entry.threads)].find((thread) => thread.id === id);
+  const activeThread = findKnownThread(activeThreadId ?? 0);
   const toggleContextSection = (id: string) => setContextSections((current) => ({ ...current, [id]: !(current[id] ?? false) }));
   const visibleProjects = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
@@ -375,11 +376,25 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     void refreshThreads();
   }, [activeThreadId, loadThreadTabs, refreshThreads]);
 
+  // S6 (T9): opening a thread — from the rail, the history or a deep link — adds its
+  // own tab without dropping the others, and records the project it belongs to as
+  // soon as its own summary answers. The thread id is the identity, so two threads of
+  // the same project are two tabs, never one; and the project comes from the active
+  // thread's own summary, never from whichever thread happens to be loaded.
+  const activeThreadProject = findKnownThread(activeThreadId ?? 0)?.proyecto;
   useEffect(() => {
-    if (loadThreadTabs && activeThreadId) {
-      setOpenTabs((current) => current.some((tab) => tab.kind === "thread" && tab.threadId === activeThreadId) ? current : [...current, { kind: "thread", threadId: activeThreadId }]);
-    }
-  }, [activeThreadId, loadThreadTabs]);
+    if (!loadThreadTabs || !activeThreadId) return;
+    setOpenTabs((current) => {
+      const next = withThreadTab(current, activeThreadId, activeThreadProject);
+      const unchanged = next.length === current.length && next.every((tab, index) => {
+        const before = current[index];
+        if (tab.kind !== before.kind) return false;
+        if (tab.kind !== "thread" || before.kind !== "thread") return true;
+        return tab.threadId === before.threadId && tab.projectSlug === before.projectSlug;
+      });
+      return unchanged ? current : next;
+    });
+  }, [activeThreadId, activeThreadProject, loadThreadTabs]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -440,20 +455,24 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     ? simpleThreadList
     : { state: "loading" as SimpleThreadState, threads: [] as InternalChatThreadSummary[] };
 
-  const navigateToThread = (threadId: number, projectSlug = routeProjectSlug) => {
-    setOpenTabs((current) => current.some((tab) => tab.kind === "thread" && tab.threadId === threadId) ? current : [...current, { kind: "thread", threadId }]);
+  const navigateToThread = (threadId: number, projectSlug?: string) => {
+    // The thread's own project wins over whatever the caller passed, and an unknown
+    // project stays unnamed instead of inheriting the currently open tab's (S6).
+    const ownProject = findKnownThread(threadId)?.proyecto ?? projectSlug;
+    setOpenTabs((current) => withThreadTab(current, threadId, ownProject));
     window.history.pushState({}, "", preserveAssistantModeParam(pathForRoute({
       view: "chat",
-      ...(projectSlug ? { projectSlug } : {}),
+      ...(ownProject ? { projectSlug: ownProject } : {}),
       threadId,
     })));
     window.dispatchEvent(new PopStateEvent("popstate"));
   };
 
   const navigateToTab = (tab: WorkspaceTab, replace = false) => {
-    const thread = tab.kind === "thread" ? [...threads, ...defaultThreads.threads, ...Object.values(projectThreads).flatMap((entry) => entry.threads)].find((item) => item.id === tab.threadId) : undefined;
+    const thread = tab.kind === "thread" ? findKnownThread(tab.threadId) : undefined;
+    const tabProject = tab.kind === "thread" ? tab.projectSlug ?? thread?.proyecto : undefined;
     const target = tab.kind === "thread"
-      ? pathForRoute({ view: "chat", ...((thread?.proyecto ?? routeProjectSlug) ? { projectSlug: thread?.proyecto ?? routeProjectSlug } : {}), threadId: tab.threadId })
+      ? pathForRoute({ view: "chat", ...(tabProject ? { projectSlug: tabProject } : {}), threadId: tab.threadId })
       : tab.kind === "context"
         ? pathForRoute({ view: "chat", contextProjectSlug: tab.projectSlug })
         : pathForRoute({ view: "chat", historyProjectSlug: tab.projectSlug });
@@ -477,7 +496,11 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     setOpenTabs(remaining);
     const active = tab.kind === "thread" ? tab.threadId === activeThreadId : tab.kind === "context" ? tab.projectSlug === activeContextSlug : tab.projectSlug === activeHistorySlug;
     if (!active) return;
-    if (remaining.length) navigateToTab(remaining[remaining.length - 1]);
+    // The simple surface renders thread tabs only, so it never follows a classic
+    // context or history tab it cannot show. Closing a tab only detaches the view:
+    // a run in it keeps going on the server and stays reachable from the history.
+    const candidates = simpleMode ? remaining.filter((candidate) => candidate.kind === "thread") : remaining;
+    if (candidates.length) navigateToTab(candidates[candidates.length - 1]);
     else {
       setActiveTab(null);
       window.history.pushState({}, "", preserveAssistantModeParam(pathForRoute({ view: "chat" })));
@@ -624,6 +647,10 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
   };
 
   const paneStateClass = `${projectsVisible ? " assistant-workspace--projects-visible" : " assistant-workspace--projects-collapsed"}${contextVisible ? " assistant-workspace--context-visible" : " assistant-workspace--context-collapsed"}`;
+  // S6 (T9): the tab bar reaches the simple surface too — the operator's default. Thread
+  // tabs are the same workspace tabs in both modes; context and history tabs are classic
+  // navigation and stay out of the simple surface.
+  const visibleTabs = simpleMode ? openTabs.filter((tab) => tab.kind === "thread") : openTabs;
 
   return (
     <div
@@ -909,7 +936,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
             return <><header><h3>Agentes <span className="assistant-workspace__agent-count">{agentTabs.length}</span></h3><button type="button" className="assistant-workspace__agents-toggle" aria-label={agentsExpanded ? "Contraer Agentes" : "Expandir Agentes"} aria-expanded={agentsExpanded} onClick={() => setAgentsExpanded((expanded) => !expanded)}><Icon icon={agentsExpanded ? ChevronDown : ChevronRight} size="sm" /></button></header>
           {agentsExpanded ? <>
           {agentTabs.length === 0 ? <p className="assistant-workspace__agents-empty">No hay agentes activos</p> : <ul>{agentTabs.map(({threadId: id}) => {
-            const thread = [...threads, ...defaultThreads.threads, ...Object.values(projectThreads).flatMap((entry) => entry.threads)].find((item) => item.id === id);
+            const thread = findKnownThread(id);
             const run = activeRuns.runs.find((item) => item.thread_id === id);
             const slug = thread?.proyecto ?? run?.proyecto ?? (id === activeThreadId ? activeProjectSlug : undefined);
             const projectName = slug === "default" ? projects.find((project) => project.slug === slug)?.name ?? "General" : slug ? projects.find((project) => project.slug === slug)?.name ?? slug : "—";
@@ -954,9 +981,9 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
       </Dialog>
 
       <section className="assistant-workspace__thread" aria-label="Área del hilo">
-        {!simpleMode && openTabs.length > 0 ? <nav className="assistant-workspace__thread-tabs" aria-label="Pestañas abiertas">
+        {visibleTabs.length > 0 ? <nav className="assistant-workspace__thread-tabs" aria-label="Pestañas abiertas">
           <div className="assistant-workspace__thread-tab-list">
-            {openTabs.map((tab) => {
+            {visibleTabs.map((tab) => {
               if (tab.kind === "context") {
                 const project = projects.find((item) => item.slug === tab.projectSlug);
                 const active = tab.projectSlug === activeContextSlug;
@@ -975,12 +1002,22 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
                 </div>;
               }
               const id = tab.threadId;
-              const thread = [...threads, ...defaultThreads.threads, ...Object.values(projectThreads).flatMap((entry) => entry.threads)].find((item) => item.id === id);
+              const thread = findKnownThread(id);
+              const label = threadTitles[id] ?? thread?.title ?? "Sin título";
               return <div className="assistant-workspace__thread-tab" key={id} data-active={id === activeThreadId}>
-                <button type="button" aria-current={id === activeThreadId ? "page" : undefined} onClick={() => navigateToThread(id, thread?.proyecto)}>
-                  {threadTitles[id] ?? thread?.title ?? "Sin título"}
+                <button type="button" className="assistant-workspace__thread-tab-select" aria-current={id === activeThreadId ? "page" : undefined} onClick={() => navigateToTab(tab)}>
+                  {label}
                 </button>
-                <Menu
+                {/* Select and close are always-present buttons so both stay reachable
+                    by keyboard and touch, never hover-revealed (S6). */}
+                <button
+                  type="button"
+                  className="assistant-workspace__thread-tab-close"
+                  aria-label={`Cerrar pestaña ${label}`}
+                  title={`Cerrar pestaña ${label}`}
+                  onClick={() => closeTab(tab)}
+                ><Icon icon={X} size="sm" /></button>
+                {simpleMode ? null : <Menu
                   label={`Acciones de ${thread?.title || "hilo"}`}
                   trigger="icon"
                   items={[{ value: "rename", label: "Renombrar", icon: Pencil }, { value: "export", label: "Exportar conversación", icon: Download }, { value: "close", label: "Cerrar pestaña", icon: X }, { value: "delete", label: "Eliminar hilo", icon: Trash2, tone: "danger" }]}
@@ -991,7 +1028,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
                     else if (value === "close") closeTab(tab);
                     else setDeleteTarget({ id, title: thread?.title ?? null });
                   }}
-                />
+                />}
               </div>;
             })}
           </div>

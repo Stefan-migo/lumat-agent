@@ -57,16 +57,27 @@ lista tanto la memoria de la persona como las memorias del proyecto activo, sin 
 
 ## Tasks
 
-- T1 → S1 · error de herramienta como evidencia + un reintento acotado en el loop.
-- T2 → S1 · digest de aprobación sobre los argumentos exactos ejecutados.
-- T3 → S3, S5 · tabla herramienta → aprobación; `project_file.*`, `artifact.*`, `memory.*` sin pausa.
-- T4 → S4 · tarjeta de aprobación legible (markdown, campos, truncado con indicador).
-- T5 → S7 · una llamada para crear/actualizar (rango/append en `project_file.update`).
-- T6 → S2 · invalidación del sidebar tras cambios de archivos y proyectos.
-- T7 → S8 · ⋮ (renombrar/eliminar) y «iniciar conversación» en el riel simple.
-- T8 → S9 · endpoint y sección de memoria de proyectos.
-- T9 → S6 · pestañas con varios hilos, con estado preservado.
-- T10 → verificación: `bash scripts/test.sh quick` por unidad, gate de frontend, `full` al cierre.
+- T1 → S1 · error de herramienta como evidencia + un reintento acotado en el loop · `4796673ef`
+- T2 → S1 · digest de aprobación sobre los argumentos exactos ejecutados · `ad1a8a4f9`
+- T3 → S3, S5 · tabla herramienta → aprobación; `project_file.*`, `artifact.*`, `memory.*` sin pausa · `5e937b9de`
+- T4 → S4 · tarjeta de aprobación legible (markdown, campos, truncado con indicador) · `b452cfd6e`
+- T5 → S7 · una llamada para crear/actualizar (`replacements` en `project_file.update`) · `4684bdbb3`
+- T6 → S2 · invalidación del sidebar tras cambios de archivos y proyectos · `344e4918c`
+- T7 → S8 · ⋮ (renombrar/eliminar) y «iniciar conversación» en el riel simple · `b452cfd6e`
+- T8 → S9 · endpoint y sección de memoria de proyectos · `bd02a90b2`
+- T9 → S6 · pestañas con varios hilos, con estado preservado · commit siguiente a `bd02a90b2`
+- T10 → verificación: `bash scripts/test.sh quick` por unidad, gate de frontend, `full` al cierre ·
+  **BLOQUEADO**: el worktree no tiene `infra/.env` y la política de seguridad bloquea su lectura o copia.
+  Sin base de test no corren los tiers `db` ni el `full` que `scripts/test.sh shape` ya exige en esta
+  rama (cambios en `agent/prompts/*` y `agent/personas/*`). Lo resuelve el owner con
+  `cp ../lumat-agent/infra/.env infra/.env && bash infra/test-db.sh up`.
+
+### Forma de entrega
+
+La rama acumula ~3000 líneas en 7 commits, muy por encima de la rebanada revisable de ~400. Al publicar,
+partir en PRs encadenados por unidad: (1) T3+T1+T2 — aprobaciones y errores; (2) T4+T7 — superficies del
+panel; (3) T5 — una llamada para escribir; (4) T6 — refresco del sidebar; (5) T8+T9 — memoria y pestañas.
+Cada uno es revisable por separado y los tres primeros ya no dependen entre sí.
 
 ## Log
 
@@ -84,3 +95,34 @@ L3 — decisión del owner sobre el umbral abierto del hallazgo #5, verbatim: «
 
 L4 — decisión de aislamiento del trabajo: un worktree por feature; este documento vive en
 `odd/asistente-hallazgos`.
+
+L5 — evidencia de verificación sin base. `bash scripts/test.sh quick` falla con 23-28 FAILED más
+4-9 ERROR, todos `psycopg.OperationalError ... port 5965 ... Connection refused`, en
+`test_routing_table.py`, `test_panel_memory_routes.py`, `test_conv_eval.py` y
+`test_conversations_import_cycle.py`. Control: los mismos archivos sobre una copia del commit base dan
+el mismo conteo exacto, así que ninguno es regresión de esta rama. El repo tiene tests que necesitan
+Postgres dentro de `tests/unit/`, así que el tier «sin base» también falla sin base.
+
+L6 — decisión de proceso (T3). Dos tests fuera de la superficie del writer pineaban la conducta que el
+owner cambió: `test_assistant_tools.py` afirmaba que `project_file.save`/`.update` estaban en
+`APPROVED_WRITE_ALLOWLIST`, y `test_assistant_guardrails_repair_probes.py` afirmaba que un plan de
+`project_file.save` pausaba. Se amplió la superficie y se actualizaron: mantenerlos verdes habría exigido
+una constante que miente. Se amplió también para alinear la prosa (`agent/personas/assistant.md`,
+`agent/skills/assistant/tools.md`), que seguía pidiendo una aprobación que el gate ya no emite.
+
+L7 — decisión de proceso (T6). La trama del sidebar se publicaba duck-typeando `RealtimeEnvelope` e
+importando la clave privada `_STAGED_EVENTS_KEY`. Se devolvió: `sidebar` es ahora un tipo del
+`Literal` compartido (`app/services/realtime.py:31`), el staging usa `stage_event`, y desapareció el
+cast `(event.type as string)` en el frontend.
+
+L8 — verificación bloqueada. El worktree no tiene `infra/.env` y la poliza de seguridad bloquea su
+lectura o copia. Sin base de test no corren `scripts/test.sh db ...` ni el `full` que `scripts/test.sh
+shape` exige en esta rama. La parte de backend de T8 (aislación de memorias por dueño) está escrita y
+con tests, pero NO ejecutada; es el hueco de verificación más serio al cierre de las tareas.
+
+L9 — defensa contra el lock. `uv run` sin `--frozen` reescribe `uv.lock` (una línea:
+`version 2026.12.3` → `2026.12.10`), que ya estaba desincronizado en el commit base. Se revirtió en
+cada ronda y se pide `uv run --frozen` a los writers.
+
+L10 — los writers no commitean; el parent commitea por unidad de trabajo. Todos los commits de esta rama
+son del parent sobre el árbol que dejó cada writer, con su verificación corrida aparte por el parent.

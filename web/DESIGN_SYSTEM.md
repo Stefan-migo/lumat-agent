@@ -420,6 +420,9 @@ The left pane is navigation; project actions live in menus.
 - Search starts as an icon-only trigger with an accessible name, focuses the field it reveals, clears an existing query with `Escape`, and folds the field away with a second `Escape`, returning focus to the trigger. `Escape` never hides an active filter, and leaving the field never clears it.
 - Under an expanded project, `Historial de hilos` is a disclosure row (`aria-expanded`, `aria-controls`, leading chevron) that reveals that project's threads without opening them. Its compact search filters only that project's threads and keeps its query while the node is collapsed.
 - With a fine pointer, a project row's two trailing actions appear on hover, on keyboard focus anywhere in the row, and while that project's menu is open, and their space stays reserved. Coarse-pointer devices show them always. They are never nested inside the row's expand button.
+- Open threads live in one tab bar above the thread surface, on both surfaces (`Pestañas abiertas`). A tab is one thread: its identity is the thread id, so two threads of the same project are two tabs, and each tab carries its own project context. Opening another thread — from a project row's new-conversation control, the section header's `Nueva conversación`, the history, or the tab bar's `+` — adds its tab without dropping the open ones. Context and history tabs remain classic-only navigation.
+- Selecting a tab and closing a tab are two always-present buttons per tab, never a hover-only affordance and never hidden at phone widths (the row scrolls sideways instead); focus has a visible ring and coarse pointers get the larger target. Closing only detaches the view: the run keeps going on the server and is still reachable from the history and from the shell's run notice, so a closed tab never orphans a run and never cancels it.
+- Switching tabs never carries one thread's state into another: the composer draft per tab, the tab's own project in the URL, and the per-thread view stay with their thread. A running thread is reattached from the persisted run when its tab is selected again instead of being shown as idle, and one mounted surface stays in the page, so a switch costs one thread read plus one SSE reconnect and the un-persisted UI state (selected attachments, dragged references, scroll position) starts over for that tab.
 - The approval card names each argument as its own field. Multi-line values render through the shared markdown renderer; objects and arrays render as labeled, pretty-printed data blocks; a long value clamps with a visible hidden-character count and a disclosure for the full value. Approve, reject and project-decision controls keep their existing behaviour.
 
 - The person who owns the pending plan approves or rejects it; the plan waits for that explicit action before execution.
@@ -439,6 +442,14 @@ falls back to the simple default.
   titles and empty states; `contexto` appears only in the project row menu's existing
   `Contexto y archivos` navigation entry. `proyecto` is part of this surface's vocabulary now:
   projects are organizational, not agent configuration.
+- The operator keeps several threads open in the same tab bar the classic view uses: it sits above
+  the conversation, lists the open thread tabs only (context and history tabs stay classic), and its
+  `+` starts another conversation in the selected project. `Iniciar conversación en <project>` on a
+  project row and the rail header's `Nueva conversación` both add a tab without dropping the open
+  ones. Each tab carries its own composer draft and its own project; closing a tab selects the
+  neighbour (or the empty state when it was the last one) and leaves any run running on the server,
+  reachable from the history. Tab select and tab close are ordinary buttons reachable by keyboard
+  and touch and are never hidden on the phone drawer widths.
 - The pane is one navigation block with three sections, in this order: `Hilos`, `Proyectos`, and the
   selected project's worktree, followed by the `Memoria` link. Each section names itself with its own
   `h3`; the pane is the same drawer the classic rail is, so on the drawer widths it carries a close
@@ -887,7 +898,9 @@ Known convergence work:
       tool-selection control, and keeps each project row's new-conversation control plus overflow menu
       (`Renombrar`, `Contexto y archivos`, `Eliminar proyecto`) reachable by keyboard and touch; an
       archived project's worktree is read-only and says so, and with it selected `Nueva conversación`
-      is disabled with its reason named beside it; `?modo=clasico` restores the classic view.
+      is disabled with its reason named beside it; open threads stay reachable as tabs in this mode
+      too, with the tab select and tab close controls operable without hover at phone widths;
+      `?modo=clasico` restores the classic view.
 - [ ] Dashboard metrics come from verified product data.
 - [ ] Emergency, handoff, reply-window, spend-limit, and permission states are explicit.
 - [ ] Raw backend state names are translated for users.
