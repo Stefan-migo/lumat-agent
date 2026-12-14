@@ -34,8 +34,9 @@ fuera del catálogo sigue rechazado con el mismo error que hoy.
 
 ## Tasks
 
-T1 | S1 | writer | por commit
-T2 | S2 | writer | por commit
+T1 | S1 | writer | aa5b88f1f + eeb12915b
+T2 | S2 | writer | 1f1c73108
+Doc | — | — | 4e6f8ffd0
 
 ## Log
 
@@ -61,3 +62,13 @@ con cada nombre). MCP: `app/mcp/adapter.py:53-86` llama `execute_tool` sin `whit
 global del rol cuando `whitelist is None`. Fix: pasar `allowed` como `whitelist` al adaptador y de
 ahí a `execute_tool`. Nota: `_TOOL_EVIDENCE_LIMIT = 12_000` (`budgets.py:9`) acota la evidencia; con
 42 tools el test de presupuesto ya proyecta ese tamaño y debe mantenerse verde.
+
+L4: Verificación y cierre del 15-12-2026. Verify independiente (mxnv9837-f-9iie): S1 y S2 PASS;
+encontró un bloqueante colateral en `tests/unit/test_probe_tool_fixtures.py` (faltaba el fixture de
+`settings.read` en `scripts/probe_assistant_tools.py`), corregido en eeb12915b junto con los
+defaults efectivos de las 4 claves sin SETTINGS_DEFAULTS (vía getters de runtime) y la mención en
+`agent/skills/assistant/tools.md`. Native review (RDD): aprobada y acknowledgeada, lineage
+review-3aa076d694796f7f; 2 sugerencias advisory de readability (default=str y formato key: JSON) y
+1 CRITICAL refutado por el refuter (R3-001 afirmaba tests pinneados sin actualizar; pasan). Full
+suite de cierre: `pytest tests/ -p no:warnings` → 5191 passed en 873.54s, exit 0 (log
+/tmp/gpX78pP0/full-fase1.log). Commits de la branch: 4e6f8ffd0, aa5b88f1f, 1f1c73108, eeb12915b.
