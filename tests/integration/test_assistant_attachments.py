@@ -468,3 +468,55 @@ def test_planner_inventory_id_resolves_through_view_image(monkeypatch, tmp_path)
         )
     assert result["status"] == "completed"
     assert result["result"]["image"]["filename"] == "foto.png"
+
+
+def test_allowed_attachment_accepts_browser_and_phone_recordings_as_audio():
+    assert allowed_attachment("dictado.webm", "audio/webm", 120) == "audio"
+    assert allowed_attachment("nota.ogg", "audio/ogg", 120) == "audio"
+    assert allowed_attachment("nota.m4a", "audio/mp4", 120) == "audio"
+    # A recording is not a document: the declared mime has to match the extension.
+    with pytest.raises(ValueError, match="unsupported"):
+        allowed_attachment("dictado.mp3", "text/plain", 120)
+
+
+def test_audio_attachment_enters_the_turn_as_its_transcript(monkeypatch, tmp_path):
+    from app.services import assistant_voice
+
+    source = tmp_path / "dictado.webm"
+    source.write_bytes(b"audio-bytes")
+    monkeypatch.setattr(assistant_voice, "audio_duration_seconds", lambda path: 3)
+    monkeypatch.setattr(assistant_voice.transcription, "transcribe_path", lambda path: "revisa el proyecto tukulpan")
+    attachment = type(
+        "Attachment", (),
+        {"kind": "audio", "stored_path": str(source), "filename": "dictado.webm", "id": 12},
+    )()
+
+    context = prepare_attachment_context([attachment])
+
+    assert len(context) == 1
+    assert context[0]["kind"] == "audio"
+    assert context[0]["filename"] == "dictado.webm"
+    assert "revisa el proyecto tukulpan" in context[0]["text"]
+    assert context[0]["transcript"] is True
+
+
+def test_an_untranscribable_audio_degrades_to_an_explicit_note(monkeypatch, tmp_path):
+    from app.services import assistant_voice
+
+    source = tmp_path / "roto.webm"
+    source.write_bytes(b"audio-bytes")
+
+    def boom(path):
+        raise assistant_voice.VoiceError("decode failed")
+
+    monkeypatch.setattr(assistant_voice, "transcribe_audio_file", boom)
+    attachment = type(
+        "Attachment", (),
+        {"kind": "audio", "stored_path": str(source), "filename": "roto.webm", "id": 13},
+    )()
+
+    context = prepare_attachment_context([attachment])
+
+    assert len(context) == 1
+    assert "roto.webm" in context[0]["text"]
+    assert context[0]["transcript"] is False

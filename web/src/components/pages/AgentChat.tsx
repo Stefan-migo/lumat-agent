@@ -21,10 +21,11 @@ import {
   streamChatEvents,
   setChatThreadProject,
   attachProjectFileToThread,
+  transcribeChatAudio,
   uploadAssistantAttachment,
   threadAttachmentContentUrl,
 } from "../../api";
-import { ArrowUp, Check, ChevronDown, Copy, Download, Folder, Paperclip, Plus, RotateCcw, Square, Wrench, X } from "lucide-react";
+import { ArrowUp, Check, ChevronDown, Copy, Download, Folder, Mic, Paperclip, Plus, RotateCcw, Square, Wrench, X } from "lucide-react";
 import { roleLabels } from "../../roleLabels";
 import type {
   AssistantApproval,
@@ -57,6 +58,7 @@ import { SearchInput } from "../primitives/SearchInput";
 import { AssistantWorkspace } from "./AssistantWorkspace";
 import { assistantFileIcon } from "./assistantFileIcon";
 import { useStickToBottom } from "../domain/useStickToBottom";
+import { useAudioRecorder } from "../../hooks/useAudioRecorder";
 import { ARCHIVED_PROJECT_NOTE, GENERAL_PROJECT_SLUG, resolveAssistantMode } from "../domain/assistantTabs";
 import "./AgentChat.css";
 
@@ -183,6 +185,18 @@ function ArgumentValue({ value }: { value: unknown }) {
   if (typeof value === "string") return <StringArgument value={value} />;
   if (typeof value === "object") return <StructuredArgument value={value} />;
   return <span className="assistant-chat__argument-scalar">{String(value)}</span>;
+}
+
+/** A dictation that fails is a sentence the operator can act on, never a bare status code:
+ *  413 is a recording past the server's limit, 422 is audio the model could not read, and
+ *  404 is a thread that no longer exists. */
+export function transcriptionErrorMessage(reason: unknown): string {
+  if (reason instanceof ApiError) {
+    if (reason.status === 413) return "La grabación es demasiado larga. Graba un audio más corto e inténtalo otra vez.";
+    if (reason.status === 422) return "No se pudo transcribir el audio. Inténtalo otra vez o escríbelo a mano.";
+    if (reason.status === 404) return "Este hilo ya no existe. Abre otra conversación e inténtalo de nuevo.";
+  }
+  return "No se pudo transcribir el audio. Inténtalo otra vez o escríbelo a mano.";
 }
 
 function resolveArtifactReferences(content: string, artifacts: AssistantArtifact[]) {
@@ -450,6 +464,11 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   const [downloadingArtifacts, setDownloadingArtifacts] = useState<number[]>([]);
   const [artifactDownloadErrors, setArtifactDownloadErrors] = useState<Record<number, string>>({});
   const [uploading, setUploading] = useState(false);
+  // Dictation (S1): the mic writes draft text into the composer. The two states below are
+  // the honest ones the operator needs — a request in flight and a failure that explains
+  // itself. The audio itself never becomes state.
+  const [transcribing, setTranscribing] = useState(false);
+  const [dictationError, setDictationError] = useState<string | null>(null);
   const [toolPolicy, setToolPolicy] = useState<ThreadToolPolicy | null>(null);
   const [toolPolicyLoading, setToolPolicyLoading] = useState(false);
   const [toolPolicyError, setToolPolicyError] = useState<string | null>(null);
@@ -1030,6 +1049,33 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
     void attach(file);
   };
 
+  /** The transcript is appended to the composer as editable draft text — never sent. An
+   *  existing draft is preserved and separated by one space, so dictation adds to what the
+   *  operator already wrote instead of replacing it. */
+  const transcribeDictation = async (file: File) => {
+    if (!thread) return;
+    setTranscribing(true);
+    setDictationError(null);
+    try {
+      const { text } = await transcribeChatAudio(thread.id, file);
+      const transcript = text.trim();
+      if (transcript) {
+        setContent((current) => current.trim() ? `${current.trimEnd()} ${transcript}` : transcript);
+      }
+    } catch (reason: unknown) {
+      setDictationError(transcriptionErrorMessage(reason));
+    } finally {
+      setTranscribing(false);
+    }
+  };
+  // Same negotiation and Spanish help text as the conversations composer, extracted into a
+  // hook instead of a third copy. `ConversationThread.tsx` keeps its inline version for now;
+  // migrating it is a recorded follow-up, not part of this task.
+  const dictation = useAudioRecorder({
+    onRecorded: (file) => void transcribeDictation(file),
+    onError: setDictationError,
+  });
+
   const changeProject = async (slug: string) => {
     if (!thread || simpleMode) return;
     setProjectActionLoading(true);
@@ -1485,6 +1531,23 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
                     <p className="assistant-chat__popover-footer">Solo lectura: estas herramientas aplican a este hilo.</p>
                   </div>
                 </Popover></div>}
+                {dictation.recording ? <div className="assistant-chat__dictation" role="group" aria-label="Dictado por micrófono">
+                  <span className="assistant-chat__dictation-timer" role="timer" aria-label="Tiempo de grabación">{Math.floor(dictation.seconds / 60)}:{String(dictation.seconds % 60).padStart(2, "0")}</span>
+                  <Button variant="secondary" aria-label="Cancelar grabación" onClick={dictation.cancel}>Cancelar</Button>
+                  <Button aria-label="Detener y transcribir" onClick={dictation.stop}><Icon icon={Square} size="sm" />Detener y transcribir</Button>
+                </div> : <button
+                  type="button"
+                  className="assistant-chat__dictate"
+                  aria-label="Dictar por micrófono"
+                  title={dictation.mime ? transcribing ? "Transcribiendo el dictado…" : "Dictar por micrófono" : "La grabación de audio no está disponible en este navegador."}
+                  aria-busy={transcribing || undefined}
+                  onClick={() => { setDictationError(null); void dictation.start(); }}
+                  disabled={!thread || processing || blockedByStoredTools || transcribing || !dictation.mime}
+                >
+                  <Icon icon={Mic} size="md" />
+                </button>}
+                {transcribing ? <span className="assistant-chat__dictation-status" role="status">Transcribiendo…</span> : null}
+                {!dictation.mime ? <span className="assistant-chat__dictation-help">La grabación de audio no está disponible en este navegador.</span> : null}
                 <button
                   type="button"
                   className="assistant-chat__send"
@@ -1496,6 +1559,7 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
                   <Icon icon={isRunActive ? Square : ArrowUp} size="md" />
                 </button>
               </div>
+              {dictationError ? <p className="assistant-chat__dictation-error" role="alert">{dictationError}</p> : null}
             </div>
             </div>
           </div>
