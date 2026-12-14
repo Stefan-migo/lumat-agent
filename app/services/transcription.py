@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import subprocess
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +10,7 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from app.models import MessageDirection, MessageType
+from app.services.audio_format import audio_duration_seconds
 from app.services.settings import (
     get_transcription_enabled,
     get_transcription_max_seconds,
@@ -53,25 +53,10 @@ def transcribe_path(path: str | Path, *, model_name: str | None = None) -> str:
     ).strip()
 
 
-def _audio_duration_seconds(path: str | Path) -> float:
-    """Read duration without decoding or truncating the audio."""
-    result = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(path),
-        ],
-        capture_output=True,
-        check=True,
-        text=True,
-        timeout=15,
-    )
-    return float(result.stdout.strip())
+# The probe itself lives with the other audio readers (app/services/audio_format.py), which is where
+# the assistant's dictation path also looks for it. The name stays here because the sweep and its
+# tests reach this module's attribute.
+_audio_duration_seconds = audio_duration_seconds
 
 
 def _record_untranscribed_attempt(message, reason: str) -> None:

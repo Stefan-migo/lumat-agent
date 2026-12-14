@@ -251,6 +251,15 @@ export const deleteThreadAttachment = (threadId: number, attachmentId: number): 
 export const sendChatMessage = (id: number, content: string, attachment_ids: number[] = [], sdb_requested?: boolean) => postJson<{ message: InternalChatMessage }> (`/panel/api/chat/threads/${id}/messages`, { content, attachment_ids, ...(sdb_requested ? { sdb_requested } : {}) });
 export const uploadAssistantAttachment = (id: number, file: File) => { const body = new FormData(); body.append('file', file); return apiFetch<{ attachment: AssistantAttachment }>(`/panel/api/chat/threads/${id}/attachments`, { method: 'POST', body }); };
 export const attachProjectFileToThread = (threadId: number, projectFileId: number) => postJson<{ attachment: AssistantAttachment }>(`/panel/api/chat/threads/${threadId}/attachments/from-project`, { project_file_id: projectFileId });
+/** Dictation (S1): the browser recording, transcribed by the local model the customer voice
+ *  notes already use. The audio is not persisted — only the text comes back, as an editable
+ *  draft for the composer. 413 is a recording that is too long or too large, 422 is audio the
+ *  model could not read, 404 is a thread that is no longer the operator's. */
+export const transcribeChatAudio = (threadId: number, file: File) => {
+  const body = new FormData();
+  body.append('audio', file);
+  return apiFetch<{ text: string }>(`/panel/api/chat/threads/${threadId}/transcribe`, { method: 'POST', body });
+};
 export const getChatThread = (id: number) => apiFetch<InternalChatResponse>(`/panel/api/chat/threads/${id}`);
 export const getThreadToolPolicy = (id: number) => apiFetch<ThreadToolPolicy>(`/panel/api/chat/threads/${id}/tool-policy`);
 export const getThreadResources = (id: number) => apiFetch<ThreadResources>(`/panel/api/chat/threads/${id}/resources`);
