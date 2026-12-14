@@ -93,6 +93,8 @@ class AssistantState(TypedDict, total=False):
     tool_result: dict | None
     tool_results: list[dict]
     tool_steps: int
+    # Set by `execute` on a failed tool step: one planner continuation is still allowed.
+    tool_failure_retryable: bool
     cap_reached: bool
     evidence: list[dict]
     status: str

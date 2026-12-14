@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.chat.assistant.graph import END, _after_cost_gate, _after_execute, _after_guardrails, _after_tool_loop, build_assistant_graph, run_assistant
+from app.chat.assistant.tools.registry import ToolExecutionError, ToolValidationError
 from app.chat.assistant.nodes import (
     MAX_ASSISTANT_TOOL_STEPS,
     _TOOL_EVIDENCE_LIMIT,
@@ -1230,7 +1231,8 @@ def test_failed_write_tool_remains_terminal_error(monkeypatch):
     result = execute(_tool_state(plan={**_tool_state()["plan"], "tool": "memory.write"}))
 
     assert result["status"] == "error"
-    assert result["response"] == "Tool execution failed: write failed"
+    assert result["response"].startswith("Tool execution failed: write failed")
+    assert "tool=memory.write" in result["response"]
 
 
 def test_legacy_cortex_state_does_not_filter_effective_tool_catalog():
@@ -1319,3 +1321,303 @@ def test_repeat_guard_leaves_a_repeated_write_to_its_own_gate():
     result = guardrails(state)
 
     assert result.get("execution_stall") is None
+
+
+# ---------------------------------------------------------------------------
+# T1 (S1): a failed tool step is evidence the assistant can act on, earns at
+# most one honest continuation inside the existing step budget, and never
+# retries an operator's rejection.
+# ---------------------------------------------------------------------------
+def _failure_plan(tool="customers.search", arguments=None, *, follow_up=False):
+    return json.dumps({
+        "kind": "tool",
+        "tool": tool,
+        "arguments": arguments if arguments is not None else {"query": "Ana", "limit": 10},
+        "summary": "Find Ana",
+        "requires_approval": False,
+        "follow_up": follow_up,
+    })
+
+
+def _respond_plan(summary="Report the failure"):
+    return json.dumps({
+        "kind": "respond", "tool": None, "arguments": {},
+        "summary": summary, "requires_approval": False,
+    })
+
+
+def test_tool_evidence_renders_failed_step_error_without_result_key():
+    evidence = _render_tool_evidence({"tool_results": [{
+        "tool": "project_file.update",
+        "status": "error",
+        "arguments": {"file_id": 4, "content": "nuevo"},
+        "error": "project folder not found",
+    }]})
+
+    assert "tool=project_file.update" in evidence
+    assert "status=error" in evidence
+    assert '"file_id": 4' in evidence
+    assert "project folder not found" in evidence
+
+
+@pytest.mark.parametrize(
+    ("failure", "detail"),
+    [
+        (ToolExecutionError("project backend unavailable"), "project backend unavailable"),
+        (ToolValidationError("invalid arguments for project_file.update"), "invalid arguments for project_file.update"),
+        (
+            ToolValidationError("approval does not match exact tool arguments"),
+            "approval does not match exact tool arguments",
+        ),
+    ],
+    ids=["execution-error", "validation-error", "approval-mismatch"],
+)
+def test_retryable_failure_reaches_next_planner_with_tool_error_and_arguments(monkeypatch, failure, detail):
+    calls = []
+    attempted = []
+    plans = [
+        _failure_plan("customers.search", {"query": "Ana", "limit": 10}),
+        _respond_plan(),
+    ]
+
+    def execute_tool(_session, name, arguments, **_kwargs):
+        attempted.append((name, arguments))
+        raise failure
+
+    monkeypatch.setattr("app.chat.assistant.nodes.execute_tool", execute_tool)
+    monkeypatch.setattr("app.chat.assistant.nodes.record_audit", lambda *args, **kwargs: None)
+    client = _client(calls, plans, text="No pude buscar; te explico el error.")
+    monkeypatch.setattr("app.chat.assistant.nodes._assistant_client", lambda: client)
+
+    final = run_assistant(
+        thread_id=7, user_id=1, content="Find Ana", run_id="run-failure-evidence",
+        on_token=lambda _token: None,
+    )
+
+    planner_calls = [call for call in calls if not call.get("stream")]
+    assert len(planner_calls) == 2
+    prompt = planner_calls[-1]["messages"][-1]["content"]
+    assert "customers.search" in prompt
+    assert detail in prompt
+    assert '{"limit": 10, "query": "Ana"}' in prompt
+    assert attempted == [("customers.search", {"query": "Ana", "limit": 10})]
+    assert final["response"] == "No pude buscar; te explico el error."
+
+
+def test_non_read_only_tool_error_result_reaches_next_planner(monkeypatch):
+    calls = []
+    executed = []
+    plans = [
+        _failure_plan("memory.write", {"titulo": "N", "contenido": "C", "topic_key": "agent:f", "tipo": "discovery"}),
+        _respond_plan(),
+    ]
+
+    def execute_tool(_session, name, _arguments, **_kwargs):
+        executed.append(name)
+        return {"tool": name, "status": "error", "read_only": False, "error": "write failed"}
+
+    monkeypatch.setattr("app.chat.assistant.nodes.execute_tool", execute_tool)
+    monkeypatch.setattr("app.chat.assistant.nodes.record_audit", lambda *args, **kwargs: None)
+    client = _client(calls, plans, text="La escritura falló y no la reintenté a ciegas.")
+    monkeypatch.setattr("app.chat.assistant.nodes._assistant_client", lambda: client)
+
+    run_assistant(
+        thread_id=7, user_id=1, content="Save it", run_id="run-error-result",
+        on_token=lambda _token: None,
+    )
+
+    planner_calls = [call for call in calls if not call.get("stream")]
+    assert executed == ["memory.write"]
+    assert len(planner_calls) == 2
+    assert "write failed" in planner_calls[-1]["messages"][-1]["content"]
+
+
+def test_one_alternative_is_attempted_after_a_failure(monkeypatch):
+    calls = []
+    executed = []
+    plans = [
+        _failure_plan("customers.search", {"query": "Ana"}),
+        _failure_plan("memory.search", {"query": "Ana"}),
+    ]
+
+    def execute_tool(_session, name, arguments, **_kwargs):
+        executed.append((name, arguments))
+        if name == "customers.search":
+            raise ToolExecutionError("temporary outage")
+        return {"tool": name, "status": "completed", "result": [{"name": "Ana"}]}
+
+    monkeypatch.setattr("app.chat.assistant.nodes.execute_tool", execute_tool)
+    monkeypatch.setattr("app.chat.assistant.nodes.record_audit", lambda *args, **kwargs: None)
+    client = _client(calls, plans, text="Ana is a customer")
+    monkeypatch.setattr("app.chat.assistant.nodes._assistant_client", lambda: client)
+
+    final = run_assistant(
+        thread_id=7, user_id=1, content="Find Ana", run_id="run-one-alternative",
+        on_token=lambda _token: None,
+    )
+
+    planner_calls = [call for call in calls if not call.get("stream")]
+    responder_calls = [call for call in calls if call.get("stream")]
+    assert executed == [
+        ("customers.search", {"query": "Ana"}),
+        ("memory.search", {"query": "Ana"}),
+    ]
+    assert len(planner_calls) == 2
+    assert len(responder_calls) == 1
+    assert "temporary outage" in responder_calls[0]["messages"][-1]["content"]
+    assert final["tool_steps"] == 2
+    assert final["response"] == "Ana is a customer"
+
+
+def test_second_consecutive_failure_ends_turn_visibly_and_records_both_attempts(monkeypatch):
+    calls = []
+    executed = []
+    audits = []
+    plans = [
+        _failure_plan("customers.search", {"query": "Ana"}),
+        _failure_plan("memory.search", {"query": "Ana"}),
+        _respond_plan("The loop must not reach this plan"),
+    ]
+
+    def execute_tool(_session, name, arguments, **_kwargs):
+        executed.append((name, arguments))
+        if name == "customers.search":
+            raise ToolValidationError("project folder not found")
+        raise ToolValidationError("approval does not match exact tool arguments")
+
+    monkeypatch.setattr("app.chat.assistant.nodes.execute_tool", execute_tool)
+    monkeypatch.setattr(
+        "app.chat.assistant.nodes.record_audit",
+        lambda _session, **kwargs: audits.append(kwargs),
+    )
+    monkeypatch.setattr("app.chat.assistant.graph.assemble_context_node", lambda _state: {"context": {"items": [], "meta": {}}})
+    monkeypatch.setattr("app.chat.assistant.graph.panel_cost_gate", lambda _state: {"cost_mode": "normal"})
+    monkeypatch.setattr("app.chat.assistant.graph.memory_bootstrap", lambda _state: {})
+    monkeypatch.setattr("app.chat.assistant.nodes._cost_snapshot", lambda *args, **kwargs: {"mode": "normal"})
+    client = _client(calls, plans, text="should not stream")
+    monkeypatch.setattr("app.chat.assistant.nodes._assistant_client", lambda: client)
+
+    final = run_assistant(
+        thread_id=7, user_id=1, content="Find Ana", run_id="run-two-failures",
+        session=SimpleNamespace(in_transaction=lambda: False),
+        on_token=lambda _token: None,
+    )
+
+    planner_calls = [call for call in calls if not call.get("stream")]
+    assert [name for name, _arguments in executed] == ["customers.search", "memory.search"]
+    assert len(planner_calls) == 2
+    assert final["status"] == "error"
+    assert final["tool_steps"] == 2
+    assert "approval does not match exact tool arguments" in final["response"]
+    assert "memory.search" in final["response"]
+    assert '"query": "Ana"' in final["response"]
+    failure_audits = [
+        audit for audit in audits
+        if audit.get("action") == "internal_chat.execution"
+        and (audit.get("after") or {}).get("status") == "error"
+    ]
+    assert [audit["after"]["tool"] for audit in failure_audits] == ["customers.search", "memory.search"]
+    assert "project folder not found" in failure_audits[0]["after"]["error"]
+    assert "approval does not match exact tool arguments" in failure_audits[1]["after"]["error"]
+
+
+def test_rejected_approval_is_not_retried(monkeypatch):
+    from app.chat.assistant.approval import issue_approval
+
+    plan = {
+        "kind": "tool",
+        "tool": "settings.update",
+        "arguments": {"key": "tone.style", "value": "formal"},
+        "summary": "Update tone",
+        "requires_approval": True,
+        "follow_up": False,
+    }
+    approval = issue_approval(plan)
+    approval["status"] = "rejected"
+    calls = []
+    executed = []
+    issued = []
+    monkeypatch.setattr("app.chat.assistant.nodes._effective_tools", lambda _state: {"settings.update"})
+    monkeypatch.setattr("app.chat.assistant.nodes.execute_tool", lambda *args, **kwargs: executed.append(args))
+    monkeypatch.setattr("app.chat.assistant.nodes.record_audit", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "app.chat.assistant.approval.issue_approval",
+        lambda plan, **kwargs: issued.append(plan) or {"status": "pending"},
+    )
+    client = _client(calls, [])
+    monkeypatch.setattr("app.chat.assistant.nodes._assistant_client", lambda: client)
+
+    final = run_assistant(
+        thread_id=7, user_id=1, content="Update tone", run_id="run-rejected",
+        resume_plan=plan, resume_approval=approval,
+        on_token=lambda _token: None,
+    )
+
+    assert calls == []
+    assert executed == []
+    assert issued == []
+    assert final["status"] == "rejected"
+    assert "rejected" in final["response"].lower()
+
+
+def test_failure_retry_spends_the_existing_step_budget(monkeypatch):
+    calls = []
+    executed = []
+    plans = [
+        _failure_plan("customers.search", {"query": "Ana"}),
+        _failure_plan("memory.search", {"query": "Ana"}, follow_up=True),
+        _respond_plan("The cap must stop before this plan"),
+    ]
+
+    def execute_tool(_session, name, arguments, **_kwargs):
+        executed.append((name, arguments))
+        if name == "customers.search":
+            raise ToolExecutionError("temporary outage")
+        return {"tool": name, "status": "completed", "result": [{"name": "Ana"}]}
+
+    monkeypatch.setattr("app.chat.assistant.nodes._tool_step_limit", lambda: 2)
+    monkeypatch.setattr("app.chat.assistant.nodes.execute_tool", execute_tool)
+    monkeypatch.setattr("app.chat.assistant.nodes.record_audit", lambda *args, **kwargs: None)
+    client = _client(calls, plans, text="Listo")
+    monkeypatch.setattr("app.chat.assistant.nodes._assistant_client", lambda: client)
+
+    final = run_assistant(
+        thread_id=7, user_id=1, content="Find Ana", run_id="run-failure-budget",
+        on_token=lambda _token: None,
+    )
+
+    planner_calls = [call for call in calls if not call.get("stream")]
+    assert [name for name, _arguments in executed] == ["customers.search", "memory.search"]
+    assert len(planner_calls) == 2
+    assert final["tool_steps"] == 2
+    assert final["cap_reached"] is True
+
+
+def test_failed_step_at_the_budget_end_gets_no_hidden_continuation(monkeypatch):
+    calls = []
+    executed = []
+    plans = [
+        _failure_plan("customers.search", {"query": "Ana"}),
+        _respond_plan("The budget must not allow this plan"),
+    ]
+
+    def execute_tool(_session, name, arguments, **_kwargs):
+        executed.append((name, arguments))
+        raise ToolValidationError("project folder not found")
+
+    monkeypatch.setattr("app.chat.assistant.nodes._tool_step_limit", lambda: 1)
+    monkeypatch.setattr("app.chat.assistant.nodes.execute_tool", execute_tool)
+    monkeypatch.setattr("app.chat.assistant.nodes.record_audit", lambda *args, **kwargs: None)
+    client = _client(calls, plans, text="should not stream")
+    monkeypatch.setattr("app.chat.assistant.nodes._assistant_client", lambda: client)
+
+    final = run_assistant(
+        thread_id=7, user_id=1, content="Find Ana", run_id="run-failure-at-cap",
+        on_token=lambda _token: None,
+    )
+
+    planner_calls = [call for call in calls if not call.get("stream")]
+    assert len(executed) == 1
+    assert len(planner_calls) == 1
+    assert final["tool_steps"] == 1
+    assert "project folder not found" in final["response"]

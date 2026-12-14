@@ -46,6 +46,9 @@ def _after_guardrails(state: AssistantState) -> str:
     if state.get("status") == "approval_pending":
         # Approval is a human boundary, never a planner-repair opportunity.
         return END
+    if state.get("status") == "rejected":
+        # An operator's rejection is a decision, not a retryable failure.
+        return END
     failure = (state.get("planner") or {}).get("failure") or {}
     decision = (state.get("guardrails") or {}).get("decision")
     if (
@@ -78,7 +81,11 @@ def _after_retrieve_kb(state: AssistantState) -> str:
 
 
 def _after_execute(state: AssistantState) -> str:
-    return "tool_loop_head" if state.get("status") in {"completed", "degraded"} else END
+    if state.get("status") in {"completed", "degraded"}:
+        return "tool_loop_head"
+    if state.get("status") == "error" and state.get("tool_failure_retryable"):
+        return "tool_loop_head"
+    return END
 
 
 def _after_tool_loop(state: AssistantState) -> str:

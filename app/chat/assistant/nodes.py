@@ -50,6 +50,8 @@ _PLANNER_FAILURE_EXCERPT_LIMIT = 1_000
 # The validation message travels into the repair prompt and the persisted guardrails snapshot, so it
 # is one bounded line: enough to name the bound, never the whole pydantic traceback.
 _ARGUMENTS_ERROR_LIMIT = 200
+_TOOL_FAILURE_RESPONSE_ARGUMENT_LIMIT = 300
+_TOOL_FAILURE_AUDIT_ERROR_LIMIT = 500
 _ARTIFACT_INVENTORY_LIMIT = 10
 # Default when settings cannot be read (tests and tooling that build a state without a session).
 MAX_ASSISTANT_TOOL_STEPS = 8
@@ -937,6 +939,19 @@ def guardrails(state: AssistantState) -> AssistantState:
     # just ran spent the previous token, and an approval is bound to the exact plan it was granted
     # for, so it can never authorize the next plan.
     if needs_approval and not validate_execution(plan_data, state.get("approval") or {}):
+        approval = state.get("approval") or {}
+        if approval.get("status") == "rejected" or state.get("status") == "rejected":
+            # An operator's rejection is a decision, not a retryable failure. Re-asking or
+            # retrying around it would override the operator.
+            decisions["approval_required"] = False
+            decisions["decision"] = "rejected"
+            return {
+                "guardrails": decisions,
+                "response": "The operator rejected this action; the assistant will not retry it.",
+                "error": "approval rejected by the operator",
+                "status": "rejected",
+                "tool_failure_retryable": False,
+            }
         from app.chat.assistant.approval import issue_approval
         decisions["approval_required"] = True
         decisions["decision"] = "approval_pending"
@@ -1094,6 +1109,10 @@ def _render_tool_evidence(state: AssistantState, *, surface: str = "responder") 
         arguments = json.dumps(result.get("arguments") or {}, ensure_ascii=False, sort_keys=True, default=str)
         header = f"tool={tool} status={status} arguments={arguments}"
         payload = result.get("result")
+        if payload is None and result.get("error") not in (None, ""):
+            # A failed row carries `error` and no `result`; without this the planner sees
+            # `status=error` and none of the detail it needs to change course.
+            payload = {"error": result.get("error")}
         if tool == "assistant.capabilities":
             payload = _project_capability_evidence(payload)
         rendered = header
@@ -1274,7 +1293,8 @@ def tool_loop_head(state: AssistantState) -> AssistantState:
         }
     if plan.get("kind") != "tool" or not plan.get("tool"):
         return {"status": "completed"}
-    if not plan.get("follow_up"):
+    failure_retry = state.get("status") == "error" and bool(state.get("tool_failure_retryable"))
+    if not plan.get("follow_up") and not failure_retry:
         return {"status": "completed"}
     limit = _tool_step_limit()
     # A request that names a write must not spend its last step reading: the turn would close with the
@@ -1288,7 +1308,11 @@ def tool_loop_head(state: AssistantState) -> AssistantState:
     # The step that just ran spent its approval. Clearing it is what makes the next plan
     # earn its own: an approval is bound to one exact plan, so carrying it forward would
     # either re-authorize an identical write or break the binding of a different one.
-    return {"status": "planned", "approval": None}
+    result = {"status": "planned", "approval": None}
+    if failure_retry:
+        # One continuation per failed step; the next failure is consecutive and terminal.
+        result["tool_failure_retryable"] = False
+    return result
 
 
 def _tool_accumulation(state: AssistantState, result: dict) -> dict:
@@ -1404,6 +1428,55 @@ def retrieve_kb(state: AssistantState) -> AssistantState:
     }
 
 
+def _bounded_failure_arguments(arguments) -> str:
+    serialized = json.dumps(arguments or {}, ensure_ascii=False, sort_keys=True, default=str)
+    if len(serialized) > _TOOL_FAILURE_RESPONSE_ARGUMENT_LIMIT:
+        return serialized[:_TOOL_FAILURE_RESPONSE_ARGUMENT_LIMIT - 1] + "…"
+    return serialized
+
+
+def _tool_failure_response(tool_name: str, arguments, detail: str) -> str:
+    """Visible failure with the tool, the attempted arguments and the error."""
+    return (
+        f"Tool execution failed: {detail} "
+        f"(tool={tool_name}, arguments={_bounded_failure_arguments(arguments)})"
+    )
+
+
+def _tool_failure_retryable(state: AssistantState) -> bool:
+    """One continuation per failed step, spent inside the shared tool-step budget."""
+    approval = state.get("approval") or {}
+    if state.get("status") == "rejected" or approval.get("status") == "rejected":
+        return False
+    results = state.get("tool_results") or []
+    if results:
+        previous = results[-1]
+        if isinstance(previous, dict) and previous.get("status") == "error":
+            # A second consecutive failure ends the turn instead of looping.
+            return False
+    return state.get("tool_steps", 0) + 1 < _tool_step_limit()
+
+
+def _record_tool_failure_audit(state: AssistantState, tool_name: str, detail: str, arguments) -> None:
+    session = state.get("session")
+    if session is None:
+        return
+    record_audit(
+        session,
+        actor=state.get("actor") or "assistant",
+        action="internal_chat.execution",
+        entity="internal_chat_thread",
+        entity_id=str(state.get("thread_id")),
+        after={
+            "run_id": state.get("run_id"),
+            "tool": tool_name,
+            "status": "error",
+            "error": detail[:_TOOL_FAILURE_AUDIT_ERROR_LIMIT],
+            **_audit_arguments(arguments),
+        },
+    )
+
+
 def execute(state: AssistantState) -> AssistantState:
     plan_data = state["plan"]
     tool_already_ran = state.get("status") in {"completed", "degraded", "error", "approval_pending"}
@@ -1455,22 +1528,18 @@ def execute(state: AssistantState) -> AssistantState:
             )
         except (ToolExecutionError, ToolValidationError) as exc:
             detail = str(exc)
+            arguments = plan_data.get("arguments", {})
+            retryable = _tool_failure_retryable(state)
             failed_result = {"tool": tool_name, "status": "error", "error": detail}
-            if state.get("session") is not None:
-                record_audit(
-                    state["session"], actor=state.get("actor") or "assistant",
-                    action="internal_chat.execution", entity="internal_chat_thread",
-                    entity_id=str(state.get("thread_id")),
-                    after={"run_id": state.get("run_id"), "tool": tool_name, "status": "error",
-                           **_audit_arguments(plan_data.get("arguments"))},
-                )
+            _record_tool_failure_audit(state, tool_name, detail, arguments)
             return {
                 "tool_result": failed_result,
-                **_tool_accumulation(state, {**failed_result, "arguments": plan_data.get("arguments", {})}),
+                **_tool_accumulation(state, {**failed_result, "arguments": arguments}),
                 "evidence": [make_evidence(tool=tool_name, status="error", detail=detail)],
                 "error": detail,
-                "response": f"Tool execution failed: {detail}",
+                "response": _tool_failure_response(tool_name, arguments, detail),
                 "status": "error",
+                "tool_failure_retryable": retryable,
             }
         if result.get("status") == "error":
             detail = result.get("error", "tool failed")
@@ -1490,13 +1559,17 @@ def execute(state: AssistantState) -> AssistantState:
                     "response": f"Tool {tool_name} unavailable.",
                     "status": "degraded",
                 }
+            arguments = plan_data.get("arguments", {})
+            retryable = _tool_failure_retryable(state)
+            _record_tool_failure_audit(state, tool_name, detail, arguments)
             return {
                 "tool_result": result,
-                **_tool_accumulation(state, {**result, "arguments": plan_data.get("arguments", {})}),
+                **_tool_accumulation(state, {**result, "arguments": arguments}),
                 "evidence": [make_evidence(tool=tool_name, status="error", detail=detail)],
                 "error": detail,
-                "response": f"Tool execution failed: {detail}",
+                "response": _tool_failure_response(tool_name, arguments, detail),
                 "status": "error",
+                "tool_failure_retryable": retryable,
             }
         if result.get("status") == "approval_pending":
             return {
