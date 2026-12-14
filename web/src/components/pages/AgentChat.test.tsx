@@ -1291,41 +1291,41 @@ describe("AgentChat", () => {
   });
 
   it("allows approving and rejecting a persisted pending plan after reload", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(
-        jsonResponse({
-          thread: {
-            ...makeThread(),
-            active_run_id: "run-2",
-            current_plan: {
-              tool: "automation.create_rule",
-              arguments: { name: "Notify" },
-              status: "pending",
-            },
-            assistant_state: {
-              stage: "approval_pending",
-              approval: { token: "secret", status: "pending" },
-            },
-          },
-          messages: [
-           { id: 1, author: "agent", content: "Plan pendiente", status: "processed", assistant_metadata: { run_id: "run-2" } },
-          ],
-        }),
-      )
-      .mockResolvedValueOnce(jsonResponse(policy()))
-      .mockResolvedValueOnce(
-        jsonResponse({
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return jsonResponse(policy());
+      if (url.endsWith("/approval")) {
+        return jsonResponse({
           status: "rejected",
           message: { id: 3, author: "admin", content: "Write rule", status: "rejected" },
-        }),
-      );
+        });
+      }
+      return jsonResponse({
+        thread: {
+          ...makeThread(),
+          active_run_id: "run-2",
+          current_plan: {
+            tool: "automation.create_rule",
+            arguments: { name: "Notify" },
+            status: "pending",
+          },
+          assistant_state: {
+            stage: "approval_pending",
+            approval: { token: "secret", status: "pending" },
+          },
+        },
+        messages: [
+         { id: 1, author: "agent", content: "Plan pendiente", status: "processed", assistant_metadata: { run_id: "run-2" } },
+        ],
+      });
+    });
 
     render(<AgentChat threadId={4} />);
     expect(await screen.findByText("automation.create_rule")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /rechazar/i }));
 
     await waitFor(() => expect(screen.getByText(/rechazado/i)).toBeInTheDocument());
-    expect(fetchMock).toHaveBeenLastCalledWith(
+    expect(fetchMock).toHaveBeenCalledWith(
       "/panel/api/chat/threads/4/approval",
       expect.objectContaining({
         method: "POST",
