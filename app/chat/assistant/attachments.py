@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from app.config import get_settings
+from app.services import assistant_voice
 from app.services.document_extract import extract_document_text
 
 MAX_FILE_SIZE = 5 * 1024 * 1024  # backwards-compatible defaults for callers/tests
@@ -27,6 +28,33 @@ _DOCUMENTS = {
 }
 _IMAGES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
 
+# Recordings the operator can hand the assistant. The values are the mime types a browser or a phone
+# actually declares; a declared type that does not match the extension is refused instead of guessed,
+# because the decoder is the thing that would otherwise have to guess.
+_AUDIO = {
+    ".ogg": {"audio/ogg", "audio/opus"},
+    ".oga": {"audio/ogg"},
+    ".opus": {"audio/ogg", "audio/opus"},
+    ".mp3": {"audio/mpeg", "audio/mp3"},
+    ".m4a": {"audio/mp4", "audio/x-m4a", "audio/aac"},
+    ".mp4": {"audio/mp4"},
+    ".aac": {"audio/aac"},
+    ".wav": {"audio/wav", "audio/x-wav", "audio/wave"},
+    ".webm": {"audio/webm"},
+    ".flac": {"audio/flac"},
+}
+
+
+def audio_extension(filename: str, content_type: str | None) -> str | None:
+    """Return the audio extension for an accepted recording, or None.
+
+    Used by the dictation route, which never stores the file, and by
+    `allowed_attachment`, which does.
+    """
+    suffix = Path(filename).suffix.lower()
+    mime = (content_type or mimetypes.guess_type(filename)[0] or "").split(";", 1)[0].lower()
+    return suffix if suffix in _AUDIO and mime in _AUDIO[suffix] else None
+
 
 def allowed_attachment(filename: str, content_type: str | None, size: int) -> str:
     settings = get_settings()
@@ -40,6 +68,8 @@ def allowed_attachment(filename: str, content_type: str | None, size: int) -> st
             return kind
     if suffix in _IMAGES and mime == _IMAGES[suffix] and "image" in settings.assistant_attachment_allowed_types:
         return "image"
+    if audio_extension(filename, content_type) and "audio" in settings.assistant_attachment_allowed_types:
+        return "audio"
     raise ValueError("unsupported attachment type")
 
 
@@ -56,6 +86,20 @@ def store_attachment(thread_id: int, filename: str, content_type: str | None, co
     return kind, destination, hashlib.sha256(content).hexdigest()
 
 
+def _audio_context_text(attachment) -> tuple[str, bool]:
+    """Turn one recording into the text the planner reads, and say whether it is a transcript.
+
+    A recording that cannot be transcribed does not break the turn: the evidence says the attachment
+    exists and could not be heard. Dropping it silently would leave the assistant answering as if the
+    operator had said nothing.
+    """
+    try:
+        text = assistant_voice.transcribe_audio_file(attachment.stored_path)
+    except assistant_voice.VoiceError as exc:
+        return f"[audio {attachment.filename}: no se pudo transcribir — {exc}]", False
+    return f"[transcripción de {attachment.filename}] {text}", True
+
+
 def prepare_attachment_context(attachments, max_chars: int | None = None) -> list[dict]:
     context: list[dict] = []
     max_chars = get_settings().assistant_attachment_max_context_chars if max_chars is None else max_chars
@@ -68,6 +112,17 @@ def prepare_attachment_context(attachments, max_chars: int | None = None) -> lis
                 "type": "image", "filename": attachment.filename, "kind": attachment.kind,
                 "attachment_id": getattr(attachment, "id", None),
             })
+            continue
+        if attachment.kind == "audio":
+            text, transcribed = _audio_context_text(attachment)
+            text = text[:remaining]
+            remaining -= len(text)
+            context.append({
+                "type": "document", "filename": attachment.filename, "kind": "audio",
+                "text": text, "transcript": transcribed, "attachment_id": getattr(attachment, "id", None),
+            })
+            if remaining <= 0:
+                break
             continue
         content = Path(attachment.stored_path).read_bytes()
         text = extract_document_text(content, attachment.kind)[:remaining]

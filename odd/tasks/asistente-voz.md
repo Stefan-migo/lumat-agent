@@ -20,6 +20,10 @@ S2. «mandarles audios al asistente Lumat».
 se transcribe y entra al contexto del turno como el **texto del transcript**, junto al nombre del archivo y
 el aviso de que es una transcripción y no una cita literal.
 
+El default de `assistant_attachment_allowed_types` (`app/config.py:73`) ya incluye `audio`, pero un
+entorno que declare la variable de forma explícita sin `audio` deja el adjunto deshabilitado sin ningún
+error visible: es un paso de deploy, no un detalle de código.
+
 S3. «A definitivamente si ya esta conectado. lo utilizamos».
 
 Se reusa `app/services/transcription.py` (`faster_whisper.WhisperModel`, CPU, int8, modelo

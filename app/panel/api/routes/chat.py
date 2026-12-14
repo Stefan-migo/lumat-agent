@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -21,7 +22,8 @@ from app.panel.deps import get_db
 from app.services.agent_chat import BUSINESS_MEMORY_ROLES, approve_plan, create_run_message, create_thread, get_thread, message_dict, read_owned_thread_run, reap_stale_run, resume_thread, run_agent_turn, stream_events_async, thread_dict
 from app.chat.assistant.state import merge_assistant_state
 from app.db import SessionLocal
-from app.chat.assistant.attachments import cleanup_expired, store_attachment
+from app.chat.assistant.attachments import audio_extension, cleanup_expired, store_attachment
+from app.services import assistant_voice
 from app.services.project_files import owned_project
 from app.panel.api.serializers import (
     to_assistant_attachment_dict,
@@ -572,6 +574,43 @@ def upload_attachment(
                  entity="assistant_attachment", entity_id=str(row.id), after={"thread_id": thread_id, "kind": kind, "size": len(content)})
     session.commit()
     return {"attachment": to_assistant_attachment_dict(row)}
+
+
+@router.post("/chat/threads/{thread_id}/transcribe")
+def transcribe_dictation(
+    thread_id: int,
+    audio: UploadFile = File(...),
+    session: Session = Depends(get_db),
+    current: User = Depends(require_agent_surface_json),
+) -> dict:
+    """Turn one operator dictation into text. The recording is never stored.
+
+    Dictation is a convenience for the composer, not an attachment: the operator reads and corrects
+    the text before sending, so the audio has no reason to outlive the request and no cleanup path
+    to belong to. The size guard runs before the model is touched, so an oversized upload costs one
+    read and no worker.
+    """
+    if get_thread(session, thread_id, current.id) is None:
+        raise HTTPException(status_code=404, detail="chat thread not found")
+    settings = get_settings()
+    suffix = audio_extension(audio.filename or "", audio.content_type)
+    if suffix is None:
+        raise HTTPException(status_code=400, detail="unsupported audio type")
+    content = audio.file.read(settings.assistant_attachment_max_bytes + 1)
+    if len(content) > settings.assistant_attachment_max_bytes:
+        raise HTTPException(status_code=413, detail="la grabación es demasiado larga o pesada para transcribirla")
+    handle = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+    try:
+        handle.write(content)
+        handle.close()
+        text = assistant_voice.transcribe_audio_file(handle.name)
+    except assistant_voice.VoiceTooLong as exc:
+        raise HTTPException(status_code=413, detail=f"la grabación es demasiado larga: {exc}") from exc
+    except assistant_voice.VoiceError as exc:
+        raise HTTPException(status_code=422, detail=f"no se pudo transcribir el audio: {exc}") from exc
+    finally:
+        Path(handle.name).unlink(missing_ok=True)
+    return {"text": text}
 
 
 class ProjectFileAttachmentBody(BaseModel):
