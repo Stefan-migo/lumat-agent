@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses CalVer in the `YYYY.MM.N` format.
 
+## [2026.12.6] - 2026-12-13
+
+### Cambiado
+
+- El **asistente abre en modo simple para todos los roles**: antes el modo simple era el default sólo de
+  `operador` y `admin`/`tecnico` abrían el clásico. La vista clásica sigue disponible con `?modo=clasico`, y
+  ese override ahora sobrevive la navegación propia del asistente (restaurar una pestaña guardada, hacer clic
+  en una fila del historial), que antes lo descartaba al reescribir la URL.
+
 ## [2026.12.5] - 2026-12-13
 
 ### Corregido
