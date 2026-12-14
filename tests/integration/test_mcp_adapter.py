@@ -226,6 +226,101 @@ def test_personal_memory_is_read_through_scope_personal_with_the_connection_iden
         assert other.id not in {row["id"] for row in search["result"]}
 
 
+def test_the_connection_whitelist_is_forwarded_to_execute_tool(monkeypatch):
+    import app.chat.assistant.tools.registry as registry
+
+    calls: list[dict] = []
+
+    def fake_execute_tool(*args, **kwargs):
+        calls.append(kwargs)
+        return {"delegated": True}
+
+    monkeypatch.setattr(registry, "execute_tool", fake_execute_tool)
+
+    allowed = frozenset({"assistant.capabilities", "memory.read"})
+    with SessionLocal() as session:
+        user = _user(session)
+        _call_tool(session, "assistant.capabilities", {}, owner_id=user.id, whitelist=allowed)
+        _call_tool(session, "assistant.capabilities", {}, owner_id=user.id)
+
+    assert calls[0]["whitelist"] == allowed
+    assert calls[1]["whitelist"] is None
+
+
+def test_capabilities_through_the_adapter_report_only_the_connection_whitelist():
+    from app.mcp.catalog import list_tools_for, tool_names_for
+
+    with SessionLocal() as session:
+        user = _user(session, "adapter-capabilities-user")
+        advertised = [entry["name"] for entry in list_tools_for(session, role=ROLE)]
+        assert len(advertised) == 17
+
+        full = _call_tool(
+            session,
+            "assistant.capabilities",
+            {},
+            owner_id=user.id,
+            whitelist=frozenset(advertised),
+        )
+        full_result = full["result"]
+        full_names = [
+            line.split(" — ", 1)[0]
+            for line in full_result["capabilities"].splitlines()[1:]
+        ]
+        assert full_result["tool_count"] == len(advertised)
+        assert set(full_names) == set(advertised)
+
+        narrowed = frozenset({"assistant.capabilities", "memory.read"})
+        narrowed_result = _call_tool(
+            session,
+            "assistant.capabilities",
+            {},
+            owner_id=user.id,
+            whitelist=narrowed,
+        )["result"]
+        narrowed_names = [
+            line.split(" — ", 1)[0]
+            for line in narrowed_result["capabilities"].splitlines()[1:]
+        ]
+        assert narrowed_result["tool_count"] == 2
+        assert set(narrowed_names) == set(narrowed)
+
+        tecnico_allowed = frozenset(tool_names_for(session, role="tecnico"))
+        assert len(tecnico_allowed) < 17
+        tecnico_advertised = {
+            entry["name"] for entry in list_tools_for(session, role="tecnico")
+        }
+        tecnico_result = _call_tool(
+            session,
+            "assistant.capabilities",
+            {},
+            owner_id=user.id,
+            role="tecnico",
+            whitelist=tecnico_allowed,
+        )["result"]
+        tecnico_names = [
+            line.split(" — ", 1)[0]
+            for line in tecnico_result["capabilities"].splitlines()[1:]
+        ]
+        assert tecnico_result["tool_count"] == len(tecnico_allowed)
+        assert set(tecnico_names) == tecnico_advertised
+
+
+def test_a_tool_outside_the_connection_whitelist_is_refused():
+    with SessionLocal() as session:
+        user = _user(session, "adapter-whitelist-user")
+        with pytest.raises(ToolValidationError) as refused:
+            _call_tool(
+                session,
+                "customers.list",
+                {"limit": 10},
+                owner_id=user.id,
+                whitelist=frozenset({"assistant.capabilities"}),
+            )
+        assert "customers.list" in str(refused.value)
+        assert "whitelisted" in str(refused.value)
+
+
 def test_the_delegated_result_is_returned_unchanged():
     import app.chat.assistant.tools.registry as registry
 
