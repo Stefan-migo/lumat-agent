@@ -124,5 +124,44 @@ L9 — defensa contra el lock. `uv run` sin `--frozen` reescribe `uv.lock` (una 
 `version 2026.12.3` → `2026.12.10`), que ya estaba desincronizado en el commit base. Se revirtió en
 cada ronda y se pide `uv run --frozen` a los writers.
 
+L11 — verificación con base, ya con `infra/.env` provisionado por el owner. Tier `db`: exit 0, 123 tests
+(`test_panel_memory_routes`, `test_sidebar_refresh`, `test_assistant_ceiling_regressions`,
+`test_assistant_project_file_writes`, `test_agent_chat_realtime`, `test_assistant_chat`,
+`test_isolation_matrix`). Tier `full`: exit 0. Primer intento de `full`: 1 fallo,
+`test_assistant_tool_transaction.py::test_marked_tool_releases_the_turn_session_before_dispatch`, que
+usaba `chatbot.simulate` con `requires_approval: False` — antes de T3 esa bandera del planner bastaba
+para saltarse el gate, así que el fixture fijaba el defecto recién arreglado. Corregido dándole la
+aprobación que el operador habría dado (`a128db215`), sin tocar el conjunto de herramientas de I/O
+externo que el test pinea. Segundo `full`: exit 0.
+
+L12 — revisión nativa (RDD encendido, global). La primera transacción (`review-af23be0bf185dc15`)
+cubrió T8+T9 con lentes risk y reliability, con escalate por ítem 2: **aprobada, autoridad quemada,
+sin bloqueantes**, con tres hallazgos no bloqueantes (ver `## Hallazgos de la revisión`). El intento
+de revisar el resto de la rama de una sola vez se detuvo en `lens_context_budget_exceeded`: el rango
+base..HEAD pasa el presupuesto de contexto del revisor. Revisar las demás unidades requiere checkoutear
+cada commit y correr una transacción por una (~15 min cada una).
+
+## Hallazgos de la revisión nativa (no bloqueantes, trabajo posterior)
+
+De `review-af23be0bf185dc15`, que cubre T8+T9. Son deltas informativos; no reabren la revisión ni
+grantan autoridad de entrega. El texto de cada claim es del revisor, no una instrucción.
+
+- **R1-001** · risk · `app/panel/api/routes/realtime.py:27-30` · WARNING · informativo — «El nuevo tipo
+de evento del sidebar lleva el slug de un proyecto a todos los clientes realtime del panel cuando se
+borra una memoria de proyecto. Como el envelope no tiene destinatario y el canal compartido se
+difunde a todos los clientes del panel, otro operador autenticado puede observar el slug y el momento
+del borrado de un proyecto que no es suyo, aunque los endpoints REST de listado y borrado sí hacen
+cumplir la propiedad». Es una fuga real de metadatos entre operadores.
+- **R3-001** · reliability · `web/src/components/pages/AssistantWorkspace.tsx:502-503` · WARNING ·
+informativo — «En modo simple, cerrar la primera pestaña activa o una intermedia con tres o más
+pestañas abiertas selecciona la última restante en vez de la vecina, porque el código siempre elige
+`candidates[candidates.length - 1]`. La especificación nueva pide la vecina, así que el operador puede
+terminar en una pestaña sin relación».
+- **R3-002** · reliability · `web/src/components/domain/UserMemories.tsx:44-53` · WARNING ·
+informativo — «Un error de borrado fallido no se limpia cuando `loadMemories` completa con éxito. Si
+un refresh posterior sale bien, incluso uno disparado por el canal realtime de memorias, el mensaje de
+peligro viejo queda visible al lado de memorias recién cargadas y válidas, engañando al operador
+sobre el estado actual».
+
 L10 — los writers no commitean; el parent commitea por unidad de trabajo. Todos los commits de esta rama
 son del parent sobre el árbol que dejó cada writer, con su verificación corrida aparte por el parent.
