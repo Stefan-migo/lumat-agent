@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { AgentChat as AgentChatView, COMMAND_CENTER_BREAKPOINTS, commandCenterTier, type AgentChatProps } from "./AgentChat";
+import { AgentChat as AgentChatView, COMMAND_CENTER_BREAKPOINTS, commandCenterTier, PlanCard, type AgentChatProps } from "./AgentChat";
 
 vi.mock("../../api", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../api")>(),
@@ -2393,6 +2393,75 @@ describe("AgentChat", () => {
     await waitFor(() => expect(streamCalls()).toHaveLength(2));
   });
 
+describe("PlanCard approval arguments (S4)", () => {
+  it("clamps a 200 000-character argument with a visible indicator and expands the full value on demand", () => {
+    const prefix = "# Archivo de trabajo\n\n";
+    const marker = "FIN-DEL-ARCHIVO";
+    const content = `${prefix}${"x".repeat(200_000 - prefix.length - marker.length)}${marker}`;
+    expect(content).toHaveLength(200_000);
+    const { container } = render(
+      <PlanCard
+        plan={{ tool: "project_file.update", arguments: { filename: "plan.md", content }, status: "pending" }}
+        approval={{ token: "token", status: "pending" }}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("filename")).toBeInTheDocument();
+    expect(screen.getByText("content")).toBeInTheDocument();
+    expect(container).not.toHaveTextContent(marker);
+    expect(screen.getByText(/Mostrando 800 de 200\.000 caracteres\. Se ocultaron 199\.200\./)).toBeInTheDocument();
+    const toggle = screen.getByRole("button", { name: "Ver valor completo" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.click(toggle);
+
+    expect(container).toHaveTextContent(marker);
+    expect(screen.getByText("Valor completo visible: 200.000 caracteres.")).toBeInTheDocument();
+    const collapse = screen.getByRole("button", { name: "Ocultar valor completo" });
+    expect(collapse).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("renders a multi-line argument as readable text through the shared markdown renderer", () => {
+    const { container } = render(
+      <PlanCard
+        plan={{ tool: "prompt.update", arguments: { prompt: "# Plan de trabajo\n\n- Revisar archivo\n- Confirmar cambios" }, status: "pending" }}
+      />,
+    );
+
+    const value = container.querySelector(".assistant-chat__argument-value");
+    expect(value?.querySelector(".markdown")).not.toBeNull();
+    expect(within(value as HTMLElement).getByRole("heading", { name: "Plan de trabajo" })).toBeInTheDocument();
+    expect(within(value as HTMLElement).getAllByRole("listitem")).toHaveLength(2);
+    expect(within(value as HTMLElement).getByText("Revisar archivo")).toBeInTheDocument();
+  });
+
+  it("renders structured arguments as labeled data blocks instead of prose or one-line JSON", () => {
+    const { container } = render(
+      <PlanCard
+        plan={{
+          tool: "batch.update",
+          arguments: {
+            items: [{ name: "Uno", active: true }, { name: "Dos", active: false }],
+            meta: { project: "ops" },
+          },
+          status: "pending",
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Datos estructurados · Lista de 2 elementos")).toBeInTheDocument();
+    expect(screen.getByText("Datos estructurados · Objeto de 1 campo")).toBeInTheDocument();
+    const blocks = container.querySelectorAll("pre.assistant-chat__argument-json");
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0].textContent).toContain("{\n");
+    expect(blocks[0].textContent).toContain('"name": "Uno"');
+    expect(container.querySelector(".assistant-chat__argument-structured .markdown")).toBeNull();
+    expect(container).not.toHaveTextContent('[{"name":"Uno","active":true}');
+  });
+});
+
 describe("S5 — a deep link into an archived project never creates a thread", () => {
   // A bookmark from when the project was active still opens its URL. Only General is
   // revived, so creating the thread there is a predictable rejection the page can avoid;
@@ -2425,5 +2494,218 @@ describe("S5 — a deep link into an archived project never creates a thread", (
     expect(conversation).toHaveTextContent(/no se pueden crear conversaciones/i);
     expect(posts).toEqual([]);
     expect(screen.queryByText(/is not an active project/)).not.toBeInTheDocument();
+  });
+});
+
+describe("T4 — dictado por micrófono en el composer del asistente (S1)", () => {
+  // The browser recording stack is not part of jsdom, so every case installs the same
+  // double: a recorder that reports one supported mime and flushes a chunk on stop, and a
+  // stream whose tracks record whether the microphone was released.
+  let recorderMimes: string[] = ["audio/ogg;codecs=opus"];
+  let trackStop: ReturnType<typeof vi.fn>;
+  let getUserMedia: ReturnType<typeof vi.fn>;
+  let recorderInstances: FakeDictationRecorder[] = [];
+
+  class FakeDictationRecorder {
+    static isTypeSupported = (mime: string) => recorderMimes.includes(mime);
+    state = "inactive";
+    mimeType: string;
+    ondataavailable: ((event: { data: Blob }) => void) | null = null;
+    onstop: (() => void) | null = null;
+    constructor(_stream: MediaStream, options?: MediaRecorderOptions) {
+      this.mimeType = options?.mimeType ?? "";
+      recorderInstances.push(this);
+    }
+    start = () => { this.state = "recording"; };
+    stop = () => {
+      this.state = "inactive";
+      this.ondataavailable?.({ data: new Blob(["audio-bytes"]) });
+      this.onstop?.();
+    };
+  }
+
+  const installRecorder = (mimes: string[] = ["audio/ogg;codecs=opus"]) => {
+    recorderMimes = mimes;
+    recorderInstances = [];
+    trackStop = vi.fn();
+    getUserMedia = vi.fn().mockResolvedValue({ getTracks: () => [{ stop: trackStop }] });
+    vi.stubGlobal("MediaRecorder", FakeDictationRecorder);
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia },
+    });
+  };
+
+  /** Panel reads answer like the real page; the transcribe answer is per case. */
+  const mockPanel = (transcribe?: () => Response) =>
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/panel/api/chat/threads/4/transcribe" && init?.method === "POST") {
+        return transcribe ? transcribe() : jsonResponse({ text: "" });
+      }
+      if (url.endsWith("/tool-policy")) {
+        return jsonResponse({ available: [], opt_in_enabled: [], inherited: true });
+      }
+      return jsonResponse({ thread: makeThread(), messages: [] });
+    });
+
+  const callsTo = (fetchMock: { mock: { calls: Array<[unknown, (RequestInit | undefined)?]> } }, fragment: string) =>
+    fetchMock.mock.calls.filter(([input]) => String(input).includes(fragment));
+
+  const startDictation = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: "Dictar por micrófono" }));
+    return screen.findByRole("button", { name: "Detener y transcribir" });
+  };
+
+  beforeEach(() => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
+    window.history.replaceState({}, "", classicPath());
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, "mediaDevices");
+    recorderMimes = ["audio/ogg;codecs=opus"];
+    recorderInstances = [];
+    window.history.replaceState({}, "", "/");
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1024 });
+  });
+
+  it("appends the transcript to the composer text and never sends it", async () => {
+    installRecorder();
+    const fetchMock = mockPanel(() => jsonResponse({ text: "revisar la caldera del edificio" }));
+
+    render(<AgentChat threadId={4} />);
+    const composer = await screen.findByRole("textbox", { name: /mensaje/i });
+    fireEvent.change(composer, { target: { value: "Hola equipo" } });
+
+    const stopButton = await startDictation();
+    // Recording is an honest, timed state, not a silent one.
+    expect(screen.getByRole("timer", { name: "Tiempo de grabación" })).toHaveTextContent("0:00");
+    fireEvent.click(stopButton);
+
+    await waitFor(() =>
+      expect(composer).toHaveValue("Hola equipo revisar la caldera del edificio"),
+    );
+
+    const transcribeCalls = callsTo(fetchMock, "/panel/api/chat/threads/4/transcribe");
+    expect(transcribeCalls).toHaveLength(1);
+    const body = transcribeCalls[0][1]?.body;
+    expect(body).toBeInstanceOf(FormData);
+    const audio = (body as FormData).get("audio");
+    expect(audio).toBeInstanceOf(File);
+    expect((audio as File).type).toBe("audio/ogg;codecs=opus");
+    // The transcript is editable draft text: the message is not sent for the operator.
+    expect(callsTo(fetchMock, "/messages")).toHaveLength(0);
+    expect(composer).toBeEnabled();
+    // The microphone is released once the recording ends.
+    expect(trackStop).toHaveBeenCalled();
+    expect(recorderInstances[0].mimeType).toBe("audio/ogg;codecs=opus");
+  });
+
+  it("cancels the recording without any request and releases the microphone", async () => {
+    installRecorder();
+    const fetchMock = mockPanel(() => jsonResponse({ text: "no debería llegar" }));
+
+    render(<AgentChat threadId={4} />);
+    const composer = await screen.findByRole("textbox", { name: /mensaje/i });
+    fireEvent.change(composer, { target: { value: "Sin cambios" } });
+
+    await startDictation();
+    fireEvent.click(screen.getByRole("button", { name: "Cancelar grabación" }));
+
+    expect(trackStop).toHaveBeenCalled();
+    expect(callsTo(fetchMock, "/transcribe")).toHaveLength(0);
+    expect(composer).toHaveValue("Sin cambios");
+    expect(await screen.findByRole("button", { name: "Dictar por micrófono" })).toBeInTheDocument();
+    expect(screen.queryByRole("timer")).not.toBeInTheDocument();
+  });
+
+  it("releases the microphone when the browser refuses the request", async () => {
+    installRecorder();
+    getUserMedia.mockRejectedValue(new Error("Permiso de micrófono denegado"));
+    const fetchMock = mockPanel();
+
+    render(<AgentChat threadId={4} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Dictar por micrófono" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Permiso de micrófono denegado");
+    expect(callsTo(fetchMock, "/transcribe")).toHaveLength(0);
+    expect(screen.queryByRole("timer")).not.toBeInTheDocument();
+  });
+
+  it("releases the microphone when the composer unmounts while recording", async () => {
+    installRecorder();
+    const fetchMock = mockPanel(() => jsonResponse({ text: "no debería llegar" }));
+
+    const { unmount } = render(<AgentChat threadId={4} />);
+    await startDictation();
+    unmount();
+
+    expect(trackStop).toHaveBeenCalled();
+    expect(callsTo(fetchMock, "/transcribe")).toHaveLength(0);
+  });
+
+  it("explains a 413 as an audio that is too long", async () => {
+    installRecorder();
+    mockPanel(() => jsonResponse({ detail: "audio exceeds the duration limit" }, 413));
+
+    render(<AgentChat threadId={4} />);
+    const composer = await screen.findByRole("textbox", { name: /mensaje/i });
+    fireEvent.click(await startDictation());
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/demasiado larga/i);
+    expect(composer).toHaveValue("");
+  });
+
+  it("explains a 422 as audio that could not be transcribed", async () => {
+    installRecorder();
+    mockPanel(() => jsonResponse({ detail: "audio could not be transcribed" }, 422));
+
+    render(<AgentChat threadId={4} />);
+    fireEvent.click(await startDictation());
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "No se pudo transcribir el audio",
+    );
+  });
+
+  it("explains a 404 as a thread that no longer exists", async () => {
+    installRecorder();
+    mockPanel(() => jsonResponse({ detail: "thread not found" }, 404));
+
+    render(<AgentChat threadId={4} />);
+    fireEvent.click(await startDictation());
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/ya no existe/i);
+  });
+
+  it("disables the microphone with an explanation when MediaRecorder is unavailable", async () => {
+    mockPanel();
+
+    render(<AgentChat threadId={4} />);
+    const mic = await screen.findByRole("button", { name: "Dictar por micrófono" });
+
+    expect(mic).toBeDisabled();
+    expect(mic).toHaveAttribute(
+      "title",
+      "La grabación de audio no está disponible en este navegador.",
+    );
+  });
+
+  it("disables the microphone with the same explanation when no accepted mime is supported", async () => {
+    installRecorder([]);
+    mockPanel();
+
+    render(<AgentChat threadId={4} />);
+    const mic = await screen.findByRole("button", { name: "Dictar por micrófono" });
+
+    expect(mic).toBeDisabled();
+    expect(mic).toHaveAttribute(
+      "title",
+      "La grabación de audio no está disponible en este navegador.",
+    );
   });
 });

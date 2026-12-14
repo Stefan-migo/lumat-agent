@@ -14,23 +14,34 @@ function isEmpty<T>(data: T): boolean {
   return Array.isArray(data) && data.length === 0;
 }
 
-export function useAsyncData<T>(fetcher: () => Promise<T>, enabled = true, refreshKey = 0): AsyncData<T> {
+export interface AsyncDataOptions {
+  /** Keep the current data and state while a `refreshKey` reload is in flight.
+   *  A background invalidation (the sidebar's realtime refresh, T6/S2) must not
+   *  blank the surface the operator is looking at while it refetches. */
+  keepData?: boolean;
+}
+
+export function useAsyncData<T>(fetcher: () => Promise<T>, enabled = true, refreshKey = 0, options: AsyncDataOptions = {}): AsyncData<T> {
   const [data, setData] = useState<T | null>(null);
   const [state, setState] = useState<AsyncDataState>("loading");
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState<unknown>(null);
   const fetcherRef = useRef(fetcher);
   fetcherRef.current = fetcher;
+  const keepDataRef = useRef(options.keepData);
+  keepDataRef.current = options.keepData;
+  const loadedRef = useRef(false);
   const retry = useCallback(() => setAttempt((current) => current + 1), []);
 
   useEffect(() => {
     if (!enabled) return;
     let active = true;
-    setState("loading");
+    if (!keepDataRef.current || !loadedRef.current) setState("loading");
     setError(null);
     fetcherRef.current().then(
       (next) => {
         if (!active) return;
+        loadedRef.current = true;
         setData(next);
         setState(isEmpty(next) ? "empty" : "ready");
       },

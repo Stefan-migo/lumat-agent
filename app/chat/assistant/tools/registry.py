@@ -28,25 +28,23 @@ from app.services.settings import ASSISTANT_WRITABLE_SETTINGS
 logger = logging.getLogger(__name__)
 
 MAX_ITEMS = 20
-APPROVED_WRITE_ALLOWLIST = frozenset({
-    "automation.create_rule",
-    "kb.propose_document",
-    "chatbot.simulate",
-    "chatbot.eval_regression",
-    "project_file.save",
-    "project_file.update",
-    "project.create",
-    "project.rename",
-    "project.archive",
-    "project.merge",
-    "settings.update",
-    "settings.revert",
-})
-# `artifact.update` joins `artifact.save`: it can only rewrite an artifact the assistant itself
-# produced in the thread it already owns, so it needs no approval of its own.
-AUTONOMOUS_WRITE_ALLOWLIST = frozenset({
-    "memory.write", "memory.update", "memory.delete", "artifact.save", "artifact.pdf", "artifact.update", "artifact.delete",
-})
+
+
+class ApprovalClass(str, Enum):
+    """How one tool's write is gated, decided where the tool itself is defined.
+
+    The class is the only authority for an approval: `nodes.guardrails` and `nodes.execute` ask the
+    definition, so the planner's own `requires_approval` (model output) can never authorize a write.
+    Three cases, no fourth: a policy engine here would be a place for the answer to hide.
+    """
+
+    # Reads: the tool answers from state it does not change. Never pauses.
+    READ_ONLY = "read_only"
+    # Writes that are reversible and bounded to the caller's own scope. Never pauses.
+    LOW_RISK_WRITE = "low_risk_write"
+    # Writes another operator or a customer can observe, or that install something permanent.
+    # Always pauses for an approval bound to the exact arguments.
+    APPROVED_WRITE = "approved_write"
 MEMORY_SEARCH_CONTENT_LIMIT = 2_000
 USER_AXIS_LIMIT = 2
 # Own reads are a compact recall digest, so legacy rows cannot expose unbounded
@@ -379,10 +377,47 @@ class ProjectFileSaveArgs(BaseModel):
         return value
 
 
+class ProjectFileReplacement(BaseModel):
+    """One unique-text substitution inside an existing project file."""
+
+    model_config = ConfigDict(extra="forbid")
+    old_text: str = Field(
+        min_length=1,
+        max_length=200_000,
+        description="Exact text to replace; it must occur exactly once in the stored file.",
+    )
+    new_text: str = Field(
+        max_length=200_000,
+        description="Text that replaces old_text; an empty string deletes it.",
+    )
+
+
 class ProjectFileUpdateArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     file_id: int = Field(gt=0)
-    content: str = Field(min_length=1, max_length=200_000)
+    content: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200_000,
+        description="Complete new file content. Use replacements instead for a small targeted change.",
+    )
+    replacements: list[ProjectFileReplacement] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+        description=(
+            "Ordered unique-text replacements applied to the stored file; each old_text must occur "
+            "exactly once. Mutually exclusive with content."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def require_one_update_form(self):
+        if self.content is None and self.replacements is None:
+            raise ValueError("provide content or replacements")
+        if self.content is not None and self.replacements is not None:
+            raise ValueError("provide content or replacements, not both")
+        return self
 
 
 class ViewImageArgs(BaseModel):
@@ -1194,6 +1229,50 @@ def _text_project_file_kind(filename: str, content_type: str | None, size: int) 
         raise ToolValidationError(str(exc)) from exc
 
 
+_PROJECT_FILE_REPLACEMENT_PREVIEW = 80
+
+
+def _replacement_preview(text: str) -> str:
+    escaped = text.replace("\r", "\\r").replace("\n", "\\n")
+    if len(escaped) > _PROJECT_FILE_REPLACEMENT_PREVIEW:
+        escaped = escaped[: _PROJECT_FILE_REPLACEMENT_PREVIEW - 1] + "…"
+    return repr(escaped)
+
+
+def _read_stored_project_file(row) -> bytes:
+    from pathlib import Path
+
+    try:
+        return Path(row.stored_path).read_bytes()
+    except FileNotFoundError as exc:
+        raise ToolValidationError("stored project file content is unavailable") from exc
+
+
+def _apply_project_file_replacements(row, previous_bytes: bytes, replacements) -> bytes:
+    try:
+        text = previous_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ToolValidationError(
+            f"stored content of {row.filename} (file_id {row.id}) is not UTF-8 text; rewrite it with content"
+        ) from exc
+    location = f"{row.filename} (file_id {row.id})"
+    for index, replacement in enumerate(replacements, start=1):
+        occurrences = text.count(replacement.old_text)
+        preview = _replacement_preview(replacement.old_text)
+        if occurrences == 0:
+            raise ToolValidationError(
+                f"replacement {index} failed for {location}: target text not found: {preview}"
+            )
+        if occurrences > 1:
+            raise ToolValidationError(
+                f"replacement {index} failed for {location}: target text is ambiguous ({occurrences} matches): {preview}"
+            )
+        text = text.replace(replacement.old_text, replacement.new_text, 1)
+    if not text:
+        raise ToolValidationError(f"replacements for {location} would leave the file empty")
+    return text.encode("utf-8")
+
+
 def _save_project_file(session, args: ProjectFileSaveArgs, *, owner_id: int | None = None, trusted_thread_id: int | None = None):
     from sqlalchemy import select
     from app.models import ProjectFolder
@@ -1236,17 +1315,20 @@ def _update_project_file(session, args: ProjectFileUpdateArgs, *, owner_id: int 
         raise ToolValidationError("project file not found")
     if row.source_artifact_root_id is not None:
         raise ToolValidationError("project file is published from an artifact; use artifact.update")
-    content = args.content.encode("utf-8")
+    previous_bytes = None
+    if args.content is not None:
+        content = args.content.encode("utf-8")
+    else:
+        previous_bytes = _read_stored_project_file(row)
+        content = _apply_project_file_replacements(row, previous_bytes, args.replacements)
     _text_project_file_kind(row.filename, row.content_type, len(content))
     previous_sha256 = row.sha256
     sha256 = hashlib.sha256(content).hexdigest()
     changed = sha256 != previous_sha256
     backup_row = None
     if changed:
-        try:
-            previous_bytes = Path(row.stored_path).read_bytes()
-        except FileNotFoundError as exc:
-            raise ToolValidationError("stored project file content is unavailable") from exc
+        if previous_bytes is None:
+            previous_bytes = _read_stored_project_file(row)
         file_path = Path(row.filename)
         backup_filename = assistant_artifacts.safe_artifact_filename(
             f"{file_path.stem}.bak{file_path.suffix}"
@@ -1389,6 +1471,31 @@ class ToolDefinition:
     description: str
     tier: Literal["default", "opt_in"]
     external_io: bool = False
+    # Omitted, a definition stays fail-closed: a read-only tool resolves to READ_ONLY (the flag and
+    # the class are one claim, checked below) and every other tool to APPROVED_WRITE, which then
+    # refuses to build without a justification. A write has to say which class it is; a read cannot
+    # claim another one.
+    approval: ApprovalClass | None = None
+    # One line of operator-facing prose: why this tool is approved, or why it is not. Required for
+    # every tool that is not read-only, refused on one that is.
+    justification: str = ""
+    # A low-risk write may only reach rows this assistant produced inside the authenticated thread.
+    # Unpaused it still keeps the pause without a thread: `nodes` has no scope to bound it to.
+    self_scoped: bool = False
+
+    def __post_init__(self) -> None:
+        if self.approval is None:
+            object.__setattr__(
+                self, "approval", ApprovalClass.READ_ONLY if self.read_only else ApprovalClass.APPROVED_WRITE
+            )
+        if self.read_only is not (self.approval is ApprovalClass.READ_ONLY):
+            raise ValueError(f"{self.name}: approval class {self.approval.value} contradicts read_only={self.read_only}")
+        if self.read_only and self.justification:
+            raise ValueError(f"{self.name}: a read-only tool is never approved, so it carries no justification")
+        if not self.read_only and not self.justification.strip():
+            raise ValueError(f"{self.name}: every write declares why it is approved or not")
+        if self.self_scoped and self.approval is not ApprovalClass.LOW_RISK_WRITE:
+            raise ValueError(f"{self.name}: only a low-risk write can be self-scoped")
 
     @property
     def write(self) -> bool:
@@ -1414,8 +1521,10 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         KbProposeDocumentArgs,
         False,
         _propose_kb_document,
-        "Add one knowledge document to the corpus the WhatsApp bot answers from, after owner approval. A customer-visible document changes customer answers on the next inbound turn; an internal one is readable by the assistant only.",
+        "Add one knowledge document to the corpus the WhatsApp bot answers from. A customer-visible document changes customer answers on the next inbound turn; an internal one is readable by the assistant only.",
         tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Adds a document the WhatsApp bot answers customers from, so the next inbound turn changes.",
     ),
     "chatbot.simulate": ToolDefinition(
         "chatbot.simulate",
@@ -1425,6 +1534,8 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         "Run up to six customer turns through the real chatbot brain without delivering replies.",
         tier="default",
         external_io=True,
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Runs customer turns through the real chatbot brain and spends the provider budget.",
     ),
     "chatbot.eval_regression": ToolDefinition(
         "chatbot.eval_regression",
@@ -1434,12 +1545,29 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         "Run deterministic gates and the rubric judge for up to three corpus scenarios against a named baseline; measured conversations appear in the operator inbox.",
         tier="default",
         external_io=True,
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Runs the judge and leaves measured conversations in the operator inbox.",
     ),
     "memory.read": ToolDefinition("memory.read", MemoryArgs, True, _read_memory, "Read scoped memory.", tier="default"),
     "memory.search": ToolDefinition("memory.search", MemorySearchArgs, True, _search_memory, "Search scoped memory.", tier="default"),
-    "memory.write": ToolDefinition("memory.write", MemoryWriteArgs, False, _write_memory, "Write memory; global across threads by default.", tier="default"),
-    "memory.update": ToolDefinition("memory.update", MemoryUpdateArgs, False, _update_memory, "Update an agent-authored memory.", tier="default"),
-    "memory.delete": ToolDefinition("memory.delete", MemoryDeleteArgs, False, _delete_memory, "Delete an agent-authored memory.", tier="default"),
+    "memory.write": ToolDefinition(
+        "memory.write", MemoryWriteArgs, False, _write_memory,
+        "Write memory; global across threads by default.", tier="default",
+        approval=ApprovalClass.LOW_RISK_WRITE, self_scoped=True,
+        justification="Creates an agent-authored memory row the same turn can read back and correct.",
+    ),
+    "memory.update": ToolDefinition(
+        "memory.update", MemoryUpdateArgs, False, _update_memory,
+        "Update an agent-authored memory.", tier="default",
+        approval=ApprovalClass.LOW_RISK_WRITE, self_scoped=True,
+        justification="Rewrites only a row this assistant authored inside its own scope.",
+    ),
+    "memory.delete": ToolDefinition(
+        "memory.delete", MemoryDeleteArgs, False, _delete_memory,
+        "Delete an agent-authored memory.", tier="default",
+        approval=ApprovalClass.LOW_RISK_WRITE, self_scoped=True,
+        justification="Deletes only a row this assistant authored inside its own scope.",
+    ),
     "dashboard.summary": ToolDefinition("dashboard.summary", KpiArgs, True, _kpis, "Read the operational dashboard summary.", tier="default"),
     "analytics.chatbot_metrics": ToolDefinition("analytics.chatbot_metrics", ChatbotMetricsArgs, True, _chatbot_metrics, "Read chatbot performance metrics for a bounded time window.", tier="default"),
     "analytics.chatbot_conversations": ToolDefinition("analytics.chatbot_conversations", ChatbotConversationsArgs, True, _chatbot_conversations, "List the conversations that tripped a chatbot failure signal in a bounded window.", tier="default"),
@@ -1451,14 +1579,18 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         _update_setting,
         "Propose a live chatbot settings change for approval, then apply it. Valid keys: " + ", ".join(sorted(ASSISTANT_WRITABLE_SETTINGS)),
         tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Changes the live WhatsApp bot's answers for every customer conversation.",
     ),
     "settings.revert": ToolDefinition(
         "settings.revert",
         SettingsRevertArgs,
         False,
         _revert_setting,
-        "Revert an assistant-writable chatbot setting to an audited version (0 restores the built-in default), after owner approval.",
+        "Revert an assistant-writable chatbot setting to an audited version (0 restores the built-in default).",
         tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Changes the live WhatsApp bot's settings for every customer conversation.",
     ),
     "web.search": ToolDefinition("web.search", WebSearchArgs, True, _web_search, "Search the bounded web adapter.", tier="opt_in", external_io=True),
     "web.fetch": ToolDefinition("web.fetch", WebFetchArgs, True, _web_fetch, "Read one public http(s) page as bounded citable text.", tier="opt_in", external_io=True),
@@ -1467,25 +1599,123 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         RecipeArgs,
         False,
         _create_rule,
-        "Install and activate an automation recipe after approval. Valid recipe_id values: " + ", ".join(recipes.RECIPES),
+        "Install and activate an automation recipe. Valid recipe_id values: " + ", ".join(recipes.RECIPES),
         tier="opt_in",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Installs and activates an automation that then runs without the assistant.",
     ),
     "project.list": ToolDefinition("project.list", ProjectListArgs, True, _project_list, "List project namespaces.", tier="default"),
     "project.find": ToolDefinition("project.find", ProjectFindArgs, True, _project_find, "Find a project namespace.", tier="default"),
     "list_project_files": ToolDefinition("list_project_files", ProjectListFilesArgs, True, _list_project_files, "List the current project's stored files.", tier="default"),
     "read_project_file": ToolDefinition("read_project_file", ProjectReadFileArgs, True, _read_project_file, "Read one project file's exact extracted text. For a large file, page it with offset/limit and continue from the returned next_offset.", tier="default"),
-    "project_file.save": ToolDefinition("project_file.save", ProjectFileSaveArgs, False, _save_project_file, "Save a text file in the current project after owner approval.", tier="default"),
-    "project_file.update": ToolDefinition("project_file.update", ProjectFileUpdateArgs, False, _update_project_file, "Update an existing text file in the current project after owner approval.", tier="default"),
+    "project_file.save": ToolDefinition(
+        "project_file.save", ProjectFileSaveArgs, False, _save_project_file,
+        "Save a text file in the current project. The operator's own project folder bounds it; the panel can delete it.",
+        tier="default",
+        approval=ApprovalClass.LOW_RISK_WRITE,
+        justification="Creates a text file in the operator's own project, which the panel can delete.",
+    ),
+    "project_file.update": ToolDefinition(
+        "project_file.update", ProjectFileUpdateArgs, False, _update_project_file,
+        "Update an existing text file in the current project. Send either content with the complete file or replacements with unique old_text/new_text pairs for a targeted change; the previous bytes are kept as a .bak sibling of the file.",
+        tier="default",
+        approval=ApprovalClass.LOW_RISK_WRITE,
+        justification="Rewrites a file in the operator's own project after backing it up as a .bak sibling.",
+    ),
     "view_image": ToolDefinition("view_image", ViewImageArgs, True, _view_image, "View an image on demand: a project file or a thread attachment, returned to the model as a vision part.", tier="default"),
-    "artifact.save": ToolDefinition("artifact.save", ArtifactSaveArgs, False, _save_artifact, "Save a downloadable file artifact for the current conversation.", tier="default"),
-    "artifact.pdf": ToolDefinition("artifact.pdf", ArtifactPdfArgs, False, _artifact_pdf, "Render a professional PDF report from a structured spec (not HTML) and publish it to the project's outputs folder.", tier="default"),
-    "artifact.update": ToolDefinition("artifact.update", ArtifactUpdateArgs, False, _update_artifact, "Rewrite an artifact you already saved in this conversation, as a new version. The previous version is kept. Pass the artifact_id returned by artifact.save or artifact.update; use artifact.save when you mean to create a different file.", tier="default"),
-    "artifact.delete": ToolDefinition("artifact.delete", ArtifactDeleteArgs, False, _delete_artifact, "Delete an artifact you saved in this conversation, with every version it has. Pass the artifact_id returned by artifact.save or artifact.update.", tier="default"),
-    "project.create": ToolDefinition("project.create", ProjectCreateArgs, False, _project_create, "Create a project namespace after approval.", tier="opt_in"),
-    "project.rename": ToolDefinition("project.rename", ProjectRenameArgs, False, _project_rename, "Rename a project after approval.", tier="opt_in"),
-    "project.archive": ToolDefinition("project.archive", ProjectArchiveArgs, False, _project_archive, "Archive a project after approval.", tier="opt_in"),
-    "project.merge": ToolDefinition("project.merge", ProjectMergeArgs, False, _project_merge, "Merge projects after approval.", tier="opt_in"),
+    "artifact.save": ToolDefinition(
+        "artifact.save", ArtifactSaveArgs, False, _save_artifact,
+        "Save a downloadable file artifact for the current conversation.", tier="default",
+        approval=ApprovalClass.LOW_RISK_WRITE, self_scoped=True,
+        justification="Adds a downloadable file inside this conversation's own thread.",
+    ),
+    "artifact.pdf": ToolDefinition(
+        "artifact.pdf", ArtifactPdfArgs, False, _artifact_pdf,
+        "Render a professional PDF report from a structured spec (not HTML) and publish it to the project's outputs folder.",
+        tier="default",
+        approval=ApprovalClass.LOW_RISK_WRITE, self_scoped=True,
+        justification="Renders a report into this conversation's own thread.",
+    ),
+    "artifact.update": ToolDefinition(
+        "artifact.update", ArtifactUpdateArgs, False, _update_artifact,
+        "Rewrite an artifact you already saved in this conversation, as a new version. The previous version is kept. Pass the artifact_id returned by artifact.save or artifact.update; use artifact.save when you mean to create a different file.",
+        tier="default",
+        approval=ApprovalClass.LOW_RISK_WRITE, self_scoped=True,
+        justification="Appends a new revision of an artifact this thread produced and keeps the previous one.",
+    ),
+    "artifact.delete": ToolDefinition(
+        "artifact.delete", ArtifactDeleteArgs, False, _delete_artifact,
+        "Delete an artifact you saved in this conversation, with every version it has. Pass the artifact_id returned by artifact.save or artifact.update.",
+        tier="default",
+        approval=ApprovalClass.LOW_RISK_WRITE, self_scoped=True,
+        justification="Deletes only an artifact this conversation produced.",
+    ),
+    "project.create": ToolDefinition(
+        "project.create", ProjectCreateArgs, False, _project_create,
+        "Create a project namespace.", tier="opt_in",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Creates a namespace the rest of the fleet can address.",
+    ),
+    "project.rename": ToolDefinition(
+        "project.rename", ProjectRenameArgs, False, _project_rename,
+        "Rename a project.", tier="opt_in",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Changes the slug other operators and stored links address.",
+    ),
+    "project.archive": ToolDefinition(
+        "project.archive", ProjectArchiveArgs, False, _project_archive,
+        "Archive a project.", tier="opt_in",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Makes a project read-only for every writer.",
+    ),
+    "project.merge": ToolDefinition(
+        "project.merge", ProjectMergeArgs, False, _project_merge,
+        "Merge projects.", tier="opt_in",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Tombstones one project and moves its files into another.",
+    ),
 }
+
+
+# The three views below are derived from the definitions above, never written twice. Flipping one
+# tool's class moves it between them in the same edit, and `approval_table()` is the export that a
+# test pins.
+APPROVED_WRITE_ALLOWLIST = frozenset(
+    name for name, definition in TOOL_REGISTRY.items()
+    if definition.approval is ApprovalClass.APPROVED_WRITE
+)
+# Self-scoped low-risk writes: the rows they reach are ones this assistant produced, and the
+# authenticated thread is the scope. Memory capture reads this to tell those writes apart.
+AUTONOMOUS_WRITE_ALLOWLIST = frozenset(
+    name for name, definition in TOOL_REGISTRY.items()
+    if definition.approval is ApprovalClass.LOW_RISK_WRITE and definition.self_scoped
+)
+
+
+def approval_table() -> dict[str, dict[str, str]]:
+    """The tool -> approval table this registry declares, with the reason for each class."""
+    return {
+        name: {"class": definition.approval.value, "justification": definition.justification}
+        for name, definition in TOOL_REGISTRY.items()
+    }
+
+
+def approval_required(name: str, *, thread_id: object = None) -> bool:
+    """Whether `name` must pause for an approval in this turn.
+
+    The definition's class is the only authority. A self-scoped low-risk write keeps its pause
+    without an authenticated thread: there would be no scope to bound the write to, so the
+    unsubstantiated case falls back to asking rather than to running.
+    """
+    definition = TOOL_REGISTRY.get(name)
+    if definition is None:
+        return False
+    if definition.approval is ApprovalClass.APPROVED_WRITE:
+        return True
+    if definition.approval is ApprovalClass.LOW_RISK_WRITE and definition.self_scoped:
+        return not (type(thread_id) is int and thread_id > 0)
+    return False
+
 
 ROLE_TOOL_ALLOWLIST: dict[str, frozenset[UserRole]] = {
     "assistant.capabilities": frozenset(UserRole),
@@ -1598,7 +1828,7 @@ def execute_tool(
         raise ToolValidationError("unrecognized actor role")
     if not is_tool_allowed_for_role(name, role):
         raise ToolValidationError(f"tool is not authorized for role {role}: {name}")
-    autonomous_write = name in AUTONOMOUS_WRITE_ALLOWLIST
+    approval_class = definition.approval
     # Owner-scoped tools must never fall back to the null-owner business namespace.
     # Project tools carry no thread signal, so they always require the authenticated
     # owner (R3-001). Memory tools are owner-scoped inside an authenticated thread;
@@ -1608,10 +1838,13 @@ def execute_tool(
     )
     if owner_scoped and owner_id is None:
         raise ToolValidationError("owner-scoped tool requires the authenticated owner")
-    if autonomous_write and (type(trusted_thread_id) is not int or trusted_thread_id <= 0):
+    # A self-scoped low-risk write reaches only rows this assistant produced, and the thread is
+    # what scopes them: without a positive thread id there is nothing to bound it to, so the
+    # dispatch is refused instead of being widened to the project.
+    if approval_class is ApprovalClass.LOW_RISK_WRITE and definition.self_scoped and (
+        type(trusted_thread_id) is not int or trusted_thread_id <= 0
+    ):
         raise ToolValidationError("autonomous memory write requires a positive trusted thread id")
-    if definition.write and not autonomous_write and name not in APPROVED_WRITE_ALLOWLIST:
-        raise ToolValidationError("write-not-registered")
     if not cost_allowed:
         raise ToolValidationError("assistant cost limit blocks tool execution")
     try:
@@ -1653,9 +1886,9 @@ def execute_tool(
             project_approval = projects._ApprovedProjectDecision(
                 operation=name.removeprefix("project."), decision=decision
             )
-    if not definition.read_only and not autonomous_write and not approval:
+    if approval_class is ApprovalClass.APPROVED_WRITE and not approval:
         raise ToolValidationError("write tool requires consumed exact approval")
-    if not definition.read_only and not autonomous_write and not project_approval and not validate_execution(payload, approval or {}):
+    if approval_class is ApprovalClass.APPROVED_WRITE and not project_approval and not validate_execution(payload, approval or {}):
         raise ToolValidationError("approval does not match exact tool arguments")
     try:
         with _handler_savepoint(session):

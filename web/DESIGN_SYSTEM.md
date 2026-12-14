@@ -415,13 +415,18 @@ revokes their own MCP connections (S10).
 The left pane is navigation; project actions live in menus.
 
 - The pane keeps three top-level blocks: `Nueva conversación`, conversation history, and the `Proyectos` section. Projects and threads are navigation nodes, not toolbars.
-- The `Proyectos` section header carries its own menu (`Nuevo proyecto`, `Administrar proyectos`) and a compact search trigger. Each project row carries its own expand affordance, the project name, a project-scoped new-conversation action, and that project's own overflow menu (`Contexto y archivos`, `Eliminar proyecto`). Section actions and per-project actions are different menus; never merge them.
+- The `Proyectos` section header carries its own menu (`Nuevo proyecto`, `Administrar proyectos`) and a compact search trigger. Each project row carries its own expand affordance, the project name, a project-scoped new-conversation action, and that project's own overflow menu (`Renombrar`, `Contexto y archivos`, `Eliminar proyecto`). Section actions and per-project actions are different menus; never merge them.
 - `Contexto y archivos` opens the existing project context view (`?context=<slug>`). It is navigation: it never moves files, copies content, or starts a transfer. Moving project files belongs to the project-administration transfer flow, not to this pane.
 - Search starts as an icon-only trigger with an accessible name, focuses the field it reveals, clears an existing query with `Escape`, and folds the field away with a second `Escape`, returning focus to the trigger. `Escape` never hides an active filter, and leaving the field never clears it.
 - Under an expanded project, `Historial de hilos` is a disclosure row (`aria-expanded`, `aria-controls`, leading chevron) that reveals that project's threads without opening them. Its compact search filters only that project's threads and keeps its query while the node is collapsed.
 - With a fine pointer, a project row's two trailing actions appear on hover, on keyboard focus anywhere in the row, and while that project's menu is open, and their space stays reserved. Coarse-pointer devices show them always. They are never nested inside the row's expand button.
+- Open threads live in one tab bar above the thread surface, on both surfaces (`Pestañas abiertas`). A tab is one thread: its identity is the thread id, so two threads of the same project are two tabs, and each tab carries its own project context. Opening another thread — from a project row's new-conversation control, the section header's `Nueva conversación`, the history, or the tab bar's `+` — adds its tab without dropping the open ones. Context and history tabs remain classic-only navigation.
+- Selecting a tab and closing a tab are two always-present buttons per tab, never a hover-only affordance and never hidden at phone widths (the row scrolls sideways instead); focus has a visible ring and coarse pointers get the larger target. Closing only detaches the view: the run keeps going on the server and is still reachable from the history and from the shell's run notice, so a closed tab never orphans a run and never cancels it.
+- Switching tabs never carries one thread's state into another: the composer draft per tab, the tab's own project in the URL, and the per-thread view stay with their thread. A running thread is reattached from the persisted run when its tab is selected again instead of being shown as idle, and one mounted surface stays in the page, so a switch costs one thread read plus one SSE reconnect and the un-persisted UI state (selected attachments, dragged references, scroll position) starts over for that tab.
+- The approval card names each argument as its own field. Multi-line values render through the shared markdown renderer; objects and arrays render as labeled, pretty-printed data blocks; a long value clamps with a visible hidden-character count and a disclosure for the full value. Approve, reject and project-decision controls keep their existing behaviour.
 
 - The person who owns the pending plan approves or rejects it; the plan waits for that explicit action before execution.
+- The composer offers dictation beside its controls. The microphone records, the recording is transcribed by the same local model the customer voice notes already use, and the returned text is **appended to the composer as editable draft text**: dictation never sends the message and never replaces an existing draft. While recording it shows an elapsed timer with `Cancelar` and `Detener y transcribir`; while transcribing the microphone is busy and disabled; a failure is one visible sentence naming the cause (recording too long, audio that could not be transcribed, a thread that no longer exists), never an `alert()`. A browser without `MediaRecorder`, or without a supported audio mime type, disables the microphone and carries its reason as the control's title, and no audio is kept client-side after the request.
 - A project write requires an explicit project decision as part of approval: the first gate is informed consent to create or reuse a project, and a detected purpose conflict is shown as a second gate for the owner to resolve.
 - Keep the project choice limited to the options and candidates returned with the pending approval. Never infer consent or choose a project on the owner's behalf.
 
@@ -434,9 +439,18 @@ falls back to the simple default.
 
 - Keep the conversation and the thread list, and drop every concept the operator does not administer:
   no context or history tabs, no skills panel, no project configuration, and no tool-selection
-  control. The words `contexto`, `skill` and `política` do not reach the surface, including its dialogs,
-  titles and empty states. `proyecto` is part of this surface's vocabulary now: projects are
-  organizational, not agent configuration.
+  control. The words `skill` and `política` do not reach the surface, including its dialogs,
+  titles and empty states; `contexto` appears only in the project row menu's existing
+  `Contexto y archivos` navigation entry. `proyecto` is part of this surface's vocabulary now:
+  projects are organizational, not agent configuration.
+- The operator keeps several threads open in the same tab bar the classic view uses: it sits above
+  the conversation, lists the open thread tabs only (context and history tabs stay classic), and its
+  `+` starts another conversation in the selected project. `Iniciar conversación en <project>` on a
+  project row and the rail header's `Nueva conversación` both add a tab without dropping the open
+  ones. Each tab carries its own composer draft and its own project; closing a tab selects the
+  neighbour (or the empty state when it was the last one) and leaves any run running on the server,
+  reachable from the history. Tab select and tab close are ordinary buttons reachable by keyboard
+  and touch and are never hidden on the phone drawer widths.
 - The pane is one navigation block with three sections, in this order: `Hilos`, `Proyectos`, and the
   selected project's worktree, followed by the `Memoria` link. Each section names itself with its own
   `h3`; the pane is the same drawer the classic rail is, so on the drawer widths it carries a close
@@ -444,10 +458,13 @@ falls back to the simple default.
   well. A drawer that can only be dismissed by tapping an invisible scrim is not an acceptable mobile
   variant.
 - `Proyectos` lists the owner's General folder first and then the projects they created. The section
-  header carries the visible `Nuevo proyecto` action — never a per-row menu — and its dialog asks only
-  for the name, because a project is a name and a folder; the slug is derived and the registry's
-  purpose field takes that name. Any role may create a project. The word «General» here is the owner's
-  own folder, not the inherited business-shared space.
+  header carries the visible `Nuevo proyecto` action, and its dialog asks only for the name, because a
+  project is a name and a folder; the slug is derived and the registry's purpose field takes that name.
+  Any role may create a project. Each project row also carries a project-scoped new-conversation control
+  and its own overflow menu (`Renombrar`, `Contexto y archivos`, `Eliminar proyecto`; deletion keeps the
+  existing impact-and-type-the-name confirmation). Both row controls stay reachable by keyboard and
+  touch, matching the classic rail's visibility rule. The word «General» here is the owner's own folder,
+  not the inherited business-shared space.
 - Selecting a project is one decision with three effects: the thread list shows that project's threads,
   a new conversation is born in it, and the worktree shows its folders and files. Opening a thread
   selects its project in the rail, so the three sections never describe different projects. The list
@@ -470,16 +487,32 @@ falls back to the simple default.
   badge beside it names the state and says that conversations cannot be created there while its
   conversations and files remain readable. The action returns to normal as soon as an active project —
   General included — is the selection.
-- No project keeps a rename, archive, merge, delete or configure affordance in this mode: those live in
-  the classic administration page and are not reachable from the rail.
+- The `Memoria` link opens one `Card` titled `Memoria` with two labelled groups, `Sobre ti` and
+  `Memorias del proyecto · <name>`, so a fact about the person and a fact about the selected project
+  never read as the same thing. It follows the rail's selected project, and a committed memory change
+  arrives on the existing `sidebar` refresh envelope (`kind: "memories"`, with the project slug or no
+  slug for the person's axis), so the section updates in place without a page reload. The active
+  project's group distinguishes its rows at the API boundary (`axis: "project"` plus `proyecto`); the
+  person's group keeps the existing user-axis row shape. Reuse the shared `Card`, `EmptyState`,
+  `StateMessage`, `Badge` and `Button` primitives and the existing spacing, border and text tokens — no
+  new palette, no per-row color channel.
+- The memory groups carry honest empty states instead of looking broken: `Sin proyecto activo` with
+  `Selecciona un proyecto para ver sus memorias.` when there is no selection, and
+  `Sin memorias del proyecto todavía` when the selected project has none. The person's group keeps
+  `Sin memorias todavía`. A load failure is a `StateMessage` with a `Reintentar` action; deletion keeps
+  its confirmation-free row action and only ever removes rows the caller owns.
+- No project keeps an archive, merge or configure affordance in this mode: those live in the classic
+  administration page and are not reachable from the rail. Rename and delete live in the row's overflow
+  menu through the existing project clients and confirmation, and `Contexto y archivos` keeps its
+  existing navigation destination.
 - A thread that stores its own tool selection (`inherited === false`) is not run here: show one notice
   line and a link to the classic view, and leave no actionable control of that thread — no approval
   card, no artifact download, no retry, no send or stop. That thread is inspected in the classic view,
   where its inherited ceiling is displayed read-only; no surface writes a project or thread tool policy,
   so the ceiling can neither be lowered nor raised from the panel.
 - Keep the work inside a thread: messages, composer, plan approval while the thread inherits its tools,
-  and artifact download. Starting a conversation takes one action in the selected project, never a
-  project step of its own.
+  and artifact download. Starting a conversation takes one action in the selected project or directly
+  in a project row, never a project step of its own.
 - The mode is reversible and removes nothing: the classic view keeps resolving projects and the agent's
   skills exactly as it does today, and shows a thread's inherited tool policy as a read-only line.
 
@@ -862,9 +895,12 @@ Known convergence work:
 
 - [ ] Navigation matches the shipped information architecture and role access.
 - [ ] The assistant's simple mode (the default for every role) keeps its three rail sections — threads, organizational
-      projects and the selected project's worktree — names no context, skill or policy, and offers no
-      project, skills or tool-selection control; an archived project's worktree is read-only and says
-      so, and with it selected `Nueva conversación` is disabled with its reason named beside it;
+      projects and the selected project's worktree — names no skill or policy, offers no skills or
+      tool-selection control, and keeps each project row's new-conversation control plus overflow menu
+      (`Renombrar`, `Contexto y archivos`, `Eliminar proyecto`) reachable by keyboard and touch; an
+      archived project's worktree is read-only and says so, and with it selected `Nueva conversación`
+      is disabled with its reason named beside it; open threads stay reachable as tabs in this mode
+      too, with the tab select and tab close controls operable without hover at phone widths;
       `?modo=clasico` restores the classic view.
 - [ ] Dashboard metrics come from verified product data.
 - [ ] Emergency, handoff, reply-window, spend-limit, and permission states are explicit.

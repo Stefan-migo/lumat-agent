@@ -3,6 +3,7 @@ import {
   mergeWorkspaceTabs,
   readWorkspaceTabState,
   readWorkspaceTabs,
+  withThreadTab,
   workspaceTabsStorageKey,
   writeWorkspaceTabs,
   type WorkspaceTab,
@@ -74,6 +75,47 @@ describe("assistant tabs persistence", () => {
     writeWorkspaceTabs(1, [{ kind: "thread", threadId: 2 }]);
 
     expect(readWorkspaceTabs(1)).toEqual([{ kind: "thread", threadId: 2 }]);
+  });
+});
+
+describe("several threads in tabs (S6)", () => {
+  it("keeps two threads of the same project as two separate tabs", () => {
+    const tabs = withThreadTab(withThreadTab([], 41, "ops"), 42, "ops");
+
+    expect(tabs).toEqual([
+      { kind: "thread", threadId: 41, projectSlug: "ops" },
+      { kind: "thread", threadId: 42, projectSlug: "ops" },
+    ]);
+  });
+
+  it("keeps a thread tab's own project context and updates it once the thread answers", () => {
+    const tabs = withThreadTab([{ kind: "thread", threadId: 41 }], 41, "ops");
+    expect(tabs).toEqual([{ kind: "thread", threadId: 41, projectSlug: "ops" }]);
+
+    expect(withThreadTab(tabs, 41)).toEqual([{ kind: "thread", threadId: 41, projectSlug: "ops" }]);
+    expect(withThreadTab(tabs, 41, "general")).toEqual([{ kind: "thread", threadId: 41, projectSlug: "general" }]);
+  });
+
+  it("restores two distinct threads with their own project context without merging them", () => {
+    const tabs: WorkspaceTab[] = [
+      { kind: "thread", threadId: 41, projectSlug: "ops" },
+      { kind: "thread", threadId: 42, projectSlug: "general" },
+    ];
+    writeWorkspaceTabs(9, tabs, tabs[1]);
+
+    expect(readWorkspaceTabState(9)).toEqual({ tabs, activeTab: tabs[1] });
+  });
+
+  it("drops an invalid project context instead of attaching it to another thread", () => {
+    localStorage.setItem(workspaceTabsStorageKey(1), JSON.stringify({ version: 1, tabs: [
+      { kind: "thread", threadId: 7, projectSlug: "" },
+      { kind: "thread", threadId: 8, projectSlug: "ops" },
+    ] }));
+
+    expect(readWorkspaceTabs(1)).toEqual([
+      { kind: "thread", threadId: 7 },
+      { kind: "thread", threadId: 8, projectSlug: "ops" },
+    ]);
   });
 });
 

@@ -23,6 +23,11 @@ interface ProjectResourcesPanelProps {
    *  still list, open and download, while upload, replace, new folder and delete are
    *  absent instead of disabled, and one line of copy names the state. */
   readOnly?: boolean;
+  /** Bumped by the workspace when the server announces that this project's files
+   *  changed (a finished assistant run or another panel view, T6/S2). The tree is
+   *  refetched in place: no loading state, so open folders and what the operator
+   *  was looking at stay mounted. */
+  refreshKey?: number;
   onSummary?: (summary: string) => void;
   onOpenFile?: (source: ViewerSource) => void;
 }
@@ -33,7 +38,7 @@ const PROJECT_FILE_MOVE_TYPE = "application/x-lumat-project-file-move";
 
 const pluralize = (count: number, singular: string, plural: string) => `${count} ${count === 1 ? singular : plural}`;
 
-export function ProjectResourcesPanel({ project, threadId, expanded, variant = "full", readOnly = false, onSummary, onOpenFile }: ProjectResourcesPanelProps) {
+export function ProjectResourcesPanel({ project, threadId, expanded, variant = "full", readOnly = false, refreshKey = 0, onSummary, onOpenFile }: ProjectResourcesPanelProps) {
   const filesOnly = variant === "files";
   const [files, setFiles] = useState<ProjectFile[]>([]);
   const [folders, setFolders] = useState<ProjectFolder[]>([]);
@@ -49,10 +54,14 @@ export function ProjectResourcesPanel({ project, threadId, expanded, variant = "
   const [fileToDelete, setFileToDelete] = useState<ProjectFile | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const uploadFolder = useRef<number | null>(null);
+  const refreshApplied = useRef(refreshKey);
   const onSummaryRef = useRef(onSummary);
   onSummaryRef.current = onSummary;
 
   useEffect(() => {
+    // A load driven by the identity deps below already carries the current
+    // refresh token, so the silent refresh must not run a second time for it.
+    refreshApplied.current = refreshKey;
     let live = true;
     setError(null);
     setFiles([]);
@@ -89,6 +98,22 @@ export function ProjectResourcesPanel({ project, threadId, expanded, variant = "
     }).finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
   }, [expanded, filesOnly, project?.id, project?.slug, threadId]);
+
+  useEffect(() => {
+    if (refreshKey === refreshApplied.current) return undefined;
+    refreshApplied.current = refreshKey;
+    if (!expanded || !project) return undefined;
+    let live = true;
+    setError(null);
+    void Promise.all([listProjectFiles(project.slug), listProjectFolders(project.slug)]).then(([fileResult, folderResult]) => {
+      if (!live) return;
+      setFiles(Array.isArray(fileResult.files) ? fileResult.files : []);
+      setFolders(Array.isArray(folderResult.folders) ? folderResult.folders : []);
+    }).catch((reason: unknown) => {
+      if (live) setError(reason instanceof ApiError ? reason.detail : "No pudimos cargar los recursos del proyecto.");
+    });
+    return () => { live = false; };
+  }, [expanded, project, refreshKey]);
 
   const reloadTree = async () => {
     if (!project) return;

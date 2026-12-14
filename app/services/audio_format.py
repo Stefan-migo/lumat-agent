@@ -107,3 +107,30 @@ def normalize_audio(path: Path, content_type: str) -> tuple[Path, str]:
     finally:
         pcm.unlink(missing_ok=True)
     return target, NORMALIZED_CONTENT_TYPE
+
+
+DURATION_TIMEOUT_SECONDS = 15.0
+
+
+def audio_duration_seconds(path: str | Path) -> float:
+    """Read an audio file's duration without decoding or truncating it.
+
+    `ffprobe` reads the container header, so a thirty-minute recording costs the
+    same as a three-second one. Callers use this to refuse a clip before paying
+    for a transcription, which is why it must not decode the audio and must not
+    have a per-second cost.
+    """
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=DURATION_TIMEOUT_SECONDS,
+    )
+    return float(result.stdout.strip())

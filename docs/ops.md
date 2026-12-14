@@ -686,6 +686,25 @@ line per run (or `Transcription disabled; processed 0 audio message(s)` while
 the flag is off). The interval matches the notification and automation sweeps;
 the bounded batch keeps each run finite.
 
+**Warm the model during the release, never inside a request.** `get_model`
+downloads the weights on first use, so a container that has never transcribed
+pays for the download while an operator waits. That used to be tolerable because
+only the sweep paid it in the background; the assistant panel now transcribes
+dictation on demand, which would put the download in the operator's request. Run
+this once per deploy, before traffic:
+
+```bash
+docker exec lumat-api-1 python -m app.ops.warm_transcription
+```
+
+Verification: it prints `transcription model ready: <model>` naming the same
+value as the `transcription.model` setting (default `small`), and the weights sit
+in `/home/appuser/.cache` inside the container so they survive the read-only
+root filesystem. The dictation path is bounded by
+`assistant_voice_max_seconds` (default 120) and
+`assistant_voice_timeout_seconds` (default 120); an audio past either limit is
+refused with 413 instead of holding a request open.
+
 ### 2.8.5 Follow-up sweep cron
 
 The follow-up sweep detects conversations whose newest message is inbound and

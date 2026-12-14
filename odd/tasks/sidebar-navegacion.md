@@ -35,20 +35,32 @@ S9. «Use the same interaction pattern for thread search.»
 S10. «Each project row should contain: Its existing expand/collapse affordance. Project name. Project-scoped
 new-conversation icon. Project overflow-menu icon.»
 
+Superseded for the simple rail by finding #8 (S8) in `odd/tasks/asistente-hallazgos.md`, task T7: the simple rail row carries the project-scoped new-conversation control and its overflow menu without the classic tree's expand/collapse affordance.
+
 S11. «On devices with a fine pointer and hover support: Hide the two trailing action icons visually at rest.
 Reveal them when the project row is hovered. Reveal them when keyboard focus is anywhere inside the row.
 Keep them visible while that project's overflow menu is open. Reserve their layout space so the project name
 does not jump.»
 
+Superseded for the simple rail by finding #8 (S8) in `odd/tasks/asistente-hallazgos.md`, task T7: hiding the row actions at rest is allowed only when keyboard focus and touch keep both controls reachable.
+
 S12. «On touch/coarse-pointer devices: Keep these actions visible and usable without hover.»
 
+Superseded for the simple rail by finding #8 (S8) in `odd/tasks/asistente-hallazgos.md`, task T7: the simple rail keeps both project-row controls visible and usable on touch.
+
 S13. «The controls must remain keyboard accessible with visible focus and descriptive accessible names.»
+
+Superseded for the simple rail by finding #8 (S8) in `odd/tasks/asistente-hallazgos.md`, task T7: the simple rail's new-conversation and overflow controls keep descriptive names and visible focus.
 
 S14. «Clicking new conversation must create/start a conversation in THAT project using the existing
 project-scoped handler. It must not accidentally start a global conversation.»
 
+Superseded for the simple rail by finding #8 (S8) in `odd/tasks/asistente-hallazgos.md`, task T7: the simple rail row's new-conversation control starts a new thread in that project.
+
 S15. «Clicking either trailing action must not toggle project expansion or trigger the project row's main
 action. Avoid nested buttons.»
+
+Superseded for the simple rail by finding #8 (S8) in `odd/tasks/asistente-hallazgos.md`, task T7: the simple rail keeps the row's project selection and both trailing controls as sibling buttons, never nested.
 
 S16. «Remove the visible "Contexto y archivos" entry from the project's expanded tree. Add that navigation
 entry to the individual project's overflow menu.» — use «Contexto y archivos» consistently; open the same

@@ -35,6 +35,22 @@
 .assistant-chat__surface--empty .assistant-chat__conversation:has(.assistant-chat__hero--welcome) { min-height: 0; }
 .assistant-chat__surface--empty .assistant-chat__messages:has(.assistant-chat__hero--welcome) { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: center; }
 .assistant-chat__composer-controls .assistant-chat__send { margin-left: auto; }
+
+/* Dictation (S1): the microphone sits with the composer controls, beside the send button.
+   While recording it becomes a timed bar with Cancel and "Detener y transcribir", the same
+   shape the conversations composer uses. */
+.assistant-chat__dictate { display: grid; place-items: center; flex: 0 0 auto; width: calc(var(--space-8) + var(--space-1)); height: calc(var(--space-8) + var(--space-1)); padding: 0; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--corp-text); cursor: pointer; transition: background-color var(--duration-base) var(--ease-out); }
+.assistant-chat__dictate:hover:not(:disabled) { background: var(--primary-100); }
+.assistant-chat__dictate:disabled { background: var(--brand-bg); color: var(--corp-fg-muted); cursor: not-allowed; }
+.assistant-chat__dictate:focus-visible { outline: var(--focus-ring-width) solid var(--focus-ring); outline-offset: var(--focus-ring-offset); }
+.assistant-chat__dictation { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.assistant-chat__dictation-timer { color: var(--corp-fg-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.assistant-chat__dictation-status { color: var(--corp-fg-muted); font-size: var(--text-sm); }
+.assistant-chat__dictation-error { margin: 0; color: var(--danger); font-size: var(--text-sm); }
+/* Same contract as the conversations composer: the reason a disabled microphone cannot
+   record is announced to assistive technology and carried as its title, not painted as
+   extra copy beside the control. */
+.assistant-chat__dictation-help { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .assistant-chat__attachment-tray { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-2); }
 .assistant-chat__attachment { display: flex; align-items: center; gap: var(--space-2); min-width: 0; max-width: 100%; padding: var(--space-1) var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
 .assistant-chat__attachment > .assistant-chat__filename { flex: 1 1 auto; min-width: 0; }
@@ -159,4 +175,86 @@
 .assistant-chat__simple-block-link:focus-visible {
   outline: var(--focus-ring-width) solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+/* Approval arguments (S4): each argument is a named field with a readable
+   value. Structured data keeps its own labeled block, and a clamped value
+   always states how much was hidden and offers the rest on demand. */
+.assistant-chat__plan-card .assistant-chat__arguments {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.assistant-chat__argument {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.assistant-chat__argument-name {
+  color: var(--corp-fg-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  overflow-wrap: anywhere;
+}
+
+.assistant-chat__argument-value {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.assistant-chat__argument-text,
+.assistant-chat__argument-markdown,
+.assistant-chat__argument-structured {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.assistant-chat__argument-structured-label {
+  margin: 0;
+  color: var(--corp-fg-muted);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+}
+
+.assistant-chat__argument-json {
+  margin: 0;
+  padding: var(--space-2);
+  border: 1px solid var(--corp-border);
+  border-radius: var(--radius-sm);
+  background: var(--brand-bg-elevated);
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--text-xs);
+  white-space: pre;
+}
+
+.assistant-chat__argument-clamp {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-top: var(--space-1);
+  border-top: 1px solid var(--border);
+}
+
+.assistant-chat__argument-clamp-note {
+  margin: 0;
+  color: var(--corp-fg-muted);
+  font-size: var(--text-xs);
+}
+
+.assistant-chat__argument-empty,
+.assistant-chat__argument-scalar {
+  color: var(--corp-text);
 }

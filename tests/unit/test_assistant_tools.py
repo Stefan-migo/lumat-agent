@@ -104,8 +104,9 @@ def test_conversation_inspection_tools_are_in_assistant_whitelist():
     assert "conversations.transcript" in whitelist
 
 
-def test_project_file_writes_are_approval_gated_and_validate_exact_arguments():
-    from app.chat.assistant.tools.registry import is_tool_allowed_for_role
+def test_project_file_writes_run_without_approval_and_validate_exact_arguments():
+    """L3/S5: `project_file.*` never asks for an approval — it is a low-risk write, not a gated one."""
+    from app.chat.assistant.tools.registry import ApprovalClass, approval_required, is_tool_allowed_for_role
 
     assert {"project_file.save", "project_file.update"} <= set(load_assistant_config().tools_whitelist)
     for name, valid in (
@@ -115,8 +116,8 @@ def test_project_file_writes_are_approval_gated_and_validate_exact_arguments():
         tool = get_tool(name)
         assert tool.read_only is False
         assert tool.tier == "default"
-        assert name in APPROVED_WRITE_ALLOWLIST
-        assert name not in AUTONOMOUS_WRITE_ALLOWLIST
+        assert tool.approval is ApprovalClass.LOW_RISK_WRITE
+        assert approval_required(name, thread_id=7) is False
         assert is_tool_allowed_for_role(name, "admin") is True
         assert is_tool_allowed_for_role(name, "operador") is True
         assert is_tool_allowed_for_role(name, "tecnico") is False
@@ -146,6 +147,222 @@ def test_project_file_writes_are_approval_gated_and_validate_exact_arguments():
     ):
         with pytest.raises(ValueError):
             update.model_validate(args)
+
+
+def _fake_project_file_update(tmp_path, monkeypatch, *, original: bytes, row_id: int = 4, filename: str = "notes.md"):
+    import hashlib
+    from app.chat.assistant.tools import registry
+
+    stored = tmp_path / filename
+    stored.write_bytes(original)
+    row = SimpleNamespace(
+        id=row_id,
+        filename=filename,
+        content_type="text/markdown",
+        stored_path=str(stored),
+        size=len(original),
+        sha256=hashlib.sha256(original).hexdigest(),
+        source_artifact_root_id=None,
+        status="ready",
+    )
+    project = SimpleNamespace(id=7, slug="gas", status="active")
+    thread = SimpleNamespace(id=9)
+    backups: list[tuple[str, bytes]] = []
+    audits: list[dict] = []
+
+    def fake_save_or_append(_session, _thread, name, content, **_kwargs):
+        backups.append((name, content))
+        return SimpleNamespace(id=70 + len(backups)), True
+
+    monkeypatch.setattr(
+        registry,
+        "_resolve_project_file_target",
+        lambda *_args, **_kwargs: (project, SimpleNamespace(id=1), thread),
+    )
+    monkeypatch.setattr(registry.project_files, "get_project_file", lambda *_args, **_kwargs: row)
+    monkeypatch.setattr(registry.assistant_artifacts, "save_or_append", fake_save_or_append)
+    monkeypatch.setattr("app.services.audit.record_audit", lambda *_args, **kwargs: audits.append(kwargs))
+    return stored, row, backups, audits, SimpleNamespace(flush=lambda: None)
+
+
+def test_project_file_update_accepts_targeted_replacements_alongside_full_content():
+    """S7: a change can be expressed as replacements without re-emitting the whole file."""
+    update = get_tool("project_file.update").args_model
+    schema = get_tool("project_file.update").schema()
+
+    assert "replacements" in schema["properties"]
+    assert "content" not in schema.get("required", [])
+
+    parsed = update.model_validate({
+        "file_id": 1,
+        "replacements": [{"old_text": "old line", "new_text": "new line"}],
+    })
+    assert parsed.content is None
+    assert [(item.old_text, item.new_text) for item in parsed.replacements] == [("old line", "new line")]
+    assert update.model_validate({
+        "file_id": 1,
+        "replacements": [{"old_text": "old line", "new_text": ""}],
+    }).replacements[0].new_text == ""
+    # The existing full-content form keeps validating exactly as before.
+    assert update.model_validate({"file_id": 1, "content": "notes"}).content == "notes"
+
+    for args in (
+        {"file_id": 1},
+        {"file_id": 1, "content": "notes", "replacements": [{"old_text": "old", "new_text": "new"}]},
+        {"file_id": 1, "replacements": []},
+        {"file_id": 1, "replacements": [{"old_text": "", "new_text": "new"}]},
+        {"file_id": 1, "replacements": [{"old_text": "old"}]},
+        {"file_id": 1, "replacements": [{"old_text": "old", "new_text": "new", "extra": 1}]},
+    ):
+        with pytest.raises(ValueError):
+            update.model_validate(args)
+
+
+def test_project_file_update_applies_targeted_replacements_in_one_call(tmp_path, monkeypatch):
+    import hashlib
+
+    original = b"line one\nline two\nline three\n"
+    stored, row, backups, audits, session = _fake_project_file_update(tmp_path, monkeypatch, original=original)
+
+    result = execute_tool(
+        session,
+        "project_file.update",
+        {
+            "file_id": row.id,
+            "replacements": [
+                {"old_text": "line two", "new_text": "LINE TWO"},
+                {"old_text": "line three", "new_text": "LINE THREE"},
+            ],
+        },
+        owner_id=1,
+        trusted_thread_id=9,
+        role="admin",
+    )
+
+    expected = b"line one\nLINE TWO\nLINE THREE\n"
+    assert result["status"] == "completed"
+    assert result["result"]["changed"] is True
+    assert result["result"]["backup_artifact_id"] == 71
+    assert stored.read_bytes() == expected
+    assert row.size == len(expected)
+    assert row.sha256 == hashlib.sha256(expected).hexdigest()
+    assert backups == [("notes.bak.md", original)]
+    assert len(audits) == 1
+    assert audits[0]["action"] == "project_file.assistant_updated"
+    assert audits[0]["after"]["previous_sha256"] == hashlib.sha256(original).hexdigest()
+    assert audits[0]["after"]["sha256"] == row.sha256
+
+
+def test_project_file_update_full_content_path_still_rewrites_the_whole_file(tmp_path, monkeypatch):
+    import hashlib
+
+    original = b"before"
+    stored, row, backups, audits, session = _fake_project_file_update(tmp_path, monkeypatch, original=original)
+
+    result = execute_tool(
+        session,
+        "project_file.update",
+        {"file_id": row.id, "content": "after"},
+        owner_id=1,
+        trusted_thread_id=9,
+        role="admin",
+    )
+
+    assert result["status"] == "completed"
+    assert result["result"]["changed"] is True
+    assert stored.read_bytes() == b"after"
+    assert row.size == 5
+    assert row.sha256 == hashlib.sha256(b"after").hexdigest()
+    assert backups == [("notes.bak.md", original)]
+    assert len(audits) == 1
+
+
+def test_project_file_update_replacement_failure_names_target_and_place_and_writes_nothing(tmp_path, monkeypatch):
+    import hashlib
+
+    original = b"same\nsame\nunique\n"
+    stored, row, backups, audits, session = _fake_project_file_update(tmp_path, monkeypatch, original=original)
+    original_sha = row.sha256
+    cases = (
+        ({"old_text": "absent", "new_text": "x"}, ("not found", "absent")),
+        ({"old_text": "same", "new_text": "x"}, ("ambiguous", "2 matches", "same")),
+    )
+
+    for replacement, expected in cases:
+        with pytest.raises(ToolValidationError) as excinfo:
+            execute_tool(
+                session,
+                "project_file.update",
+                {"file_id": row.id, "replacements": [replacement]},
+                owner_id=1,
+                trusted_thread_id=9,
+                role="admin",
+            )
+        message = str(excinfo.value)
+        assert "replacement 1" in message
+        assert "notes.md" in message
+        assert "file_id 4" in message
+        for fragment in expected:
+            assert fragment in message
+        assert stored.read_bytes() == original
+        assert row.size == len(original)
+        assert row.sha256 == original_sha
+        assert backups == []
+        assert audits == []
+
+
+def test_project_file_update_replacement_set_is_atomic_when_a_later_target_fails(tmp_path, monkeypatch):
+    import hashlib
+
+    original = b"first\nsecond\n"
+    stored, row, backups, audits, session = _fake_project_file_update(tmp_path, monkeypatch, original=original)
+    original_sha = row.sha256
+
+    with pytest.raises(ToolValidationError) as excinfo:
+        execute_tool(
+            session,
+            "project_file.update",
+            {
+                "file_id": row.id,
+                "replacements": [
+                    {"old_text": "first", "new_text": "FIRST"},
+                    {"old_text": "missing", "new_text": "x"},
+                ],
+            },
+            owner_id=1,
+            trusted_thread_id=9,
+            role="admin",
+        )
+
+    message = str(excinfo.value)
+    assert "replacement 2" in message
+    assert "notes.md" in message
+    assert "file_id 4" in message
+    assert "not found" in message
+    assert stored.read_bytes() == original
+    assert row.size == len(original)
+    assert row.sha256 == original_sha == hashlib.sha256(original).hexdigest()
+    assert backups == []
+    assert audits == []
+
+
+def test_project_file_update_rejects_a_replacement_that_would_empty_the_file(tmp_path, monkeypatch):
+    original = b"only line"
+    stored, row, backups, audits, session = _fake_project_file_update(tmp_path, monkeypatch, original=original)
+
+    with pytest.raises(ToolValidationError, match="leave the file empty"):
+        execute_tool(
+            session,
+            "project_file.update",
+            {"file_id": row.id, "replacements": [{"old_text": "only line", "new_text": ""}]},
+            owner_id=1,
+            trusted_thread_id=9,
+            role="admin",
+        )
+
+    assert stored.read_bytes() == original
+    assert backups == []
+    assert audits == []
 
 
 def test_settings_update_is_a_typed_bounded_write_tool():

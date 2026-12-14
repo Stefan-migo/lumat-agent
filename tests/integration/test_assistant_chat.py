@@ -512,10 +512,29 @@ def test_stop_route_accepts_approval_pending_as_running(client):
 
 
 def test_stopping_approval_pending_revokes_approval_and_prevents_execution(client, monkeypatch):
+    from pydantic import BaseModel
+
+    from app.chat.assistant.tools.registry import TOOL_REGISTRY, ToolDefinition
+
     _user("assistant-stop-revoke-approval", "admin")
     _login(client, "assistant-stop-revoke-approval")
     thread_id = client.post("/panel/api/chat/threads", json={"proyecto": "default"}).json()["thread"]["id"]
     run_id = "revoked-approval-run"
+
+    # This test is about stopping an approval-pending run, not about any real tool.
+    # Register a test-local stub whose empty arguments validate through the same
+    # approval path as production tools, then leave the registry restored afterwards.
+    class _StubArgs(BaseModel):
+        pass
+
+    monkeypatch.setitem(
+        TOOL_REGISTRY,
+        "stub",
+        ToolDefinition(
+            "stub", _StubArgs, True, lambda *_args, **_kwargs: {},
+            "Approval-mechanics stub for this test.", tier="default",
+        ),
+    )
     plan = {"tool": "stub", "arguments": {}, "requires_approval": True}
     approval = issue_approval(plan)
     with SessionLocal() as session:
@@ -1647,25 +1666,36 @@ def test_stream_disconnect_keeps_known_usage_and_failed_request(client, monkeypa
                                                                     message.assistant_metadata["run_id"] + ":response"}
 
 
+_APPROVAL_RULE_ARGS = {
+    "recipe_id": "appointment_confirmation",
+    "parameters": {"channel": "whatsapp"},
+}
+
+
 def test_approval_rejects_expired_token():
-    plan = {"tool": "automation.create_rule", "arguments": {"name": "notify"}}
+    plan = {"tool": "automation.create_rule", "arguments": _APPROVAL_RULE_ARGS}
     approval = issue_approval(plan, expires_at=datetime.now(timezone.utc) - timedelta(seconds=1))
 
     assert validate_approval(plan, approval, approval["token"]) is False
 
 
 def test_approval_rejects_changed_tool_or_arguments():
-    plan = {"tool": "automation.create_rule", "arguments": {"name": "notify"}}
+    plan = {"tool": "automation.create_rule", "arguments": _APPROVAL_RULE_ARGS}
     approval = issue_approval(plan)
 
     assert validate_approval({**plan, "tool": "customers.list"}, approval, approval["token"]) is False
     assert validate_approval(
-        {"tool": plan["tool"], "arguments": {"name": "changed"}}, approval, approval["token"]
+        {
+            "tool": plan["tool"],
+            "arguments": {"recipe_id": "appointment_confirmation", "parameters": {"channel": "email"}},
+        },
+        approval,
+        approval["token"],
     ) is False
 
 
 def test_approval_is_consumed_once_and_execution_requires_consumed_state():
-    plan = {"tool": "automation.create_rule", "arguments": {"name": "notify"}}
+    plan = {"tool": "automation.create_rule", "arguments": _APPROVAL_RULE_ARGS}
     approval = issue_approval(plan)
 
     assert consume_approval(approval, approval["token"]) is True
