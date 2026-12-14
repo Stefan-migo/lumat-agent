@@ -194,6 +194,10 @@ def projects_create(
 ) -> dict:
     try:
         project = project_service.create(session, payload.slug, payload.name, payload.purpose, owner_id=current.id)
+    except project_service.ProjectSlugConflictError as exc:
+        # The panel contract for a duplicate slug has always been 409; the service now
+        # pre-validates it with a typed error instead of letting the constraint raise.
+        raise HTTPException(status_code=409, detail="project slug already exists") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if isinstance(project, project_service.ProjectResult):

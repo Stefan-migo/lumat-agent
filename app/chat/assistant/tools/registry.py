@@ -6,6 +6,7 @@ directly. They never call panel routes.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from enum import Enum
@@ -14,6 +15,7 @@ import logging
 from typing import Annotated, Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator, model_validator
+from sqlalchemy.exc import SQLAlchemyError
 from app.models import AssistantAttachment, InternalChatThread, KbVisibility, MemoryVisibility, UserRole
 from app.chat.assistant.approval import issue_approval, validate_execution
 from app.chat.assistant.budgets import PROJECT_READ_FILE_PAGE_LIMIT
@@ -1557,6 +1559,22 @@ def tool_schemas() -> dict[str, dict]:
     return {name: definition.schema() for name, definition in TOOL_REGISTRY.items()}
 
 
+def _handler_savepoint(session):
+    """Isolate one tool handler so its failure cannot poison the request transaction."""
+    begin_nested = getattr(session, "begin_nested", None)
+    return begin_nested() if callable(begin_nested) else nullcontext()
+
+
+def _tool_error_result(name: str, definition: ToolDefinition, reason: str) -> dict:
+    return {
+        "tool": name,
+        "status": "error",
+        "read_only": definition.read_only,
+        "error": reason,
+        "evidence": {"tool": name, "status": "error", "reason": reason},
+    }
+
+
 def execute_tool(
     session,
     name: str,
@@ -1640,55 +1658,49 @@ def execute_tool(
     if not definition.read_only and not autonomous_write and not project_approval and not validate_execution(payload, approval or {}):
         raise ToolValidationError("approval does not match exact tool arguments")
     try:
-        if name in {"artifact.save", "artifact.pdf", "artifact.update", "artifact.delete", "project_file.save", "project_file.update"}:
-            result = _plain(definition.handler(session, parsed, owner_id=owner_id, trusted_thread_id=trusted_thread_id))
-        elif name == "view_image":
-            result = _plain(definition.handler(session, parsed, owner_id=owner_id, trusted_thread_id=trusted_thread_id, proyecto=proyecto, project_id=project_id))
-        elif name in {"list_project_files", "read_project_file"}:
-            result = _plain(definition.handler(session, parsed, owner_id=owner_id, proyecto=proyecto, project_id=project_id))
-        elif name.startswith("project."):
-            kwargs = {"owner_id": owner_id}
-            if name in {"project.find", "project.create"}:
-                kwargs["_approval"] = project_approval
-            result = _plain(definition.handler(session, parsed, **kwargs))
-        elif name in {"memory.write", "memory.update", "memory.delete"}:
-            result = _plain(
-                definition.handler(
-                    session, parsed, trusted_thread_id=trusted_thread_id, proyecto=proyecto, owner_id=owner_id
+        with _handler_savepoint(session):
+            if name in {"artifact.save", "artifact.pdf", "artifact.update", "artifact.delete", "project_file.save", "project_file.update"}:
+                result = _plain(definition.handler(session, parsed, owner_id=owner_id, trusted_thread_id=trusted_thread_id))
+            elif name == "view_image":
+                result = _plain(definition.handler(session, parsed, owner_id=owner_id, trusted_thread_id=trusted_thread_id, proyecto=proyecto, project_id=project_id))
+            elif name in {"list_project_files", "read_project_file"}:
+                result = _plain(definition.handler(session, parsed, owner_id=owner_id, proyecto=proyecto, project_id=project_id))
+            elif name.startswith("project."):
+                kwargs = {"owner_id": owner_id}
+                if name in {"project.find", "project.create"}:
+                    kwargs["_approval"] = project_approval
+                result = _plain(definition.handler(session, parsed, **kwargs))
+            elif name in {"memory.write", "memory.update", "memory.delete"}:
+                result = _plain(
+                    definition.handler(
+                        session, parsed, trusted_thread_id=trusted_thread_id, proyecto=proyecto, owner_id=owner_id
+                    )
                 )
-            )
-        elif name in {"memory.read", "memory.search"}:
-            result = _plain(
-                definition.handler(
-                    session, parsed, trusted_thread_id=trusted_thread_id, proyecto=proyecto, owner_id=owner_id
+            elif name in {"memory.read", "memory.search"}:
+                result = _plain(
+                    definition.handler(
+                        session, parsed, trusted_thread_id=trusted_thread_id, proyecto=proyecto, owner_id=owner_id
+                    )
                 )
-            )
-        elif name == "kb.retrieve":
-            result = _plain(definition.handler(session, parsed, project_id=project_id, role=role))
-        elif name == "assistant.capabilities":
-            result = _plain(definition.handler(session, parsed, role=role, whitelist=whitelist))
-        elif name == "appointments.upcoming":
-            result = _plain(definition.handler(session, parsed, role=role, owner_id=owner_id))
-        else:
-            result = _plain(definition.handler(session, parsed))
+            elif name == "kb.retrieve":
+                result = _plain(definition.handler(session, parsed, project_id=project_id, role=role))
+            elif name == "assistant.capabilities":
+                result = _plain(definition.handler(session, parsed, role=role, whitelist=whitelist))
+            elif name == "appointments.upcoming":
+                result = _plain(definition.handler(session, parsed, role=role, owner_id=owner_id))
+            else:
+                result = _plain(definition.handler(session, parsed))
     except SearchFailure as exc:
-        return {
-            "tool": name,
-            "status": "error",
-            "read_only": definition.read_only,
-            "error": str(exc),
-            "evidence": {"tool": name, "status": "error", "reason": str(exc)},
-        }
+        return _tool_error_result(name, definition, str(exc))
     except ToolValidationError:
         raise
+    except projects.ProjectSlugConflictError as exc:
+        return _tool_error_result(name, definition, str(exc))
+    except SQLAlchemyError as exc:
+        logger.warning("assistant tool %s failed with a database error: %s", name, type(exc).__name__)
+        return _tool_error_result(name, definition, "database operation failed; no changes were applied")
     except Exception as exc:
-        return {
-            "tool": name,
-            "status": "error",
-            "read_only": definition.read_only,
-            "error": str(exc),
-            "evidence": {"tool": name, "status": "error", "reason": str(exc)},
-        }
+        return _tool_error_result(name, definition, str(exc))
     if isinstance(result, dict) and result.get("requires_approval"):
         plan = {"tool": name, "arguments": parsed.model_dump()}
         return {

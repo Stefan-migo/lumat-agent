@@ -4,7 +4,6 @@ import inspect as stdlib_inspect
 
 import pytest
 from sqlalchemy import inspect, select
-from sqlalchemy.exc import IntegrityError
 
 from app.db import SessionLocal
 from app.models import (
@@ -98,14 +97,16 @@ def test_project_registry_migration_and_models(migrated_db, admin_conn):
         }
 
 
-def test_project_slug_is_normalized_and_unique(migrated_db):
+def test_project_slug_is_normalized_and_unique(migrated_db, fake_embedder):
     with SessionLocal() as session:
         projects.create(session, "  Field Ops  ", "Field Ops", "Coordinate field operations")
         session.commit()
-        with pytest.raises(IntegrityError):
+        with pytest.raises(projects.ProjectSlugConflictError, match="field-ops") as refused:
             projects.create(session, "field-ops", "Other", "A different purpose")
-            session.commit()
-        session.rollback()
+        assert "already exists" in str(refused.value)
+        assert "uq_projects" not in str(refused.value)
+        assert session.query(Project).filter_by(slug="field-ops").count() == 1
+        session.commit()
 
 
 def test_find_prefers_exact_slug_without_embedding(migrated_db, monkeypatch):
@@ -311,7 +312,7 @@ def test_merge_is_atomic_on_byte_different_composite_key(migrated_db, fake_embed
         with pytest.raises(ValueError, match="conflict"):
             projects.merge(session, source, target, actor="agent")
         assert session.query(Memory).filter_by(proyecto="source").count() == 1
-        assert session.get(Project, source.id).status.value == "active"
+        assert session.get(Project, source.id).status == "active"
 
 
 def test_merge_preserves_target_and_records_source_alias(migrated_db, fake_embedder):
@@ -321,10 +322,56 @@ def test_merge_preserves_target_and_records_source_alias(migrated_db, fake_embed
         tukulpan.upsert(session, proyecto="source", scope="panel", entity_id="thread:1", topic_key="one", tipo=MemoryType.DECISION, titulo="one", contenido="one", authorization=projects.agent_context(session, "source"))
         projects.merge(session, source, target, actor="agent")
         session.commit()
-        assert session.get(Project, target.id).status.value == "active"
-        assert session.get(Project, source.id).status.value == "archived"
+        assert session.get(Project, target.id).status == "active"
+        assert session.get(Project, source.id).status == "archived"
         assert session.query(ProjectAlias).filter_by(project_id=target.id, alias="source").count() == 1
         assert session.query(Memory).filter_by(proyecto="target", topic_key="one").count() == 1
+
+
+def test_merge_rejects_existing_alias_without_partial_writes(migrated_db, fake_embedder):
+    with SessionLocal() as session:
+        source, target = _project(session, "source"), _project(session, "target")
+        from app.services import tukulpan
+        tukulpan.upsert(
+            session,
+            proyecto="source",
+            scope="panel",
+            entity_id="thread:1",
+            topic_key="one",
+            tipo=MemoryType.DECISION,
+            titulo="one",
+            contenido="one",
+            authorization=projects.agent_context(session, "source"),
+        )
+        session.add(ProjectAlias(project_id=target.id, owner_id=target.owner_id, alias=source.slug))
+        session.flush()
+
+        with pytest.raises(projects.ProjectAliasConflictError, match="source") as refused:
+            projects.merge(session, source, target, actor="agent")
+        assert "already exists" in str(refused.value)
+        assert "project_aliases" not in str(refused.value)
+        assert session.get(Project, source.id).status == "active"
+        assert session.get(Project, target.id).status == "active"
+        assert session.query(ProjectAlias).filter_by(alias="source").count() == 1
+        assert session.query(Memory).filter_by(proyecto="source", topic_key="one").count() == 1
+        assert session.query(Memory).filter_by(proyecto="target").count() == 0
+        assert session.query(ProjectAudit).filter_by(action="merge").count() == 0
+        session.commit()
+
+
+def test_repeated_merge_is_refused_without_partial_writes(migrated_db, fake_embedder):
+    with SessionLocal() as session:
+        source, target = _project(session, "repeat-source"), _project(session, "repeat-target")
+        projects.merge(session, source, target, actor="agent")
+        session.commit()
+
+        with pytest.raises(projects.ProjectAliasConflictError, match="repeat-source"):
+            projects.merge(session, source, target, actor="agent")
+        session.rollback()
+
+        assert session.get(Project, source.id).status == "archived"
+        assert session.query(ProjectAlias).filter_by(alias="repeat-source").count() == 1
+        assert session.query(ProjectAudit).filter_by(action="merge").count() == 1
 
 
 def test_merge_deduplicates_hash_collisions_and_repoints_observations(migrated_db, fake_embedder):
