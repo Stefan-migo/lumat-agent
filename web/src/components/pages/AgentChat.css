@@ -160,3 +160,85 @@
   outline: var(--focus-ring-width) solid var(--focus-ring);
   outline-offset: 2px;
 }
+
+/* Approval arguments (S4): each argument is a named field with a readable
+   value. Structured data keeps its own labeled block, and a clamped value
+   always states how much was hidden and offers the rest on demand. */
+.assistant-chat__plan-card .assistant-chat__arguments {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.assistant-chat__argument {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.assistant-chat__argument-name {
+  color: var(--corp-fg-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  overflow-wrap: anywhere;
+}
+
+.assistant-chat__argument-value {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.assistant-chat__argument-text,
+.assistant-chat__argument-markdown,
+.assistant-chat__argument-structured {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.assistant-chat__argument-structured-label {
+  margin: 0;
+  color: var(--corp-fg-muted);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+}
+
+.assistant-chat__argument-json {
+  margin: 0;
+  padding: var(--space-2);
+  border: 1px solid var(--corp-border);
+  border-radius: var(--radius-sm);
+  background: var(--brand-bg-elevated);
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--text-xs);
+  white-space: pre;
+}
+
+.assistant-chat__argument-clamp {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-top: var(--space-1);
+  border-top: 1px solid var(--border);
+}
+
+.assistant-chat__argument-clamp-note {
+  margin: 0;
+  color: var(--corp-fg-muted);
+  font-size: var(--text-xs);
+}
+
+.assistant-chat__argument-empty,
+.assistant-chat__argument-scalar {
+  color: var(--corp-text);
+}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { BookOpen, BrainCircuit, Check, ChevronDown, ChevronRight, Download, ExternalLink, FileText, Folder, History, Info, Lock, Menu as MenuIcon, MessageSquarePlus, MessageSquareText, Paperclip, PanelLeft, PanelRight, Pencil, Plus, Search, Share2, SlidersHorizontal, Trash2, Users, Wrench, X } from "lucide-react";
-import { ApiError, createProject, deleteProject, deleteChatThread, downloadAssistantArtifact, downloadAssistantConversation, getAssistantCapabilities, listActiveRuns, listChatThreads, listProjects, renameChatThread, threadAttachmentContentUrl, assistantArtifactContentUrl } from "../../api";
+import { ApiError, createProject, deleteProject, deleteChatThread, downloadAssistantArtifact, downloadAssistantConversation, getAssistantCapabilities, listActiveRuns, listChatThreads, listProjects, renameChatThread, renameProject, threadAttachmentContentUrl, assistantArtifactContentUrl } from "../../api";
 import type { ActiveRun, AssistantArtifact, AssistantAttachment, AssistantCapabilities, InternalChatThreadSummary, Project, Role } from "../../types";
 import { useAsyncData } from "../../hooks/useAsyncData";
 import { Button } from "../primitives/Button";
@@ -171,7 +171,8 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
   const [renameTarget, setRenameTarget] = useState<{ id: number; title: string | null } | null>(null);
   const [renameTitle, setRenameTitle] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<{ id: number; title: string | null } | null>(null);
-  const [projectAction, setProjectAction] = useState<{ kind: "delete"; project: Project } | null>(null);
+  const [projectAction, setProjectAction] = useState<{ kind: "rename" | "delete"; project: Project } | null>(null);
+  const [projectRenameValue, setProjectRenameValue] = useState("");
   const [projectActionError, setProjectActionError] = useState<string | null>(null);
   const [projectActionBusy, setProjectActionBusy] = useState(false);
   const [threadActionError, setThreadActionError] = useState<string | null>(null);
@@ -496,6 +497,36 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     }
   };
 
+  const requestProjectAction = (kind: "rename" | "delete", project: Project) => {
+    setProjectActionError(null);
+    setProjectRenameValue(kind === "rename" ? project.name : "");
+    setProjectAction({ kind, project });
+  };
+
+  const runProjectAction = async () => {
+    if (!projectAction) return;
+    if (projectAction.kind === "rename" && !projectRenameValue.trim()) return;
+    setProjectActionBusy(true);
+    setProjectActionError(null);
+    try {
+      const { kind, project } = projectAction;
+      if (kind === "rename") {
+        await renameProject(project.slug, projectRenameValue.trim());
+      } else {
+        await deleteProject(project.slug);
+        if (simpleMode && project.slug === simpleProjectSlug) selectSimpleProject(GENERAL_PROJECT_SLUG);
+        if (simpleMode && expandedProjectSlug === project.slug) setExpandedProjectSlug(null);
+      }
+      setProjectAction(null);
+      setProjectRenameValue("");
+      await projectsData.retry();
+    } catch (error: unknown) {
+      setProjectActionError(error instanceof ApiError ? error.detail : projectAction.kind === "rename" ? "No pudimos renombrar el proyecto." : "No pudimos completar la acción.");
+    } finally {
+      setProjectActionBusy(false);
+    }
+  };
+
   const navigateToProject = (project: Project, destination: "context" | "threads") => {
     if (destination === "context") {
       setOpenTabs((tabs) => tabs.some((tab) => tab.kind === "context" && tab.projectSlug === project.slug) ? tabs : [...tabs, { kind: "context", projectSlug: project.slug }]);
@@ -659,7 +690,6 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
           <section className="assistant-workspace__simple-section assistant-workspace__simple-projects-section" aria-label="Proyectos">
             <header className="assistant-workspace__simple-section-header">
               <h3>Proyectos</h3>
-              {/* S5: creation is an action of the section, never hidden in a row menu. */}
               <Button variant="secondary" onClick={() => { setProjectCreateError(null); setCreateProjectOpen(true); }}><Icon icon={Plus} size="sm" /><span>Nuevo proyecto</span></Button>
             </header>
             {projectsData.state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando proyectos" /> : null}
@@ -670,7 +700,34 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
             {projectsData.state === "ready" && simpleProjects.length === 0 ? <EmptyState title="No hay proyectos" description="Aquí aparecerán tus proyectos." /> : null}
             {simpleProjects.length > 0 ? <ul className="assistant-workspace__simple-projects">{simpleProjects.map((project) => {
               const selected = project.slug === simpleProjectSlug;
-              return <li key={project.slug}><button type="button" className="assistant-workspace__simple-project" aria-pressed={selected} onClick={() => selectSimpleProject(project.slug)}><Icon icon={Folder} size="sm" /><span>{project.name}</span>{selected ? <Icon icon={Check} size="sm" /> : null}</button></li>;
+              return (
+                <li key={project.slug} className="assistant-workspace__simple-project-row">
+                  <button type="button" className="assistant-workspace__simple-project" aria-pressed={selected} onClick={() => selectSimpleProject(project.slug)}><Icon icon={Folder} size="sm" /><span>{project.name}</span>{selected ? <Icon icon={Check} size="sm" /> : null}</button>
+                  <div className="assistant-workspace__simple-project-actions">
+                    <button
+                      type="button"
+                      className="assistant-workspace__simple-project-chat"
+                      aria-label={`Iniciar conversación en ${project.name}`}
+                      title={`Iniciar conversación en ${project.name}`}
+                      onClick={() => { selectSimpleProject(project.slug); onCreateProjectThread?.(project.slug); }}
+                    ><Icon icon={MessageSquarePlus} size="sm" /></button>
+                    <Menu
+                      label={`Acciones de ${project.name}`}
+                      trigger="icon"
+                      align="end"
+                      items={[
+                        { value: "rename", label: "Renombrar", icon: Pencil },
+                        { value: "context", label: "Contexto y archivos", icon: FileText },
+                        ...(project.slug === "default" ? [] : [{ value: "delete", label: "Eliminar proyecto", icon: Trash2, tone: "danger" as const }]),
+                      ]}
+                      onSelect={(value) => {
+                        if (value === "context") navigateToProject(project, "context");
+                        else requestProjectAction(value as "rename" | "delete", project);
+                      }}
+                    />
+                  </div>
+                </li>
+              );
             })}</ul> : null}
           </section>
           <section className="assistant-workspace__simple-section assistant-workspace__simple-worktree" aria-label="Archivos del proyecto">
@@ -769,7 +826,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
                     </button>
                     <div className="assistant-workspace__project-actions">
                       <button type="button" className="assistant-workspace__project-chat" aria-label={`Iniciar chat en ${project.name}`} title={`Iniciar chat en ${project.name}`} onClick={() => navigateToProject(project, "threads")}><Icon icon={MessageSquarePlus} size="sm" /></button>
-                      <Menu label={`Acciones de ${project.name}`} trigger="icon" align="end" items={[{ value: "context", label: "Contexto y archivos", icon: FileText }, ...(project.slug === "default" ? [] : [{ value: "delete", label: "Eliminar proyecto", icon: Trash2, tone: "danger" as const }])]} onSelect={(value) => { if (value === "context") { navigateToProject(project, "context"); return; } setProjectActionError(null); setProjectAction({ kind: "delete", project }); }} />
+                      <Menu label={`Acciones de ${project.name}`} trigger="icon" align="end" items={[{ value: "rename", label: "Renombrar", icon: Pencil }, { value: "context", label: "Contexto y archivos", icon: FileText }, ...(project.slug === "default" ? [] : [{ value: "delete", label: "Eliminar proyecto", icon: Trash2, tone: "danger" as const }])]} onSelect={(value) => { if (value === "context") { navigateToProject(project, "context"); return; } requestProjectAction(value as "rename" | "delete", project); }} />
                     </div>
                   </div>
                   {expanded ? (
@@ -826,9 +883,19 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
         </section>
       </aside>}
 
-      {simpleMode ? null : <Dialog open={projectAction !== null} onClose={() => { setProjectAction(null); setProjectActionError(null); }} title="Eliminar proyecto" variant="sheet">
-        {projectAction ? <ProjectDeletionConfirmation project={projectAction.project} busy={projectActionBusy} error={projectActionError} onConfirm={() => void (async () => { setProjectActionBusy(true); setProjectActionError(null); try { await deleteProject(projectAction.project.slug); setProjectAction(null); await projectsData.retry(); } catch (error: unknown) { setProjectActionError(error instanceof ApiError ? error.detail : "No pudimos completar la acción."); } finally { setProjectActionBusy(false); } })()} /> : null}
-      </Dialog>}
+      <Dialog open={projectAction !== null} onClose={() => { setProjectAction(null); setProjectActionError(null); setProjectRenameValue(""); }} title={projectAction?.kind === "rename" ? "Renombrar proyecto" : "Eliminar proyecto"} variant="sheet">
+        {projectAction?.kind === "delete" ? (
+          <ProjectDeletionConfirmation project={projectAction.project} busy={projectActionBusy} error={projectActionError} onConfirm={() => void runProjectAction()} />
+        ) : projectAction?.kind === "rename" ? (
+          <div className="assistant-workspace__thread-dialog">
+            <Input label="Nombre del proyecto" value={projectRenameValue} onChange={(event) => setProjectRenameValue(event.target.value)} autoComplete="off" />
+            {projectActionError ? <p role="alert">{projectActionError}</p> : null}
+            <Button onClick={() => void runProjectAction()} disabled={projectActionBusy || !projectRenameValue.trim()}>
+              {projectActionBusy ? "Procesando…" : "Guardar nombre"}
+            </Button>
+          </div>
+        ) : null}
+      </Dialog>
       <Dialog open={createProjectOpen} onClose={() => { setCreateProjectOpen(false); resetProjectForm(); }} title="Crear proyecto" variant="sheet">
         {simpleMode ? <div className="assistant-workspace__thread-dialog">
           {/* S1, S16: creating is organizational, so the simple surface asks for the

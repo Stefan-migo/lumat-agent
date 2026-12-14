@@ -1,5 +1,4 @@
 import {
-  Fragment,
   useEffect,
   useRef,
   useState,
@@ -105,10 +104,85 @@ const runStillProcessing = (result: InternalChatResponse, run: string) =>
       message.status === "processing",
   );
 
-/** Arguments are shown to the operator approving the plan, so values read as
- * text; a nested value falls back to JSON rather than [object Object]. */
-function displayArgumentValue(value: unknown) {
-  return typeof value === "object" && value !== null ? JSON.stringify(value) : String(value ?? "—");
+/** Long approval arguments (a whole file, a prompt) are clamped with a visible
+ * count so a preview is never mistaken for the complete value (S4). */
+const ARGUMENT_PREVIEW_CHARS = 800;
+const argumentCount = new Intl.NumberFormat("es-CL");
+
+function ArgumentClamp({ total, expanded, onToggle }: { total: number; expanded: boolean; onToggle: () => void }) {
+  const hidden = total - ARGUMENT_PREVIEW_CHARS;
+  return (
+    <div className="assistant-chat__argument-clamp">
+      <p className="assistant-chat__argument-clamp-note">
+        {expanded
+          ? `Valor completo visible: ${argumentCount.format(total)} caracteres.`
+          : `Mostrando ${argumentCount.format(ARGUMENT_PREVIEW_CHARS)} de ${argumentCount.format(total)} caracteres. Se ocultaron ${argumentCount.format(hidden)}.`}
+      </p>
+      <Button
+        variant="tertiary"
+        className="assistant-chat__argument-toggle"
+        aria-expanded={expanded}
+        onClick={onToggle}
+      >
+        {expanded ? "Ocultar valor completo" : "Ver valor completo"}
+      </Button>
+    </div>
+  );
+}
+
+function StringArgument({ value }: { value: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const long = value.length > ARGUMENT_PREVIEW_CHARS;
+  const visible = long && !expanded ? value.slice(0, ARGUMENT_PREVIEW_CHARS) : value;
+  return (
+    <div className="assistant-chat__argument-text">
+      <Markdown content={visible} className="assistant-chat__argument-markdown" />
+      {long ? (
+        <ArgumentClamp
+          total={value.length}
+          expanded={expanded}
+          onToggle={() => setExpanded((current) => !current)}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/** Objects and arrays keep their shape as labeled, pretty-printed data so a
+ * reader never mistakes them for prose the model wrote (S4). */
+function StructuredArgument({ value }: { value: object }) {
+  const [expanded, setExpanded] = useState(false);
+  const serialized = JSON.stringify(value, null, 2) ?? "—";
+  const long = serialized.length > ARGUMENT_PREVIEW_CHARS;
+  const visible = long && !expanded ? `${serialized.slice(0, ARGUMENT_PREVIEW_CHARS)}\n…` : serialized;
+  const isList = Array.isArray(value);
+  const size = isList
+    ? `${value.length} ${value.length === 1 ? "elemento" : "elementos"}`
+    : `${Object.keys(value).length} ${Object.keys(value).length === 1 ? "campo" : "campos"}`;
+  return (
+    <div className="assistant-chat__argument-structured">
+      <p className="assistant-chat__argument-structured-label">
+        {`Datos estructurados · ${isList ? "Lista" : "Objeto"} de ${size}`}
+      </p>
+      <pre className="assistant-chat__argument-json"><code>{visible}</code></pre>
+      {long ? (
+        <ArgumentClamp
+          total={serialized.length}
+          expanded={expanded}
+          onToggle={() => setExpanded((current) => !current)}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function ArgumentValue({ value }: { value: unknown }) {
+  if (value === null || value === undefined || value === "") {
+    return <span className="assistant-chat__argument-empty">—</span>;
+  }
+  if (typeof value === "string") return <StringArgument value={value} />;
+  if (typeof value === "object") return <StructuredArgument value={value} />;
+  return <span className="assistant-chat__argument-scalar">{String(value)}</span>;
 }
 
 function resolveArtifactReferences(content: string, artifacts: AssistantArtifact[]) {
@@ -188,12 +262,12 @@ export function PlanCard({
         <dt>Argumentos</dt>
         <dd>
           {argumentEntries.length > 0 ? (
-            <dl>
+            <dl className="assistant-chat__arguments">
               {argumentEntries.map(([key, value]) => (
-                <Fragment key={key}>
-                  <dt>{key}</dt>
-                  <dd>{displayArgumentValue(value)}</dd>
-                </Fragment>
+                <div className="assistant-chat__argument" key={key}>
+                  <dt className="assistant-chat__argument-name">{key}</dt>
+                  <dd className="assistant-chat__argument-value"><ArgumentValue value={value} /></dd>
+                </div>
               ))}
             </dl>
           ) : (

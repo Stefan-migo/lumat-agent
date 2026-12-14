@@ -415,11 +415,12 @@ revokes their own MCP connections (S10).
 The left pane is navigation; project actions live in menus.
 
 - The pane keeps three top-level blocks: `Nueva conversación`, conversation history, and the `Proyectos` section. Projects and threads are navigation nodes, not toolbars.
-- The `Proyectos` section header carries its own menu (`Nuevo proyecto`, `Administrar proyectos`) and a compact search trigger. Each project row carries its own expand affordance, the project name, a project-scoped new-conversation action, and that project's own overflow menu (`Contexto y archivos`, `Eliminar proyecto`). Section actions and per-project actions are different menus; never merge them.
+- The `Proyectos` section header carries its own menu (`Nuevo proyecto`, `Administrar proyectos`) and a compact search trigger. Each project row carries its own expand affordance, the project name, a project-scoped new-conversation action, and that project's own overflow menu (`Renombrar`, `Contexto y archivos`, `Eliminar proyecto`). Section actions and per-project actions are different menus; never merge them.
 - `Contexto y archivos` opens the existing project context view (`?context=<slug>`). It is navigation: it never moves files, copies content, or starts a transfer. Moving project files belongs to the project-administration transfer flow, not to this pane.
 - Search starts as an icon-only trigger with an accessible name, focuses the field it reveals, clears an existing query with `Escape`, and folds the field away with a second `Escape`, returning focus to the trigger. `Escape` never hides an active filter, and leaving the field never clears it.
 - Under an expanded project, `Historial de hilos` is a disclosure row (`aria-expanded`, `aria-controls`, leading chevron) that reveals that project's threads without opening them. Its compact search filters only that project's threads and keeps its query while the node is collapsed.
 - With a fine pointer, a project row's two trailing actions appear on hover, on keyboard focus anywhere in the row, and while that project's menu is open, and their space stays reserved. Coarse-pointer devices show them always. They are never nested inside the row's expand button.
+- The approval card names each argument as its own field. Multi-line values render through the shared markdown renderer; objects and arrays render as labeled, pretty-printed data blocks; a long value clamps with a visible hidden-character count and a disclosure for the full value. Approve, reject and project-decision controls keep their existing behaviour.
 
 - The person who owns the pending plan approves or rejects it; the plan waits for that explicit action before execution.
 - A project write requires an explicit project decision as part of approval: the first gate is informed consent to create or reuse a project, and a detected purpose conflict is shown as a second gate for the owner to resolve.
@@ -434,9 +435,10 @@ falls back to the simple default.
 
 - Keep the conversation and the thread list, and drop every concept the operator does not administer:
   no context or history tabs, no skills panel, no project configuration, and no tool-selection
-  control. The words `contexto`, `skill` and `política` do not reach the surface, including its dialogs,
-  titles and empty states. `proyecto` is part of this surface's vocabulary now: projects are
-  organizational, not agent configuration.
+  control. The words `skill` and `política` do not reach the surface, including its dialogs,
+  titles and empty states; `contexto` appears only in the project row menu's existing
+  `Contexto y archivos` navigation entry. `proyecto` is part of this surface's vocabulary now:
+  projects are organizational, not agent configuration.
 - The pane is one navigation block with three sections, in this order: `Hilos`, `Proyectos`, and the
   selected project's worktree, followed by the `Memoria` link. Each section names itself with its own
   `h3`; the pane is the same drawer the classic rail is, so on the drawer widths it carries a close
@@ -444,10 +446,13 @@ falls back to the simple default.
   well. A drawer that can only be dismissed by tapping an invisible scrim is not an acceptable mobile
   variant.
 - `Proyectos` lists the owner's General folder first and then the projects they created. The section
-  header carries the visible `Nuevo proyecto` action — never a per-row menu — and its dialog asks only
-  for the name, because a project is a name and a folder; the slug is derived and the registry's
-  purpose field takes that name. Any role may create a project. The word «General» here is the owner's
-  own folder, not the inherited business-shared space.
+  header carries the visible `Nuevo proyecto` action, and its dialog asks only for the name, because a
+  project is a name and a folder; the slug is derived and the registry's purpose field takes that name.
+  Any role may create a project. Each project row also carries a project-scoped new-conversation control
+  and its own overflow menu (`Renombrar`, `Contexto y archivos`, `Eliminar proyecto`; deletion keeps the
+  existing impact-and-type-the-name confirmation). Both row controls stay reachable by keyboard and
+  touch, matching the classic rail's visibility rule. The word «General» here is the owner's own folder,
+  not the inherited business-shared space.
 - Selecting a project is one decision with three effects: the thread list shows that project's threads,
   a new conversation is born in it, and the worktree shows its folders and files. Opening a thread
   selects its project in the rail, so the three sections never describe different projects. The list
@@ -470,16 +475,18 @@ falls back to the simple default.
   badge beside it names the state and says that conversations cannot be created there while its
   conversations and files remain readable. The action returns to normal as soon as an active project —
   General included — is the selection.
-- No project keeps a rename, archive, merge, delete or configure affordance in this mode: those live in
-  the classic administration page and are not reachable from the rail.
+- No project keeps an archive, merge or configure affordance in this mode: those live in the classic
+  administration page and are not reachable from the rail. Rename and delete live in the row's overflow
+  menu through the existing project clients and confirmation, and `Contexto y archivos` keeps its
+  existing navigation destination.
 - A thread that stores its own tool selection (`inherited === false`) is not run here: show one notice
   line and a link to the classic view, and leave no actionable control of that thread — no approval
   card, no artifact download, no retry, no send or stop. That thread is inspected in the classic view,
   where its inherited ceiling is displayed read-only; no surface writes a project or thread tool policy,
   so the ceiling can neither be lowered nor raised from the panel.
 - Keep the work inside a thread: messages, composer, plan approval while the thread inherits its tools,
-  and artifact download. Starting a conversation takes one action in the selected project, never a
-  project step of its own.
+  and artifact download. Starting a conversation takes one action in the selected project or directly
+  in a project row, never a project step of its own.
 - The mode is reversible and removes nothing: the classic view keeps resolving projects and the agent's
   skills exactly as it does today, and shows a thread's inherited tool policy as a read-only line.
 
@@ -862,10 +869,11 @@ Known convergence work:
 
 - [ ] Navigation matches the shipped information architecture and role access.
 - [ ] The assistant's simple mode (the default for every role) keeps its three rail sections — threads, organizational
-      projects and the selected project's worktree — names no context, skill or policy, and offers no
-      project, skills or tool-selection control; an archived project's worktree is read-only and says
-      so, and with it selected `Nueva conversación` is disabled with its reason named beside it;
-      `?modo=clasico` restores the classic view.
+      projects and the selected project's worktree — names no skill or policy, offers no skills or
+      tool-selection control, and keeps each project row's new-conversation control plus overflow menu
+      (`Renombrar`, `Contexto y archivos`, `Eliminar proyecto`) reachable by keyboard and touch; an
+      archived project's worktree is read-only and says so, and with it selected `Nueva conversación`
+      is disabled with its reason named beside it; `?modo=clasico` restores the classic view.
 - [ ] Dashboard metrics come from verified product data.
 - [ ] Emergency, handoff, reply-window, spend-limit, and permission states are explicit.
 - [ ] Raw backend state names are translated for users.

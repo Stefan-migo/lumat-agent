@@ -1525,3 +1525,132 @@ describe("AssistantWorkspace", () => {
     expect(screen.queryByRole("button", { name: "Historial de nota.md" })).toBeNull();
   });
 });
+
+describe("simple rail project row actions (S8, T7)", () => {
+  const projectRow = (id: number, slug: string, name: string, status = "active") => ({
+    id, slug, name, purpose: "Trabajo", status, created_at: null, updated_at: null,
+  });
+
+  const mockSimpleRail = (overrides: { onRequest?: (url: string, init?: RequestInit) => Response | Promise<Response> | null } = {}) => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const handled = overrides.onRequest?.(url, init);
+      if (handled) return handled;
+      if (url === "/panel/api/projects") return new Response(JSON.stringify({ projects: [projectRow(1, "general", "General"), projectRow(2, "ops", "Operaciones")] }), { status: 200 });
+      if (url.includes("/chat/active-runs")) return new Response(JSON.stringify({ active_runs: [] }), { status: 200 });
+      if (url.includes("/chat/threads?")) return new Response(JSON.stringify({ threads: [] }), { status: 200 });
+      if (url.endsWith("/files")) return new Response(JSON.stringify({ files: [] }), { status: 200 });
+      if (url.endsWith("/folders")) return new Response(JSON.stringify({ folders: [] }), { status: 200 });
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    window.history.replaceState({}, "", "/panel/app/chat?modo=simple");
+    return fetchMock;
+  };
+
+  it("shows both row controls and a menu with rename, context and delete", async () => {
+    mockSimpleRail();
+    render(<AssistantWorkspace onCreateThread={vi.fn()} role="admin"><p>Hilo</p></AssistantWorkspace>);
+
+    expect(await screen.findByRole("button", { name: "Operaciones" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Iniciar conversación en Operaciones" })).toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Acciones de Operaciones" }));
+    expect(await screen.findByRole("menuitem", { name: "Renombrar" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Contexto y archivos" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Eliminar proyecto" })).toBeInTheDocument();
+
+    await userEvent.setup().click(screen.getByRole("menuitem", { name: "Contexto y archivos" }));
+    await waitFor(() => expect(window.location.search).toContain("context=ops"));
+    expect(window.location.search).toContain("modo=simple");
+  });
+
+  it("sends the rename to the project the row belongs to", async () => {
+    const fetchMock = mockSimpleRail({
+      onRequest: (url, init) => {
+        if (url === "/panel/api/projects/ops" && init?.method === "PATCH") {
+          return new Response(JSON.stringify({ project: projectRow(2, "ops", "Ventas") }), { status: 200 });
+        }
+        return null;
+      },
+    });
+    render(<AssistantWorkspace onCreateThread={vi.fn()} role="admin"><p>Hilo</p></AssistantWorkspace>);
+
+    await screen.findByRole("button", { name: "Operaciones" });
+    await userEvent.setup().click(screen.getByRole("button", { name: "Acciones de Operaciones" }));
+    await userEvent.setup().click(await screen.findByRole("menuitem", { name: "Renombrar" }));
+    const dialog = await screen.findByRole("dialog", { name: "Renombrar proyecto" });
+    const name = within(dialog).getByLabelText("Nombre del proyecto");
+    expect(name).toHaveValue("Operaciones");
+    fireEvent.change(name, { target: { value: "Ventas" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Guardar nombre" }));
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      "/panel/api/projects/ops",
+      expect.objectContaining({ method: "PATCH", body: JSON.stringify({ name: "Ventas" }) }),
+    ));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Renombrar proyecto" })).not.toBeInTheDocument());
+  });
+
+  it("asks for the deletion impact and the project name before deleting", async () => {
+    let resolveImpact!: (response: Response) => void;
+    const pendingImpact = new Promise<Response>((resolve) => { resolveImpact = resolve; });
+    const fetchMock = mockSimpleRail({
+      onRequest: (url, init) => {
+        if (url === "/panel/api/projects/ops/deletion-impact") return pendingImpact;
+        if (url === "/panel/api/projects/ops" && init?.method === "DELETE") {
+          return new Response(JSON.stringify({ ok: true, deleted: { threads: 1, messages: 2, files: 3, folders: 1, kb_documents: 2, kb_chunks: 4, memories: 1, artifacts: 1, attachments: 2 } }), { status: 200 });
+        }
+        return null;
+      },
+    });
+    render(<AssistantWorkspace onCreateThread={vi.fn()} role="admin"><p>Hilo</p></AssistantWorkspace>);
+
+    await screen.findByRole("button", { name: "Operaciones" });
+    await userEvent.setup().click(screen.getByRole("button", { name: "Acciones de Operaciones" }));
+    await userEvent.setup().click(await screen.findByRole("menuitem", { name: "Eliminar proyecto" }));
+    const dialog = await screen.findByRole("dialog", { name: "Eliminar proyecto" });
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Cargando información de eliminación");
+    resolveImpact(new Response(JSON.stringify({ impact: { threads: 1, messages: 2, files: 3, folders: 1, kb_documents: 2, kb_chunks: 4, memories: 1, artifacts: 1, attachments: 2 } }), { status: 200 }));
+    expect(await within(dialog).findByText(/Hilos: 1/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("No se puede deshacer");
+    const confirm = within(dialog).getByRole("button", { name: "Eliminar proyecto" });
+    expect(confirm).toBeDisabled();
+    expect(fetchMock).not.toHaveBeenCalledWith("/panel/api/projects/ops", expect.objectContaining({ method: "DELETE" }));
+
+    await userEvent.type(within(dialog).getByLabelText("Escribe Operaciones"), "Operaciones");
+    expect(confirm).toBeEnabled();
+    await userEvent.click(confirm);
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      "/panel/api/projects/ops",
+      expect.objectContaining({ method: "DELETE" }),
+    ));
+  });
+
+  it("starts a conversation in the row's project, not the selected one", async () => {
+    const posts: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/tool-policy")) return new Response(JSON.stringify({ available: [], opt_in_enabled: [], inherited: true }), { status: 200 });
+      if (url === "/panel/api/projects") return new Response(JSON.stringify({ projects: [projectRow(1, "general", "General"), projectRow(2, "ops", "Operaciones")] }), { status: 200 });
+      if (url === "/panel/api/chat/threads" && init?.method === "POST") {
+        posts.push(String(init.body));
+        return new Response(JSON.stringify({ thread: { id: 12, proyecto: "ops", status: "open", assistant_state: {} }, messages: [] }), { status: 201 });
+      }
+      if (url.includes("/chat/active-runs")) return new Response(JSON.stringify({ active_runs: [] }), { status: 200 });
+      if (url.includes("/chat/threads?")) return new Response(JSON.stringify({ threads: [] }), { status: 200 });
+      if (url.endsWith("/files")) return new Response(JSON.stringify({ files: [] }), { status: 200 });
+      if (url.endsWith("/folders")) return new Response(JSON.stringify({ folders: [] }), { status: 200 });
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    window.history.replaceState({}, "", "/panel/app/chat?modo=simple");
+    const onThreadOpened = vi.fn();
+
+    render(<AgentChat role="operador" onThreadOpened={onThreadOpened} />);
+
+    const start = await screen.findByRole("button", { name: "Iniciar conversación en Operaciones" });
+    await userEvent.setup().click(start);
+
+    await waitFor(() => expect(posts).toEqual([JSON.stringify({ proyecto: "ops" })]));
+    await waitFor(() => expect(onThreadOpened).toHaveBeenCalledWith(12));
+  });
+});

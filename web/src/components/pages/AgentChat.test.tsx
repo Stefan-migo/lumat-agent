@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { AgentChat as AgentChatView, COMMAND_CENTER_BREAKPOINTS, commandCenterTier, type AgentChatProps } from "./AgentChat";
+import { AgentChat as AgentChatView, COMMAND_CENTER_BREAKPOINTS, commandCenterTier, PlanCard, type AgentChatProps } from "./AgentChat";
 
 vi.mock("../../api", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../api")>(),
@@ -2245,6 +2245,75 @@ describe("AgentChat", () => {
     rerender(<AgentChat threadId={4} />);
     await waitFor(() => expect(streamCalls()).toHaveLength(2));
   });
+
+describe("PlanCard approval arguments (S4)", () => {
+  it("clamps a 200 000-character argument with a visible indicator and expands the full value on demand", () => {
+    const prefix = "# Archivo de trabajo\n\n";
+    const marker = "FIN-DEL-ARCHIVO";
+    const content = `${prefix}${"x".repeat(200_000 - prefix.length - marker.length)}${marker}`;
+    expect(content).toHaveLength(200_000);
+    const { container } = render(
+      <PlanCard
+        plan={{ tool: "project_file.update", arguments: { filename: "plan.md", content }, status: "pending" }}
+        approval={{ token: "token", status: "pending" }}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("filename")).toBeInTheDocument();
+    expect(screen.getByText("content")).toBeInTheDocument();
+    expect(container).not.toHaveTextContent(marker);
+    expect(screen.getByText(/Mostrando 800 de 200\.000 caracteres\. Se ocultaron 199\.200\./)).toBeInTheDocument();
+    const toggle = screen.getByRole("button", { name: "Ver valor completo" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.click(toggle);
+
+    expect(container).toHaveTextContent(marker);
+    expect(screen.getByText("Valor completo visible: 200.000 caracteres.")).toBeInTheDocument();
+    const collapse = screen.getByRole("button", { name: "Ocultar valor completo" });
+    expect(collapse).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("renders a multi-line argument as readable text through the shared markdown renderer", () => {
+    const { container } = render(
+      <PlanCard
+        plan={{ tool: "prompt.update", arguments: { prompt: "# Plan de trabajo\n\n- Revisar archivo\n- Confirmar cambios" }, status: "pending" }}
+      />,
+    );
+
+    const value = container.querySelector(".assistant-chat__argument-value");
+    expect(value?.querySelector(".markdown")).not.toBeNull();
+    expect(within(value as HTMLElement).getByRole("heading", { name: "Plan de trabajo" })).toBeInTheDocument();
+    expect(within(value as HTMLElement).getAllByRole("listitem")).toHaveLength(2);
+    expect(within(value as HTMLElement).getByText("Revisar archivo")).toBeInTheDocument();
+  });
+
+  it("renders structured arguments as labeled data blocks instead of prose or one-line JSON", () => {
+    const { container } = render(
+      <PlanCard
+        plan={{
+          tool: "batch.update",
+          arguments: {
+            items: [{ name: "Uno", active: true }, { name: "Dos", active: false }],
+            meta: { project: "ops" },
+          },
+          status: "pending",
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Datos estructurados · Lista de 2 elementos")).toBeInTheDocument();
+    expect(screen.getByText("Datos estructurados · Objeto de 1 campo")).toBeInTheDocument();
+    const blocks = container.querySelectorAll("pre.assistant-chat__argument-json");
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0].textContent).toContain("{\n");
+    expect(blocks[0].textContent).toContain('"name": "Uno"');
+    expect(container.querySelector(".assistant-chat__argument-structured .markdown")).toBeNull();
+    expect(container).not.toHaveTextContent('[{"name":"Uno","active":true}');
+  });
+});
 
 describe("S5 — a deep link into an archived project never creates a thread", () => {
   // A bookmark from when the project was active still opens its URL. Only General is

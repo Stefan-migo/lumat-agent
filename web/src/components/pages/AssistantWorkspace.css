@@ -850,11 +850,18 @@
 
 .assistant-workspace__simple-projects { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 
-.assistant-workspace__simple-project {
+.assistant-workspace__simple-project-row {
   display: flex;
   align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.assistant-workspace__simple-project {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
   gap: var(--space-2);
-  width: 100%;
   min-width: 0;
   min-height: calc(var(--space-8) + var(--space-2));
   padding: var(--space-2);
@@ -873,6 +880,49 @@
 .assistant-workspace__simple-project:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 /* Selection is never colour alone: the row keeps its name and gains a check mark. */
 .assistant-workspace__simple-project[aria-pressed="true"] { border-color: var(--corp-border); background: var(--brand-bg); color: var(--corp-text); font-weight: var(--weight-semibold); }
+
+/* Both project-row actions reserve their space and stay reachable from keyboard
+   and touch (S11-S13): only a fine pointer hides them at rest, and hover, focus
+   anywhere in the row or the open menu brings them back. */
+.assistant-workspace__simple-project-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.assistant-workspace__simple-project-chat {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 2rem;
+  height: 2rem;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+
+.assistant-workspace__simple-project-chat:hover { background: var(--surface); }
+.assistant-workspace__simple-project-chat:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+@media (hover: hover) and (pointer: fine) {
+  .assistant-workspace__simple-project-actions {
+    opacity: 0;
+    transition: opacity 120ms ease-in-out;
+  }
+
+  .assistant-workspace__simple-project-row:hover .assistant-workspace__simple-project-actions,
+  .assistant-workspace__simple-project-row:focus-within .assistant-workspace__simple-project-actions,
+  .assistant-workspace__simple-project-row:has(.assistant-workspace__simple-project-actions [data-state="open"]) .assistant-workspace__simple-project-actions {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .assistant-workspace__simple-project-actions { transition: none; }
+}
 
 .assistant-workspace__simple-worktree { min-width: 0; }
 .assistant-workspace__simple-worktree .assistant-project-resources { gap: var(--space-2); }
