@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses CalVer in the `YYYY.MM.N` format.
 
+## [2026.12.7] - 2026-12-13
+
+### Agregado
+
+- **Registro dinámico de clientes (DCR, RFC 7591)** en el servidor MCP: `POST /oauth/register` para clientes
+  públicos, con `redirect_uris` acotadas a una allowlist de hosts, diez altas por hora por dirección, auditoría
+  con actor `mcp:dcr` y el cliente persistido con revocación. Es lo que le faltaba al conector de ChatGPT para
+  identificarse: descubría el servidor, no encontraba cómo registrarse y se detenía antes de autorizar. El
+  interruptor `MCP_DCR_ENABLED` gobierna el registro y no invalida a los clientes ya emitidos.
+
 ## [2026.12.6] - 2026-12-13
 
 ### Cambiado
