@@ -375,10 +375,47 @@ class ProjectFileSaveArgs(BaseModel):
         return value
 
 
+class ProjectFileReplacement(BaseModel):
+    """One unique-text substitution inside an existing project file."""
+
+    model_config = ConfigDict(extra="forbid")
+    old_text: str = Field(
+        min_length=1,
+        max_length=200_000,
+        description="Exact text to replace; it must occur exactly once in the stored file.",
+    )
+    new_text: str = Field(
+        max_length=200_000,
+        description="Text that replaces old_text; an empty string deletes it.",
+    )
+
+
 class ProjectFileUpdateArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     file_id: int = Field(gt=0)
-    content: str = Field(min_length=1, max_length=200_000)
+    content: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200_000,
+        description="Complete new file content. Use replacements instead for a small targeted change.",
+    )
+    replacements: list[ProjectFileReplacement] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+        description=(
+            "Ordered unique-text replacements applied to the stored file; each old_text must occur "
+            "exactly once. Mutually exclusive with content."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def require_one_update_form(self):
+        if self.content is None and self.replacements is None:
+            raise ValueError("provide content or replacements")
+        if self.content is not None and self.replacements is not None:
+            raise ValueError("provide content or replacements, not both")
+        return self
 
 
 class ViewImageArgs(BaseModel):
@@ -1190,6 +1227,50 @@ def _text_project_file_kind(filename: str, content_type: str | None, size: int) 
         raise ToolValidationError(str(exc)) from exc
 
 
+_PROJECT_FILE_REPLACEMENT_PREVIEW = 80
+
+
+def _replacement_preview(text: str) -> str:
+    escaped = text.replace("\r", "\\r").replace("\n", "\\n")
+    if len(escaped) > _PROJECT_FILE_REPLACEMENT_PREVIEW:
+        escaped = escaped[: _PROJECT_FILE_REPLACEMENT_PREVIEW - 1] + "…"
+    return repr(escaped)
+
+
+def _read_stored_project_file(row) -> bytes:
+    from pathlib import Path
+
+    try:
+        return Path(row.stored_path).read_bytes()
+    except FileNotFoundError as exc:
+        raise ToolValidationError("stored project file content is unavailable") from exc
+
+
+def _apply_project_file_replacements(row, previous_bytes: bytes, replacements) -> bytes:
+    try:
+        text = previous_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ToolValidationError(
+            f"stored content of {row.filename} (file_id {row.id}) is not UTF-8 text; rewrite it with content"
+        ) from exc
+    location = f"{row.filename} (file_id {row.id})"
+    for index, replacement in enumerate(replacements, start=1):
+        occurrences = text.count(replacement.old_text)
+        preview = _replacement_preview(replacement.old_text)
+        if occurrences == 0:
+            raise ToolValidationError(
+                f"replacement {index} failed for {location}: target text not found: {preview}"
+            )
+        if occurrences > 1:
+            raise ToolValidationError(
+                f"replacement {index} failed for {location}: target text is ambiguous ({occurrences} matches): {preview}"
+            )
+        text = text.replace(replacement.old_text, replacement.new_text, 1)
+    if not text:
+        raise ToolValidationError(f"replacements for {location} would leave the file empty")
+    return text.encode("utf-8")
+
+
 def _save_project_file(session, args: ProjectFileSaveArgs, *, owner_id: int | None = None, trusted_thread_id: int | None = None):
     from sqlalchemy import select
     from app.models import ProjectFolder
@@ -1232,17 +1313,20 @@ def _update_project_file(session, args: ProjectFileUpdateArgs, *, owner_id: int 
         raise ToolValidationError("project file not found")
     if row.source_artifact_root_id is not None:
         raise ToolValidationError("project file is published from an artifact; use artifact.update")
-    content = args.content.encode("utf-8")
+    previous_bytes = None
+    if args.content is not None:
+        content = args.content.encode("utf-8")
+    else:
+        previous_bytes = _read_stored_project_file(row)
+        content = _apply_project_file_replacements(row, previous_bytes, args.replacements)
     _text_project_file_kind(row.filename, row.content_type, len(content))
     previous_sha256 = row.sha256
     sha256 = hashlib.sha256(content).hexdigest()
     changed = sha256 != previous_sha256
     backup_row = None
     if changed:
-        try:
-            previous_bytes = Path(row.stored_path).read_bytes()
-        except FileNotFoundError as exc:
-            raise ToolValidationError("stored project file content is unavailable") from exc
+        if previous_bytes is None:
+            previous_bytes = _read_stored_project_file(row)
         file_path = Path(row.filename)
         backup_filename = assistant_artifacts.safe_artifact_filename(
             f"{file_path.stem}.bak{file_path.suffix}"
@@ -1531,7 +1615,7 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
     ),
     "project_file.update": ToolDefinition(
         "project_file.update", ProjectFileUpdateArgs, False, _update_project_file,
-        "Update an existing text file in the current project. The previous bytes are kept as a .bak sibling of the file.",
+        "Update an existing text file in the current project. Send either content with the complete file or replacements with unique old_text/new_text pairs for a targeted change; the previous bytes are kept as a .bak sibling of the file.",
         tier="default",
         approval=ApprovalClass.LOW_RISK_WRITE,
         justification="Rewrites a file in the operator's own project after backing it up as a .bak sibling.",
