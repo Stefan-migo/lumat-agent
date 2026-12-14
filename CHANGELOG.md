@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses CalVer in the `YYYY.MM.N` format.
 
+## [2026.12.9] - 2026-12-14
+
+### Corregido
+
+- **El panel dejó de caerse con el MCP**: una sesión que quedaba abierta a mitad de transacción retenía el
+  lock de la cuota de MCP, cada pedido posterior se apilaba detrás y el pool de hilos se agotaba hasta que
+  `/health` dejaba de responder. Ahora la espera por ese lock está acotada y Postgres reclama una sesión
+  abandonada a los 30 segundos, así que una petición MCP falla sola en lugar de llevarse la superficie entera.
+
 ## [2026.12.8] - 2026-12-13
 
 ### Corregido
