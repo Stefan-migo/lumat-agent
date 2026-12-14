@@ -496,6 +496,23 @@ def test_the_flag_is_rechecked_when_the_consent_form_arrives(monkeypatch):
 # --- authentication reuses the panel login --------------------------------
 
 
+def test_the_consent_form_may_redirect_to_the_clients_origin(monkeypatch):
+    """Chrome applies `form-action` to the *redirects* of a form submission.
+
+    With `form-action 'self'` the approval POST arrived here and the browser then refused to
+    follow our `302` to the client's callback: the page stayed, nothing loaded, and the client
+    never received a code. The screen therefore allows the exact client origin it will redirect
+    to — and only that one.
+    """
+    client, _ = _consent_ready_client(monkeypatch)
+
+    consent = client.get(AUTHORIZE_PATH, params=_params(), follow_redirects=False)
+
+    csp = consent.headers["content-security-policy"]
+    assert "form-action 'self' https://chatgpt.test" in csp, csp
+    assert "default-src 'none'" in csp
+
+
 def test_without_a_panel_session_it_sends_the_user_to_the_panel_login(monkeypatch):
     client = _client(monkeypatch)
     user_id = _user()
