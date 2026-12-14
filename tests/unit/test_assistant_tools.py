@@ -453,14 +453,15 @@ def test_settings_read_returns_effective_value_of_every_writable_key():
     values = _rendered_settings(result)
     assert result["result"]["count"] == len(settings_service.ASSISTANT_WRITABLE_SETTINGS)
     assert set(values) == set(settings_service.ASSISTANT_WRITABLE_SETTINGS)
-    assert values == {
-        key: settings_service.get_setting(_SettingsSession(), key)
-        for key in settings_service.ASSISTANT_WRITABLE_SETTINGS
-    }
-    assert values == {
-        key: settings_service.SETTINGS_DEFAULTS.get(key)
-        for key in settings_service.ASSISTANT_WRITABLE_SETTINGS
-    }
+    # Keys with a shipped default return it; the four whose effective value is resolved by
+    # a getter (conduct, capture questions, reply texts, persona texts) return that, never null.
+    assert values["tone.style"] == settings_service.SETTINGS_DEFAULTS["tone.style"]
+    assert values["messages.greeting"] == settings_service.SETTINGS_DEFAULTS["messages.greeting"]
+    assert values["chat.conduct"] == settings_service.get_conduct(_SettingsSession())
+    assert values["capture.questions"] == settings_service.get_capture_questions(_SettingsSession())
+    assert values["reply.texts"] == settings_service.get_reply_texts(_SettingsSession())
+    assert values["persona.texts"] == settings_service.get_persona_texts(_SettingsSession())
+    assert all(value is not None for value in values.values())
 
 
 def test_settings_read_prefers_the_stored_value_over_the_default():

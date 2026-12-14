@@ -52,6 +52,7 @@ ARGUMENT_FIXTURES: dict[str, dict[str, Any]] = {
     "conversations.transcript": {"conversation_id": 1, "limit": 1},
     "settings.update": {"key": "probe", "value": "probe"},
     "settings.revert": {"key": "tone.style", "version": 0},
+    "settings.read": {},
     "web.search": {"query": "probe", "limit": 1},
     "web.fetch": {"url": "https://example.com/"},
     "automation.create_rule": {"recipe_id": "probe", "parameters": {}},

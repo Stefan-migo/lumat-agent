@@ -20,6 +20,8 @@ use the exact argument shape the catalog gives you.
   `booking.service_durations`, `booking.lead_minutes`, `tarifa.precios`,
   `cost.conversation_limit`, and `cost.daily_limit`. Credentials and other keys are not
   writable. Use the exact key and a value accepted by validation.
+- `settings.read` returns the current effective value of the assistant-writable settings, all
+  of them or one by `key`; it is read-only and admin-only.
 - `settings.revert` restores one assistant-writable setting to its audited `version`;
   version `0` removes the stored override so the built-in default applies. A revert is a
   write and needs its own owner approval.

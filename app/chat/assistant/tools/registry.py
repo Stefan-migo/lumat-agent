@@ -801,12 +801,27 @@ def _read_setting(session, args: SettingsReadArgs):
         keys = [args.key]
     else:
         keys = sorted(ASSISTANT_WRITABLE_SETTINGS)
+    # Four writable keys have no SETTINGS_DEFAULTS row; their effective value is what the
+    # runtime getter resolves (the shipped conduct/texts or `{}`), never a bare null.
+    effective_readers = {
+        settings_service.CAPTURE_QUESTIONS_KEY: settings_service.get_capture_questions,
+        settings_service.REPLY_TEXTS_KEY: settings_service.get_reply_texts,
+        settings_service.CHAT_CONDUCT_KEY: settings_service.get_conduct,
+        settings_service.PERSONA_TEXTS_KEY: settings_service.get_persona_texts,
+    }
+
+    def effective(key: str):
+        reader = effective_readers.get(key)
+        if reader is not None:
+            return reader(session)
+        return settings_service.get_setting(session, key)
+
     # `assistant.capabilities` answered this same question the same way: an inventory with more
     # entries than MAX_ITEMS cannot travel as a dict or list, because `_plain` cuts it at that
     # bound in silence and the 26 readable keys would lose the last six without a word. Each
     # line carries the exact key and its effective value, JSON-encoded so types survive intact.
     lines = [
-        f"{key}: {json.dumps(settings_service.get_setting(session, key), ensure_ascii=False, default=str)}"
+        f"{key}: {json.dumps(effective(key), ensure_ascii=False, default=str)}"
         for key in keys
     ]
     return {"count": len(keys), "settings": "\n".join(lines)}
