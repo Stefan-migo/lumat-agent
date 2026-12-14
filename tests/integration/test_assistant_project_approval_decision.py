@@ -191,8 +191,10 @@ def test_created_project_is_not_duplicated_by_a_second_approval(migrated_db, mon
         user, thread = _seed(session, plan=plan, approval=approval)
         thread_id, token = thread.id, approval["token"]
 
-    assert _approve(thread_id, token, decision={"create_distinct": True}) is not None
-    assert _approve(thread_id, token, decision={"create_distinct": True}) is None
+    first = _approve(thread_id, token, decision={"create_distinct": True})
+    assert first is not None
+    # S4: the exact replay is idempotent — same answer, nothing written twice.
+    assert _approve(thread_id, token, decision={"create_distinct": True}) == first
 
     with SessionLocal() as session:
         assert len(

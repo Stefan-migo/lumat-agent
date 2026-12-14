@@ -1493,6 +1493,153 @@ describe("AgentChat", () => {
     ));
   });
 
+  it("prevents a double approval submit while in flight and ignores a replayed pending approval", async () => {
+    let resolveApproval: (response: Response) => void = () => undefined;
+    let approvalRequests = 0;
+    let threadReads = 0;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/panel/api/chat/threads/4" && !init?.method) {
+        threadReads += 1;
+        const settled = threadReads > 1;
+        return jsonResponse({
+          thread: {
+            ...makeThread(),
+            active_run_id: "run-double",
+            current_plan: { tool: "agenda", status: settled ? "completed" : "pending" },
+            assistant_state: {
+              stage: settled ? "completed" : "approval_pending",
+              approval: { token: "secret", status: settled ? "consumed" : "pending" },
+              events: [
+                { type: "plan", thread_id: 4, run_id: "run-double", sequence: 0, plan: { tool: "agenda", status: "pending" } },
+                {
+                  type: "approval",
+                  thread_id: 4,
+                  run_id: "run-double",
+                  sequence: 1,
+                  approval: { token: "secret", status: "pending" },
+                  status: "approval_pending",
+                },
+              ],
+            },
+          },
+          messages: [
+            {
+              id: 1,
+              author: "admin",
+              content: "Confirma la agenda",
+              status: settled ? "processed" : "approval_pending",
+              assistant_metadata: { run_id: "run-double" },
+            },
+            ...(settled
+              ? [{ id: 2, author: "agent", content: "Aprobado", status: "processed", assistant_metadata: { run_id: "run-double" } }]
+              : []),
+          ],
+        });
+      }
+      if (url === "/panel/api/chat/threads/4/tool-policy") return jsonResponse(policy());
+      if (url === "/panel/api/chat/threads/4/approval" && init?.method === "POST") {
+        approvalRequests += 1;
+        return new Promise<Response>((resolve) => {
+          resolveApproval = resolve;
+        });
+      }
+      if (url.includes("/panel/api/chat/threads/4/stream")) {
+        return sseResponse([
+          {
+            type: "approval",
+            thread_id: 4,
+            run_id: "run-double",
+            sequence: 0,
+            approval: { token: "secret", status: "pending" },
+            status: "approval_pending",
+          },
+          { type: "status", thread_id: 4, run_id: "run-double", sequence: 1, status: "completed" },
+          { type: "response", thread_id: 4, run_id: "run-double", sequence: 2, content: "Aprobado" },
+        ]);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<AgentChat threadId={4} />);
+    const approve = await screen.findByRole("button", { name: "Aprobar" });
+    fireEvent.click(approve);
+    fireEvent.click(approve);
+    expect(approvalRequests).toBe(1);
+
+    resolveApproval(jsonResponse({
+      status: "processed",
+      message: {
+        id: 1,
+        author: "admin",
+        content: "Confirma la agenda",
+        status: "processed",
+        assistant_metadata: { run_id: "run-double" },
+      },
+    }));
+
+    await waitFor(() => expect(threadReads).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(screen.getAllByText("Aprobado").length).toBeGreaterThan(0));
+    expect(fetchMock.mock.calls.filter(([input]) => String(input) === "/panel/api/chat/threads/4/approval")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "Aprobar" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("reconciles a 409 on approval replay without painting an error for a taken decision", async () => {
+    let threadReads = 0;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/panel/api/chat/threads/4" && !init?.method) {
+        threadReads += 1;
+        const settled = threadReads > 1;
+        return jsonResponse({
+          thread: {
+            ...makeThread(),
+            active_run_id: "run-replay",
+            current_plan: { tool: "agenda", status: "pending" },
+            assistant_state: {
+              stage: settled ? "completed" : "approval_pending",
+              approval: { token: "secret", status: settled ? "consumed" : "pending" },
+              events: [
+                { type: "plan", thread_id: 4, run_id: "run-replay", sequence: 0, plan: { tool: "agenda", status: "pending" } },
+                {
+                  type: "approval",
+                  thread_id: 4,
+                  run_id: "run-replay",
+                  sequence: 1,
+                  approval: { token: "secret", status: "pending" },
+                  status: "approval_pending",
+                },
+              ],
+            },
+          },
+          messages: [
+            {
+              id: 1,
+              author: "admin",
+              content: "Confirma la agenda",
+              status: settled ? "processed" : "approval_pending",
+              assistant_metadata: { run_id: "run-replay" },
+            },
+          ],
+        });
+      }
+      if (url === "/panel/api/chat/threads/4/tool-policy") return jsonResponse(policy());
+      if (url === "/panel/api/chat/threads/4/approval" && init?.method === "POST") {
+        return jsonResponse({ detail: "approval is invalid, expired, or already consumed" }, 409);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<AgentChat threadId={4} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Aprobar" }));
+
+    await waitFor(() => expect(threadReads).toBeGreaterThanOrEqual(2));
+    expect(fetchMock.mock.calls.filter(([input]) => String(input) === "/panel/api/chat/threads/4/approval")).toHaveLength(1);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Aprobar" })).not.toBeInTheDocument();
+  });
+
   it("recovers a persisted plan by thread id without creating a new thread", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       jsonResponse({

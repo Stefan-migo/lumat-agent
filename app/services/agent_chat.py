@@ -17,6 +17,8 @@ from app.chat.assistant.graph import run_assistant
 from app.chat.assistant.approval import (
     ApprovalDecisionError,
     approved_project_binding,
+    consumed_approval_record,
+    is_consumed_approval_replay,
     validate_approval,
     validate_project_decision,
 )
@@ -929,6 +931,61 @@ def _park_chain_on_next_approval(
     return message
 
 
+def _approval_request_message(session: Session, thread_id: int, run_id: str) -> InternalChatMessage | None:
+    """The operator message that owns `run_id`, never the agent reply.
+
+    An idempotent approval replay returns the same row the first call returned; once a
+    run completed, the agent's reply shares its run id.
+    """
+    return session.scalar(
+        select(InternalChatMessage).where(
+            InternalChatMessage.thread_id == thread_id,
+            InternalChatMessage.author != "agent",
+            InternalChatMessage.assistant_metadata["run_id"].as_string() == run_id,
+        ).order_by(InternalChatMessage.id.desc())
+    )
+
+
+def _record_consumed_approval(thread: InternalChatThread, run_id: str, approval: dict, message_id: int) -> None:
+    """Persist the spent approval under a key the resumed-result merge never overwrites."""
+    state = thread.assistant_state or {}
+    records = [record for record in (state.get("consumed_approvals") or []) if isinstance(record, dict)]
+    token_sha256 = approval.get("token_sha256")
+    if not any(record.get("run_id") == run_id and record.get("token_sha256") == token_sha256 for record in records):
+        records.append({
+            "run_id": run_id,
+            "token_sha256": token_sha256,
+            "message_id": message_id,
+            "consumed_at": _now_iso(),
+        })
+    thread.assistant_state = {**state, "consumed_approvals": records}
+
+
+def _consumed_replay_message(
+    session: Session, thread: InternalChatThread, run_id: str, token: str,
+) -> tuple[InternalChatMessage | None, bool]:
+    """Return the original message for an exact consumed replay, if this is one."""
+    state = thread.assistant_state or {}
+    record = consumed_approval_record(state, run_id, token)
+    if record is not None:
+        message_id = record.get("message_id")
+        if isinstance(message_id, int):
+            message = session.scalar(
+                select(InternalChatMessage).where(
+                    InternalChatMessage.id == message_id,
+                    InternalChatMessage.thread_id == thread.id,
+                    InternalChatMessage.author != "agent",
+                    InternalChatMessage.assistant_metadata["run_id"].as_string() == run_id,
+                )
+            )
+            if message is not None:
+                return message, True
+        return _approval_request_message(session, thread.id, run_id), True
+    if is_consumed_approval_replay(state.get("approval") or {}, token):
+        return _approval_request_message(session, thread.id, run_id), True
+    return None, False
+
+
 def approve_plan(session: Session, thread: InternalChatThread, user: User, run_id: str, token: str, *, reject: bool = False, decision: dict | None = None) -> InternalChatMessage | None:
     """Atomically consume or reject the approval stored on the thread.
 
@@ -942,7 +999,13 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
     approval = state.get("approval") or {}
     if state.get("stage") == "cancelled" or (state.get("live") or {}).get("status") == "cancelled":
         return None
-    if thread.active_run_id != run_id or not validate_approval(plan, approval, token):
+    if thread.active_run_id != run_id:
+        return None
+    if not reject:
+        replay_message, replayed = _consumed_replay_message(session, thread, run_id, token)
+        if replayed:
+            return replay_message
+    if not validate_approval(plan, approval, token):
         return None
     binding = None
     if not reject:
@@ -975,6 +1038,11 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
         params,
     ).scalar_one_or_none()
     if updated is None:
+        session.refresh(thread)
+        if thread.active_run_id == run_id and not reject:
+            replay_message, replayed = _consumed_replay_message(session, thread, run_id, token)
+            if replayed:
+                return replay_message
         return None
     session.refresh(thread)
     message = session.scalar(
@@ -1011,6 +1079,7 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
         )
         session.flush()
         return message
+    _record_consumed_approval(thread, run_id, approval, message.id)
     actor_role = getattr(user.role, "value", user.role)
     thread.assistant_state = {
         **thread.assistant_state,

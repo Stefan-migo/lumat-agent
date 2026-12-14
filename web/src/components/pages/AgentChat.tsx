@@ -148,7 +148,8 @@ export function PlanCard({
   onReject?: () => void;
   busy?: boolean;
 }) {
-  const pending = approval?.status === "pending" || plan.status === "pending";
+  const decisionTaken = Boolean(approval?.status && approval.status !== "pending");
+  const pending = !decisionTaken && (approval?.status === "pending" || plan.status === "pending");
   const argumentEntries = Object.entries(plan.arguments ?? {});
   const label = {
     pending: "Pendiente",
@@ -376,6 +377,8 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   const [fileSearch, setFileSearch] = useState("");
   const watchCancelledRef = useRef(false);
   const watchedRunRef = useRef<string | null>(null);
+  const approvalInFlightRef = useRef(false);
+  const decidedApprovalTokenRef = useRef<string | null>(null);
   const streamGenerationRef = useRef(0);
   const streamKeyRef = useRef<string | null>(null);
   // S6: a thread that stores its own tool selection is never run from the simple
@@ -418,7 +421,19 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
       ) && state?.execution_status !== "running")
     ) setStopping(false);
     if (!preserveArtifacts) setPlan(result.thread.current_plan ?? null);
-    setApproval(state?.approval ?? null);
+    setApproval((current) => {
+      const next = state?.approval ?? null;
+      if (
+        current &&
+        next &&
+        current.token === next.token &&
+        decidedApprovalTokenRef.current === current.token &&
+        next.status === "pending"
+      ) {
+        return current;
+      }
+      return next;
+    });
     const persistedEvidence = (state?.events ?? []).flatMap((event) => event.evidence ?? []);
     if (!preserveArtifacts || persistedEvidence.length > 0) setEvidence(persistedEvidence);
     setLifecycle(state?.stage ?? null);
@@ -629,7 +644,23 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
   const handleEvent = (event: AssistantEvent) => {
     if (event.type === "plan") setPlan(event.plan ?? null);
     if (event.type === "approval") {
-      setApproval(event.approval ?? null);
+      const next = event.approval ?? null;
+      setApproval((current) => {
+        if (current && current.status && current.status !== "pending") {
+          if (!next) return current;
+          if (next.token === current.token && next.status === "pending") return current;
+        }
+        if (
+          current &&
+          next &&
+          current.token === next.token &&
+          decidedApprovalTokenRef.current === current.token &&
+          next.status === "pending"
+        ) {
+          return current;
+        }
+        return next;
+      });
       setLifecycle(event.status ?? null);
     }
     if (event.type === "tool" || event.type === "status") {
@@ -963,17 +994,49 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
 
   const approve = async (reject: boolean, decision?: Record<string, unknown>) => {
     if (!thread || !runId || !approval?.token) return;
+    if (approvalInFlightRef.current || processing) return;
+    if (approval.status && approval.status !== "pending") return;
+    if (decidedApprovalTokenRef.current === approval.token) return;
+    approvalInFlightRef.current = true;
     setProcessing(true);
     try {
       const result = await approveChatPlan(thread.id, runId, approval.token, reject, reject ? undefined : decision);
-      setApproval({ ...approval, status: result.status });
+      decidedApprovalTokenRef.current = approval.token;
+      setApproval({ ...approval, status: reject ? "rejected" : "consumed" });
       setPlan((current) => (current ? { ...current, status: result.status } : current));
-      setMessages((current) => [...current, result.message]);
+      setMessages((current) =>
+        current.some((item) => item.id === result.message.id)
+          ? current
+          : [...current, result.message],
+      );
       if (!reject) void openStream(thread.id, runId);
       else setProcessing(false);
     } catch (reason: unknown) {
+      if (reason instanceof ApiError && reason.status === 409) {
+        let decisionTaken = false;
+        try {
+          const persisted = await getChatThread(thread.id);
+          const persistedApproval = persisted.thread.assistant_state?.approval ?? null;
+          decisionTaken = Boolean(
+            persistedApproval &&
+            persistedApproval.token === approval.token &&
+            persistedApproval.status &&
+            persistedApproval.status !== "pending",
+          );
+          loadThread(persisted);
+        } catch {
+          decisionTaken = false;
+        }
+        if (decisionTaken) {
+          decidedApprovalTokenRef.current = approval.token;
+          setProcessing(false);
+          return;
+        }
+      }
       setError(reason instanceof ApiError ? reason.detail : "No pudimos actualizar el plan");
       setProcessing(false);
+    } finally {
+      approvalInFlightRef.current = false;
     }
   };
 
@@ -1116,11 +1179,13 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
                   : rendersRun && messageRunId === runId
                     ? evidence
                     : [];
+              const approvalDecided = Boolean(approval?.status && approval.status !== "pending");
               const ownsLiveApproval =
                 rendersRun &&
                 messageRunId === runId &&
                 Boolean(
                   approval &&
+                    !approvalDecided &&
                     (approval.status === "pending" || messagePlan?.status === "pending"),
                 );
               // A pending approval needs its Aprobar/Rechazar buttons, and a

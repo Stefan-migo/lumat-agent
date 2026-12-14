@@ -182,6 +182,38 @@ def validate_approval(plan: dict, approval: dict, token: str) -> bool:
     return valid
 
 
+def is_consumed_approval_replay(approval: dict, token: str) -> bool:
+    """True when `token` is the exact one already consumed for this approval.
+
+    A duplicate POST after the approval executed must be answered idempotently; the
+    token hash proves it is the same recorded approval and the caller checks the run.
+    """
+    if approval.get("status") != "consumed":
+        return False
+    expected = hashlib.sha256(token.encode()).hexdigest()
+    return secrets.compare_digest(approval.get("token_sha256", ""), expected)
+
+
+def consumed_approval_record(state: dict, run_id: str, token: str) -> dict | None:
+    """Find the durable record of an approval this run already consumed.
+
+    A completed or resumed run rewrites `assistant_state["approval"]` with the graph's
+    result, so the spent token lives in its own state key instead. The record matches
+    both the run and the exact token hash; anything else is never an idempotent replay.
+    """
+    expected = hashlib.sha256(token.encode()).hexdigest()
+    records = state.get("consumed_approvals")
+    if not isinstance(records, list):
+        return None
+    for record in records:
+        if not isinstance(record, dict) or record.get("run_id") != run_id:
+            continue
+        token_sha256 = record.get("token_sha256")
+        if isinstance(token_sha256, str) and secrets.compare_digest(token_sha256, expected):
+            return record
+    return None
+
+
 def consume_approval(approval: dict, token: str) -> bool:
     """Consume an approval once after validating its token and exact payload."""
     plan = {"tool": approval.get("tool"), "arguments": approval.get("arguments", {})}
