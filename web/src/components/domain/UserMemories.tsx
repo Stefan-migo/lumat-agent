@@ -39,9 +39,13 @@ export function UserMemories({ projectSlug, projectName, refreshKey = 0 }: { pro
   const [deletingId, setDeletingId] = useState<number | null>(null);
   // A slow answer for a project the owner already left must not paint under the new one.
   const requestRef = useRef(0);
+  // A delete that fails while a reload is in flight must keep its alert: the reload that
+  // started before it cannot clear an error it never saw.
+  const deleteFailuresRef = useRef(0);
 
   const loadMemories = useCallback(async () => {
     const request = requestRef.current + 1;
+    const failuresAtStart = deleteFailuresRef.current;
     requestRef.current = request;
     setState("loading");
     try {
@@ -49,7 +53,7 @@ export function UserMemories({ projectSlug, projectName, refreshKey = 0 }: { pro
       if (requestRef.current !== request) return;
       setMemories(result.memories);
       setProject(result.project ?? null);
-      setDeleteError(null);
+      if (deleteFailuresRef.current === failuresAtStart) setDeleteError(null);
       setState("ready");
     } catch {
       if (requestRef.current !== request) return;
@@ -69,6 +73,7 @@ export function UserMemories({ projectSlug, projectName, refreshKey = 0 }: { pro
       setMemories((current) => current.filter((item) => item.id !== memory.id));
       setProject((current) => current ? { ...current, memories: current.memories.filter((item) => item.id !== memory.id) } : current);
     } catch {
+      deleteFailuresRef.current += 1;
       setDeleteError("No pudimos eliminar esta memoria. Inténtalo nuevamente.");
     } finally {
       setDeletingId(null);
