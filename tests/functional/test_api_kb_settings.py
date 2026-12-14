@@ -935,8 +935,11 @@ def test_settings_get_returns_all_sections_and_snapshot(client, make_user):
         "conduct", "capture_questions", "reply_texts",
         # Canonical option lists the panel renders instead of keeping its own copies.
         "options",
+        # S5: admin simulation toggle state exposed by GET /settings.
+        "chatbot",
     }
     assert set(body.keys()) == expected_keys
+    assert body["chatbot"] == {"simulation_enabled": False}
     # defaults out of the box (SS-1..SS-5 defaults)
     assert body["scope_rules"] == {}
     assert body["tone"] == "cercano"

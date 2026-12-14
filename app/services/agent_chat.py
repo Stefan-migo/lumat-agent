@@ -966,6 +966,10 @@ def _consumed_replay_message(
 ) -> tuple[InternalChatMessage | None, bool]:
     """Return the original message for an exact consumed replay, if this is one."""
     state = thread.assistant_state or {}
+    if (state.get("approval") or {}).get("status") == "pending":
+        # The thread is parked on a fresh pending decision: a spent token from an
+        # earlier step of the same run must not answer it as a replay.
+        return None, False
     record = consumed_approval_record(state, run_id, token)
     if record is not None:
         message_id = record.get("message_id")
