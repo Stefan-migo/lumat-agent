@@ -840,6 +840,7 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("078_mcp_authorization_codes",),
         ("079_mcp_rate_events",),
         ("080_mcp_clients",),
+        ("081_idle_transaction_timeout",),
     ]
 
 

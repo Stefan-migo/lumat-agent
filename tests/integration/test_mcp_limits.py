@@ -584,3 +584,47 @@ def test_the_paid_tools_are_never_executable_from_the_mcp_surface(monkeypatch):
 
     denials = [row for row in _audit_rows() if row.after["outcome"] == "denied"]
     assert len(denials) == len(paid)
+
+
+def test_the_quota_lock_is_bounded_and_the_database_reclaims_a_stranded_session():
+    """A held quota lock must not take the whole API down (incident 2026-12-14).
+
+    A session abandoned mid-transaction kept `pg_advisory_xact_lock` for minutes, later requests
+    stacked behind it, the thread pool drained and the panel answered 504. Two layers stop that:
+    the caller's wait is bounded, and Postgres ends a transaction that sits idle too long.
+    """
+    import time
+
+    from sqlalchemy import event, text
+
+    from app.db import SessionLocal
+
+    seen: list[str] = []
+
+    with SessionLocal() as session:
+        connection = session.connection()
+
+        def capture(_conn, _cursor, statement, _params, _ctx, _many):
+            seen.append(" ".join(statement.split()))
+
+        event.listen(connection, "before_cursor_execute", capture)
+        try:
+            from app.mcp import limits as limits_module
+
+            limits_module.allow(session, bucket=f"probe:{int(time.time())}", limit=5)
+        finally:
+            event.remove(connection, "before_cursor_execute", capture)
+        session.rollback()
+
+    lock_index = next(
+        index for index, statement in enumerate(seen) if "pg_advisory_xact_lock" in statement
+    )
+    assert "lock_timeout" in seen[lock_index - 1], seen
+    assert "3s" in seen[lock_index - 1], seen
+
+    # The role carries the idle-transaction ceiling the migration sets.
+    with SessionLocal() as session:
+        config = session.scalar(text("select rolconfig from pg_roles where rolname = 'lumat'"))
+    assert config is not None
+    assert "idle_in_transaction_session_timeout=30s" in config, config
+
