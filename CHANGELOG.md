@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses CalVer in the `YYYY.MM.N` format.
 
+## [2026.12.8] - 2026-12-13
+
+### Corregido
+
+- El borde no tenía ruta para `POST /oauth/register`: la metadata de autorización anunciaba el endpoint de
+  registro dinámico y nginx contestaba con su propio 404, así que el conector nunca llegaba a registrarse.
+  Ahora el borde lo proxea igual que `/oauth/authorize` y `/oauth/token`.
+
 ## [2026.12.7] - 2026-12-13
 
 ### Agregado
