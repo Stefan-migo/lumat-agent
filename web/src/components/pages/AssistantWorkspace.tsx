@@ -21,7 +21,7 @@ import { Textarea } from "../primitives/Textarea";
 import { Avatar } from "../primitives/Avatar";
 import { projectStatusLabel, projectStatusTone } from "../shared/toneMaps";
 import { pathForRoute } from "../domain/panelRoutes";
-import { ARCHIVED_PROJECT_NOTE, mergeWorkspaceTabs, readWorkspaceTabState, resolveAssistantMode, GENERAL_PROJECT_SLUG, workspaceTabIdentity, writeWorkspaceTabs } from "../domain/assistantTabs";
+import { ARCHIVED_PROJECT_NOTE, mergeWorkspaceTabs, preserveAssistantModeParam, readWorkspaceTabState, resolveAssistantMode, GENERAL_PROJECT_SLUG, workspaceTabIdentity, writeWorkspaceTabs } from "../domain/assistantTabs";
 import type { AssistantMode, WorkspaceTab } from "../domain/assistantTabs";
 import { assistantFileIcon } from "./assistantFileIcon";
 import { ProjectDeletionConfirmation, ProjectsPage } from "./ProjectsPage";
@@ -404,11 +404,11 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
 
   const navigateToThread = (threadId: number, projectSlug = routeProjectSlug) => {
     setOpenTabs((current) => current.some((tab) => tab.kind === "thread" && tab.threadId === threadId) ? current : [...current, { kind: "thread", threadId }]);
-    window.history.pushState({}, "", pathForRoute({
+    window.history.pushState({}, "", preserveAssistantModeParam(pathForRoute({
       view: "chat",
       ...(projectSlug ? { projectSlug } : {}),
       threadId,
-    }));
+    })));
     window.dispatchEvent(new PopStateEvent("popstate"));
   };
 
@@ -419,7 +419,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
       : tab.kind === "context"
         ? pathForRoute({ view: "chat", contextProjectSlug: tab.projectSlug })
         : pathForRoute({ view: "chat", historyProjectSlug: tab.projectSlug });
-    window.history[replace ? "replaceState" : "pushState"]({}, "", target);
+    window.history[replace ? "replaceState" : "pushState"]({}, "", preserveAssistantModeParam(target));
     window.dispatchEvent(new PopStateEvent("popstate"));
   };
 
@@ -442,14 +442,14 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     if (remaining.length) navigateToTab(remaining[remaining.length - 1]);
     else {
       setActiveTab(null);
-      window.history.pushState({}, "", pathForRoute({ view: "chat" }));
+      window.history.pushState({}, "", preserveAssistantModeParam(pathForRoute({ view: "chat" })));
       window.dispatchEvent(new PopStateEvent("popstate"));
     }
   };
 
   const navigateToHistory = (slug: string) => {
     setOpenTabs((current) => current.some((tab) => tab.kind === "history" && tab.projectSlug === slug) ? current : [...current, { kind: "history", projectSlug: slug }]);
-    window.history.pushState({}, "", pathForRoute({ view: "chat", historyProjectSlug: slug }));
+    window.history.pushState({}, "", preserveAssistantModeParam(pathForRoute({ view: "chat", historyProjectSlug: slug })));
     window.dispatchEvent(new PopStateEvent("popstate"));
   };
 
@@ -487,7 +487,7 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
         if (nextTab) navigateToTab(nextTab);
         else {
           setActiveTab(null);
-          window.history.pushState({}, "", pathForRoute({ view: "chat" }));
+          window.history.pushState({}, "", preserveAssistantModeParam(pathForRoute({ view: "chat" })));
           window.dispatchEvent(new PopStateEvent("popstate"));
         }
       }
@@ -499,12 +499,12 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
   const navigateToProject = (project: Project, destination: "context" | "threads") => {
     if (destination === "context") {
       setOpenTabs((tabs) => tabs.some((tab) => tab.kind === "context" && tab.projectSlug === project.slug) ? tabs : [...tabs, { kind: "context", projectSlug: project.slug }]);
-      window.history.pushState({}, "", pathForRoute({ view: "chat", contextProjectSlug: project.slug }));
+      window.history.pushState({}, "", preserveAssistantModeParam(pathForRoute({ view: "chat", contextProjectSlug: project.slug })));
       window.dispatchEvent(new PopStateEvent("popstate"));
       return;
     }
     const route = { view: "chat" as const, projectSlug: project.slug };
-    window.history.pushState({}, "", pathForRoute(route));
+    window.history.pushState({}, "", preserveAssistantModeParam(pathForRoute(route)));
     window.dispatchEvent(new PopStateEvent("popstate"));
   };
 

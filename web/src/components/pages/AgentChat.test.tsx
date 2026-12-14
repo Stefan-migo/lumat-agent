@@ -8,6 +8,10 @@ vi.mock("../../api", async (importOriginal) => ({
   listActiveRuns: vi.fn().mockResolvedValue({ active_runs: [] }),
 }));
 
+/** The classic assistant is opt-in since S1/T7: it is reached with `?modo=clasico`,
+ *  so every test in this file asks for it through the same override a user would. */
+const classicPath = (search?: string) => search ? `/panel/app/chat?${search}&modo=clasico` : "/panel/app/chat?modo=clasico";
+
 function AgentChat(props: Omit<AgentChatProps, "role"> & { role?: AgentChatProps["role"] }) {
   const role = Object.hasOwn(props, "role") ? props.role : "admin";
   return <AgentChatView {...props} role={role as AgentChatProps["role"]} />;
@@ -63,6 +67,7 @@ describe("command center tier metadata", () => {
 describe("AgentChat", () => {
   beforeEach(() => {
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 375 });
+    window.history.replaceState({}, "", classicPath());
   });
 
   afterEach(() => {
@@ -530,6 +535,8 @@ describe("AgentChat", () => {
       return jsonResponse({ threads: [] });
     });
 
+    // Every role opens in the simple mode (S1, T7), so this surface asks for no override.
+    window.history.replaceState({}, "", "/panel/app/chat");
     render(<AgentChat role="operador" />);
 
     const conversation = await screen.findByRole("region", { name: "Conversación" });
@@ -565,6 +572,8 @@ describe("AgentChat", () => {
       return jsonResponse({ threads: [] });
     });
 
+    // The simple surface again (S1, T7): the twin differs only in the project status.
+    window.history.replaceState({}, "", "/panel/app/chat");
     render(<AgentChat role="operador" />);
 
     const conversation = await screen.findByRole("region", { name: "Conversación" });
@@ -664,7 +673,7 @@ describe("AgentChat", () => {
   });
 
   it("keeps the existing thread deep link working from the URL", async () => {
-    window.history.pushState({}, "", "/panel/app/chat?thread_id=9");
+    window.history.pushState({}, "", classicPath("thread_id=9"));
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(jsonResponse({ thread: makeThread(9), messages: [] }));
@@ -683,9 +692,9 @@ describe("AgentChat", () => {
   });
 
   it("creates a project-bound thread from the project deep link", async () => {
-    window.history.pushState({}, "", "/panel/app/chat?proyecto=ops");
+    window.history.pushState({}, "", classicPath("proyecto=ops"));
     const onThreadOpened = vi.fn((id: number) => {
-      window.history.replaceState({}, "", `/panel/app/chat?thread_id=${id}`);
+      window.history.replaceState({}, "", classicPath(`thread_id=${id}`));
     });
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       if (String(input) === "/panel/api/chat/threads") {
@@ -700,7 +709,7 @@ describe("AgentChat", () => {
 
     await screen.findByRole("heading", { name: "¿En qué trabajamos hoy?" });
     expect(onThreadOpened).toHaveBeenCalledWith(7);
-    expect(window.location.search).toBe("?thread_id=7");
+    expect(window.location.search).toBe("?thread_id=7&modo=clasico");
     expect(fetchMock).toHaveBeenCalledWith(
       "/panel/api/chat/threads",
       expect.objectContaining({ method: "POST" }),
@@ -708,7 +717,7 @@ describe("AgentChat", () => {
   });
 
   it("does not create a second thread after following the created thread URL", async () => {
-    window.history.pushState({}, "", "/panel/app/chat?proyecto=ops");
+    window.history.pushState({}, "", classicPath("proyecto=ops"));
     let creates = 0;
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       if (String(input) === "/panel/api/chat/threads" && init?.method === "POST") {
@@ -723,7 +732,7 @@ describe("AgentChat", () => {
 
     const first = render(
       <AgentChat
-        onThreadOpened={(id) => window.history.replaceState({}, "", `/panel/app/chat?thread_id=${id}`)}
+        onThreadOpened={(id) => window.history.replaceState({}, "", classicPath(`thread_id=${id}`))}
       />,
     );
     await screen.findByRole("heading", { name: "¿En qué trabajamos hoy?" });
@@ -735,7 +744,7 @@ describe("AgentChat", () => {
   });
 
   it("keeps the project binding when Nuevo chat is pressed from a project thread", async () => {
-    window.history.pushState({}, "", "/panel/app/chat?thread_id=4");
+    window.history.pushState({}, "", classicPath("thread_id=4"));
     let createdPayload: unknown;
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       if (String(input) === "/panel/api/chat/threads" && init?.method === "POST") {

@@ -8,6 +8,10 @@ import { AssistantWorkspace } from "./AssistantWorkspace";
 import { groupThreadsByDate } from "./threadDateGroups";
 import { writeWorkspaceTabs } from "../domain/assistantTabs";
 
+/** The classic assistant is opt-in since S1/T7: it is reached with `?modo=clasico`,
+ *  so every test in this file asks for it through the same override a user would. */
+const classicPath = (search?: string) => search ? `/panel/app/chat?${search}&modo=clasico` : "/panel/app/chat?modo=clasico";
+
 describe("groupThreadsByDate", () => {
   it("groups by last activity, uses creation as a fallback, and sorts newest first", () => {
     const thread = (id: number, updated_at: string | null, created_at: string | null = null): InternalChatThreadSummary => ({ id, title: `Thread ${id}`, proyecto: "ops", updated_at, created_at, run_status: null, approval_status: null, preview: null });
@@ -23,6 +27,7 @@ describe("groupThreadsByDate", () => {
 describe("AssistantWorkspace", () => {
   beforeEach(() => {
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 375 });
+    window.history.replaceState({}, "", classicPath());
   });
   afterEach(() => {
     vi.restoreAllMocks();
@@ -79,7 +84,7 @@ describe("AssistantWorkspace", () => {
 
   it("shows draggable project files, read-only KB documents, and read-only skills in project resources", async () => {
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
-    window.history.replaceState({}, "", "/panel/app/chat?proyecto=ops&thread_id=77");
+    window.history.replaceState({}, "", classicPath("proyecto=ops&thread_id=77"));
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url === "/panel/api/projects") return new Response(JSON.stringify({ projects: [{ id: 5, slug: "ops", name: "Operaciones", purpose: "Trabajo", status: "active" }] }), { status: 200 });
@@ -175,7 +180,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("labels thread files, artifacts and capabilities with the reference copy", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat");
+    window.history.replaceState({}, "", classicPath());
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ projects: [], threads: [] }), { status: 200 }));
     const tool = { name: "agenda", description: "Consulta agenda", read_only: true, write: false };
@@ -232,19 +237,20 @@ describe("AssistantWorkspace", () => {
   });
 
   it("restores open thread tabs after the assistant workspace remounts", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?thread_id=101");
+    window.history.replaceState({}, "", classicPath("thread_id=101"));
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/panel/api/chat/threads?")) return new Response(JSON.stringify({ threads: [{ id: 101, title: "Thread 101", created_at: null, updated_at: null }] }), { status: 200 });
       return new Response(JSON.stringify({ thread: { id: 101, proyecto: "default", status: "open" }, messages: [] }), { status: 200 });
     });
     const props = { role: "admin" as const, userId: 9, onThreadOpened: vi.fn() };
+
     const firstMount = render(<AgentChat {...props} />);
     const firstNav = await screen.findByRole("navigation", { name: "Pestañas abiertas" });
     expect(within(firstNav).getByRole("button", { name: "Thread 101" })).toHaveAttribute("aria-current", "page");
 
     firstMount.unmount();
-    window.history.replaceState({}, "", "/panel/app/chat");
+    window.history.replaceState({}, "", classicPath());
     render(<AgentChat {...props} />);
 
     const restoredNav = await screen.findByRole("navigation", { name: "Pestañas abiertas" });
@@ -253,7 +259,7 @@ describe("AssistantWorkspace", () => {
 
   it("appends and activates a deep-linked thread without losing restored tabs", async () => {
     writeWorkspaceTabs(9, [{ kind: "thread", threadId: 201 }]);
-    window.history.replaceState({}, "", "/panel/app/chat?thread_id=202");
+    window.history.replaceState({}, "", classicPath("thread_id=202"));
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/panel/api/chat/threads?")) return new Response(JSON.stringify({ threads: [
@@ -271,7 +277,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("does not restore a thread after its tab is closed", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?thread_id=301");
+    window.history.replaceState({}, "", classicPath("thread_id=301"));
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/panel/api/chat/threads?")) return new Response(JSON.stringify({ threads: [{ id: 301, title: "Thread 301", created_at: null, updated_at: null }] }), { status: 200 });
@@ -285,7 +291,7 @@ describe("AssistantWorkspace", () => {
     expect(screen.queryByRole("navigation", { name: "Pestañas abiertas" })).not.toBeInTheDocument();
 
     firstMount.unmount();
-    window.history.replaceState({}, "", "/panel/app/chat");
+    window.history.replaceState({}, "", classicPath());
     render(<AgentChat {...props} />);
 
     expect(screen.queryByRole("navigation", { name: "Pestañas abiertas" })).not.toBeInTheDocument();
@@ -447,7 +453,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("locks the thread project once the thread has messages", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?thread_id=4");
+    window.history.replaceState({}, "", classicPath("thread_id=4"));
     vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ projects: [] }), { status: 200 }));
     const onChangeProject = vi.fn();
@@ -463,7 +469,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("searches and selects a project from the context panel picker", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat");
+    window.history.replaceState({}, "", classicPath());
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
@@ -492,7 +498,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("keeps the context panel project as information once the thread has messages", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat");
+    window.history.replaceState({}, "", classicPath());
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ projects: [] }), { status: 200 }));
     render(<AssistantWorkspace onCreateThread={vi.fn()} threadStarted onSelectProject={vi.fn()}><p>Thread</p></AssistantWorkspace>);
@@ -503,7 +509,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("collapses the project menu to just the name, without dropdown chevron, badge or description", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat");
+    window.history.replaceState({}, "", classicPath());
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       if (String(input) === "/panel/api/projects") return new Response(JSON.stringify({
@@ -525,7 +531,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("shows the description and a small badge, not the fixed legend, once the thread is started", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat");
+    window.history.replaceState({}, "", classicPath());
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       if (String(input) === "/panel/api/projects") return new Response(JSON.stringify({
@@ -542,7 +548,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("changes the active thread project from the lean mobile picker", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?thread_id=4");
+    window.history.replaceState({}, "", classicPath("thread_id=4"));
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
       if (url === "/panel/api/projects") return new Response(JSON.stringify({ projects: [{ id: 1, slug: "ops", name: "Operaciones", purpose: "Trabajo", status: "active" }] }), { status: 200 });
@@ -613,7 +619,7 @@ describe("AssistantWorkspace", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Expandir Operaciones" }));
     await userEvent.click(screen.getByRole("button", { name: "Acciones de Operaciones" }));
     await userEvent.click(await screen.findByRole("menuitem", { name: "Contexto y archivos" }));
-    expect(window.location.search).toBe("?context=operaciones");
+    expect(window.location.search).toBe("?context=operaciones&modo=clasico");
     expect(await screen.findByRole("button", { name: "Configuración · Operaciones" })).toBeInTheDocument();
     // S1: the context tab shows the project's identity and folder, never its retired configuration.
     expect(screen.getByRole("heading", { name: "Datos del proyecto" })).toBeInTheDocument();
@@ -623,7 +629,7 @@ describe("AssistantWorkspace", () => {
     expect(screen.getByRole("button", { name: "Acciones de Configuración · Operaciones" })).toBeInTheDocument();
     await userEvent.setup().click(screen.getByRole("button", { name: "Acciones de Configuración · Operaciones" }));
     await userEvent.setup().click(await screen.findByRole("menuitem", { name: "Cerrar pestaña" }));
-    expect(window.location.search).toBe("");
+    expect(window.location.search).toBe("?modo=clasico");
     expect(screen.queryByRole("heading", { name: "Archivos y conocimiento" })).not.toBeInTheDocument();
     expect(await screen.findByText("¿En qué trabajamos hoy?")).toBeInTheDocument();
   });
@@ -764,7 +770,7 @@ describe("AssistantWorkspace", () => {
     });
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
 
-    const { unmount } = render(<AgentChat role="admin" onThreadOpened={(id) => window.history.replaceState({}, "", `/panel/app/chat?thread_id=${id}`)} />);
+    const { unmount } = render(<AgentChat role="admin" onThreadOpened={(id) => window.history.replaceState({}, "", classicPath(`thread_id=${id}`))} />);
     const newConversation = await screen.findByRole("button", { name: "Nueva conversación" });
     expect(newConversation).toHaveClass("btn--primary");
     expect(newConversation).toHaveAttribute("title", "Nueva conversación");
@@ -788,8 +794,8 @@ describe("AssistantWorkspace", () => {
     expect(window.location.search).toContain("thread_id=71");
 
     unmount();
-    // `operador` opens in the assistant's simple mode (S1), so this case asks for the classic view explicitly.
-    window.history.replaceState({}, "", "/panel/app/chat?modo=clasico");
+    // Every role opens in the assistant's simple mode (S1, T7), so this case asks for the classic view explicitly.
+    window.history.replaceState({}, "", classicPath());
     const operator = render(<AgentChat role="operador" />);
     expect(await screen.findByRole("button", { name: "Nueva conversación" })).toBeInTheDocument();
     expect(within(screen.getByRole("complementary", { name: "Proyectos" })).getByRole("button", { name: "Historial de conversaciones" })).toBeInTheDocument();
@@ -831,7 +837,7 @@ describe("AssistantWorkspace", () => {
     expect(parsePanelPath("/panel/app/chat?thread_id=8&context=ops&planning=plan&history=other")).toEqual({ view: "chat", threadId: 8 });
     expect(parsePanelPath("/panel/app/chat?context=ops&planning=plan&history=other")).toEqual({ view: "chat", contextProjectSlug: "ops" });
     expect(parsePanelPath("/panel/app/chat?planning=plan&history=other")).toEqual({ view: "chat", historyProjectSlug: "other" });
-    window.history.replaceState({}, "", "/panel/app/chat?proyecto=operaciones");
+    window.history.replaceState({}, "", classicPath("proyecto=operaciones"));
     const today = new Date();
     const yesterday = new Date(today);
     yesterday.setDate(yesterday.getDate() - 1);
@@ -857,7 +863,7 @@ describe("AssistantWorkspace", () => {
     const allThreads = await screen.findByRole("link", { name: "Ver todos los hilos →" });
     fireEvent.click(allThreads);
 
-    expect(window.location.search).toBe("?history=operaciones");
+    expect(window.location.search).toBe("?history=operaciones&modo=clasico");
     expect(await screen.findByRole("button", { name: "Historial · Operaciones" })).toBeInTheDocument();
     const fullHistory = screen.getByRole("region", { name: "Historial de Operaciones" });
     expect(await within(fullHistory).findByRole("heading", { name: "Hoy" })).toBeInTheDocument();
@@ -873,7 +879,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("paginates filtered full history at 20 threads per page", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?history=operaciones");
+    window.history.replaceState({}, "", classicPath("history=operaciones"));
     const threads = Array.from({ length: 25 }, (_, index) => ({
       id: index + 1,
       title: `Coincidencia ${String(index + 1).padStart(2, "0")}`,
@@ -997,7 +1003,7 @@ describe("AssistantWorkspace", () => {
     await userEvent.click(within(actions).getByRole("button", { name: "Iniciar chat en Operaciones" }));
     // The project-scoped action routes to that project's composer, never to the
     // global conversation (`/panel/app/chat` with no project).
-    expect(window.location.search).toBe("?proyecto=operaciones");
+    expect(window.location.search).toBe("?proyecto=operaciones&modo=clasico");
   });
 
   it("opens the existing context view from the project menu and never offers a transfer", async () => {
@@ -1022,7 +1028,7 @@ describe("AssistantWorkspace", () => {
     expect(screen.queryByRole("menuitem", { name: "Mover contexto y archivos" })).not.toBeInTheDocument();
     await userEvent.click(await screen.findByRole("menuitem", { name: "Contexto y archivos" }));
 
-    expect(window.location.search).toBe("?context=operaciones");
+    expect(window.location.search).toBe("?context=operaciones&modo=clasico");
     expect(await screen.findByRole("button", { name: "Configuración · Operaciones" })).toBeInTheDocument();
     expect(fetchMock.mock.calls.every(([input]) => !String(input).includes("move-files"))).toBe(true);
   });
@@ -1087,7 +1093,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("renders open tabs with idle status and enriches matching runs with their stage", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?proyecto=operaciones&thread_id=91");
+    window.history.replaceState({}, "", classicPath("proyecto=operaciones&thread_id=91"));
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/active-runs")) return new Response(JSON.stringify({ active_runs: [
@@ -1124,7 +1130,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("shows the selected project's name for a newly created chat before thread lists refresh", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?proyecto=calidad-atencion");
+    window.history.replaceState({}, "", classicPath("proyecto=calidad-atencion"));
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
       if (url === "/panel/api/chat/threads" && init?.method === "POST") return new Response(JSON.stringify({ thread: { id: 88, proyecto: "calidad-atencion", status: "open" }, messages: [] }), { status: 201 });
@@ -1132,14 +1138,14 @@ describe("AssistantWorkspace", () => {
       return new Response(JSON.stringify({ threads: [], active_runs: [] }), { status: 200 });
     });
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
-    render(<AgentChat role="admin" onThreadOpened={(id) => window.history.replaceState({}, "", `/panel/app/chat?proyecto=calidad-atencion&thread_id=${id}`)} />);
+    render(<AgentChat role="admin" onThreadOpened={(id) => window.history.replaceState({}, "", classicPath(`proyecto=calidad-atencion&thread_id=${id}`))} />);
     fireEvent.click(await screen.findByRole("button", { name: "Nueva conversación" }));
     expect(await screen.findByText("Calidad de atención", { selector: ".assistant-workspace__agents li p" })).toBeInTheDocument();
     expect(screen.getByText("Activo", { selector: ".assistant-workspace__agent-status" })).toBeInTheDocument();
   });
 
   it("shows the loaded General project name for a default-space agent", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?thread_id=92");
+    window.history.replaceState({}, "", classicPath("thread_id=92"));
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/active-runs")) return new Response(JSON.stringify({ active_runs: [{ thread_id: 92, title: "Consulta", proyecto: "default", agent: "orchestrator", stage: "streaming", run_id: "run-92", updated_at: null }] }), { status: 200 });
@@ -1156,7 +1162,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("exports a conversation from its thread tab menu", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?thread_id=901");
+    window.history.replaceState({}, "", classicPath("thread_id=901"));
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/panel/api/chat/threads?")) return new Response(JSON.stringify({ threads: [
@@ -1185,7 +1191,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("opens selected history threads as tabs and exposes the real create action", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?proyecto=operaciones");
+    window.history.replaceState({}, "", classicPath("proyecto=operaciones"));
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
       if (url === "/panel/api/chat/threads" && init?.method === "POST") return new Response(JSON.stringify({
@@ -1217,7 +1223,7 @@ describe("AssistantWorkspace", () => {
     fireEvent.click(screen.getByRole("button", { name: "Crear nuevo hilo" }));
     await waitFor(() => expect(onThreadOpened).toHaveBeenCalledWith(42));
     fireEvent.click(tab);
-    expect(window.location.search).toBe("?proyecto=default&thread_id=12");
+    expect(window.location.search).toBe("?proyecto=default&thread_id=12&modo=clasico");
     expect(screen.getByRole("button", { name: "Crear nuevo hilo" })).toBeInTheDocument();
     expect(within(workspace).getByRole("button", { name: "Acciones de Revisión KB" })).toBeInTheDocument();
     expect(within(workspace).getByRole("button", { name: "Acciones de Agenda semanal" })).toBeInTheDocument();
@@ -1239,13 +1245,13 @@ describe("AssistantWorkspace", () => {
     fireEvent.click(within(screen.getByRole("dialog", { name: "Eliminar hilo" })).getByRole("button", { name: "Cerrar" }));
     await userEvent.setup().click(within(workspace).getByRole("button", { name: "Acciones de Revisión KB" }));
     await userEvent.setup().click(await screen.findByRole("menuitem", { name: "Cerrar pestaña" }));
-    expect(window.location.search).toBe("?proyecto=default&thread_id=11");
+    expect(window.location.search).toBe("?proyecto=default&thread_id=11&modo=clasico");
     expect(within(workspace).queryByRole("button", { name: "Revisión KB" })).not.toBeInTheDocument();
     expect(fetchMock.mock.calls.some(([input, init]) => String(input).includes("/threads/12") && init?.method === "DELETE")).toBe(false);
   });
 
   it("shows the active thread title in the tab bar without redundant header chrome", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?thread_id=7");
+    window.history.replaceState({}, "", classicPath("thread_id=7"));
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/panel/api/projects")) return new Response(JSON.stringify({ projects: [
@@ -1277,7 +1283,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("uses the loaded thread project in the context panel, independently of sidebar expansion", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?proyecto=operaciones&thread_id=7");
+    window.history.replaceState({}, "", classicPath("proyecto=operaciones&thread_id=7"));
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/panel/api/projects")) return new Response(JSON.stringify({ projects: [
@@ -1299,7 +1305,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("renames an open tab even when its thread is absent from loaded lists", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?thread_id=404");
+    window.history.replaceState({}, "", classicPath("thread_id=404"));
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
       if (url.endsWith("/active-runs")) return new Response(JSON.stringify({ active_runs: [] }), { status: 200 });
@@ -1327,7 +1333,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("lists and downloads thread artifacts, and shows an honest empty state when none exist", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?proyecto=operaciones&thread_id=7");
+    window.history.replaceState({}, "", classicPath("proyecto=operaciones&thread_id=7"));
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/panel/api/projects")) return new Response(JSON.stringify({ projects: [
@@ -1369,7 +1375,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("deletes an artifact after confirmation and removes it from the list", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?proyecto=operaciones&thread_id=7");
+    window.history.replaceState({}, "", classicPath("proyecto=operaciones&thread_id=7"));
     let deleted = false;
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
@@ -1419,7 +1425,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("shows the honest empty state when a thread has no artifacts", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?proyecto=operaciones&thread_id=8");
+    window.history.replaceState({}, "", classicPath("proyecto=operaciones&thread_id=8"));
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/panel/api/projects")) return new Response(JSON.stringify({ projects: [] }), { status: 200 });
@@ -1437,7 +1443,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("shows the current artifact version with a badge and a collapsed history that opens an older revision", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?proyecto=operaciones&thread_id=7");
+    window.history.replaceState({}, "", classicPath("proyecto=operaciones&thread_id=7"));
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/panel/api/projects")) return new Response(JSON.stringify({ projects: [
@@ -1492,7 +1498,7 @@ describe("AssistantWorkspace", () => {
   });
 
   it("hides the version badge and the history for an artifact with a single revision", async () => {
-    window.history.replaceState({}, "", "/panel/app/chat?proyecto=operaciones&thread_id=9");
+    window.history.replaceState({}, "", classicPath("proyecto=operaciones&thread_id=9"));
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/panel/api/projects")) return new Response(JSON.stringify({ projects: [] }), { status: 200 });

@@ -5,8 +5,9 @@ capacidades, no toca `agent/registry.yaml` ni el backend. Reversible por overrid
 
 ## Specs
 
-S1. El modo simple se activa por defecto **solo** para el rol `operador`. `admin` y `tecnico` conservan la
-experiencia clásica sin cambios.
+S1. El modo simple se activa **por defecto para todos los roles**. La experiencia clásica se conserva y se
+alcanza con el override `?modo=clasico` (S8). *(Reescrita el 2026-12-13 por pedido del dueño, L11: la versión
+anterior lo activaba sólo para `operador`.)*
 
 S2. El modo no altera capacidades: para el mismo rol y el mismo hilo, el conjunto de herramientas resuelto es
 idéntico en modo simple y clásico. No se modifica `agent/registry.yaml`, ni `ROLE_TOOL_ALLOWLIST`, ni ningún
@@ -44,6 +45,7 @@ S10. La vista clásica sigue mostrando y resolviendo proyectos, skills y políti
 | T4 | Aviso de hilo con política guardada | S6 | único |
 | T5 | Tests U1/U3/P3/P4/P6 | S3-S8 | único |
 | T6 | Gate frontend íntegro + `scripts/test.sh quick` | S9 | único |
+| T7 | Modo simple por defecto para todos los roles, clásico por `?modo=clasico` | S1, S8 | único |
 
 ## Log
 
@@ -86,3 +88,9 @@ propios con `min-width: 0` y elipsis; el clásico no se tocó. La entrada de mem
 L10 — Corte de la unidad: 695 líneas de autoría en dos commits (`00d69935f` modo simple, `e46041a3c` diseño
 del rail) más un tercero con el cierre del hueco de adjuntos. Excede el slice de ~400 líneas: la entrega se
 parte en esos commits revisables, con los tests y la ficha en el primero.
+
+L11 — **Cambio de default pedido por el dueño (2026-12-13)**, verbatim: «podemos dejarlo como default el modo
+simple? y forzar por url el modo classic?». Reescribe S1: el modo simple pasa a ser el default de todos los
+roles y la vista clásica queda detrás de `?modo=clasico` (S8, que no cambia). Reabre T1 bajo T7. No toca S2
+(capacidades idénticas) ni el resto de las specs: es un cambio de presentación, una línea en
+`resolveAssistantMode` más sus tests y la documentación de diseño.

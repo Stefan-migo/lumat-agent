@@ -5,15 +5,16 @@ import type { Role } from "../../types";
  *  tools in both modes (S2). */
 export type AssistantMode = "simple" | "classic";
 
-/** The single source of the mode (S1, S8): the operator gets the simple
- *  experience unless the URL says otherwise, and `?modo=clasico` restores the
- *  classic one for everybody. An unknown value falls back to the role default,
- *  so a hand-edited URL never breaks the surface. */
-export function resolveAssistantMode(role: Role | undefined, search: string = globalThis.location?.search ?? ""): AssistantMode {
+/** The single source of the mode (S1, S8): every role gets the simple experience unless
+ *  the URL says otherwise, and `?modo=clasico` restores the classic one for everybody. An
+ *  unknown value falls back to the default, so a hand-edited URL never breaks the surface.
+ *  `role` no longer decides anything (T7); the parameter stays because both call sites
+ *  resolve it from their own props. */
+export function resolveAssistantMode(_role: Role | undefined, search: string = globalThis.location?.search ?? ""): AssistantMode {
   const override = new URLSearchParams(search).get("modo");
   if (override === "clasico") return "classic";
   if (override === "simple") return "simple";
-  return role === "operador" ? "simple" : "classic";
+  return "simple";
 }
 
 /** The shell canonicalizes the URL with `pathForRoute()` on mount and on `popstate`,
