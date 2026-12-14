@@ -104,8 +104,9 @@ def test_conversation_inspection_tools_are_in_assistant_whitelist():
     assert "conversations.transcript" in whitelist
 
 
-def test_project_file_writes_are_approval_gated_and_validate_exact_arguments():
-    from app.chat.assistant.tools.registry import is_tool_allowed_for_role
+def test_project_file_writes_run_without_approval_and_validate_exact_arguments():
+    """L3/S5: `project_file.*` never asks for an approval — it is a low-risk write, not a gated one."""
+    from app.chat.assistant.tools.registry import ApprovalClass, approval_required, is_tool_allowed_for_role
 
     assert {"project_file.save", "project_file.update"} <= set(load_assistant_config().tools_whitelist)
     for name, valid in (
@@ -115,8 +116,8 @@ def test_project_file_writes_are_approval_gated_and_validate_exact_arguments():
         tool = get_tool(name)
         assert tool.read_only is False
         assert tool.tier == "default"
-        assert name in APPROVED_WRITE_ALLOWLIST
-        assert name not in AUTONOMOUS_WRITE_ALLOWLIST
+        assert tool.approval is ApprovalClass.LOW_RISK_WRITE
+        assert approval_required(name, thread_id=7) is False
         assert is_tool_allowed_for_role(name, "admin") is True
         assert is_tool_allowed_for_role(name, "operador") is True
         assert is_tool_allowed_for_role(name, "tecnico") is False

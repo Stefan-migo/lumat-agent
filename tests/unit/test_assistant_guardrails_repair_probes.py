@@ -87,7 +87,9 @@ def test_S5_unwhitelisted_plan_never_executes_after_repair(monkeypatch, read_hit
 
 
 def test_S5_write_plan_pauses_without_a_repair_call(monkeypatch, read_hits):
-    client = _Client([_plan(tool="project_file.save", arguments={"filename": "a.txt", "content": "hello"})])
+    # The fixture moved from `project_file.save` to `settings.update`: `project_file.*` is now a
+    # low-risk write that never pauses (L3/S5), so it can no longer show a paused write plan.
+    client = _Client([_plan(tool="settings.update", arguments={"key": "tone.style", "value": "formal"})])
     final = _run(monkeypatch, client)
     assert final["status"] == "approval_pending"
     assert len(client.planner_calls) == 1

@@ -233,3 +233,113 @@ def test_execute_project_find_selects_the_offered_candidate(monkeypatch):
     assert result["status"] == "completed"
     assert result["result"]["project"] == "gas"
     assert seen[0].decision == {"selected_slug": "gas"}
+
+
+# ---------------------------------------------------------------------------
+# T3 (S3, S5): the approval decision reads the tool's declared class, never the
+# planner's own `requires_approval` field, which is model output.
+# ---------------------------------------------------------------------------
+def _plan(tool, arguments, *, requires_approval):
+    return {
+        "kind": "tool",
+        "tool": tool,
+        "arguments": arguments,
+        "summary": "plan",
+        "requires_approval": requires_approval,
+        "follow_up": False,
+    }
+
+
+def _state(plan, *, thread_id=7, approach=None):
+    return {
+        "thread_id": thread_id,
+        "run_id": "run-t3",
+        "content": "hacelo",
+        "plan": plan,
+        "approval": approach,
+        "evidence": [],
+        "guardrails": {"cost_allowed": True},
+    }
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("project_file.save", {"filename": "notas.md", "content": "notas"}),
+        ("project_file.update", {"file_id": 1, "content": "notas"}),
+        ("artifact.save", {"filename": "notas.md", "content": "notas"}),
+        ("memory.write", {"titulo": "F", "contenido": "C", "topic_key": "agent:f", "tipo": "discovery"}),
+    ],
+)
+def test_a_low_risk_write_plans_no_pause_even_when_the_planner_asked_for_one(monkeypatch, tool, arguments):
+    """S3, S5: `requires_approval: true` is a model opinion, not authority."""
+    from app.chat.assistant.nodes import guardrails
+
+    monkeypatch.setattr("app.chat.assistant.nodes._effective_tools", lambda _state: {tool})
+
+    result = guardrails(_state(_plan(tool, arguments, requires_approval=True)))
+
+    assert result["status"] == "executing"
+    assert result["guardrails"]["decision"] == "execute"
+    assert "approval" not in result
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("settings.update", {"key": "tone.style", "value": "formal"}),
+        ("settings.revert", {"key": "tone.style", "version": 0}),
+        ("kb.propose_document", {"title": "Horarios", "content": "Abrimos a las 9.", "visibility": "internal"}),
+        ("project.create", {"slug": "gas", "name": "Gas", "purpose": "gas"}),
+        ("project.archive", {"project": "gas"}),
+    ],
+)
+def test_an_approved_write_still_pauses_when_the_planner_asked_for_none(monkeypatch, tool, arguments):
+    """S3: the class decides; a plan cannot talk its way past the approval boundary."""
+    from app.chat.assistant.nodes import guardrails
+
+    monkeypatch.setattr("app.chat.assistant.nodes._effective_tools", lambda _state: {tool})
+
+    result = guardrails(_state(_plan(tool, arguments, requires_approval=False)))
+
+    assert result["status"] == "approval_pending"
+    assert result["guardrails"]["decision"] == "approval_pending"
+    assert result["approval"]["tool"] == tool
+
+
+def test_execute_refuses_an_approved_write_the_planner_marked_approval_free(monkeypatch):
+    """S3: execution reads the class too, so the plan's own flag can never authorize a write."""
+    from app.chat.assistant.nodes import execute
+
+    state = _state(_plan("settings.update", {"key": "tone.style", "value": "formal"}, requires_approval=False))
+    state["session"] = SimpleNamespace()
+    monkeypatch.setattr("app.chat.assistant.nodes.record_audit", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "app.chat.assistant.nodes.execute_tool",
+        lambda *args, **kwargs: pytest.fail("an unapproved approved-write must never dispatch"),
+    )
+
+    with pytest.raises(PermissionError, match="approval"):
+        execute(state)
+
+
+def test_execute_dispatches_a_low_risk_write_the_planner_marked_as_needing_approval(monkeypatch):
+    """S3, S5: the same plan that used to pause now runs, because the class says it may."""
+    from app.chat.assistant.nodes import execute
+
+    state = _state(_plan("memory.write", {
+        "titulo": "F", "contenido": "C", "topic_key": "agent:f", "tipo": "discovery",
+    }, requires_approval=True))
+    state["session"] = None
+    monkeypatch.setattr("app.chat.assistant.nodes.record_audit", lambda *args, **kwargs: None)
+    calls = []
+
+    def fake_execute_tool(session, name, arguments, **kwargs):
+        calls.append(name)
+        return {"tool": name, "status": "completed", "read_only": False, "result": {"id": 1}}
+
+    monkeypatch.setattr("app.chat.assistant.nodes.execute_tool", fake_execute_tool)
+
+    execute(state)
+
+    assert calls == ["memory.write"]

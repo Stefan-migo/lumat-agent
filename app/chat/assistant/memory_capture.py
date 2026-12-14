@@ -288,6 +288,9 @@ def durable_write_in(tool_results: list[dict[str, Any]], autonomous: frozenset[s
 
 def should_capture(state: Any) -> CaptureDecision | None:
     """Evaluate the gates against one finished assistant turn."""
+    # Self-scoped low-risk writes (memory, artifacts): the rows only this assistant produced in its
+    # own thread. It no longer means "every unpaused write" — `project_file.*` never pauses either,
+    # and it stays outside this set because it does change business state.
     from app.chat.assistant.tools.registry import AUTONOMOUS_WRITE_ALLOWLIST
 
     session = state.get("session")

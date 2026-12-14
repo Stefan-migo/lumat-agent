@@ -15,7 +15,7 @@ from app.chat.assistant.evidence import make_evidence
 from app.chat.assistant.markup import ToolCallMarkupSanitizer
 from app.chat.assistant.planner_json import load_planner_payload
 from app.chat.assistant.state import AssistantState, PlannerOutput, estimate_tokens
-from app.chat.assistant.tools.registry import AUTONOMOUS_WRITE_ALLOWLIST, TOOL_REGISTRY, ToolExecutionError, ToolValidationError, execute_tool, get_tool
+from app.chat.assistant.tools.registry import TOOL_REGISTRY, ToolExecutionError, ToolValidationError, approval_required, execute_tool, get_tool
 from app.services.audit import record_audit
 from app.db import release_transaction, session_scope
 from app.services import kb
@@ -786,8 +786,15 @@ def _responder_prompt(state, config) -> str:
     return prompt
 
 
-def _is_autonomous_write(tool_name: str | None, thread_id: object) -> bool:
-    return tool_name in AUTONOMOUS_WRITE_ALLOWLIST and type(thread_id) is int and thread_id > 0
+def _needs_approval(tool_name: str | None, thread_id: object) -> bool:
+    """Whether the tool's declared class pauses this turn for an approval.
+
+    The definition's class is the only authority. The planner's own `requires_approval` is model
+    output and is never consulted here, so no plan can talk itself past the boundary.
+    """
+    if not isinstance(tool_name, str):
+        return False
+    return approval_required(tool_name, thread_id=thread_id)
 
 
 # Verbs that name a write in the operator's own words. Used only to reserve the last step of a chain,
@@ -925,11 +932,11 @@ def guardrails(state: AssistantState) -> AssistantState:
         _log_planner_failure(diagnosis)
         fallback = bounded_fallback(diagnosis["reason"])
         return {"planner": {**fallback.model_dump(), "valid": False, "failure": diagnosis}, "plan": fallback.model_dump(), "guardrails": {**decisions, "decision": "fallback"}, "response": fallback.summary, "status": "responding"}
-    autonomous_write = _is_autonomous_write(tool_name, state.get("thread_id"))
-    # Every class-A write needs its own consumed approval, at any step of a chain: the
-    # step that just ran spent the previous token, and an approval is bound to the exact
-    # plan it was granted for, so it can never authorize the next plan.
-    if not get_tool(tool_name).read_only and not autonomous_write and not validate_execution(plan_data, state.get("approval") or {}):
+    needs_approval = _needs_approval(tool_name, state.get("thread_id"))
+    # Every approved write needs its own consumed approval, at any step of a chain: the step that
+    # just ran spent the previous token, and an approval is bound to the exact plan it was granted
+    # for, so it can never authorize the next plan.
+    if needs_approval and not validate_execution(plan_data, state.get("approval") or {}):
         from app.chat.assistant.approval import issue_approval
         decisions["approval_required"] = True
         decisions["decision"] = "approval_pending"
@@ -1400,8 +1407,7 @@ def retrieve_kb(state: AssistantState) -> AssistantState:
 def execute(state: AssistantState) -> AssistantState:
     plan_data = state["plan"]
     tool_already_ran = state.get("status") in {"completed", "degraded", "error", "approval_pending"}
-    autonomous_write = _is_autonomous_write(plan_data.get("tool"), state.get("thread_id"))
-    if not tool_already_ran and plan_data["requires_approval"] and not autonomous_write and not validate_execution(plan_data, state.get("approval") or {}):
+    if not tool_already_ran and _needs_approval(plan_data.get("tool"), state.get("thread_id")) and not validate_execution(plan_data, state.get("approval") or {}):
         detail = "approval is missing, expired, tampered, or already consumed"
         evidence = make_evidence(tool=plan_data.get("tool"), status="error", detail=detail)
         state.setdefault("evidence", []).append(evidence)
