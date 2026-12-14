@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowUp, Ban, Bell, BookOpen, Bot, CalendarCheck, CalendarClock, CalendarDays, CalendarSearch, CalendarX, Camera, ChevronDown, CircleHelp, ClipboardList, ClipboardX, Clock3, Code2, Coins, Database, DoorOpen, Eye, Files, FileText, FolderOpen, FolderPlus, GitMerge, Globe, Headset, History, Info, KeyRound, LayoutDashboard, ListChecks, Mail, MapPinOff, Maximize2, MessageCircle, MessageCircleQuestion, MessagesSquare, MonitorSmartphone, Moon, Paperclip, Pencil, Plus, Receipt, Search, ShieldAlert, ShieldCheck, SlidersHorizontal, SquarePen, Trash2, UserRound, Users, Wrench, Zap } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { ApiError, apiFetch, deleteModelApiKey, deleteSmtpPassword, fetchTechnicians, getAssistantCapabilities, getNotificationPreferences, postJson, saveEmailSettings, saveModelApiKey, saveNotificationPreference, saveSmtpPassword, type ModelApiKeyStatus } from "../../api";
+import { ApiError, apiFetch, deleteModelApiKey, deleteSmtpPassword, fetchTechnicians, getAssistantCapabilities, getNotificationPreferences, postJson, saveEmailSettings, saveModelApiKey, saveNotificationPreference, saveSimulationEnabled, saveSmtpPassword, type ModelApiKeyStatus } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
 import type { AssistantCapabilities, NotificationPreference, Settings as SettingsData, SmtpEmailSettings, UserRef } from "../../types";
 import { Button } from "../primitives/Button";
@@ -344,7 +344,37 @@ function TarifaEditor({ tarifa, labels, onChange }: { tarifa: SettingsData["tari
   </div>;
 }
 
-export function AssistantCapabilitiesView({ capabilities }: { capabilities: AssistantCapabilities }) {
+function SimulationSettingsCard({ initialEnabled }: { initialEnabled: boolean }) {
+  const [enabled, setEnabled] = useState(initialEnabled);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => { setEnabled(initialEnabled); }, [initialEnabled]);
+
+  const changeSimulation = async (next: boolean) => {
+    setSaving(true);
+    setError(null);
+    try {
+      const result = await saveSimulationEnabled(next);
+      setEnabled(result.chatbot.simulation_enabled);
+    } catch {
+      setError("No pudimos guardar la simulación. Intenta nuevamente.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return <Card className="settings-simulation" title="Simulación del asistente" description="Controla si el asistente puede usar las herramientas de simulación para diagnóstico." icon={SlidersHorizontal}>
+    <p className="settings-simulation__note"><Info aria-hidden="true" /><span>Al activarlo, el asistente puede usar la herramienta <code>chatbot.simulate</code> con fines de diagnóstico. El asistente no puede cambiar este ajuste por su cuenta.</span></p>
+    <label className="settings-simulation__toggle">
+      <input type="checkbox" checked={enabled} disabled={saving} onChange={(event) => void changeSimulation(event.target.checked)} aria-label="Permitir simulación del asistente" />
+      <span className="settings-simulation__copy"><strong>Permitir simulación del asistente</strong><span>{enabled ? "Activada" : "Desactivada"}</span></span>
+      {saving ? <span className="settings-simulation__pending" role="status">Guardando…</span> : null}
+    </label>
+    {error ? <p className="settings-simulation__error" role="alert">{error}</p> : null}
+  </Card>;
+}
+
+export function AssistantCapabilitiesView({ capabilities, simulationEnabled = false }: { capabilities: AssistantCapabilities; simulationEnabled?: boolean }) {
   const [query, setQuery] = useState("");
   const [access, setAccess] = useState("all");
   const toolAccess = (tool: AssistantCapabilities["tools"][number]) => tool.write ? "write" : tool.read_only ? "read" : "limited";
@@ -414,6 +444,7 @@ export function AssistantCapabilitiesView({ capabilities }: { capabilities: Assi
       <div className="settings-capabilities__path-section"><h3>Prompts</h3><p>Archivos de prompts que utiliza el asistente.</p>{capabilities.prompts.length ? capabilities.prompts.map((path) => <code className="settings-capabilities__path" key={path}>{path}</code>) : <code className="settings-capabilities__path">Sin configurar</code>}</div></section>
       <p className="settings-capabilities__config-footer">Configuración técnica del asistente.</p>
     </Card>
+    <SimulationSettingsCard initialEnabled={simulationEnabled} />
   </div>;
 }
 
@@ -791,7 +822,7 @@ export function Settings({ data: controlledData, state: controlledState, onRetry
   const capabilityState = controlledCapabilities ? "ready" : fetchedCapabilities.state;
   const capabilityHost = capabilityState === "loading" ? <Card title="Capacidades del asistente"><StateMessage tone="info" role="status" spinner title="Cargando capacidades del asistente" /></Card>
     : capabilityState === "error" || capabilityState === "denied" ? <Card title="Capacidades del asistente"><StateMessage tone="danger" role="alert" title="No pudimos cargar las capacidades del asistente" /></Card>
-      : capabilityData ? <AssistantCapabilitiesView capabilities={capabilityData} /> : null;
+      : capabilityData ? <AssistantCapabilitiesView capabilities={capabilityData} simulationEnabled={data?.chatbot?.simulation_enabled ?? false} /> : null;
   const footer = (note = GENERIC_NOTE) => <p className="settings__footer-note">{note}</p>;
   const saving = (key: DraftKey) => Boolean(pending[key]);
   const numericLimitsValid = isValidPositive(draft.conversationLimit) && isValidPositive(draft.dailyLimit);

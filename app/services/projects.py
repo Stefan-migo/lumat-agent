@@ -24,6 +24,22 @@ GENERAL_NAME = "General"
 GENERAL_PURPOSE = "Personal general folder"
 
 
+class ProjectSlugConflictError(ValueError):
+    """A normalized project slug already exists for this owner."""
+
+    def __init__(self, slug: str):
+        self.slug = slug
+        super().__init__(f"project slug {slug!r} already exists")
+
+
+class ProjectAliasConflictError(ValueError):
+    """A project alias already exists for this owner."""
+
+    def __init__(self, alias: str):
+        self.alias = alias
+        super().__init__(f"project alias {alias!r} already exists")
+
+
 @dataclass(frozen=True)
 class _ProjectAuthorization:
     """Opaque capability issued by this service for one active namespace."""
@@ -155,6 +171,15 @@ def create(
 ) -> models.Project | ProjectResult:
     """Create a project only when no exact or semantic purpose candidate exists."""
     decision = _create_decision(_approval)
+    normalized_slug = normalize_slug(slug)
+    owner_filter = models.Project.owner_id.is_(None) if owner_id is None else models.Project.owner_id == owner_id
+    if session.scalar(
+        select(models.Project).where(
+            owner_filter,
+            func.lower(func.btrim(models.Project.slug)) == normalized_slug,
+        )
+    ) is not None:
+        raise ProjectSlugConflictError(normalized_slug)
     normalized_purpose = normalize(purpose)
     duplicate = session.scalar(
         select(models.Project).where(
@@ -180,7 +205,7 @@ def create(
             return resolved
 
     project = models.Project(
-        slug=normalize_slug(slug),
+        slug=normalized_slug,
         name=name.strip(),
         purpose=purpose.strip(),
         purpose_embedding=embedding[0],
@@ -551,6 +576,18 @@ def merge(session: Session, source: models.Project | str, target: models.Project
         raise ValueError("cannot merge projects across owners")
     if source_row.slug == "default":
         raise ValueError("default project cannot be merged away")
+    alias_filter = (
+        models.ProjectAlias.owner_id.is_(None)
+        if source_row.owner_id is None
+        else models.ProjectAlias.owner_id == source_row.owner_id
+    )
+    if session.scalar(
+        select(models.ProjectAlias).where(
+            alias_filter,
+            models.ProjectAlias.alias == source_row.slug,
+        )
+    ) is not None:
+        raise ProjectAliasConflictError(source_row.slug)
 
     source_memories = session.scalars(
         select(models.Memory).where(

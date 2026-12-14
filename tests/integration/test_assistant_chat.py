@@ -1716,17 +1716,29 @@ def test_approved_plan_route_records_execution_audit(client):
     approval = next(item["assistant_metadata"]["approval"] for item in settled["messages"] if item["author"] == "admin")
     metadata = next(item["assistant_metadata"] for item in settled["messages"] if item["author"] == "admin")
 
+    approval_payload = {
+        "run_id": pending.json()["message"]["assistant_metadata"]["run_id"],
+        "token": approval["token"],
+    }
     response = client.post(
         f"/panel/api/chat/threads/{thread_id}/approval",
-        json={"run_id": pending.json()["message"]["assistant_metadata"]["run_id"], "token": approval["token"]},
+        json=approval_payload,
     )
 
     assert response.status_code == 200
     assert response.json()["status"] == "processed"
+    replay = client.post(
+        f"/panel/api/chat/threads/{thread_id}/approval",
+        json=approval_payload,
+    )
+    assert replay.status_code == 200
+    assert replay.json()["status"] == "processed"
+    assert replay.json()["message"]["id"] == response.json()["message"]["id"]
     with SessionLocal() as session:
         from app.models import AuditLog
 
         assert session.query(AuditLog).filter_by(action="internal_chat.execution").count() == 1
+        assert session.query(InternalChatMessage).filter_by(thread_id=thread_id, author="agent").count() == 1
 
 
 def test_approved_plan_stream_replays_complete_execution_sequence(client, monkeypatch):

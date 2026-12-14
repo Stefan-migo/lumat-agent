@@ -10,12 +10,13 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.chat.assistant import nodes as assistant_nodes
-from app.chat.assistant.approval import ApprovalDecisionError, issue_approval
+from app.chat.assistant.approval import ApprovalDecisionError, consume_approval, issue_approval
 from app.db import SessionLocal
-from app.models import InternalChatMessage, InternalChatThread, Project, User
+from app.chat.assistant.tools.registry import execute_tool
+from app.models import InternalChatMessage, InternalChatThread, Project, ProjectAlias, ProjectAudit, User
 from app.services import projects
 from app.services.agent_chat import approve_plan
 from app.services.users import hash_password
@@ -190,8 +191,10 @@ def test_created_project_is_not_duplicated_by_a_second_approval(migrated_db, mon
         user, thread = _seed(session, plan=plan, approval=approval)
         thread_id, token = thread.id, approval["token"]
 
-    assert _approve(thread_id, token, decision={"create_distinct": True}) is not None
-    assert _approve(thread_id, token, decision={"create_distinct": True}) is None
+    first = _approve(thread_id, token, decision={"create_distinct": True})
+    assert first is not None
+    # S4: the exact replay is idempotent — same answer, nothing written twice.
+    assert _approve(thread_id, token, decision={"create_distinct": True}) == first
 
     with SessionLocal() as session:
         assert len(
@@ -320,3 +323,203 @@ def test_a_decision_the_approval_did_not_offer_cannot_be_forced(migrated_db, mon
         assert session.scalar(
             select(Project).where(Project.slug == "e2e-temporal", Project.owner_id == user.id)
         ) is None
+
+
+def _consume_project_approval(tool, arguments, decision=None):
+    plan = {"tool": tool, "arguments": arguments}
+    if tool == "project.create":
+        plan["project_payload"] = {
+            "operation": "create",
+            "arguments": arguments,
+            "decision": decision,
+        }
+    approval = issue_approval(plan)
+    assert consume_approval(approval, approval["token"])
+    return approval
+
+
+def test_duplicate_slug_create_returns_readable_error_and_session_stays_usable(migrated_db, monkeypatch):
+    """S1/S3: a normalized slug collision is a readable tool error, not a poisoned session."""
+    _fixed_embedding(monkeypatch)
+    with SessionLocal() as session:
+        owner = _owner(session)
+        existing = Project(
+            slug="e2e-temporal",
+            name="E2E temporal",
+            purpose="Existing purpose",
+            purpose_embedding=[0.0, 1.0] + [0.0] * 382,
+            owner_id=owner.id,
+        )
+        session.add(existing)
+        session.flush()
+        existing_id = existing.id
+
+        arguments = {"slug": "  E2E Temporal ", "name": "Duplicate", "purpose": "Una finalidad distinta"}
+        approval = _consume_project_approval("project.create", arguments, {"create_distinct": True})
+        result = execute_tool(
+            session, "project.create", arguments, approval=approval, owner_id=owner.id, role="admin"
+        )
+
+        assert result["status"] == "error"
+        assert "e2e-temporal" in result["error"]
+        assert "already exists" in result["error"]
+        assert "psycopg" not in result["error"].lower()
+        assert "uq_projects" not in result["error"]
+        assert result["evidence"]["status"] == "error"
+        assert result["evidence"]["reason"] == result["error"]
+        assert session.scalar(
+            select(func.count()).select_from(Project).where(Project.owner_id == owner.id)
+        ) == 1
+        session.get(Project, existing_id).name = "Still usable"
+        session.flush()
+        assert session.get(Project, existing_id).name == "Still usable"
+        session.rollback()
+
+
+def test_merge_alias_conflict_returns_readable_error_without_partial_writes(migrated_db):
+    """S2/S3: an alias collision is readable and leaves every row exactly as it was."""
+    with SessionLocal() as session:
+        owner = _owner(session)
+        source = Project(
+            slug="source-old",
+            name="Source",
+            purpose="Source purpose",
+            purpose_embedding=[1.0] + [0.0] * 383,
+            owner_id=owner.id,
+        )
+        target = Project(
+            slug="target-new",
+            name="Target",
+            purpose="Target purpose",
+            purpose_embedding=[0.0, 1.0] + [0.0] * 382,
+            owner_id=owner.id,
+        )
+        session.add_all((source, target))
+        session.flush()
+        session.add(ProjectAlias(project_id=target.id, owner_id=owner.id, alias="source-old"))
+        session.flush()
+        source_id, target_id = source.id, target.id
+
+        arguments = {"source": "source-old", "target": "target-new"}
+        approval = _consume_project_approval("project.merge", arguments)
+        result = execute_tool(
+            session, "project.merge", arguments, approval=approval, owner_id=owner.id, role="admin"
+        )
+
+        assert result["status"] == "error"
+        assert "source-old" in result["error"]
+        assert "already exists" in result["error"]
+        assert "psycopg" not in result["error"].lower()
+        assert "project_aliases" not in result["error"]
+        assert session.get(Project, source_id).status == "active"
+        assert session.get(Project, target_id).status == "active"
+        assert session.query(ProjectAlias).filter_by(owner_id=owner.id, alias="source-old").count() == 1
+        assert session.query(ProjectAudit).filter_by(action="merge").count() == 0
+        session.get(Project, target_id).name = "Still usable"
+        session.flush()
+        assert session.get(Project, target_id).name == "Still usable"
+        session.rollback()
+
+
+def test_handler_database_error_rolls_back_savepoint_and_hides_driver_output(migrated_db, monkeypatch):
+    """S3: a handler-level DB failure rolls back only its savepoint; the session stays usable."""
+    with SessionLocal() as session:
+        owner = _owner(session)
+        session.add(
+            Project(
+                slug="existing",
+                name="Existing",
+                purpose="Existing purpose",
+                purpose_embedding=[1.0] + [0.0] * 383,
+                owner_id=owner.id,
+            )
+        )
+        session.flush()
+
+        def failing_create(session, slug, name, purpose, *, owner_id=None, _approval=None):
+            session.add(
+                Project(
+                    slug="existing",
+                    name="Duplicate",
+                    purpose="Duplicate purpose",
+                    purpose_embedding=[0.0, 1.0] + [0.0] * 382,
+                    owner_id=owner_id,
+                )
+            )
+            session.flush()
+
+        monkeypatch.setattr("app.chat.assistant.tools.registry.projects.create", failing_create)
+        arguments = {"slug": "new-slug", "name": "New", "purpose": "New purpose"}
+        approval = _consume_project_approval("project.create", arguments, {"create_distinct": True})
+        result = execute_tool(
+            session, "project.create", arguments, approval=approval, owner_id=owner.id, role="admin"
+        )
+
+        assert result["status"] == "error"
+        assert result["error"] == "database operation failed; no changes were applied"
+        assert "psycopg" not in result["error"].lower()
+        assert "uq_projects" not in result["error"]
+        assert session.scalar(
+            select(func.count()).select_from(Project).where(Project.owner_id == owner.id)
+        ) == 1
+        session.get(Project, session.scalar(
+            select(Project.id).where(Project.owner_id == owner.id, Project.slug == "existing")
+        )).name = "Still usable"
+        session.flush()
+        assert session.scalar(
+            select(Project.name).where(Project.owner_id == owner.id, Project.slug == "existing")
+        ) == "Still usable"
+        session.rollback()
+
+
+def test_http_approval_of_colliding_create_returns_200_with_tool_error_evidence(
+    client, migrated_db, monkeypatch
+):
+    """S1: the HTTP approval flow surfaces the collision as 200 + tool error, never 500."""
+    _mount_client(monkeypatch)
+    _fixed_embedding(monkeypatch)
+    plan = _create_plan()
+    approval = issue_approval(plan)
+    with SessionLocal() as session:
+        owner = _owner(session)
+        session.add(
+            Project(
+                slug="e2e-temporal",
+                name="Existing",
+                purpose="Otra finalidad",
+                purpose_embedding=[0.0, 1.0] + [0.0] * 382,
+                owner_id=owner.id,
+            )
+        )
+        session.commit()
+        user, thread = _seed(session, plan=plan, approval=approval, user=session.get(User, owner.id))
+        username, thread_id, token, run_id = user.username, thread.id, approval["token"], thread.active_run_id
+
+    assert client.post("/panel/api/login", json={"username": username, "password": "pass"}).status_code == 200
+    response = client.post(
+        f"/panel/api/chat/threads/{thread_id}/approval",
+        json={"run_id": run_id, "token": token, "decision": {"create_distinct": True}},
+    )
+
+    assert response.status_code == 200, response.text
+    with SessionLocal() as session:
+        state = session.get(InternalChatThread, thread_id).assistant_state
+        evidence = [
+            entry
+            for event in state.get("events") or []
+            if event.get("type") == "evidence"
+            for entry in event.get("evidence") or []
+        ]
+        errors = [entry for entry in evidence if entry.get("status") == "error"]
+        assert errors
+        detail = errors[-1]["detail"]
+        assert "e2e-temporal" in detail
+        assert "already exists" in detail
+        assert "psycopg" not in detail.lower()
+        assert "uq_projects" not in detail
+        assert session.scalar(
+            select(func.count()).select_from(Project).where(
+                Project.owner_id == user.id, Project.slug == "e2e-temporal"
+            )
+        ) == 1
+

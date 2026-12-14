@@ -136,8 +136,17 @@ def _written_keys() -> set[str]:
     return keys
 
 
+# S5 exception (odd/tasks/asistente-escritura-sana.md L6): the owner approved a
+# single admin-only toggle so the diagnostic simulation flag can be enabled from
+# the panel. It is the ONLY toggle-like key the router may write; the list may
+# not grow without an explicit owner decision and a new contract review.
+PANEL_TOGGLE_ALLOWLIST: frozenset[str] = frozenset(
+    {settings_service.SIMULATION_ENABLED_KEY}
+)
+
+
 def test_no_panel_settings_route_writes_a_toggle_key():
-    """The panel may set values, never a switch.
+    """The panel may set values, never a switch (except the S5 allowlist).
 
     Scans the live router source, so a new `_save(session, "cost.enabled", ...)`
     (or an `emergency.gate_enabled`) fails here even when nothing else in the
@@ -146,9 +155,30 @@ def test_no_panel_settings_route_writes_a_toggle_key():
     written = _written_keys()
 
     assert len(written) >= 15, f"the scan went blind: only found {sorted(written)}"
-    toggles = sorted(key for key in written if _TOGGLE_SEGMENT.search(key))
+    toggles = sorted(
+        key
+        for key in written
+        if _TOGGLE_SEGMENT.search(key) and key not in PANEL_TOGGLE_ALLOWLIST
+    )
 
     assert toggles == [], f"panel writes invariant switches: {toggles}"
+
+
+def test_panel_toggle_allowlist_stays_the_single_documented_simulation_exception():
+    """The allowlist cannot grow, drift to another key, or leak to the assistant."""
+    assert PANEL_TOGGLE_ALLOWLIST == {settings_service.SIMULATION_ENABLED_KEY}
+    assert settings_service.SIMULATION_ENABLED_KEY == "chatbot.simulation_enabled"
+    assert _TOGGLE_SEGMENT.search(settings_service.SIMULATION_ENABLED_KEY)
+    assert settings_service.SIMULATION_ENABLED_KEY not in (
+        settings_service.ASSISTANT_WRITABLE_SETTINGS
+    )
+
+
+def test_every_allowlisted_toggle_is_written_by_the_panel_router():
+    """An exception whose route is gone must fail, not linger silently."""
+    missing = sorted(PANEL_TOGGLE_ALLOWLIST - _written_keys())
+
+    assert missing == [], f"allowlisted toggle keys not written by the router: {missing}"
 
 
 @pytest.mark.parametrize(

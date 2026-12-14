@@ -594,6 +594,8 @@ export interface Settings {
   conversation_limit: number;
   daily_limit: number;
   meta_cost: number;
+  /** S5: admin-only diagnostic simulation flag; additive for older backends. */
+  chatbot?: { simulation_enabled: boolean };
   snapshot: SpendSnapshot;
   email: SmtpEmailSettings;
   /** S12: effective persona text (override or bundled file) per prompt file. */

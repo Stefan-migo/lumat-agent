@@ -76,20 +76,32 @@ def test_operator_cannot_open_compatibility_sse(client):
     assert "evidence" not in response.text.lower()
 
 
-def test_exact_approval_replay_is_rejected_after_first_consumption(client, monkeypatch):
+def test_exact_approval_replay_is_idempotent_after_first_consumption(client, monkeypatch):
     _user("compat-replay-admin")
     _login(client, "compat-replay-admin")
     thread_id = client.post("/panel/api/chat/threads", json={"proyecto": "default"}).json()["thread"]["id"]
-    pending = client.post(f"/panel/api/chat/threads/{thread_id}/messages", json={"content": "create a rule"})
+    client.post(f"/panel/api/chat/threads/{thread_id}/messages", json={"content": "create a rule"})
     metadata = client.get(f"/panel/api/chat/threads/{thread_id}").json()["messages"][0]["assistant_metadata"]
+    executions = []
     monkeypatch.setattr(
         "app.services.agent_chat.execute",
-        lambda state: {"status": "completed", "response": "created", "evidence": []},
+        lambda state: executions.append(state) or {"status": "completed", "response": "created", "evidence": []},
     )
+    url = f"/panel/api/chat/threads/{thread_id}/approval"
     payload = {"run_id": metadata["run_id"], "token": metadata["approval"]["token"]}
 
-    assert client.post(f"/panel/api/chat/threads/{thread_id}/approval", json=payload).status_code == 200
-    assert client.post(f"/panel/api/chat/threads/{thread_id}/approval", json=payload).status_code == 409
+    first = client.post(url, json=payload)
+    assert first.status_code == 200
+    assert first.json()["status"] == "processed"
+    replay = client.post(url, json=payload)
+    assert replay.status_code == 200
+    assert replay.json()["status"] == "processed"
+    assert replay.json()["message"]["id"] == first.json()["message"]["id"]
+    assert len(executions) == 1
+    messages = client.get(f"/panel/api/chat/threads/{thread_id}").json()["messages"]
+    assert sum(1 for message in messages if message["author"] == "agent") == 1
+    assert client.post(url, json={**payload, "token": "not-the-token"}).status_code == 409
+    assert client.post(url, json={**payload, "run_id": "another-run"}).status_code == 409
 
 
 def test_streaming_failure_is_persisted_as_recoverable_error(client, monkeypatch):

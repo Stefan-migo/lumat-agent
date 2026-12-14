@@ -1265,6 +1265,43 @@ def test_write_handler_failure_is_preserved_as_error_evidence(monkeypatch):
     assert result["evidence"]["status"] == "error"
 
 
+def test_handler_database_error_rolls_back_savepoint_and_hides_driver_text(monkeypatch):
+    from sqlalchemy.exc import IntegrityError
+
+    class Savepoint:
+        def __init__(self):
+            self.exited_with = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, _tb):
+            self.exited_with = exc_type
+            return False
+
+    savepoint = Savepoint()
+    session = SimpleNamespace(begin_nested=lambda: savepoint)
+    driver_text = "duplicate key value violates unique constraint uq_projects_owner_normalized_slug"
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.automation_installations.install",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            IntegrityError("INSERT INTO projects ...", {}, Exception(driver_text))
+        ),
+    )
+    args = {"recipe_id": "appointment_confirmation", "parameters": {"channel": "whatsapp"}}
+    approval = issue_approval({"tool": "automation.create_rule", "arguments": args})
+    assert consume_approval(approval, approval["token"])
+
+    result = execute_tool(session, "automation.create_rule", args, approval=approval, role="admin")
+
+    assert savepoint.exited_with is IntegrityError
+    assert result["status"] == "error"
+    assert result["error"] == "database operation failed; no changes were applied"
+    assert result["evidence"]["reason"] == result["error"]
+    assert "uq_projects" not in result["error"]
+    assert "duplicate key" not in result["error"]
+
+
 def test_approved_recipe_install_activates_through_installer(monkeypatch):
     calls = []
     session = SimpleNamespace()

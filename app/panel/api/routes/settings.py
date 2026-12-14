@@ -21,6 +21,7 @@ upserts the KV row AND audits with the acting admin, SH-5):
                        derivaciones}}      -> chat.conduct (validated, S10)
   limits {"conversation_limit": n, "daily_limit": n} (> 0) -> cost.*
   meta   {"service_message_cost": n}      -> meta_pricing
+  simulation {"enabled": bool}            -> chatbot.simulation_enabled (S5)
 - POST /settings/message-templates -> validated additive message-template catalog
 - POST /settings/email -> SMTP connection settings (WU-E): host/port/from/user/tls
 - POST|DELETE /settings/email/password -> the encrypted SMTP password (write-only)
@@ -178,6 +179,14 @@ class LimitsBody(BaseModel):
 
 class MetaBody(BaseModel):
     service_message_cost: float
+
+
+class SimulationBody(BaseModel):
+    # `Any` preserves booleans/strings so the route rejects non-booleans instead
+    # of coercing them ("true", 1).
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: Any = None
 
 
 class BookingLeadBody(BaseModel):
@@ -378,6 +387,12 @@ def _version_texts(scope: str, content: Any) -> dict[str, str]:
     }
 
 
+# S5 exception (odd/tasks/asistente-escritura-sana.md L6): the owner approved
+# this single admin-only diagnostic switch. Every other toggle-like key stays
+# forbidden by the panel contract in tests/functional/test_invariant_contract.py.
+_PANEL_TOGGLE_ALLOWLIST = frozenset({settings_service.SIMULATION_ENABLED_KEY})
+
+
 def _save(session: Session, key: str, value, current: User) -> None:
     settings_service.set_setting(
         session,
@@ -477,6 +492,9 @@ def settings_get(
             session, "cost.daily_limit", default=5.00
         ),
         "meta_cost": (meta or {}).get("service_message_cost", 0.01),
+        "chatbot": {
+            "simulation_enabled": settings_service.get_simulation_enabled(session),
+        },
         "snapshot": costs.spend_snapshot(session),
         "model_api_key": model_secrets.model_api_key_status(session),
         "email": _email_payload(session),
@@ -688,6 +706,27 @@ def settings_meta(
     )
     session.commit()
     return {"ok": True}
+
+
+@router.post("/settings/simulation")
+def settings_simulation(
+    body: SimulationBody,
+    session: Session = Depends(get_db),
+    current: User = Depends(require_admin_json),
+) -> dict:
+    """S5: admin-only toggle for the diagnostic chatbot.simulation_enabled flag."""
+    if not isinstance(body.enabled, bool):
+        raise HTTPException(status_code=400, detail="enabled must be a boolean")
+    if settings_service.SIMULATION_ENABLED_KEY not in _PANEL_TOGGLE_ALLOWLIST:
+        raise HTTPException(status_code=400, detail="toggle key is not allowed from the panel")
+    _save(session, settings_service.SIMULATION_ENABLED_KEY, body.enabled, current)
+    session.commit()
+    return {
+        "ok": True,
+        "chatbot": {
+            "simulation_enabled": settings_service.get_simulation_enabled(session),
+        },
+    }
 
 
 @router.post("/settings/coverage")
@@ -910,7 +949,17 @@ def settings_version_restore(
 # Catch-all MUST stay registered AFTER the specific POST routes above: FastAPI
 # matches routes in registration order, so the
 # literal sections win and anything else is an unknown section (PDW-API-3).
-_KNOWN_SECTIONS = {"scope", "keywords", "tone", "messages", "hours", "limits", "meta", "email"}
+_KNOWN_SECTIONS = {
+    "scope",
+    "keywords",
+    "tone",
+    "messages",
+    "hours",
+    "limits",
+    "meta",
+    "email",
+    "simulation",
+}
 
 
 @router.post("/settings/{section}")
