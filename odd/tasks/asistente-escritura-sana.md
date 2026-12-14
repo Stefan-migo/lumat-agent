@@ -144,3 +144,10 @@ estacionado en una aprobación nueva pendiente del mismo run: `_consumed_replay_
 rechaza el replay si `assistant_state.approval.status == "pending"`. Los 23 probes de cadena de
 escritura, los 23 tests de aprobación compat/chat/decision y el test de GET /settings pasan.
 Candidato nuevo → requiere re-assess/review con RDD on.
+
+L9: Cierre del 15-12-2026. Re-assess + native review del candidato nuevo (base a98369f04..6a8cc5eb9):
+aprobada y acknowledgeada, lineage review-8280f9154cabeab3, authority burned, 7 hallazgos advisory
+no bloqueantes (sin corrección). Full suite de cierre: `pytest tests/ -q -p no:warnings` con
+pipefail, exit 0, 0 FAILED/ERROR, progreso hasta 100% (log
+/tmp/gpX78pP0/full-asistente-escritura.log). Commits finales de la branch: e645887dd, 2ed29400a,
+27fd79cd3, bba15a712, 1573b0fa6, fa7a8bc53, 6a8cc5eb9. Push/PR queda a decisión del owner.
