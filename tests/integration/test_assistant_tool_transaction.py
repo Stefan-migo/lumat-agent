@@ -10,6 +10,7 @@ row) before the handler runs.
 """
 
 from app.chat.assistant.tools.registry import TOOL_REGISTRY
+from app.chat.assistant.approval import consume_approval, issue_approval
 from app.models import UserRole
 
 
@@ -62,7 +63,15 @@ def _plan_and_dispatch(monkeypatch, tool: str, arguments: dict) -> list:
         return {"tool": tool, "status": "ok"}
 
     monkeypatch.setattr(assistant_nodes, "execute_tool", fake_execute_tool)
-    assistant_nodes.execute(_tool_state(session, tool, arguments))
+    state = _tool_state(session, tool, arguments)
+    # `chatbot.simulate` is an approved write, and since the approval gate reads the tool's own
+    # class instead of the planner's `requires_approval`, it pauses here. This test is about the
+    # transaction boundary at dispatch, so it supplies the approval the operator would have given
+    # rather than weakening the gate.
+    approval = issue_approval(state["plan"])
+    consume_approval(approval, approval["token"])
+    state["approval"] = approval
+    assistant_nodes.execute(state)
     return events
 
 
