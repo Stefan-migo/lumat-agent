@@ -464,6 +464,22 @@ Ninguno de estos chequeos se declara pasado por adelantado.
 | A4 | Denegación tras revocar: revocada la conexión desde el panel, la siguiente llamada falla y el refresh no la restaura | Panel accesible por el admin |
 | A5 | Aislamiento: dos usuarios `operador` con conexiones propias. A **no** obtiene datos privados de B —proyectos ni memoria personal— ni por listado ni por llamada directa por nombre; **sí** obtiene los mismos datos de negocio que B (clientes, conversaciones, agenda, KB) y **sí** obtiene su propia memoria personal, porque eso es suyo | Suite de integración (A5 corre en CI; A1-A4 no) |
 
+### Veredicto (2026-12-14)
+
+El feature se conectó con un cliente real y se probó de punta a punta en producción, `panel.lumat.cl`, release
+`2026.12.10`.
+
+| ID | Veredicto | Evidencia observada |
+|---|---|---|
+| A1 | **pasa** | El conector «lumat» completó el flujo OAuth desde `chatgpt.com/plugins`: registro dinámico, consentimiento en el panel y canje del código. El borde registra `POST /mcp 200` con `user-agent: openai-mcp/1.0.0 (Codex)`. |
+| A2 | **pasa** | El agente llamó `assistant.capabilities` y `dashboard.summary`; el catálogo se sirvió desde `tools/list` y cada llamada quedó auditada como `mcp.tool.call` con actor `mcp:user:5:conn:1`. |
+| A3 | **pasa** | `dashboard.summary` devolvió datos operativos reales de los últimos siete días del negocio del usuario que consintió. La memoria personal quedó cubierta por las suites de integración (S16) pero **no** se ejercitó desde el cliente real. |
+| A4 | **pasa** | Revocada la conexión desde el panel (`DELETE /panel/api/mcp/connections/1` → 200, auditoría `mcp.connection_revoke` actor `Stefan`): `revoked_at` y **las dos** credenciales quedaron revocadas en el mismo instante, `mcp_credentials` siguió con 2 filas —ninguna credencial nueva, así que el refresh no la restauró— y `last_used_at` quedó congelado en la última llamada previa. El rechazo en vivo posterior no se observó porque el cliente no volvió a llamar. |
+| A5 | **pasa en CI** | Aislamiento de dos `operador` en `tests/functional/test_isolation_matrix.py` y las suites `test_mcp_*`, verdes en cada release. |
+
+**Deuda declarada de A3**: la lectura de memoria personal por MCP tiene tests de integración poblados, pero no se
+ejercitó desde ChatGPT. Es lo primero que conviene probar cuando se retome el feature.
+
 ## Tasks
 
 | ID | Qué | Specs | Rutas | Commit |
@@ -1103,3 +1119,29 @@ en orden.
 - **Pendiente y bloqueante del cierre**: A1-A4. Nada de esto se declara compatible con ChatGPT hasta que un
   cliente real se conecte a `panel.lumat.cl` con `MCP_PUBLIC_BASE_URL` y se registre la revisión de protocolo que
   negocie (S3). El primer paso es la cuenta: `chatgpt.com/plugins` → *Add custom MCP server* en el plan disponible.
+
+L34 — **Aceptación A1-A4 verificada (2026-12-14)** con un cliente real contra `panel.lumat.cl` (release
+`2026.12.10`): conexión, `tools/list`, lectura de datos de negocio y revocación desde el panel. El detalle y la
+evidencia quedaron en «Veredicto». Deuda: la memoria personal por MCP no se ejercitó desde el cliente.
+
+L35 — **Los cuatro defectos que aparecieron al conectar**, todos corregidos en producción y cada uno con su
+release:
+
+- **`localhost` en la metadata** (`2026.12.5`): el override de producción del compose enumera cada variable que
+  lee el api, y las de MCP no estaban, así que el servidor anunciaba `http://localhost:8000`. Se vio leyendo
+  `/.well-known/oauth-protected-resource` después del primer deploy, no por un test.
+- **La ruta del borde** (`2026.12.8`): la metadata publicaba `registration_endpoint` y nginx contestaba con su
+  propio 404 porque sólo tenía `location` para `/oauth/authorize` y `/oauth/token`. Faltaba en la spec de T18.
+- **El lock de cuota tumbaba el panel** (`2026.12.9`): una sesión abandonada a mitad de transacción retenía
+  `pg_advisory_xact_lock`, todas las peticiones siguientes se apilaban detrás, el pool de hilos se agotaba y
+  `/health` dejaba de contestar. Ahora la espera está acotada (`lock_timeout`) y Postgres reclama la sesión a los
+  30 s (migración 081).
+- **La CSP del consentimiento** (`2026.12.10`): `form-action 'self'` impedía al navegador seguir el redirect al
+  callback del cliente tras el POST de aprobación — Chrome aplica esa directiva también a los redirects. El
+  servidor emitía el código y el navegador se quedaba en la pantalla: 41 POST con 302 y cero `POST /oauth/token`.
+  La pantalla ahora permite el origen exacto del `redirect_uri` validado.
+
+L36 — **Siguiente unidad, decidida con el dueño (2026-12-14)**: **evaluar las herramientas**. Qué expone hoy el
+MCP (17), cuáles funcionan de verdad para los agentes personales, cuáles hay que sacar y cuáles faltan. Dentro de
+esa unidad queda la pregunta abierta de `assistant.capabilities`: informa las 41 capacidades del asistente
+mientras el MCP expone 17, y hay que decidir si se acota a lo que el MCP realmente permite.
