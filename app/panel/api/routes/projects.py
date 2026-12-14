@@ -123,7 +123,7 @@ def project_rename(
     except IntegrityError as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail="project alias already exists") from exc
-    publish_sidebar_change("projects")
+    publish_sidebar_change("projects", recipient=current.id)
     return {"project": to_project_dict(project)}
 
 
@@ -140,7 +140,7 @@ def project_archive(
     except ValueError as exc:
         session.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    publish_sidebar_change("projects")
+    publish_sidebar_change("projects", recipient=current.id)
     return {"project": to_project_dict(project)}
 
 
@@ -153,7 +153,7 @@ def project_reactivate(
         raise HTTPException(status_code=404, detail="project not found")
     project = project_service.reactivate(session, project, owner_id=current.id, actor=current.username)
     session.commit()
-    publish_sidebar_change("projects")
+    publish_sidebar_change("projects", recipient=current.id)
     return {"project": to_project_dict(project)}
 
 
@@ -173,8 +173,8 @@ def project_move_files(
         session.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     # Both worktrees changed: the source lost its files and the target gained them.
-    publish_sidebar_change("files", slug)
-    publish_sidebar_change("files", payload.target_slug)
+    publish_sidebar_change("files", slug, recipient=current.id)
+    publish_sidebar_change("files", payload.target_slug, recipient=current.id)
     return {"ok": True, **counts}
 
 
@@ -191,7 +191,7 @@ def project_delete(
     except ValueError as exc:
         session.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    publish_sidebar_change("projects")
+    publish_sidebar_change("projects", recipient=current.id)
     return {"ok": True, "deleted": counts}
 
 
@@ -220,5 +220,5 @@ def projects_create(
     except IntegrityError as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail="project slug already exists") from exc
-    publish_sidebar_change("projects")
+    publish_sidebar_change("projects", recipient=current.id)
     return created

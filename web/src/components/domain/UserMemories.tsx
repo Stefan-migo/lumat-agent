@@ -49,6 +49,7 @@ export function UserMemories({ projectSlug, projectName, refreshKey = 0 }: { pro
       if (requestRef.current !== request) return;
       setMemories(result.memories);
       setProject(result.project ?? null);
+      setDeleteError(null);
       setState("ready");
     } catch {
       if (requestRef.current !== request) return;

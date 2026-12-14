@@ -499,9 +499,13 @@ export function AssistantWorkspace({ children, onCreateThread, onCreateDefaultTh
     // The simple surface renders thread tabs only, so it never follows a classic
     // context or history tab it cannot show. Closing a tab only detaches the view:
     // a run in it keeps going on the server and stays reachable from the history.
+    const surfaceTabs = simpleMode ? openTabs.filter((candidate) => candidate.kind === "thread") : openTabs;
+    const currentIndex = surfaceTabs.findIndex(sameTab);
     const candidates = simpleMode ? remaining.filter((candidate) => candidate.kind === "thread") : remaining;
-    if (candidates.length) navigateToTab(candidates[candidates.length - 1]);
-    else {
+    if (candidates.length) {
+      const neighbour = currentIndex > 0 ? candidates[currentIndex - 1] : candidates[currentIndex];
+      navigateToTab(neighbour ?? candidates[0]);
+    } else {
       setActiveTab(null);
       window.history.pushState({}, "", preserveAssistantModeParam(pathForRoute({ view: "chat" })));
       window.dispatchEvent(new PopStateEvent("popstate"));

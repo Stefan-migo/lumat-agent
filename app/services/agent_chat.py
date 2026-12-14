@@ -129,9 +129,9 @@ def sidebar_changes(tool_results: object, project_slug: str | None) -> list[tupl
     return changes
 
 
-def _announce_sidebar_changes(changes: list[tuple[str, str | None]]) -> None:
+def _announce_sidebar_changes(changes: list[tuple[str, str | None]], recipient: int) -> None:
     for kind, slug in changes:
-        publish_sidebar_change(kind, slug)
+        publish_sidebar_change(kind, slug, recipient=recipient)
 
 
 def _now_iso() -> str:
@@ -674,8 +674,9 @@ def run_agent_turn(*, thread_id: int, run_id: str, user_id: int,
         # `_run_agent_turn_session` records `message_sent` itself, unconditionally
         # and with the final status — recording it again here duplicated the row.
         changes = _run_agent_turn_session(session, thread, user, message, attachment_ids, sdb_requested)
+        operator_id = getattr(thread, "user_id", user.id)
         session.commit()
-        _announce_sidebar_changes(changes)
+        _announce_sidebar_changes(changes, operator_id)
         publish_live(_session_factory(), thread_id, run_id,
                      status=(thread.assistant_state or {}).get("live", {}).get("status"),
                      preview=(thread.assistant_state or {}).get("live", {}).get("preview"))
@@ -700,8 +701,9 @@ def submit_message(
     changes = _run_agent_turn_session(session, thread, user, message, attachment_ids or [], sdb_requested)
     # This wrapper leaves the commit to its caller: staging keeps the announcement behind
     # that commit, exactly like the other request-scoped writers.
+    operator_id = thread.user_id
     for kind, slug in changes:
-        stage_sidebar_change(session, kind, slug)
+        stage_sidebar_change(session, kind, slug, recipient=operator_id)
     return message
 
 
@@ -1179,8 +1181,9 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
         ],
     }
     session.flush()
+    operator_id = thread.user_id
     for kind, slug in approved_changes:
-        stage_sidebar_change(session, kind, slug)
+        stage_sidebar_change(session, kind, slug, recipient=operator_id)
     return message
 
 
@@ -1425,8 +1428,9 @@ def resume_thread(session: Session, thread: InternalChatThread, user: User) -> b
         ],
     }
     session.flush()
+    operator_id = thread.user_id
     for kind, slug in resumed_changes:
-        stage_sidebar_change(session, kind, slug)
+        stage_sidebar_change(session, kind, slug, recipient=operator_id)
     return True
 
 

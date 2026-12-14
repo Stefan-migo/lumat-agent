@@ -2084,6 +2084,91 @@ describe("S6 — varios hilos en pestañas", () => {
     expect(screen.queryByRole("button", { name: "Cerrar pestaña Hilo tres" })).not.toBeInTheDocument();
   });
 
+  it("closing the active first tab selects the next neighbour in classic mode", async () => {
+    const threeTabs = [
+      { kind: "thread" as const, threadId: 1, projectSlug: "ops" },
+      { kind: "thread" as const, threadId: 2, projectSlug: "general" },
+      { kind: "thread" as const, threadId: 3, projectSlug: "ops" },
+    ];
+    writeWorkspaceTabs(9, threeTabs, threeTabs[0]);
+    window.history.replaceState({}, "", classicPath("thread_id=1"));
+    mockWorkspaceApi(() => [threadSummary(1, "Hilo uno", "ops"), threadSummary(2, "Hilo dos", "general"), threadSummary(3, "Hilo tres", "ops")]);
+
+    render(<AgentChat role="operador" userId={9} onThreadOpened={navigateToThread} />);
+    const nav = () => within(screen.getByRole("navigation", { name: "Pestañas abiertas" }));
+    expect(await screen.findByRole("button", { name: "Cerrar pestaña Hilo uno" })).toBeInTheDocument();
+
+    await userEvent.setup().click(nav().getByRole("button", { name: "Cerrar pestaña Hilo uno" }));
+
+    await waitFor(() => expect(window.location.search).toContain("thread_id=2"));
+    expect(nav().getByRole("button", { name: "Hilo dos" })).toHaveAttribute("aria-current", "page");
+    expect(nav().getByRole("button", { name: "Hilo tres" })).toBeInTheDocument();
+  });
+
+  it("closing the active interior tab selects the previous neighbour in classic mode", async () => {
+    const threeTabs = [
+      { kind: "thread" as const, threadId: 1, projectSlug: "ops" },
+      { kind: "thread" as const, threadId: 2, projectSlug: "general" },
+      { kind: "thread" as const, threadId: 3, projectSlug: "ops" },
+    ];
+    writeWorkspaceTabs(9, threeTabs, threeTabs[1]);
+    window.history.replaceState({}, "", classicPath("thread_id=2"));
+    mockWorkspaceApi(() => [threadSummary(1, "Hilo uno", "ops"), threadSummary(2, "Hilo dos", "general"), threadSummary(3, "Hilo tres", "ops")]);
+
+    render(<AgentChat role="operador" userId={9} onThreadOpened={navigateToThread} />);
+    const nav = () => within(screen.getByRole("navigation", { name: "Pestañas abiertas" }));
+    expect(await screen.findByRole("button", { name: "Cerrar pestaña Hilo dos" })).toBeInTheDocument();
+
+    await userEvent.setup().click(nav().getByRole("button", { name: "Cerrar pestaña Hilo dos" }));
+
+    await waitFor(() => expect(window.location.search).toContain("thread_id=1"));
+    expect(nav().getByRole("button", { name: "Hilo uno" })).toHaveAttribute("aria-current", "page");
+    expect(nav().getByRole("button", { name: "Hilo tres" })).toBeInTheDocument();
+  });
+
+  it("closing the active first thread tab selects the next rendered thread tab in simple mode", async () => {
+    const threeTabs = [
+      { kind: "thread" as const, threadId: 1, projectSlug: "ops" },
+      { kind: "thread" as const, threadId: 2, projectSlug: "general" },
+      { kind: "thread" as const, threadId: 3, projectSlug: "ops" },
+    ];
+    writeWorkspaceTabs(9, threeTabs, threeTabs[0]);
+    window.history.replaceState({}, "", "/panel/app/chat?thread_id=1");
+    mockWorkspaceApi(() => [threadSummary(1, "Hilo uno", "ops"), threadSummary(2, "Hilo dos", "general"), threadSummary(3, "Hilo tres", "ops")]);
+
+    render(<AgentChat role="operador" userId={9} onThreadOpened={navigateToThread} />);
+    const nav = () => within(screen.getByRole("navigation", { name: "Pestañas abiertas" }));
+    expect(await screen.findByRole("button", { name: "Cerrar pestaña Hilo uno" })).toBeInTheDocument();
+
+    await userEvent.setup().click(nav().getByRole("button", { name: "Cerrar pestaña Hilo uno" }));
+
+    await waitFor(() => expect(window.location.search).toContain("thread_id=2"));
+    expect(nav().getByRole("button", { name: "Hilo dos" })).toHaveAttribute("aria-current", "page");
+  });
+
+  it("closing an interior thread tab selects the previous rendered thread in simple mode", async () => {
+    const mixedTabs = [
+      { kind: "thread" as const, threadId: 1, projectSlug: "ops" },
+      { kind: "thread" as const, threadId: 2, projectSlug: "general" },
+      { kind: "context" as const, projectSlug: "ops" },
+      { kind: "thread" as const, threadId: 3, projectSlug: "ops" },
+    ];
+    writeWorkspaceTabs(9, mixedTabs, mixedTabs[1]);
+    window.history.replaceState({}, "", "/panel/app/chat?thread_id=2");
+    mockWorkspaceApi(() => [threadSummary(1, "Hilo uno", "ops"), threadSummary(2, "Hilo dos", "general"), threadSummary(3, "Hilo tres", "ops")]);
+
+    render(<AgentChat role="operador" userId={9} onThreadOpened={navigateToThread} />);
+    const nav = () => within(screen.getByRole("navigation", { name: "Pestañas abiertas" }));
+    expect(await screen.findByRole("button", { name: "Cerrar pestaña Hilo dos" })).toBeInTheDocument();
+    expect(nav().queryByRole("button", { name: /Configuración/ })).not.toBeInTheDocument();
+
+    await userEvent.setup().click(nav().getByRole("button", { name: "Cerrar pestaña Hilo dos" }));
+
+    await waitFor(() => expect(window.location.search).toContain("thread_id=1"));
+    expect(nav().getByRole("button", { name: "Hilo uno" })).toHaveAttribute("aria-current", "page");
+    expect(nav().getByRole("button", { name: "Hilo tres" })).toBeInTheDocument();
+  });
+
   it("keeps a run visible after switching away from its tab and back", async () => {
     writeWorkspaceTabs(9, twoThreadTabs, twoThreadTabs[0]);
     window.history.replaceState({}, "", "/panel/app/chat?thread_id=1");
@@ -2142,5 +2227,10 @@ describe("S6 — varios hilos en pestañas", () => {
     // the persisted run instead of showing an idle thread.
     expect(await screen.findByText("Avanzando en el hilo A")).toBeInTheDocument();
     await waitFor(() => expect(fetchMock.mock.calls.filter(([input]) => String(input) === streamUrl)).toHaveLength(2));
+
+    // Closing a tab only detaches the view; it never asks the server to stop the run.
+    await userEvent.setup().click(tabs().getByRole("button", { name: "Cerrar pestaña Hilo uno" }));
+    await waitFor(() => expect(window.location.search).toContain("thread_id=2"));
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/stop"))).toBe(false);
   });
 });
