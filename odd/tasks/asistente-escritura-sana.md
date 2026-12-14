@@ -133,3 +133,14 @@ vite build ok y vitest 192 passed (Settings, Settings.stories, AgentChat). Probe
 Nota de entorno: el worktree no tiene infra/.env local; los tests con DB corrieron contra la DB de
 test del worktree principal con `eval "$(../lumat-agent/infra/test-db.sh env)"` y el python del
 principal. Para el gate estándar falta copiar el env local (bloqueado por la política del harness).
+
+L8: Full suite de cierre (15m): 3 fallos, todos corregidos en fa7a8bc53 (fix sobre T3/T2):
+`tests/functional/test_api_kb_settings.py::test_settings_get_returns_all_sections_and_snapshot`
+no esperaba la clave `chatbot` en GET /settings (expectativa actualizada con el assert del estado
+inicial); `test_assistant_write_chain_verifier_probes.py::test_s2_second_approval_binds_step_two_args_and_spent_token_rejected`
+y `test_assistant_write_chain_timeline_verifier_probes.py::test_s2_spent_token_cannot_authorize_an_identical_next_write`
+revelaron que el replay idempotente de S4 respondía con un token gastado aunque el hilo estuviera
+estacionado en una aprobación nueva pendiente del mismo run: `_consumed_replay_message` ahora
+rechaza el replay si `assistant_state.approval.status == "pending"`. Los 23 probes de cadena de
+escritura, los 23 tests de aprobación compat/chat/decision y el test de GET /settings pasan.
+Candidato nuevo → requiere re-assess/review con RDD on.
