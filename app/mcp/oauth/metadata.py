@@ -44,11 +44,12 @@ RESOURCE_SCOPE = "mcp:read"
 PROTECTED_RESOURCE_METADATA_PATH = "/.well-known/oauth-protected-resource"
 AUTHORIZATION_SERVER_METADATA_PATH = "/.well-known/oauth-authorization-server"
 
-# Where T3 and T4 mount the endpoints. Named here because the metadata document is the only
-# place a client learns them: if those tasks mount elsewhere, this constant is the single edit
-# that keeps discovery honest.
+# Where T3, T4 and T18 mount the endpoints. Named here because the metadata document is the
+# only place a client learns them: if those tasks mount elsewhere, this constant is the single
+# edit that keeps discovery honest.
 AUTHORIZATION_ENDPOINT_PATH = "/oauth/authorize"
 TOKEN_ENDPOINT_PATH = "/oauth/token"
+REGISTRATION_ENDPOINT_PATH = "/oauth/register"
 
 
 def _origin(url: str) -> str:
@@ -88,6 +89,11 @@ def token_endpoint(settings: Settings) -> str:
     return f"{authorization_server_url(settings)}{TOKEN_ENDPOINT_PATH}"
 
 
+def registration_endpoint(settings: Settings) -> str:
+    """The RFC 7591 registration endpoint — advertised only while DCR is enabled (S23)."""
+    return f"{authorization_server_url(settings)}{REGISTRATION_ENDPOINT_PATH}"
+
+
 def protected_resource_metadata(settings: Settings) -> dict:
     """The RFC 9728 §2 document for this MCP resource, hand-written (see module docstring)."""
     return {
@@ -107,9 +113,10 @@ def protected_resource_metadata(settings: Settings) -> dict:
 def authorization_server_metadata(settings: Settings) -> dict:
     """The RFC 8414 §2 document for Lumat as authorization server, validated by Authlib.
 
-    `registration_endpoint` is absent by decision (S9 axis 2: no dynamic client registration,
-    one pre-registered client) and `client_id_metadata_document_supported` is absent because
-    CIMD is not supported at all — advertising either would invite a client to try it.
+    `registration_endpoint` appears **only when `MCP_DCR_ENABLED` is on** (S23): the capability
+    is off by default, and a document that advertised it while the route answers 404 would send
+    every client down a dead end. `client_id_metadata_document_supported` stays absent because
+    CIMD is not supported at all — advertising it would invite a client to try it.
     """
     issuer = authorization_server_url(settings)
     document = {
@@ -134,6 +141,10 @@ def authorization_server_metadata(settings: Settings) -> dict:
         "authorization_response_iss_parameter_supported": True,
         "scopes_supported": [RESOURCE_SCOPE],
     }
+    if settings.mcp_dcr_enabled:
+        # S23: the one key that says "this server accepts RFC 7591". Not published when off:
+        # discovery and routing must never disagree about a capability.
+        document["registration_endpoint"] = registration_endpoint(settings)
     # Fail closed at the edge: a document the library rejects is never served. Raises
     # ValueError naming the offending key, which is a boot-time-shaped error at request time —
     # the alternative is publishing metadata that sends every client down a broken flow.

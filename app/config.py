@@ -151,6 +151,17 @@ class Settings(BaseSettings):
     # Only a display name — it appears on the consent screen, never in the protocol.
     mcp_client_name: str = "ChatGPT"
 
+    # Dynamic client registration (lumat-mcp S23). Off by default: registering clients is a
+    # capability, not a default, and the pre-registered client above is all v1 needed until the
+    # connector proved it cannot be told a `client_id`.
+    #
+    # When enabled, `POST /oauth/register` accepts a public client whose redirect URIs point at
+    # one of `MCP_DCR_REDIRECT_HOSTS` — a comma-separated list (`chatgpt.com,panel.lumat.cl`),
+    # not JSON, because this value is written by an operator in a compose file. Empty means no
+    # host is acceptable, so enabling registration without an allowlist registers nothing.
+    mcp_dcr_enabled: bool = False
+    mcp_dcr_redirect_hosts: str = ""
+
     # Memoria (design "fines de detalle fino"; S3 close observations).
     # Product values pending sanity before merge (open design question), so
     # they ship as env-configurable constants with the design defaults.
