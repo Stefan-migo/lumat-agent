@@ -26,6 +26,7 @@ from app.chat.assistant.approval import (
     validate_execution,
 )
 from app.chat.assistant.budgets import PROJECT_READ_FILE_PAGE_LIMIT
+from app.db import release_transaction
 from app.chat.assistant.tools import fetch as webfetch
 from app.chat.assistant.tools import search as websearch
 from app.chat.assistant.tools.search import SearchFailure
@@ -2266,6 +2267,7 @@ def execute_tool(
     except Exception as exc:
         raise ToolValidationError(f"invalid arguments for {name}") from exc
     actor = None
+    had_transaction = callable(getattr(session, "in_transaction", None)) and session.in_transaction()
     if owner_id is not None and callable(getattr(session, "get", None)):
         actor = session.get(User, owner_id)
     parsed_arguments = parsed.model_dump()
@@ -2277,6 +2279,13 @@ def execute_tool(
         actor_role=role,
         scope={"thread_id": trusted_thread_id, "proyecto": proyecto},
     )
+    if definition.external_io and not had_transaction:
+        # The turn transaction was already released before this external-I/O wait. The actor and
+        # context lookups must not pin a pooled connection for the whole wait: detach the actor
+        # so it stays readable, then end the short lookup transaction before the handler runs.
+        if actor is not None and callable(getattr(session, "expunge", None)):
+            session.expunge(actor)
+        release_transaction(session)
     current_context = {**current_inputs, "tool": name, "arguments": parsed_arguments}
     payload = {"tool": name, "arguments": parsed_arguments}
     if task_binding is not None:

@@ -270,6 +270,52 @@ def test_approval_stale_error_is_a_value_error():
     assert issubclass(ApprovalStaleError, ValueError)
 
 
+class _ReleasedSession(_Session):
+    def __init__(self, user=None, *, active=False):
+        super().__init__(user)
+        self.active, self.committed, self.expunged = active, 0, []
+
+    def in_transaction(self):
+        return self.active
+
+    def get(self, model, ident):
+        self.active = True
+        return super().get(model, ident)
+
+    def expunge(self, obj):
+        self.expunged.append(obj)
+
+    def commit(self):
+        self.committed += 1
+        self.active = False
+
+
+@pytest.mark.parametrize("active, expected_commit", [(False, 1), (True, 0)])
+def test_external_io_dispatch_keeps_turn_transaction_and_releases_lookup(
+    monkeypatch, active, expected_commit
+):
+    owner = SimpleNamespace(id=42, username="ana")
+    session = _ReleasedSession(owner, active=active)
+    seen = []
+
+    def handler(_session, _args, *, actor=None):
+        seen.append((actor, _session.in_transaction()))
+        return {"ok": True}
+
+    definition = ToolDefinition(
+        "test.external_io", _NoArgs, True, handler, "test tool", tier="default", external_io=True
+    )
+    monkeypatch.setitem(TOOL_REGISTRY, "test.external_io", definition)
+    monkeypatch.setattr(registry, "is_tool_allowed_for_role", lambda _name, _role: True)
+
+    result = execute_tool(session, "test.external_io", {}, role="admin", owner_id=42)
+
+    assert result["status"] == "completed"
+    assert seen == [(owner, active)]
+    assert session.committed == expected_commit
+    assert session.expunged == ([owner] if not active else [])
+
+
 def test_tool_failure_retryable_never_resends_an_external_io_write():
     base = {"status": "executing", "approval": {}, "tool_results": [], "tool_steps": 0}
 
