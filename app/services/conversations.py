@@ -155,6 +155,8 @@ def _duplicate(
     request_id: str,
     operation: str,
     payload: dict,
+    *,
+    commit: bool = True,
 ):
     for entry in _audits(session, conversation.id):
         after = entry.after or {}
@@ -171,31 +173,41 @@ def _duplicate(
             "request_id already used for another command",
             payload,
             409,
+            commit=commit,
         )
     return False
 
 
-def _reject(session: Session, conversation: Conversation, actor: User, action: str, request_id: str, detail: str, payload: dict, status: int | None = None):
+def _reject(session: Session, conversation: Conversation, actor: User, action: str, request_id: str, detail: str, payload: dict, status: int | None = None, *, commit: bool = True):
+    """Audit and refuse a command.
+
+    `commit=False` keeps the rejection inside the caller's transaction (the assistant
+    boundary savepoint), so an outer rollback also reverts this audit row. Panel callers
+    keep the default commit so the rejection stays durable after the HTTP error.
+    """
     record_audit(
         session, actor=actor.username, action=action, entity="conversation",
         entity_id=str(conversation.id), before=_to_conversation_dict(conversation),
         after={"request_id": request_id, "operation": action, "payload": payload, "detail": detail},
     )
-    session.commit()
+    if commit:
+        session.commit()
+    else:
+        session.flush()
     raise HTTPException(status_code=status or (409 if "version" in detail or "transition" in detail else 403), detail=detail)
 
 
-def change_state(session: Session, conversation_id: int, actor: User, state: ConversationState, expected_version: int, request_id: str) -> Conversation:
+def change_state(session: Session, conversation_id: int, actor: User, state: ConversationState, expected_version: int, request_id: str, *, commit: bool = True) -> Conversation:
     conversation = session.scalar(select(Conversation).where(Conversation.id == conversation_id).with_for_update())
     if conversation is None:
         raise HTTPException(status_code=404, detail="conversation not found")
     payload = {"state": state.value, "expected_version": expected_version}
-    if _duplicate(session, conversation, actor, request_id, "state", payload):
+    if _duplicate(session, conversation, actor, request_id, "state", payload, commit=commit):
         return conversation
     if conversation.version != expected_version:
-        _reject(session, conversation, actor, "conversation.state_rejected", request_id, "conversation version conflict", payload)
+        _reject(session, conversation, actor, "conversation.state_rejected", request_id, "conversation version conflict", payload, commit=commit)
     if state not in LEGAL_TRANSITIONS.get(conversation.state, set()):
-        _reject(session, conversation, actor, "conversation.state_rejected", request_id, "illegal conversation state transition", payload)
+        _reject(session, conversation, actor, "conversation.state_rejected", request_id, "illegal conversation state transition", payload, commit=commit)
 
     before = _to_conversation_dict(conversation)
     set_conversation_state(session, conversation, state, cause=f"panel:{request_id}", actor=actor.username)
@@ -213,22 +225,22 @@ def change_state(session: Session, conversation_id: int, actor: User, state: Con
     return conversation
 
 
-def assign(session: Session, conversation_id: int, actor: User, responsible_id: int | None, expected_version: int, request_id: str) -> Conversation:
+def assign(session: Session, conversation_id: int, actor: User, responsible_id: int | None, expected_version: int, request_id: str, *, commit: bool = True) -> Conversation:
     conversation = session.scalar(select(Conversation).where(Conversation.id == conversation_id).with_for_update())
     if conversation is None:
         raise HTTPException(status_code=404, detail="conversation not found")
     payload = {"responsible_id": responsible_id, "expected_version": expected_version}
-    if _duplicate(session, conversation, actor, request_id, "assignment", payload):
+    if _duplicate(session, conversation, actor, request_id, "assignment", payload, commit=commit):
         return conversation
     if conversation.version != expected_version:
-        _reject(session, conversation, actor, "conversation.assignment_rejected", request_id, "conversation version conflict", payload)
+        _reject(session, conversation, actor, "conversation.assignment_rejected", request_id, "conversation version conflict", payload, commit=commit)
     if actor.role.value == "operador" and responsible_id not in (None, actor.id):
-        _reject(session, conversation, actor, "conversation.assignment_rejected", request_id, "operators may assign only themselves", payload)
+        _reject(session, conversation, actor, "conversation.assignment_rejected", request_id, "operators may assign only themselves", payload, commit=commit)
     if actor.role.value == "operador" and responsible_id is None and conversation.responsible_id not in (None, actor.id):
-        _reject(session, conversation, actor, "conversation.assignment_rejected", request_id, "operators may clear only their own assignment", payload)
+        _reject(session, conversation, actor, "conversation.assignment_rejected", request_id, "operators may clear only their own assignment", payload, commit=commit)
     target = session.get(User, responsible_id) if responsible_id is not None else None
     if responsible_id is not None and (target is None or not target.active or target.role.value != "operador"):
-        _reject(session, conversation, actor, "conversation.assignment_rejected", request_id, "assignment target must be an active operator", payload, 422)
+        _reject(session, conversation, actor, "conversation.assignment_rejected", request_id, "assignment target must be an active operator", payload, 422, commit=commit)
 
     before = _to_conversation_dict(conversation)
     conversation.responsible_id = responsible_id
@@ -250,7 +262,15 @@ def _latest_inbound(session: Session, conversation_id: int) -> Message | None:
     )
 
 
-def send_operator_message(session: Session, conversation_id: int, actor: User, text: str, request_id: str) -> Message:
+def send_operator_message(session: Session, conversation_id: int, actor: User, text: str, request_id: str, *, commit: bool = True) -> Message:
+    """Persist and deliver one operator text message.
+
+    With `commit=False` the caller owns the transaction boundary: the pending message row
+    and its audit stay in the caller's transaction, and delivery is deferred to after the
+    caller commits (the boundary never performs network I/O inside its savepoint). The
+    panel keeps the default `commit=True` behavior: commit the pending row first, then
+    deliver, so a Meta wait holds no database transaction.
+    """
     conversation = session.scalar(select(Conversation).where(Conversation.id == conversation_id).with_for_update())
     if conversation is None:
         raise HTTPException(status_code=404, detail="conversation not found")
@@ -258,22 +278,22 @@ def send_operator_message(session: Session, conversation_id: int, actor: User, t
     existing = session.scalar(select(Message).where(Message.request_id == request_id, Message.direction == MessageDirection.OUTBOUND))
     if existing is not None:
         if existing.conversation_id != conversation_id or existing.text != text:
-            _reject(session, conversation, actor, "message.send_rejected", request_id, "request_id already used for another message", payload, 409)
+            _reject(session, conversation, actor, "message.send_rejected", request_id, "request_id already used for another message", payload, 409, commit=commit)
         if existing.delivery_status == DeliveryStatus.SENT:
             return existing
         if existing.delivery_status in (DeliveryStatus.PENDING, DeliveryStatus.SENDING):
             raise HTTPException(status_code=409, detail="message delivery in progress")
         raise HTTPException(status_code=502, detail="message delivery failed")
     if conversation.state != ConversationState.HUMAN:
-        _reject(session, conversation, actor, "message.send_rejected", request_id, "operator messages require human conversation", payload, 422)
+        _reject(session, conversation, actor, "message.send_rejected", request_id, "operator messages require human conversation", payload, 422, commit=commit)
     inbound = _latest_inbound(session, conversation_id)
     if inbound is None or inbound.created_at is None:
-        _reject(session, conversation, actor, "message.send_rejected", request_id, "customer reply window expired", payload, 422)
+        _reject(session, conversation, actor, "message.send_rejected", request_id, "customer reply window expired", payload, 422, commit=commit)
     created = inbound.created_at
     if created.tzinfo is None:
         created = created.replace(tzinfo=timezone.utc)
     if datetime.now(timezone.utc) - created >= timedelta(hours=24):
-        _reject(session, conversation, actor, "message.send_rejected", request_id, "customer reply window expired", payload, 422)
+        _reject(session, conversation, actor, "message.send_rejected", request_id, "customer reply window expired", payload, 422, commit=commit)
     message = Message(
         conversation_id=conversation_id, author_id=actor.id, request_id=request_id,
         direction=MessageDirection.OUTBOUND, msg_type=MessageType.TEXT, text=text,
@@ -289,6 +309,9 @@ def send_operator_message(session: Session, conversation_id: int, actor: User, t
         logger.exception("Could not extract commitment from operator message %s", message.id)
     conversation.last_message_at = datetime.now(timezone.utc)
     record_audit(session, actor=actor.username, action="message.send_requested", entity="message", entity_id=str(message.id), after={"request_id": request_id, "conversation_id": conversation_id, "text": text})
+    if not commit:
+        session.flush()
+        return message
     session.commit()
     return deliver_message(message.id)
 
@@ -296,7 +319,7 @@ def send_operator_message(session: Session, conversation_id: int, actor: User, t
 MEDIA_SIZE_LIMITS = {"image": 5 * 1024 * 1024, "video": 16 * 1024 * 1024, "audio": 16 * 1024 * 1024, "document": 100 * 1024 * 1024}
 
 
-def send_operator_media(session: Session, conversation_id: int, *, path: Path, content_type: str, filename: str, caption: str | None, actor: User, request_id: str) -> Message:
+def send_operator_media(session: Session, conversation_id: int, *, path: Path, content_type: str, filename: str, caption: str | None, actor: User, request_id: str, commit: bool = True) -> Message:
     """Persist and synchronously deliver one operator-uploaded media message.
 
     Audio is normalized to a container Meta accepts *before* anything is stored or compared:
@@ -312,7 +335,7 @@ def send_operator_media(session: Session, conversation_id: int, *, path: Path, c
     if size_bytes > limit:
         raise ValueError(f"{msg_type.value} file exceeds the {limit // (1024 * 1024)} MB limit")
 
-    options = {"conversation_id": conversation_id, "caption": caption, "actor": actor, "request_id": request_id, "msg_type": msg_type}
+    options = {"conversation_id": conversation_id, "caption": caption, "actor": actor, "request_id": request_id, "msg_type": msg_type, "commit": commit}
     if msg_type != MessageType.AUDIO:
         return _persist_operator_media(session, path=path, content_type=content_type, filename=filename, size_bytes=size_bytes, **options)
 
@@ -330,6 +353,7 @@ def send_operator_media(session: Session, conversation_id: int, *, path: Path, c
 def _persist_operator_media(
     session: Session, *, conversation_id: int, path: Path, content_type: str, filename: str,
     caption: str | None, actor: User, request_id: str, msg_type: MessageType, size_bytes: int,
+    commit: bool = True,
 ) -> Message:
     """Validate, store and deliver one media message whose file Meta can already accept."""
     conversation = session.scalar(select(Conversation).where(Conversation.id == conversation_id).with_for_update())
@@ -339,22 +363,22 @@ def _persist_operator_media(
     existing = session.scalar(select(Message).where(Message.request_id == request_id, Message.direction == MessageDirection.OUTBOUND))
     if existing is not None:
         if existing.conversation_id != conversation_id or existing.content_type != content_type or existing.filename != filename or existing.caption != caption:
-            _reject(session, conversation, actor, "message.send_rejected", request_id, "request_id already used for another message", payload, 409)
+            _reject(session, conversation, actor, "message.send_rejected", request_id, "request_id already used for another message", payload, 409, commit=commit)
         if existing.delivery_status == DeliveryStatus.SENT:
             return existing
         if existing.delivery_status in (DeliveryStatus.PENDING, DeliveryStatus.SENDING):
             raise HTTPException(status_code=409, detail="message delivery in progress")
         raise HTTPException(status_code=502, detail="message delivery failed")
     if conversation.state != ConversationState.HUMAN:
-        _reject(session, conversation, actor, "message.send_rejected", request_id, "operator messages require human conversation", payload, 422)
+        _reject(session, conversation, actor, "message.send_rejected", request_id, "operator messages require human conversation", payload, 422, commit=commit)
     inbound = _latest_inbound(session, conversation_id)
     if inbound is None or inbound.created_at is None:
-        _reject(session, conversation, actor, "message.send_rejected", request_id, "customer reply window expired", payload, 422)
+        _reject(session, conversation, actor, "message.send_rejected", request_id, "customer reply window expired", payload, 422, commit=commit)
     created = inbound.created_at
     if created.tzinfo is None:
         created = created.replace(tzinfo=timezone.utc)
     if datetime.now(timezone.utc) - created >= timedelta(hours=24):
-        _reject(session, conversation, actor, "message.send_rejected", request_id, "customer reply window expired", payload, 422)
+        _reject(session, conversation, actor, "message.send_rejected", request_id, "customer reply window expired", payload, 422, commit=commit)
 
     settings = get_settings()
     media_dir = Path(settings.media_dir)
@@ -374,11 +398,19 @@ def _persist_operator_media(
     session.flush()
     conversation.last_message_at = datetime.now(timezone.utc)
     record_audit(session, actor=actor.username, action="message.send_requested", entity="message", entity_id=str(message.id), after={"request_id": request_id, "conversation_id": conversation_id, **payload})
+    if not commit:
+        session.flush()
+        return message
     session.commit()
     return deliver_message(message.id)
 
 
-def retry_operator_message(session: Session, conversation_id: int, message_id: int, actor: User, request_id: str, expected_status: str) -> Message:
+def retry_operator_message(session: Session, conversation_id: int, message_id: int, actor: User, request_id: str, expected_status: str, *, commit: bool = True) -> Message:
+    """Retry one failed outbound message; an unknown outcome is never resent.
+
+    With `commit=False` the retry audit stays in the caller's transaction and delivery is
+    deferred until after the caller commits; the panel keeps the default commit-then-send.
+    """
     message = session.scalar(select(Message).where(Message.id == message_id, Message.direction == MessageDirection.OUTBOUND).with_for_update())
     if message is None or message.conversation_id != conversation_id:
         raise HTTPException(status_code=404, detail="message not found")
@@ -391,5 +423,8 @@ def retry_operator_message(session: Session, conversation_id: int, message_id: i
     if message.delivery_status != DeliveryStatus.FAILED:
         raise HTTPException(status_code=409, detail="only failed messages can be retried")
     record_audit(session, actor=actor.username, action="message.retry_requested", entity="message", entity_id=str(message.id), after={"request_id": request_id, "conversation_id": message.conversation_id})
+    if not commit:
+        session.flush()
+        return message
     session.commit()
     return deliver_message(message.id)
