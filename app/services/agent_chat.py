@@ -16,8 +16,14 @@ from app.db import release_transaction
 from app.chat.assistant.graph import run_assistant
 from app.chat.assistant.approval import (
     ApprovalDecisionError,
+    ApprovalStaleError,
+    approval_operation_id,
     approved_project_binding,
+    build_execution_context,
     consumed_approval_record,
+    execution_context_digest,
+    execution_context_inputs,
+    execution_context_mismatch,
     is_consumed_approval_replay,
     validate_approval,
     validate_project_decision,
@@ -1015,6 +1021,7 @@ def _record_consumed_approval(thread: InternalChatThread, run_id: str, approval:
         records.append({
             "run_id": run_id,
             "token_sha256": token_sha256,
+            "operation_id": approval_operation_id(approval),
             "message_id": message_id,
             "consumed_at": _now_iso(),
         })
@@ -1072,6 +1079,8 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
     if not validate_approval(plan, approval, token):
         return None
     binding = None
+    consumed_context = None
+    consumed_context_sha256 = None
     if not reject:
         envelope = approval.get("project_decision")
         if decision is not None and not isinstance(envelope, dict):
@@ -1079,6 +1088,30 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
         resolved = validate_project_decision(envelope, decision)
         if resolved:
             binding = approved_project_binding(approval, resolved)
+        context_tool = approval.get("tool") or plan.get("tool")
+        context_arguments = approval.get("arguments") or plan.get("arguments") or {}
+        inputs = execution_context_inputs(
+            session,
+            context_tool,
+            context_arguments,
+            actor=user,
+            scope={"thread_id": thread.id, "proyecto": thread.proyecto or "default"},
+        )
+        consumed_context = build_execution_context(
+            context_tool,
+            context_arguments,
+            operation_id=approval_operation_id(approval),
+            actor=inputs["actor"],
+            scope=inputs["scope"],
+            preconditions=inputs["preconditions"],
+            effects=inputs["effects"],
+            recipient=inputs["recipient"],
+        )
+        if approval.get("execution_context") is not None:
+            reason = execution_context_mismatch(approval["execution_context"], consumed_context)
+            if reason is not None:
+                raise ApprovalStaleError(reason)
+        consumed_context_sha256 = execution_context_digest(consumed_context)
     status = "rejected" if reject else "consumed"
     statement = "jsonb_set(assistant_state, '{approval,status}', CAST(:status AS jsonb))"
     params: dict = {"status": json.dumps(status), "thread_id": thread.id, "run_id": run_id}
@@ -1090,6 +1123,16 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
         )
         params["project_payload"] = json.dumps(binding["payload"])
         params["project_sha256"] = json.dumps(binding["sha256"])
+    if not reject:
+        statement = (
+            "jsonb_set(jsonb_set(jsonb_set(" + statement
+            + ", '{approval,execution_context}', CAST(:execution_context AS jsonb))"
+            + ", '{approval,context_sha256}', CAST(:context_sha256 AS jsonb))"
+            + ", '{approval,operation_id}', CAST(:operation_id AS jsonb))"
+        )
+        params["execution_context"] = json.dumps(consumed_context)
+        params["context_sha256"] = json.dumps(consumed_context_sha256)
+        params["operation_id"] = json.dumps(approval_operation_id(approval))
     updated = session.execute(
         text(f"""
             UPDATE internal_chat_threads

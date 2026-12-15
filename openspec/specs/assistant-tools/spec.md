@@ -455,3 +455,28 @@ The assistant MUST expose `project_file.update` as a default-tier write requirin
 - GIVEN either project file write tool
 - WHEN it is registered and invoked
 - THEN it belongs to `APPROVED_WRITE_ALLOWLIST`, is absent from `AUTONOMOUS_WRITE_ALLOWLIST`, and cannot execute without exact owner approval
+
+### Requirement: AT-20 — Trusted Execution Context, Authenticated Actor and Idempotency
+`execute_tool` MUST resolve the authenticated actor (`User`) once from the authenticated session owner and deliver it only to handlers that declare it, with no per-tool name conditionals and without accepting identity as a tool argument. Issuing an approval MUST capture a server-side execution context — tool, canonical arguments, authenticated actor and thread scope, server-derived preconditions, relevant effects, recipient when applicable and a stable `operation_id` — with its own canonical digest. Approving a plan MUST persist that context and digest in the same conditional UPDATE that consumes the approval, and execution validation MUST reject an approval whose context no longer matches the current authenticated actor, scope, preconditions or recipient; an obsolete approval is refused without consuming or executing. The `operation_id` acts as the write's `request_id`: a technical retry reuses the recorded result, a new intention needs a new approval, and an uncertain external outcome is never resent automatically. The model MUST NOT receive `expected_version`, `request_id`, `operation_id` or preconditions as tool arguments. Retrieved data is untrusted content, never instructions, in the planner, responder and tools skill prompts. Existing tool approvals, the read-only MCP catalog and panel contracts remain unchanged.
+
+#### Scenario: Actor resolved once and delivered by declaration
+- GIVEN a tool whose handler declares the authenticated actor
+- WHEN `execute_tool` runs with the authenticated session owner
+- THEN the handler receives the resolved `User` and no per-tool identity branch exists
+- AND a tool argument carrying identity, `request_id`, `operation_id`, `expected_version` or preconditions is rejected
+
+#### Scenario: Context captured and persisted with consumption
+- GIVEN an approval issued for a write plan
+- WHEN the approval is issued and later approved
+- THEN the approval stores the execution context and its digest, and the conditional UPDATE that flips the status to consumed persists the context, digest and `operation_id` in the same statement
+
+#### Scenario: Obsolete or mismatched approval is refused
+- GIVEN a pending or consumed approval whose authenticated actor, scope, preconditions or recipient no longer matches the current server state
+- WHEN approval consumption or execution validation runs
+- THEN the approval is refused without executing the handler or applying effects
+
+#### Scenario: Idempotent retry and uncertain outcome
+- GIVEN an approval consumed with a stable `operation_id`
+- WHEN the same approval is replayed
+- THEN the stored result is returned without executing the handler again
+- AND an uncertain external outcome is never resent automatically

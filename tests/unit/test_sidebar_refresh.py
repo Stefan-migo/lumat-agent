@@ -300,8 +300,8 @@ def test_approved_plan_resume_stages_sidebar_changes_for_the_thread_owner(monkey
         user_id=11,
         proyecto="ops",
         active_run_id="run-1",
-        current_plan={"tool": "project_file.save", "arguments": {}},
-        assistant_state={"approval": {"status": "pending"}},
+        current_plan={"tool": "project_file.save", "arguments": {"filename": "notes.md", "content": "x"}},
+        assistant_state={"approval": {"status": "pending", "tool": "project_file.save", "arguments": {"filename": "notes.md", "content": "x"}}},
     )
     user = SimpleNamespace(username="op", role=SimpleNamespace(value="operador"))
     monkeypatch.setattr(agent_chat, "validate_approval", lambda *args, **kwargs: True)

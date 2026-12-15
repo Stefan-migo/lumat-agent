@@ -16,7 +16,7 @@ from app.models import AssistantAttachment, InternalChatMessage, InternalChatThr
 from app.config import get_settings
 from app.agent_registry import get_registry, select_assistant
 from app.chat.assistant.tools.registry import get_tool, is_tool_allowed_for_role
-from app.chat.assistant.approval import ApprovalDecisionError
+from app.chat.assistant.approval import ApprovalDecisionError, ApprovalStaleError
 from app.panel.api.deps import require_agent_surface_json
 from app.panel.deps import get_db
 from app.services.agent_chat import BUSINESS_MEMORY_ROLES, approve_plan, create_run_message, create_thread, get_thread, message_dict, read_owned_thread_run, reap_stale_run, resume_thread, run_agent_turn, stream_events_async, thread_dict
@@ -541,6 +541,11 @@ def approve_thread_plan(
         # carry the failed UPDATE into the next request.
         session.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ApprovalStaleError as exc:
+        # The approval's trusted context went stale before consumption: nothing was consumed and
+        # no handler ran. Roll back so the failed attempt never leaks into the next request.
+        session.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if message is None:
         raise HTTPException(status_code=409, detail="approval is invalid, expired, or already consumed")
     return {"status": message.status, "message": message_dict(message)}
