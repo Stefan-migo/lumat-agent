@@ -84,6 +84,8 @@ assistant:
     - customers.set_state
     - customers.archive
     - customers.unarchive
+    - customers.merge_preview
+    - customers.merge
     - kb.retrieve
     - kb.propose_document
     - chatbot.simulate

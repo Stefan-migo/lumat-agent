@@ -41,6 +41,8 @@ ARGUMENT_FIXTURES: dict[str, dict[str, Any]] = {
     "customers.set_state": {"customer_id": 1, "state": "contactado"},
     "customers.archive": {"customer_id": 1},
     "customers.unarchive": {"customer_id": 1},
+    "customers.merge_preview": {"customer_id": 1, "other_customer_id": 2},
+    "customers.merge": {"customer_id": 1, "other_customer_id": 2},
     "cases.list": {"limit": 1},
     "kb.retrieve": {"query": "probe", "top_k": 1},
     "kb.propose_document": {"title": "probe document", "content": "probe content", "visibility": "internal"},

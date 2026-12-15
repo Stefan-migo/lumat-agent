@@ -16,6 +16,11 @@ def test_project_file_write_tools_have_real_probe_fixtures():
     assert ARGUMENT_FIXTURES["project_file.update"] == {"file_id": 1, "content": "probe updated"}
 
 
+def test_customer_merge_tools_have_distinct_customer_fixtures():
+    for name in ("customers.merge_preview", "customers.merge"):
+        assert ARGUMENT_FIXTURES[name] == {"customer_id": 1, "other_customer_id": 2}
+
+
 def test_every_registered_tool_has_a_valid_fixture_or_named_skip_reason():
     registered = set(TOOL_REGISTRY)
     covered = set(ARGUMENT_FIXTURES) | set(SKIP_REASONS)

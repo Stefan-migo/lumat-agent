@@ -90,6 +90,7 @@ def test_customer_write_tools_are_allowed_to_admin_and_operator_only():
         "customers.set_state",
         "customers.archive",
         "customers.unarchive",
+        "customers.merge",
     ):
         assert registry.ROLE_TOOL_ALLOWLIST[name] == frozenset({UserRole.ADMIN, UserRole.OPERADOR})
         assert name not in ROLE_TOOL_EXPECTATIONS[UserRole.TECNICO]
@@ -98,6 +99,21 @@ def test_customer_write_tools_are_allowed_to_admin_and_operator_only():
         assert definition.read_only is False
         assert definition.approval is registry.ApprovalClass.APPROVED_WRITE
         assert definition.justification.strip()
+        if name == "customers.merge":
+            assert "tombstone" in definition.justification.lower()
+
+
+def test_customer_merge_preview_is_read_only_and_allowed_to_admin_and_operator_only():
+    assert registry.ROLE_TOOL_ALLOWLIST["customers.merge_preview"] == frozenset(
+        {UserRole.ADMIN, UserRole.OPERADOR}
+    )
+    assert "customers.merge_preview" not in ROLE_TOOL_EXPECTATIONS[UserRole.TECNICO]
+    definition = registry.TOOL_REGISTRY["customers.merge_preview"]
+    assert definition.tier == "default"
+    assert definition.read_only is True
+    assert definition.approval is registry.ApprovalClass.READ_ONLY
+    assert definition.justification == ""
+    assert "customers.merge_preview" not in registry.APPROVED_WRITE_ALLOWLIST
 
 
 def test_project_file_write_tools_are_allowed_to_admin_and_operator_only():

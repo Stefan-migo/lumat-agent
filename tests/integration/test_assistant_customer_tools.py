@@ -1,6 +1,7 @@
 """Runtime coverage for the approval-gated assistant customer write tools (S1, S2)."""
 
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import func, select
@@ -8,7 +9,19 @@ from sqlalchemy import func, select
 from app.chat.assistant.approval import consume_approval, issue_approval
 from app.chat.assistant.tools.registry import ToolValidationError, execute_tool, get_tool
 from app.db import SessionLocal
-from app.models import AuditLog, Customer
+from app.models import (
+    Appointment,
+    AuditLog,
+    Case,
+    Conversation,
+    Customer,
+    CustomerEquipment,
+    CustomerNote,
+    Memory,
+    MemoryType,
+    User,
+    UserRole,
+)
 from app.services import customers
 from app.services.prompts import load_assistant_config
 
@@ -618,3 +631,296 @@ def test_customer_lifecycle_tools_require_consumed_approval(migrated_db, tool, a
             execute_tool(session, tool, arguments, whitelist=_whitelist(), role="admin")
 
     assert _counts() == before
+
+
+# ---------------------------------------------------------------------------
+# S5 — customers.merge_preview, S6 — customers.merge
+# ---------------------------------------------------------------------------
+
+MERGE_PREVIEW = "customers.merge_preview"
+MERGE = "customers.merge"
+
+
+def _seed_merge_pair(*, tombstone: bool = False) -> tuple[int, int]:
+    with SessionLocal() as session:
+        first = customers.create_customer(
+            session,
+            "+56911111111",
+            name="Ana",
+            email="ana@example.com",
+            actor="oper",
+        )
+        second = customers.create_customer(
+            session,
+            "+56922222222",
+            name="Ana Duplicada",
+            email="otra@example.com",
+            comuna="Providencia",
+            address="Calle 2",
+            actor="oper",
+        )
+        session.flush()
+        # The first customer keeps more activity, so the service selects it as survivor.
+        for _ in range(5):
+            session.add(Conversation(customer_id=first.id, wa_phone=first.phone_e164))
+        loser_conversation = Conversation(customer_id=second.id, wa_phone=second.phone_e164)
+        session.add(loser_conversation)
+        session.flush()
+        loser_case = Case(
+            customer_id=second.id,
+            conversation_id=loser_conversation.id,
+            service="reparacion",
+            priority="media",
+            status="abierto",
+            summary="case",
+        )
+        session.add(loser_case)
+        session.flush()
+        technician = User(
+            username=f"merge-tool-{uuid4().hex}",
+            password_hash="unused",
+            role=UserRole.TECNICO,
+        )
+        session.add(technician)
+        session.flush()
+        session.add_all(
+            [
+                CustomerNote(customer_id=second.id, note="nota", author="oper"),
+                CustomerEquipment(customer_id=second.id, equipment_type="caldera"),
+                Appointment(
+                    customer_id=second.id,
+                    case_id=loser_case.id,
+                    service="reparacion",
+                    technician_id=technician.id,
+                    local_start=datetime(2026, 12, 1, 10),
+                    timezone="UTC",
+                    starts_at=datetime(2026, 12, 1, 10, tzinfo=timezone.utc),
+                    ends_at=datetime(2026, 12, 1, 11, tzinfo=timezone.utc),
+                    duration_minutes=60,
+                ),
+                Memory(
+                    entity_id=str(first.id),
+                    scope="customer",
+                    topic_key="preferencia",
+                    tipo=MemoryType.CUSTOMER_MEMO,
+                    titulo="Horario",
+                    contenido="Manana",
+                    embedding=[0.0] * 384,
+                ),
+                Memory(
+                    entity_id=str(second.id),
+                    scope="customer",
+                    topic_key="preferencia",
+                    tipo=MemoryType.CUSTOMER_MEMO,
+                    titulo="Horario",
+                    contenido="Tarde",
+                    embedding=[1.0] * 384,
+                ),
+            ]
+        )
+        session.flush()
+        if tombstone:
+            second.merged_into_customer_id = first.id
+            session.flush()
+        ids = (first.id, second.id)
+        session.commit()
+        return ids
+
+
+@pytest.mark.parametrize("role", ["admin", "operador"])
+def test_customer_merge_preview_returns_service_dict_without_changing_rows_or_audit(
+    migrated_db, role
+):
+    survivor_id, loser_id = _seed_merge_pair()
+    before = _counts()
+    with SessionLocal() as session:
+        before_second = session.get(Customer, loser_id)
+        before_merged_into = before_second.merged_into_customer_id
+        before_archived_at = before_second.archived_at
+        before_loser_conversations = session.scalar(
+            select(func.count(Conversation.id)).where(Conversation.customer_id == loser_id)
+        )
+        before_loser_cases = session.scalar(
+            select(func.count(Case.id)).where(Case.customer_id == loser_id)
+        )
+
+    with SessionLocal() as session:
+        result = execute_tool(
+            session,
+            MERGE_PREVIEW,
+            {"customer_id": survivor_id, "other_customer_id": loser_id},
+            whitelist=_whitelist(),
+            role=role,
+        )
+
+    assert result["status"] == "completed"
+    assert result["read_only"] is True
+    assert result["result"] == {
+        "survivor_id": survivor_id,
+        "loser_id": loser_id,
+        "moved": {
+            "conversations": 1,
+            "cases": 1,
+            "customer_notes": 1,
+            "customer_equipment": 1,
+            "appointments": 1,
+        },
+        "memory_conflicts": 1,
+        "scalar_conflicts": ["name", "email"],
+    }
+    assert _counts() == before
+    with SessionLocal() as session:
+        stored = session.get(Customer, loser_id)
+        assert stored.merged_into_customer_id is before_merged_into
+        assert stored.archived_at is before_archived_at
+        assert session.scalar(
+            select(func.count(Conversation.id)).where(Conversation.customer_id == loser_id)
+        ) == before_loser_conversations
+        assert session.scalar(
+            select(func.count(Case.id)).where(Case.customer_id == loser_id)
+        ) == before_loser_cases
+        assert session.scalars(
+            select(AuditLog).where(AuditLog.action == "customer.merged")
+        ).all() == []
+
+
+@pytest.mark.parametrize("role", ["admin", "operador"])
+def test_customer_merge_moves_activity_tombstones_loser_audits_and_returns_projection(
+    migrated_db, role
+):
+    survivor_id, loser_id = _seed_merge_pair()
+    before_customers, before_audits = _counts()
+
+    with SessionLocal() as session:
+        result = _execute(
+            session,
+            MERGE,
+            {"customer_id": survivor_id, "other_customer_id": loser_id},
+            role=role,
+        )
+        session.commit()
+
+    assert result["status"] == "completed"
+    assert result["read_only"] is False
+    assert result["result"] == {
+        "survivor": {
+            "id": survivor_id,
+            "name": "Ana",
+            "phone_e164": "+56911111111",
+            "state": "nuevo",
+            "consent_status": False,
+            "email": "ana@example.com",
+            "comuna": "Providencia",
+            "address": "Calle 2",
+            "archived_at": None,
+        },
+        "moved": {
+            "conversations": 1,
+            "cases": 1,
+            "customer_notes": 1,
+            "customer_equipment": 1,
+            "appointments": 1,
+        },
+    }
+    assert _counts() == (before_customers, before_audits + 1)
+    with SessionLocal() as session:
+        survivor = session.get(Customer, survivor_id)
+        loser = session.get(Customer, loser_id)
+        assert survivor.merged_into_customer_id is None
+        assert survivor.archived_at is None
+        assert (survivor.comuna, survivor.address) == ("Providencia", "Calle 2")
+        assert loser.merged_into_customer_id == survivor_id
+        assert loser.archived_at is not None
+        for model in (Conversation, Case, CustomerNote, CustomerEquipment, Appointment):
+            assert session.scalar(
+                select(func.count()).select_from(model).where(model.customer_id == loser_id)
+            ) == 0
+            assert session.scalar(
+                select(func.count()).select_from(model).where(model.customer_id == survivor_id)
+            ) >= 1
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "customer.merged")
+        ).all()
+        assert len(audits) == 1
+        audit = audits[0]
+        assert audit.actor == "assistant"
+        assert audit.entity == "customer"
+        assert audit.entity_id == str(survivor_id)
+        assert audit.after["survivor_id"] == survivor_id
+        assert audit.after["loser_id"] == loser_id
+        assert audit.after["moved"] == result["result"]["moved"]
+
+
+@pytest.mark.parametrize("tool", [MERGE_PREVIEW, MERGE])
+@pytest.mark.parametrize(
+    ("guard", "expected"),
+    [
+        ("missing", "customer not found"),
+        ("self", "cannot merge a customer into itself"),
+        ("tombstone", "cannot merge a customer tombstone"),
+    ],
+)
+def test_customer_merge_tools_reject_invalid_pair_without_changes(
+    migrated_db, tool, guard, expected
+):
+    survivor_id, loser_id = _seed_merge_pair(tombstone=guard == "tombstone")
+    if guard == "missing":
+        arguments = {"customer_id": survivor_id, "other_customer_id": 999999}
+    elif guard == "self":
+        arguments = {"customer_id": survivor_id, "other_customer_id": survivor_id}
+    else:
+        arguments = {"customer_id": survivor_id, "other_customer_id": loser_id}
+    before = _counts()
+    with SessionLocal() as session:
+        before_loser = session.get(Customer, loser_id)
+        before_tombstone = before_loser.merged_into_customer_id
+        before_archived_at = before_loser.archived_at
+        before_loser_cases = session.scalar(
+            select(func.count(Case.id)).where(Case.customer_id == loser_id)
+        )
+
+    with SessionLocal() as session:
+        with pytest.raises(ToolValidationError) as refused:
+            if tool == MERGE:
+                _execute(session, tool, arguments)
+            else:
+                execute_tool(
+                    session, tool, arguments, whitelist=_whitelist(), role="admin"
+                )
+
+    assert str(refused.value) == expected
+    assert _counts() == before
+    with SessionLocal() as session:
+        stored = session.get(Customer, loser_id)
+        assert stored.merged_into_customer_id is before_tombstone
+        assert stored.archived_at is before_archived_at
+        assert session.scalar(
+            select(func.count(Case.id)).where(Case.customer_id == loser_id)
+        ) == before_loser_cases
+        assert session.scalars(
+            select(AuditLog).where(AuditLog.action == "customer.merged")
+        ).all() == []
+
+
+def test_customer_merge_requires_consumed_approval(migrated_db):
+    survivor_id, loser_id = _seed_merge_pair()
+    before = _counts()
+
+    with SessionLocal() as session:
+        with pytest.raises(ToolValidationError, match="requires consumed exact approval"):
+            execute_tool(
+                session,
+                MERGE,
+                {"customer_id": survivor_id, "other_customer_id": loser_id},
+                whitelist=_whitelist(),
+                role="admin",
+            )
+
+    assert _counts() == before
+    with SessionLocal() as session:
+        loser = session.get(Customer, loser_id)
+        assert loser.merged_into_customer_id is None
+        assert loser.archived_at is None
+        assert session.scalars(
+            select(AuditLog).where(AuditLog.action == "customer.merged")
+        ).all() == []

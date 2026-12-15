@@ -542,6 +542,7 @@ _CANONICAL_ARGUMENT_SAMPLES = {
     "customers.set_state": {"customer_id": 1, "state": "contactado", "reason": "manual"},
     "customers.archive": {"customer_id": 1},
     "customers.unarchive": {"customer_id": 1},
+    "customers.merge": {"customer_id": 1, "other_customer_id": 2},
 }
 
 

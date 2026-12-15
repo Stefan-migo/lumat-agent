@@ -25,6 +25,8 @@ DEFAULT_TOOLS = {
     "customers.set_state",
     "customers.archive",
     "customers.unarchive",
+    "customers.merge_preview",
+    "customers.merge",
     "cases.list",
     "kb.retrieve",
     "kb.propose_document",

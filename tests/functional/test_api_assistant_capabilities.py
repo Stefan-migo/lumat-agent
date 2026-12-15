@@ -33,6 +33,8 @@ def test_capabilities_hides_tools_the_role_cannot_execute(client, make_user):
         "customers.set_state",
         "customers.archive",
         "customers.unarchive",
+        "customers.merge_preview",
+        "customers.merge",
         "kb.retrieve",
     } <= names
 
@@ -58,6 +60,8 @@ def test_technician_capabilities_exclude_every_business_read(client, make_user):
             "customers.set_state",
             "customers.archive",
             "customers.unarchive",
+            "customers.merge_preview",
+            "customers.merge",
             "cases.list",
             "dashboard.summary",
             "automation.create_rule",

@@ -145,6 +145,12 @@ class CustomerIdArgs(BaseModel):
     customer_id: int = Field(gt=0)
 
 
+class CustomerMergeArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    customer_id: int = Field(gt=0)
+    other_customer_id: int = Field(gt=0)
+
+
 class KbArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     query: str = Field(min_length=1, max_length=500)
@@ -816,6 +822,28 @@ def _unarchive_customer(session, args: CustomerIdArgs):
     if hasattr(session, "flush"):
         session.flush()
     return {"customer_id": customer.id, "archived_at": _customer_projection(customer)["archived_at"]}
+
+
+def _merge_preview_customer(session, args: CustomerMergeArgs):
+    first = _customer_or_validation_error(session, args.customer_id)
+    second = _customer_or_validation_error(session, args.other_customer_id)
+    try:
+        return customers.preview_customer_merge(session, first, second)
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+
+
+def _merge_customer(session, args: CustomerMergeArgs):
+    first = _customer_or_validation_error(session, args.customer_id)
+    second = _customer_or_validation_error(session, args.other_customer_id)
+    try:
+        preview = customers.preview_customer_merge(session, first, second)
+        survivor = customers.merge_customers(session, first, second, actor="assistant")
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    if hasattr(session, "flush"):
+        session.flush()
+    return {"survivor": _customer_projection(survivor), "moved": preview["moved"]}
 
 
 def _operational_history(session, args: OperationalHistoryArgs):
@@ -1773,6 +1801,24 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         approval=ApprovalClass.APPROVED_WRITE,
         justification="Restores an archived customer record every operator can see.",
     ),
+    "customers.merge_preview": ToolDefinition(
+        "customers.merge_preview",
+        CustomerMergeArgs,
+        True,
+        _merge_preview_customer,
+        "Preview merging one customer into another: returns the survivor, moved activity counts, memory conflicts, and scalar conflicts without changing data.",
+        tier="default",
+    ),
+    "customers.merge": ToolDefinition(
+        "customers.merge",
+        CustomerMergeArgs,
+        False,
+        _merge_customer,
+        "Merge one customer into another, moving activity, notes, equipment, visits, cases, conversations, and memories. The loser becomes a tombstone and leaves every list.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Merges one customer into another: the loser becomes a tombstone and leaves every list.",
+    ),
     "cases.list": ToolDefinition("cases.list", CasesArgs, True, _open_cases, "List open cases.", tier="default"),
     # Embedding is local (fastembed/ONNX, CPU-bound), not network I/O; cold model load is unbounded.
     "kb.retrieve": ToolDefinition("kb.retrieve", KbArgs, True, _retrieve_kb, "Retrieve grounded knowledge-base results.", tier="default", external_io=True),
@@ -1999,6 +2045,8 @@ ROLE_TOOL_ALLOWLIST: dict[str, frozenset[UserRole]] = {
     "customers.set_state": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "customers.archive": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "customers.unarchive": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "customers.merge_preview": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "customers.merge": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "cases.list": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "kb.retrieve": frozenset({UserRole.ADMIN, UserRole.OPERADOR, UserRole.TECNICO}),
     "kb.propose_document": frozenset({UserRole.ADMIN}),

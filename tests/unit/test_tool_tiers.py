@@ -14,6 +14,8 @@ DEFAULT_TOOLS = {
     "customers.set_state",
     "customers.archive",
     "customers.unarchive",
+    "customers.merge_preview",
+    "customers.merge",
     "conversations.search",
     "conversations.list",
     "appointments.upcoming",
@@ -103,6 +105,11 @@ EXPECTED_APPROVAL_TABLE = {
     "customers.unarchive": {
         "class": "approved_write",
         "justification": "Restores an archived customer record every operator can see.",
+    },
+    "customers.merge_preview": {"class": "read_only", "justification": ""},
+    "customers.merge": {
+        "class": "approved_write",
+        "justification": "Merges one customer into another: the loser becomes a tombstone and leaves every list.",
     },
     "cases.list": {"class": "read_only", "justification": ""},
     "kb.retrieve": {"class": "read_only", "justification": ""},
