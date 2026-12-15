@@ -7,7 +7,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
 
@@ -31,6 +31,10 @@ class RealtimeEnvelope(BaseModel):
     type: Literal["message", "conversation", "activity", "snapshot", "notification", "sidebar"]
     conversation_id: int | None = None
     data: Any
+    # Delivery-only: the publisher routes this envelope to one operator's
+    # connections, and Field(exclude=True) keeps it out of every serialized
+    # frame, so the wire contract stays byte-identical.
+    recipient: int | None = Field(default=None, exclude=True)
 
 
 def validate_activity_event(event: str) -> str:
@@ -81,8 +85,11 @@ def stage_event(
     type: str,
     data: Any,
     conversation_id: int | None = None,
+    recipient: int | None = None,
 ) -> RealtimeEnvelope:
-    envelope = RealtimeEnvelope(type=type, conversation_id=conversation_id, data=data)
+    envelope = RealtimeEnvelope(
+        type=type, conversation_id=conversation_id, data=data, recipient=recipient
+    )
     session.info.setdefault(_STAGED_EVENTS_KEY, []).append(envelope)
     return envelope
 
@@ -106,6 +113,7 @@ def dispatch_staged_events(session: Session) -> None:
 class Subscriber:
     queue: asyncio.Queue[RealtimeEnvelope]
     conversation_id: int | None
+    operator_id: int | None
     _publisher: "RealtimePublisher"
     closed: bool = False
 
@@ -132,9 +140,11 @@ class RealtimePublisher:
     def subscriber_count(self) -> int:
         return len(self._subscribers)
 
-    async def subscribe(self, *, conversation_id: int | None = None) -> Subscriber:
+    async def subscribe(
+        self, *, conversation_id: int | None = None, operator_id: int | None = None
+    ) -> Subscriber:
         subscriber = Subscriber(
-            asyncio.Queue(maxsize=self.queue_size), conversation_id, self
+            asyncio.Queue(maxsize=self.queue_size), conversation_id, operator_id, self
         )
         self._subscribers.append(subscriber)
         return subscriber
@@ -146,6 +156,11 @@ class RealtimePublisher:
 
     async def publish(self, envelope: RealtimeEnvelope) -> None:
         for subscriber in tuple(self._subscribers):
+            if (
+                envelope.recipient is not None
+                and subscriber.operator_id != envelope.recipient
+            ):
+                continue
             if (
                 subscriber.conversation_id is not None
                 and subscriber.conversation_id != envelope.conversation_id

@@ -66,7 +66,7 @@ def upload_project_file(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     session.commit()
-    publish_sidebar_change("files", slug)
+    publish_sidebar_change("files", slug, recipient=current.id)
     return {"file": to_project_file_dict(row)}
 
 
@@ -95,7 +95,7 @@ def remove_project_file(
     if not removed:
         raise HTTPException(status_code=404, detail="file not found")
     session.commit()
-    publish_sidebar_change("files", slug)
+    publish_sidebar_change("files", slug, recipient=current.id)
 
 
 @router.patch("/projects/{slug}/files/{file_id}")
@@ -114,7 +114,7 @@ def update_project_file(
     if row is None:
         raise HTTPException(status_code=404, detail="file not found")
     session.commit()
-    publish_sidebar_change("files", slug)
+    publish_sidebar_change("files", slug, recipient=current.id)
     return {"file": to_project_file_dict(row)}
 
 
@@ -155,7 +155,7 @@ def add_project_folder(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     session.commit()
-    publish_sidebar_change("files", slug)
+    publish_sidebar_change("files", slug, recipient=current.id)
     return {"folder": to_project_folder_dict(row)}
 
 
@@ -175,7 +175,7 @@ def update_project_folder(
     if row is None:
         raise HTTPException(status_code=404, detail="folder not found")
     session.commit()
-    publish_sidebar_change("files", slug)
+    publish_sidebar_change("files", slug, recipient=current.id)
     return {"folder": to_project_folder_dict(row)}
 
 
@@ -194,4 +194,4 @@ def remove_project_folder(
     if removed is None:
         raise HTTPException(status_code=404, detail="folder not found")
     session.commit()
-    publish_sidebar_change("files", slug)
+    publish_sidebar_change("files", slug, recipient=current.id)
