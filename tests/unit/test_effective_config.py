@@ -20,6 +20,8 @@ DEFAULT_TOOLS = {
     "conversations.list",
     "appointments.upcoming",
     "customers.operational_history",
+    "customers.create",
+    "customers.update",
     "cases.list",
     "kb.retrieve",
     "kb.propose_document",

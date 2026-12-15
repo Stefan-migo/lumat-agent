@@ -36,6 +36,8 @@ ARGUMENT_FIXTURES: dict[str, dict[str, Any]] = {
     "conversations.list": {"query": None, "limit": 1},
     "appointments.upcoming": {"limit": 1},
     "customers.operational_history": {"customer_id": 1, "limit": 1},
+    "customers.create": {"phone": "+56912345678", "name": "probe"},
+    "customers.update": {"customer_id": 1, "name": "probe"},
     "cases.list": {"limit": 1},
     "kb.retrieve": {"query": "probe", "top_k": 1},
     "kb.propose_document": {"title": "probe document", "content": "probe content", "visibility": "internal"},

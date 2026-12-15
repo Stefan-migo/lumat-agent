@@ -83,6 +83,17 @@ def test_settings_read_is_admin_only_read_only_default_tool():
     assert not registry.SettingsReadArgs.model_fields["key"].is_required()
 
 
+def test_customer_write_tools_are_allowed_to_admin_and_operator_only():
+    for name in ("customers.create", "customers.update"):
+        assert registry.ROLE_TOOL_ALLOWLIST[name] == frozenset({UserRole.ADMIN, UserRole.OPERADOR})
+        assert name not in ROLE_TOOL_EXPECTATIONS[UserRole.TECNICO]
+        definition = registry.TOOL_REGISTRY[name]
+        assert definition.tier == "default"
+        assert definition.read_only is False
+        assert definition.approval is registry.ApprovalClass.APPROVED_WRITE
+        assert definition.justification.strip()
+
+
 def test_project_file_write_tools_are_allowed_to_admin_and_operator_only():
     for name in ("project_file.save", "project_file.update"):
         assert registry.ROLE_TOOL_ALLOWLIST[name] == frozenset({UserRole.ADMIN, UserRole.OPERADOR})

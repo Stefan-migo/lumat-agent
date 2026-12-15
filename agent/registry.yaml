@@ -79,6 +79,8 @@ assistant:
     - appointments.upcoming
     - cases.list
     - customers.operational_history
+    - customers.create
+    - customers.update
     - kb.retrieve
     - kb.propose_document
     - chatbot.simulate

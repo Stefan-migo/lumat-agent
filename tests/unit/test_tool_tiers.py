@@ -9,6 +9,8 @@ DEFAULT_TOOLS = {
     "customers.search",
     "customers.list",
     "customers.operational_history",
+    "customers.create",
+    "customers.update",
     "conversations.search",
     "conversations.list",
     "appointments.upcoming",
@@ -79,6 +81,14 @@ EXPECTED_APPROVAL_TABLE = {
     "conversations.list": {"class": "read_only", "justification": ""},
     "appointments.upcoming": {"class": "read_only", "justification": ""},
     "customers.operational_history": {"class": "read_only", "justification": ""},
+    "customers.create": {
+        "class": "approved_write",
+        "justification": "Creates a customer record every operator can see.",
+    },
+    "customers.update": {
+        "class": "approved_write",
+        "justification": "Changes the profile of a customer every operator can see.",
+    },
     "cases.list": {"class": "read_only", "justification": ""},
     "kb.retrieve": {"class": "read_only", "justification": ""},
     "kb.propose_document": {

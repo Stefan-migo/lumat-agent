@@ -100,6 +100,30 @@ class OperationalHistoryArgs(BaseModel):
     limit: int = Field(default=10, ge=1, le=MAX_ITEMS)
 
 
+class CustomerCreateArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    phone: str = Field(max_length=40)
+    name: str | None = Field(default=None, max_length=200)
+    email: str | None = Field(default=None, max_length=200)
+    comuna: str | None = Field(default=None, max_length=100)
+    address: str | None = Field(default=None, max_length=2000)
+
+
+class CustomerUpdateArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    customer_id: int = Field(gt=0)
+    name: str | None = Field(default=None, max_length=200)
+    email: str | None = Field(default=None, max_length=200)
+    comuna: str | None = Field(default=None, max_length=100)
+    address: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def require_profile_field(self):
+        if not (self.model_fields_set & {"name", "email", "comuna", "address"}):
+            raise ValueError("at least one profile field is required")
+        return self
+
+
 class KbArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     query: str = Field(min_length=1, max_length=500)
@@ -647,6 +671,80 @@ def _appointment_projection(appointment):
 
 def _open_cases(session, args: CasesArgs):
     return [case for case, _customer in cases.list_open_cases(session, args.limit)]
+
+
+def _customer_projection(customer) -> dict:
+    state = getattr(customer, "state", None)
+    archived_at = getattr(customer, "archived_at", None)
+    return {
+        "id": customer.id,
+        "name": customer.name,
+        "phone_e164": customer.phone_e164,
+        "state": state.value if isinstance(state, Enum) else state,
+        "consent_status": customer.consent_status,
+        "email": customer.email,
+        "comuna": customer.comuna,
+        "address": customer.address,
+        "archived_at": archived_at.isoformat() if isinstance(archived_at, datetime) else archived_at,
+    }
+
+
+_CUSTOMER_PROFILE_FIELDS = ("name", "email", "comuna", "address")
+
+
+def _create_customer(session, args: CustomerCreateArgs):
+    try:
+        customer = customers.create_customer(
+            session,
+            args.phone,
+            name=args.name,
+            email=args.email,
+            comuna=args.comuna,
+            address=args.address,
+            actor="assistant",
+        )
+    except customers.PhoneAlreadyExists as exc:
+        raise ToolValidationError(f"phone already belongs to customer {exc.customer_id}") from exc
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    return _customer_projection(customer)
+
+
+def _update_customer(session, args: CustomerUpdateArgs):
+    from app.services.audit import record_audit
+
+    customer = session.get(customers.Customer, args.customer_id)
+    if customer is None:
+        raise ToolValidationError("customer not found")
+    provided = args.model_fields_set
+    changes = {
+        field: getattr(args, field)
+        for field in _CUSTOMER_PROFILE_FIELDS
+        if field in provided
+    }
+    if any(value is not None and not value.strip() for value in changes.values()):
+        raise ToolValidationError("profile fields cannot be empty")
+    before = {
+        field: getattr(customer, field)
+        for field, value in changes.items()
+        if value is not None and getattr(customer, field) != value
+    }
+    after = {field: changes[field] for field in before}
+    if changes:
+        customers.update_captured_data(session, customer, **changes)
+    if before:
+        record_audit(
+            session,
+            actor="assistant",
+            action="customer.profile_updated",
+            entity="customer",
+            entity_id=str(customer.id),
+            before=before,
+            after=after,
+        )
+    if hasattr(session, "flush"):
+        session.flush()
+    return _customer_projection(customer)
 
 
 def _operational_history(session, args: OperationalHistoryArgs):
@@ -1554,6 +1652,26 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
     "conversations.list": ToolDefinition("conversations.list", QueryArgs, True, _search_conversations, "List panel conversations.", tier="default"),
     "appointments.upcoming": ToolDefinition("appointments.upcoming", AppointmentArgs, True, _upcoming_appointments, "List upcoming appointments.", tier="default"),
     "customers.operational_history": ToolDefinition("customers.operational_history", OperationalHistoryArgs, True, _operational_history, "Read one customer's cases (including closed) and appointments (including past).", tier="default"),
+    "customers.create": ToolDefinition(
+        "customers.create",
+        CustomerCreateArgs,
+        False,
+        _create_customer,
+        "Create a customer record from a phone number. Rejects a phone already in use and returns the created record.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Creates a customer record every operator can see.",
+    ),
+    "customers.update": ToolDefinition(
+        "customers.update",
+        CustomerUpdateArgs,
+        False,
+        _update_customer,
+        "Update a customer's profile fields (name, email, comuna, address). Only the provided fields are written; blank values are rejected.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Changes the profile of a customer every operator can see.",
+    ),
     "cases.list": ToolDefinition("cases.list", CasesArgs, True, _open_cases, "List open cases.", tier="default"),
     # Embedding is local (fastembed/ONNX, CPU-bound), not network I/O; cold model load is unbounded.
     "kb.retrieve": ToolDefinition("kb.retrieve", KbArgs, True, _retrieve_kb, "Retrieve grounded knowledge-base results.", tier="default", external_io=True),
@@ -1775,6 +1893,8 @@ ROLE_TOOL_ALLOWLIST: dict[str, frozenset[UserRole]] = {
     "conversations.list": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "appointments.upcoming": frozenset({UserRole.ADMIN, UserRole.OPERADOR, UserRole.TECNICO}),
     "customers.operational_history": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "customers.create": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "customers.update": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "cases.list": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "kb.retrieve": frozenset({UserRole.ADMIN, UserRole.OPERADOR, UserRole.TECNICO}),
     "kb.propose_document": frozenset({UserRole.ADMIN}),

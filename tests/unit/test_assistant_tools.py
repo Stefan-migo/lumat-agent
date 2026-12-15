@@ -752,6 +752,131 @@ def test_customer_search_tools_project_only_public_fields(monkeypatch, tool_name
     assert not forbidden.intersection(result[0])
 
 
+def test_customer_write_tools_are_typed_approved_default_writes():
+    from app.chat.assistant.tools.registry import APPROVED_WRITE_ALLOWLIST, ApprovalClass
+
+    expected = {
+        "customers.create": {"phone"},
+        "customers.update": {"customer_id"},
+    }
+    for name, required in expected.items():
+        assert name in tool_schemas()
+        tool = get_tool(name)
+        assert tool.tier == "default"
+        assert tool.read_only is False
+        assert tool.approval is ApprovalClass.APPROVED_WRITE
+        assert tool.justification.strip()
+        assert name in APPROVED_WRITE_ALLOWLIST
+        assert required <= set(tool.schema()["properties"])
+        assert set(tool.schema().get("required", [])) == required
+
+
+def test_customer_create_args_require_phone_and_forbid_extra_fields():
+    tool = get_tool("customers.create")
+    with pytest.raises(ValueError):
+        tool.args_model.model_validate({})
+    with pytest.raises(ValueError):
+        tool.args_model.model_validate({"phone": "+56912345678", "extra": True})
+    assert tool.args_model.model_validate({"phone": "+56912345678"}).phone == "+56912345678"
+
+
+def test_customer_update_args_require_customer_id_and_a_profile_field():
+    tool = get_tool("customers.update")
+    for payload in (
+        {"customer_id": 1},
+        {"name": "Ana"},
+        {"customer_id": 0, "name": "Ana"},
+        {"customer_id": 1, "name": "Ana", "extra": True},
+    ):
+        with pytest.raises(ValueError):
+            tool.args_model.model_validate(payload)
+
+    explicit_none = tool.args_model.model_validate({"customer_id": 1, "name": None})
+    assert explicit_none.model_fields_set == {"customer_id", "name"}
+
+
+def test_customer_update_handler_writes_only_provided_fields_and_audits_changes(monkeypatch):
+    customer = SimpleNamespace(
+        id=7,
+        name="Ana",
+        email="old@example.com",
+        comuna="Santiago",
+        address="Calle 1",
+        phone_e164="+56911112222",
+        state="nuevo",
+        consent_status=False,
+        archived_at=None,
+    )
+
+    class Session:
+        def get(self, _model, key):
+            assert key == 7
+            return customer
+
+        def flush(self):
+            pass
+
+    updates = []
+    audits = []
+
+    def fake_update(_session, row, **kwargs):
+        updates.append(kwargs)
+        for field, value in kwargs.items():
+            if value is not None:
+                setattr(row, field, value)
+        return row
+
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.customers.update_captured_data",
+        fake_update,
+    )
+    monkeypatch.setattr(
+        "app.services.audit.record_audit",
+        lambda *args, **kwargs: audits.append(kwargs),
+    )
+
+    tool = get_tool("customers.update")
+    parsed = tool.args_model.model_validate(
+        {"customer_id": 7, "name": "Ana Nueva", "comuna": None}
+    )
+    result = tool.handler(Session(), parsed)
+
+    assert updates == [{"name": "Ana Nueva", "comuna": None}]
+    assert audits == [{
+        "actor": "assistant",
+        "action": "customer.profile_updated",
+        "entity": "customer",
+        "entity_id": "7",
+        "before": {"name": "Ana"},
+        "after": {"name": "Ana Nueva"},
+    }]
+    assert result == {
+        "id": 7,
+        "name": "Ana Nueva",
+        "phone_e164": "+56911112222",
+        "state": "nuevo",
+        "consent_status": False,
+        "email": "old@example.com",
+        "comuna": "Santiago",
+        "address": "Calle 1",
+        "archived_at": None,
+    }
+
+
+def test_customer_create_handler_maps_duplicate_phone_to_a_readable_error(monkeypatch):
+    tool = get_tool("customers.create")
+
+    def duplicate(*_args, **_kwargs):
+        raise __import__("app.services.customers", fromlist=["PhoneAlreadyExists"]).PhoneAlreadyExists(42)
+
+    monkeypatch.setattr("app.chat.assistant.tools.registry.customers.create_customer", duplicate)
+
+    with pytest.raises(ToolValidationError) as refused:
+        tool.handler(SimpleNamespace(), tool.args_model.model_validate({"phone": "+56911112222"}))
+
+    assert "42" in str(refused.value)
+
+
 def test_registry_exposes_the_single_url_reader_as_a_read_only_tool():
     schemas = tool_schemas()
     assert "web.fetch" in schemas
