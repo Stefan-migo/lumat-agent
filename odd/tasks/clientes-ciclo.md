@@ -117,7 +117,7 @@ suman estas tools: el catálogo del MCP sigue en sus 17.
 T1 | S1, S2 | writer | 3dbce3092
 T2 | S3, S4 | writer | 9ad6ac4a4
 T3 | S5, S6 | writer | efddc4acb
-T4 | S7 | verify | —
+T4 | S7 | verify | (cierre en el commit de esta línea)
 
 ## Log
 
@@ -155,5 +155,7 @@ pyproject.toml ya trae addopts=\"-q\": no sumar otro -q (suprime el resumen); us
 L2: Selección del owner: "Clientes: ciclo de vida de ficha — tools para crear/editar cliente, cambiar estado, archivar/restaurar y fusionar con otro (merge-preview + merge ya existen en backend; caso real Marcela Fuentes duplicada)."
 
 L3: Consentimiento de worktree y alcance: "Slice completo Clientes (6-7 tools) en una ficha — Una feature, dos slices: S1 customers.create, customers.update, customers.set_state, customers.archive, customers.unarchive; S2 customers.merge_preview + customers.merge (con preview obligatorio). Todas write con aprobación, admin+operador." Worktree `../lumat-agent-odd-clientes-ciclo`, rama `odd/clientes-ciclo` desde `origin/main` 97253d647.
+
+L5: Cierre (15-12-2026). Verify independiente (mxotze4h-5-8509): PASS en S1-S7. Suite completa (`pytest tests/` con el env de test DB del repo principal): 5300 passed, exit 0. Native review RDD (lineage review-fc0fbef17823d093, 4 lentes, high risk por escalación item 1): aprobada y acknowledgeada; autoridad quemada. Finding advisory no bloqueantes: R2-001 (CustomerSetStateArgs re-enumera CustomerState en vez de derivarlo del enum), R2-002 (la descripción de customers.update no dice que null explícito es no-op), R2-003 (docstring de tests/integration/test_assistant_customer_tools.py dice S1-S2 y cubre S1-S6). No bloquean ni reabren el review; quedan como trabajo posterior. Nota de entorno: `scripts/test.sh full` exige `infra/.env` en el worktree (no se copia por política); el full se corrió con `eval "$(../lumat-agent/infra/test-db.sh env)" && .venv/bin/python -m pytest tests/`.
 
 L4: Brief de exploración (verificado en el worktree sobre origin/main 97253d647): patrón de escritura `settings.update` (registry.py:782, APPROVED_WRITE con `validate_execution` sobre `{"tool", "arguments"}`), `_plain` (registry.py:539) trunca dicts a 20 claves y listas a 20 items, `execute_tool` (registry.py:1780) despacha handlers como `(session, parsed)` y convierte excepciones en `status=error` salvo `ToolValidationError`. Servicios: `create_customer` (app/services/customers.py:186), `set_customer_state` (:231), `preview_customer_merge` (:361), `merge_customers` (:400, audita `customer.merged`), `archive_customer` (:871), `unarchive_customer` (:887), `update_captured_data` (:1079). Rutas espejo en app/panel/api/routes/clients.py:194-405. `CustomerState` en app/models.py:65 con 8 valores. Listas pinneadas relevadas: tests/unit/test_tool_tiers.py:7,44,73, tests/unit/test_effective_config.py:15,52,62, tests/unit/test_assistant_tool_roles.py:12, tests/functional/test_api_assistant_capabilities.py:108, tests/unit/test_assistant_tool_loop.py:765, scripts/probe_assistant_tools.py:31, agent/registry.yaml:74-115, agent/skills/assistant/tools.md.
