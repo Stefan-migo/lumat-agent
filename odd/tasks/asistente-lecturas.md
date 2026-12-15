@@ -70,9 +70,9 @@ siguen verdes.
 
 ## Tasks
 
-T1 | S1, S3 | cases.list proyección + tests | —
-T2 | S2, S3 | memory.read customer proyección + tests | —
-T3 | S3 | docs (skills, openspec) + cierre | —
+T1 | S1, S3 | cases.list proyección + tests | 7f00392c4
+T2 | S2, S3 | memory.read customer proyección + tests | 7f00392c4
+T3 | S3 | docs (skills, openspec) + cierre | 9a1be4bb0
 
 ## Log
 
@@ -484,5 +484,7 @@ No interpretes esta autorización como permiso para publicar, mergear, desplegar
 El objetivo es construir capacidades operativas de negocio seguras, reutilizables y coherentes entre Lumat, su asistente y su futuro catálogo ampliado de MCP."
 
 L2: Consentimiento de worktree Slice 0: "Sí, crear worktree y ejecutar Slice 0 — Ficha ODD del Slice 0 + trabajo: medir respuestas efectivas (asistente y MCP), reemplazar el volcado ORM por proyecciones explícitas en cases.list y memory.read (sin embedding/bundle/campos técnicos), documentar campos eliminados y consumidores, tests de presupuesto/privacidad/compatibilidad MCP y de no-fuga de columnas futuras. Sin herramientas nuevas." Worktree ../lumat-agent-odd-asistente-lecturas, rama odd/asistente-lecturas, base origin/main 04fce3c1c.
+
+L4: Verificación (16-12-2026): tests nuevos 5/5 RED→GREEN (tests/unit/test_assistant_read_projections.py). `bash scripts/test.sh quick` exit 0. Suite focalizada con DB (asistente, memoria, MCP, aislamiento): 585 passed. Un test existente (test_memory_read_is_bounded_and_uses_memory_service) fabricaba filas con sólo id/topic_key; se actualizó el fixture a la forma del digest sin cambiar su aserción.
 
 L3: Brief de exploración (worktree sobre 04fce3c1c): `_open_cases` (registry.py:699-700) devuelve filas `Case` que `_plain` (:590-603) serializa a 23 columnas (incluido `bundle`; `_plain` corta listas/dicts a 20). `_read_memory` (:1072-1142) en customer y rama fallback devuelve filas `Memory` -> 22 columnas, con `embedding` recortado a 20 floats. `own` devuelve digest de 12 claves con `contenido[:500]` y `personal` 6 claves. MCP: adaptador devuelve el dict tal cual y `server._tools_call` aplica `cap_payload` (32 KiB, recorte por filas si excede). Ningún test pinea campos de `cases.list` ni de `memory.read` customer (sólo ids/longitudes); `openspec/specs/assistant-tools/spec.md:31` (AT-8) y `openspec/specs/memory/spec.md:52` (MEM-3) prometían "full projection" y este slice los reemplaza por proyección explícita.
