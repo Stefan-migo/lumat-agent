@@ -10,7 +10,8 @@ use the exact argument shape the catalog gives you.
   `project.merge`) are enabled by default too, but a project or thread policy can
   turn them off — a disabled or role-denied tool is absent from your catalog.
 - Write and destructive tools (`kb.propose_document`, `settings.update`, `settings.revert`,
-  `customers.create`, `customers.update`, `automation.create_rule`,
+  `customers.create`, `customers.update`, `customers.set_state`, `customers.archive`,
+  `customers.unarchive`, `automation.create_rule`,
   `project.create|rename|archive|merge`) require an explicit owner approval of the exact plan
   before they run. Propose the precise arguments; a paraphrase is not an approval.
 - `customers.create` creates a ficha from a required `phone` (optionally `name`, `email`,
@@ -21,6 +22,14 @@ use the exact argument shape the catalog gives you.
   `address`. Only the fields you send are written; explicit `null` never clears a field, and
   blank or whitespace-only values are refused (`profile fields cannot be empty`). Only fields
   that actually changed are audited.
+- `customers.set_state` takes `customer_id`, a `state` among `nuevo`, `contactado`,
+  `pendiente`, `agendado`, `en_evaluacion`, `finalizado`, `cancelado`, `postventa`, and an
+  optional bounded `reason`. Invalid transitions and closing with open cases or booked visits
+  are refused with the service message; it returns `{"customer_id", "state"}`.
+- `customers.archive` takes `customer_id` and returns `{"customer_id", "archived_at"}`.
+  Archiving twice keeps the first timestamp and writes one audit row.
+- `customers.unarchive` takes `customer_id` and returns `{"customer_id", "archived_at": null}`.
+  Unarchiving an active customer changes nothing.
 - `settings.update` changes a live DB-backed chatbot setting. Its assistant-writable keys
   include `tone.style`, `messages.*`, `hours.*`, `scope_rules`, `chat.conduct`,
   `capture.questions`, `messages.templates`, `reply.texts`, `persona.texts`,

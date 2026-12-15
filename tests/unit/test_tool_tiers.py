@@ -11,6 +11,9 @@ DEFAULT_TOOLS = {
     "customers.operational_history",
     "customers.create",
     "customers.update",
+    "customers.set_state",
+    "customers.archive",
+    "customers.unarchive",
     "conversations.search",
     "conversations.list",
     "appointments.upcoming",
@@ -88,6 +91,18 @@ EXPECTED_APPROVAL_TABLE = {
     "customers.update": {
         "class": "approved_write",
         "justification": "Changes the profile of a customer every operator can see.",
+    },
+    "customers.set_state": {
+        "class": "approved_write",
+        "justification": "Changes the lifecycle state of a customer every operator can see.",
+    },
+    "customers.archive": {
+        "class": "approved_write",
+        "justification": "Archives a customer record every operator can see.",
+    },
+    "customers.unarchive": {
+        "class": "approved_write",
+        "justification": "Restores an archived customer record every operator can see.",
     },
     "cases.list": {"class": "read_only", "justification": ""},
     "kb.retrieve": {"class": "read_only", "justification": ""},

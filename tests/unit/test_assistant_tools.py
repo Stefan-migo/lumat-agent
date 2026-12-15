@@ -758,6 +758,9 @@ def test_customer_write_tools_are_typed_approved_default_writes():
     expected = {
         "customers.create": {"phone"},
         "customers.update": {"customer_id"},
+        "customers.set_state": {"customer_id", "state"},
+        "customers.archive": {"customer_id"},
+        "customers.unarchive": {"customer_id"},
     }
     for name, required in expected.items():
         assert name in tool_schemas()
@@ -875,6 +878,184 @@ def test_customer_create_handler_maps_duplicate_phone_to_a_readable_error(monkey
         tool.handler(SimpleNamespace(), tool.args_model.model_validate({"phone": "+56911112222"}))
 
     assert "42" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "nuevo", "contactado", "pendiente", "agendado",
+        "en_evaluacion", "finalizado", "cancelado", "postventa",
+    ],
+)
+def test_customer_set_state_accepts_every_customer_state(state):
+    tool = get_tool("customers.set_state")
+    parsed = tool.args_model.model_validate({"customer_id": 1, "state": state})
+    assert (parsed.customer_id, parsed.state, parsed.reason) == (1, state, None)
+
+
+def test_customer_lifecycle_args_are_strict_and_bounded():
+    set_tool = get_tool("customers.set_state")
+    parsed = set_tool.args_model.model_validate(
+        {"customer_id": 7, "state": "agendado", "reason": "visita confirmada"}
+    )
+    assert (parsed.customer_id, parsed.state, parsed.reason) == (7, "agendado", "visita confirmada")
+    for payload in (
+        {"customer_id": 1},
+        {"customer_id": 1, "state": "desconocido"},
+        {"customer_id": 0, "state": "nuevo"},
+        {"customer_id": 1, "state": "nuevo", "reason": "x" * 501},
+        {"customer_id": 1, "state": "nuevo", "extra": True},
+    ):
+        with pytest.raises(ValueError):
+            set_tool.args_model.model_validate(payload)
+
+    for tool_name in ("customers.archive", "customers.unarchive"):
+        tool = get_tool(tool_name)
+        assert tool.args_model.model_validate({"customer_id": 1}).customer_id == 1
+        for payload in ({}, {"customer_id": 0}, {"customer_id": 1, "extra": True}):
+            with pytest.raises(ValueError):
+                tool.args_model.model_validate(payload)
+
+
+def test_customer_set_state_handler_delegates_and_returns_resulting_state(monkeypatch):
+    from app.models import CustomerState
+
+    customer = SimpleNamespace(id=7, state="nuevo")
+    calls = []
+
+    class Session:
+        def get(self, _model, key):
+            assert key == 7
+            return customer
+
+        def flush(self):
+            pass
+
+    def fake_set_state(_session, row, new_state, *, actor, reason):
+        calls.append((row.id, new_state, actor, reason))
+        row.state = new_state
+        return row
+
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.customers.set_customer_state",
+        fake_set_state,
+    )
+    tool = get_tool("customers.set_state")
+    parsed = tool.args_model.model_validate(
+        {"customer_id": 7, "state": "contactado", "reason": "llamada"}
+    )
+    result = tool.handler(Session(), parsed)
+
+    assert calls == [(7, CustomerState.CONTACTADO, "assistant", "llamada")]
+    assert result == {"customer_id": 7, "state": "contactado"}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "InvalidStateTransition",
+        "ValueError",
+    ],
+)
+def test_customer_set_state_handler_preserves_service_error_message(monkeypatch, error):
+    customer = SimpleNamespace(id=7, state="nuevo")
+    session = SimpleNamespace(get=lambda _model, _key: customer)
+    service_customers = __import__("app.services.customers", fromlist=["InvalidStateTransition"])
+    raised = (
+        service_customers.InvalidStateTransition("invalid customer transition nuevo -> postventa")
+        if error == "InvalidStateTransition"
+        else ValueError(
+            "No se puede cerrar el cliente mientras existan casos abiertos o visitas reservadas sin resolver."
+        )
+    )
+    tool = get_tool("customers.set_state")
+
+    def refuse(*_args, **_kwargs):
+        raise raised
+
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.customers.set_customer_state",
+        refuse,
+    )
+    with pytest.raises(ToolValidationError) as refused:
+        tool.handler(session, tool.args_model.model_validate({"customer_id": 7, "state": "finalizado"}))
+
+    assert str(refused.value) == str(raised)
+
+
+def test_customer_archive_and_unarchive_handlers_delegate_and_return_archived_at(monkeypatch):
+    archived_at = datetime(2026, 12, 15, 12, 30, tzinfo=timezone.utc)
+    customer = SimpleNamespace(
+        id=7,
+        name="Ana",
+        phone_e164="+56911112222",
+        state="nuevo",
+        consent_status=False,
+        email=None,
+        comuna=None,
+        address=None,
+        archived_at=None,
+    )
+    calls = []
+
+    class Session:
+        def get(self, _model, key):
+            assert key == 7
+            return customer
+
+        def flush(self):
+            pass
+
+    def fake_archive(_session, row, *, actor):
+        calls.append(("archive", actor))
+        row.archived_at = archived_at
+        return row
+
+    def fake_unarchive(_session, row, *, actor):
+        calls.append(("unarchive", actor))
+        row.archived_at = None
+        return row
+
+    monkeypatch.setattr("app.chat.assistant.tools.registry.customers.archive_customer", fake_archive)
+    monkeypatch.setattr("app.chat.assistant.tools.registry.customers.unarchive_customer", fake_unarchive)
+
+    archive = get_tool("customers.archive")
+    archived = archive.handler(Session(), archive.args_model.model_validate({"customer_id": 7}))
+    assert archived == {"customer_id": 7, "archived_at": archived_at.isoformat()}
+
+    unarchive = get_tool("customers.unarchive")
+    restored = unarchive.handler(Session(), unarchive.args_model.model_validate({"customer_id": 7}))
+    assert restored == {"customer_id": 7, "archived_at": None}
+    assert calls == [("archive", "assistant"), ("unarchive", "assistant")]
+
+
+def test_customer_lifecycle_handlers_report_missing_customer(monkeypatch):
+    session = SimpleNamespace(get=lambda _model, _key: None)
+    for tool_name, payload in (
+        ("customers.set_state", {"customer_id": 999, "state": "contactado"}),
+        ("customers.archive", {"customer_id": 999}),
+        ("customers.unarchive", {"customer_id": 999}),
+    ):
+        tool = get_tool(tool_name)
+        with pytest.raises(ToolValidationError, match="^customer not found$"):
+            tool.handler(session, tool.args_model.model_validate(payload))
+
+
+def test_customer_archive_handlers_preserve_service_errors(monkeypatch):
+    customer = SimpleNamespace(id=7, archived_at=None)
+    session = SimpleNamespace(get=lambda _model, _key: customer)
+    for tool_name, attr in (
+        ("customers.archive", "archive_customer"),
+        ("customers.unarchive", "unarchive_customer"),
+    ):
+        tool = get_tool(tool_name)
+
+        def refuse(*_args, **_kwargs):
+            raise ValueError("service refused")
+
+        monkeypatch.setattr(f"app.chat.assistant.tools.registry.customers.{attr}", refuse)
+        with pytest.raises(ToolValidationError, match="^service refused$"):
+            tool.handler(session, tool.args_model.model_validate({"customer_id": 7}))
 
 
 def test_registry_exposes_the_single_url_reader_as_a_read_only_tool():

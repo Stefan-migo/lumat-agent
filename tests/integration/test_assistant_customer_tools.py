@@ -1,5 +1,7 @@
 """Runtime coverage for the approval-gated assistant customer write tools (S1, S2)."""
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from sqlalchemy import func, select
 
@@ -305,3 +307,314 @@ def test_customer_update_requires_consumed_approval(migrated_db):
     assert _counts() == before
     with SessionLocal() as session:
         assert session.get(Customer, customer_id).name == "Ana"
+
+
+# ---------------------------------------------------------------------------
+# S3 — customers.set_state
+# ---------------------------------------------------------------------------
+
+SET_STATE = "customers.set_state"
+ARCHIVE = "customers.archive"
+UNARCHIVE = "customers.unarchive"
+
+
+@pytest.mark.parametrize("role", ["admin", "operador"])
+def test_customer_set_state_transitions_and_audits_with_reason(migrated_db, role):
+    from app.models import CustomerState
+
+    customer_id = _seed_customer(phone="+56911112222", name="Ana")
+
+    with SessionLocal() as session:
+        result = _execute(
+            session,
+            SET_STATE,
+            {"customer_id": customer_id, "state": "contactado", "reason": "llamada exitosa"},
+            role=role,
+        )
+        session.commit()
+
+    assert result["status"] == "completed"
+    assert result["read_only"] is False
+    assert result["result"] == {"customer_id": customer_id, "state": "contactado"}
+    with SessionLocal() as session:
+        assert session.get(Customer, customer_id).state is CustomerState.CONTACTADO
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "customer.state_change")
+        ).all()
+        assert len(audits) == 1
+        audit = audits[0]
+        assert audit.actor == "assistant"
+        assert audit.entity == "customer"
+        assert audit.entity_id == str(customer_id)
+        assert audit.before == {"state": "nuevo"}
+        assert audit.after == {"state": "contactado", "reason": "llamada exitosa"}
+
+
+def test_customer_set_state_without_reason_audits_state_only(migrated_db):
+    from app.models import CustomerState
+
+    customer_id = _seed_customer(phone="+56911112222", name="Ana")
+
+    with SessionLocal() as session:
+        result = _execute(
+            session, SET_STATE, {"customer_id": customer_id, "state": "pendiente"}
+        )
+        session.commit()
+
+    assert result["result"] == {"customer_id": customer_id, "state": "pendiente"}
+    with SessionLocal() as session:
+        assert session.get(Customer, customer_id).state is CustomerState.PENDIENTE
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "customer.state_change")
+        ).all()
+        assert len(audits) == 1
+        assert audits[0].actor == "assistant"
+        assert audits[0].before == {"state": "nuevo"}
+        assert audits[0].after == {"state": "pendiente"}
+
+
+def test_customer_set_state_rejects_invalid_transition_without_changes(migrated_db):
+    from app.models import CustomerState
+
+    customer_id = _seed_customer(phone="+56911112222")
+    before = _counts()
+
+    with SessionLocal() as session:
+        with pytest.raises(
+            ToolValidationError, match="invalid customer transition nuevo -> postventa"
+        ):
+            _execute(session, SET_STATE, {"customer_id": customer_id, "state": "postventa"})
+
+    assert _counts() == before
+    with SessionLocal() as session:
+        assert session.get(Customer, customer_id).state is CustomerState.NUEVO
+        assert session.scalars(
+            select(AuditLog).where(AuditLog.action == "customer.state_change")
+        ).all() == []
+
+
+def test_customer_set_state_rejects_closing_with_open_cases_without_changes(migrated_db):
+    from app.models import Case, CustomerState
+
+    customer_id = _seed_customer(phone="+56911112222")
+    with SessionLocal() as session:
+        session.add(Case(customer_id=customer_id, service="reparacion", status="abierto"))
+        session.commit()
+    before = _counts()
+
+    with SessionLocal() as session:
+        with pytest.raises(ToolValidationError) as refused:
+            _execute(session, SET_STATE, {"customer_id": customer_id, "state": "finalizado"})
+
+    assert str(refused.value) == (
+        "No se puede cerrar el cliente mientras existan casos abiertos o visitas reservadas sin resolver."
+    )
+    assert _counts() == before
+    with SessionLocal() as session:
+        assert session.get(Customer, customer_id).state is CustomerState.NUEVO
+        assert session.scalars(
+            select(AuditLog).where(AuditLog.action == "customer.state_change")
+        ).all() == []
+
+
+def test_customer_set_state_rejects_closing_with_booked_visit_without_changes(migrated_db):
+    from uuid import uuid4
+
+    from app.models import (
+        Appointment,
+        AppointmentStatus,
+        Case,
+        CustomerState,
+        User,
+        UserRole,
+    )
+
+    customer_id = _seed_customer(phone="+56911112222")
+    with SessionLocal() as session:
+        technician = User(
+            username=f"assistant-lifecycle-{uuid4().hex[:10]}",
+            password_hash="unused",
+            role=UserRole.TECNICO,
+        )
+        session.add(technician)
+        session.flush()
+        closed_case = Case(customer_id=customer_id, service="reparacion", status="cerrado")
+        session.add(closed_case)
+        session.flush()
+        start = datetime.now(timezone.utc) + timedelta(days=2)
+        session.add(
+            Appointment(
+                customer_id=customer_id,
+                case_id=closed_case.id,
+                service="reparacion",
+                technician_id=technician.id,
+                local_start=start.replace(tzinfo=None),
+                timezone="UTC",
+                starts_at=start,
+                ends_at=start + timedelta(hours=1),
+                duration_minutes=60,
+                status=AppointmentStatus.BOOKED,
+            )
+        )
+        session.commit()
+    before = _counts()
+
+    with SessionLocal() as session:
+        with pytest.raises(ToolValidationError) as refused:
+            _execute(session, SET_STATE, {"customer_id": customer_id, "state": "finalizado"})
+
+    assert str(refused.value) == (
+        "No se puede cerrar el cliente mientras existan casos abiertos o visitas reservadas sin resolver."
+    )
+    assert _counts() == before
+    with SessionLocal() as session:
+        assert session.get(Customer, customer_id).state is CustomerState.NUEVO
+        assert session.scalars(
+            select(AuditLog).where(AuditLog.action == "customer.state_change")
+        ).all() == []
+
+
+# ---------------------------------------------------------------------------
+# S4 — customers.archive and customers.unarchive
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("role", ["admin", "operador"])
+def test_customer_archive_sets_timestamp_audits_and_returns_it(migrated_db, role):
+    customer_id = _seed_customer(phone="+56911112222", name="Ana")
+
+    with SessionLocal() as session:
+        result = _execute(session, ARCHIVE, {"customer_id": customer_id}, role=role)
+        session.commit()
+
+    assert result["status"] == "completed"
+    assert result["read_only"] is False
+    with SessionLocal() as session:
+        archived_at = session.get(Customer, customer_id).archived_at
+        assert archived_at is not None
+        assert result["result"] == {
+            "customer_id": customer_id,
+            "archived_at": archived_at.isoformat(),
+        }
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "customer.archived")
+        ).all()
+        assert len(audits) == 1
+        audit = audits[0]
+        assert audit.actor == "assistant"
+        assert audit.entity == "customer"
+        assert audit.entity_id == str(customer_id)
+        assert audit.before == {"archived_at": None}
+        assert audit.after == {"archived_at": archived_at.isoformat()}
+
+
+def test_customer_archive_is_idempotent_and_keeps_first_timestamp_and_audit(migrated_db):
+    customer_id = _seed_customer(phone="+56911112222")
+
+    with SessionLocal() as session:
+        first = _execute(session, ARCHIVE, {"customer_id": customer_id})
+        session.commit()
+    first_archived_at = first["result"]["archived_at"]
+    before = _counts()
+
+    with SessionLocal() as session:
+        second = _execute(session, ARCHIVE, {"customer_id": customer_id})
+        session.commit()
+
+    assert second["result"] == {"customer_id": customer_id, "archived_at": first_archived_at}
+    assert _counts() == before
+    with SessionLocal() as session:
+        assert session.get(Customer, customer_id).archived_at.isoformat() == first_archived_at
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "customer.archived")
+        ).all()
+        assert len(audits) == 1
+
+
+@pytest.mark.parametrize("role", ["admin", "operador"])
+def test_customer_unarchive_clears_timestamp_audits_and_returns_none(migrated_db, role):
+    customer_id = _seed_customer(phone="+56911112222")
+    with SessionLocal() as session:
+        customer = session.get(Customer, customer_id)
+        customers.archive_customer(session, customer, actor="oper")
+        archived_at = customer.archived_at.isoformat()
+        session.commit()
+
+    with SessionLocal() as session:
+        result = _execute(session, UNARCHIVE, {"customer_id": customer_id}, role=role)
+        session.commit()
+
+    assert result["status"] == "completed"
+    assert result["read_only"] is False
+    assert result["result"] == {"customer_id": customer_id, "archived_at": None}
+    with SessionLocal() as session:
+        assert session.get(Customer, customer_id).archived_at is None
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "customer.unarchived")
+        ).all()
+        assert len(audits) == 1
+        audit = audits[0]
+        assert audit.actor == "assistant"
+        assert audit.entity == "customer"
+        assert audit.entity_id == str(customer_id)
+        assert audit.before == {"archived_at": archived_at}
+        assert audit.after == {"archived_at": None}
+
+
+def test_customer_unarchive_on_active_customer_changes_nothing(migrated_db):
+    customer_id = _seed_customer(phone="+56911112222")
+    before = _counts()
+
+    with SessionLocal() as session:
+        result = _execute(session, UNARCHIVE, {"customer_id": customer_id})
+        session.commit()
+
+    assert result["result"] == {"customer_id": customer_id, "archived_at": None}
+    assert _counts() == before
+    with SessionLocal() as session:
+        assert session.scalars(
+            select(AuditLog).where(AuditLog.action == "customer.unarchived")
+        ).all() == []
+
+
+# ---------------------------------------------------------------------------
+# Shared refusal contract for S3/S4
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("tool", "extra"),
+    [
+        (SET_STATE, {"state": "contactado"}),
+        (ARCHIVE, {}),
+        (UNARCHIVE, {}),
+    ],
+)
+def test_customer_lifecycle_tools_reject_missing_customer_without_audit(
+    migrated_db, tool, extra
+):
+    before = _counts()
+
+    with SessionLocal() as session:
+        with pytest.raises(ToolValidationError, match="^customer not found$"):
+            _execute(session, tool, {"customer_id": 999999, **extra})
+
+    assert _counts() == before
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        (SET_STATE, {"customer_id": 1, "state": "contactado"}),
+        (ARCHIVE, {"customer_id": 1}),
+        (UNARCHIVE, {"customer_id": 1}),
+    ],
+)
+def test_customer_lifecycle_tools_require_consumed_approval(migrated_db, tool, arguments):
+    before = _counts()
+
+    with SessionLocal() as session:
+        with pytest.raises(ToolValidationError, match="requires consumed exact approval"):
+            execute_tool(session, tool, arguments, whitelist=_whitelist(), role="admin")
+
+    assert _counts() == before

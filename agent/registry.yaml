@@ -81,6 +81,9 @@ assistant:
     - customers.operational_history
     - customers.create
     - customers.update
+    - customers.set_state
+    - customers.archive
+    - customers.unarchive
     - kb.retrieve
     - kb.propose_document
     - chatbot.simulate

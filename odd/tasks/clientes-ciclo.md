@@ -114,7 +114,7 @@ suman estas tools: el catálogo del MCP sigue en sus 17.
 
 ## Tasks
 
-T1 | S1, S2 | writer | —
+T1 | S1, S2 | writer | 3dbce3092
 T2 | S3, S4 | writer | —
 T3 | S5, S6 | writer | —
 T4 | S7 | verify | —

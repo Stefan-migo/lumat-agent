@@ -84,7 +84,13 @@ def test_settings_read_is_admin_only_read_only_default_tool():
 
 
 def test_customer_write_tools_are_allowed_to_admin_and_operator_only():
-    for name in ("customers.create", "customers.update"):
+    for name in (
+        "customers.create",
+        "customers.update",
+        "customers.set_state",
+        "customers.archive",
+        "customers.unarchive",
+    ):
         assert registry.ROLE_TOOL_ALLOWLIST[name] == frozenset({UserRole.ADMIN, UserRole.OPERADOR})
         assert name not in ROLE_TOOL_EXPECTATIONS[UserRole.TECNICO]
         definition = registry.TOOL_REGISTRY[name]

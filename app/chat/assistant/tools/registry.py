@@ -17,7 +17,7 @@ from typing import Annotated, Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator, model_validator
 from sqlalchemy.exc import SQLAlchemyError
-from app.models import AssistantAttachment, InternalChatThread, KbVisibility, MemoryVisibility, UserRole
+from app.models import AssistantAttachment, CustomerState, InternalChatThread, KbVisibility, MemoryVisibility, UserRole
 from app.chat.assistant.approval import issue_approval, validate_execution
 from app.chat.assistant.budgets import PROJECT_READ_FILE_PAGE_LIMIT
 from app.chat.assistant.tools import fetch as webfetch
@@ -122,6 +122,27 @@ class CustomerUpdateArgs(BaseModel):
         if not (self.model_fields_set & {"name", "email", "comuna", "address"}):
             raise ValueError("at least one profile field is required")
         return self
+
+
+class CustomerSetStateArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    customer_id: int = Field(gt=0)
+    state: Literal[
+        "nuevo",
+        "contactado",
+        "pendiente",
+        "agendado",
+        "en_evaluacion",
+        "finalizado",
+        "cancelado",
+        "postventa",
+    ]
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class CustomerIdArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    customer_id: int = Field(gt=0)
 
 
 class KbArgs(BaseModel):
@@ -745,6 +766,56 @@ def _update_customer(session, args: CustomerUpdateArgs):
     if hasattr(session, "flush"):
         session.flush()
     return _customer_projection(customer)
+
+
+def _customer_or_validation_error(session, customer_id: int):
+    customer = session.get(customers.Customer, customer_id)
+    if customer is None:
+        raise ToolValidationError("customer not found")
+    return customer
+
+
+def _set_customer_state(session, args: CustomerSetStateArgs):
+    customer = _customer_or_validation_error(session, args.customer_id)
+    try:
+        customers.set_customer_state(
+            session,
+            customer,
+            CustomerState(args.state),
+            actor="assistant",
+            reason=args.reason,
+        )
+    except (customers.InvalidStateTransition, ValueError) as exc:
+        raise ToolValidationError(str(exc)) from exc
+    if hasattr(session, "flush"):
+        session.flush()
+    state = customer.state
+    return {
+        "customer_id": customer.id,
+        "state": state.value if isinstance(state, Enum) else state,
+    }
+
+
+def _archive_customer(session, args: CustomerIdArgs):
+    customer = _customer_or_validation_error(session, args.customer_id)
+    try:
+        customers.archive_customer(session, customer, actor="assistant")
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    if hasattr(session, "flush"):
+        session.flush()
+    return {"customer_id": customer.id, "archived_at": _customer_projection(customer)["archived_at"]}
+
+
+def _unarchive_customer(session, args: CustomerIdArgs):
+    customer = _customer_or_validation_error(session, args.customer_id)
+    try:
+        customers.unarchive_customer(session, customer, actor="assistant")
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    if hasattr(session, "flush"):
+        session.flush()
+    return {"customer_id": customer.id, "archived_at": _customer_projection(customer)["archived_at"]}
 
 
 def _operational_history(session, args: OperationalHistoryArgs):
@@ -1672,6 +1743,36 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         approval=ApprovalClass.APPROVED_WRITE,
         justification="Changes the profile of a customer every operator can see.",
     ),
+    "customers.set_state": ToolDefinition(
+        "customers.set_state",
+        CustomerSetStateArgs,
+        False,
+        _set_customer_state,
+        "Change a customer's lifecycle state. Invalid transitions and closing with open cases or booked visits are rejected.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Changes the lifecycle state of a customer every operator can see.",
+    ),
+    "customers.archive": ToolDefinition(
+        "customers.archive",
+        CustomerIdArgs,
+        False,
+        _archive_customer,
+        "Archive a customer record. Archiving an already archived customer keeps its first archive timestamp.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Archives a customer record every operator can see.",
+    ),
+    "customers.unarchive": ToolDefinition(
+        "customers.unarchive",
+        CustomerIdArgs,
+        False,
+        _unarchive_customer,
+        "Restore an archived customer record to the active list.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Restores an archived customer record every operator can see.",
+    ),
     "cases.list": ToolDefinition("cases.list", CasesArgs, True, _open_cases, "List open cases.", tier="default"),
     # Embedding is local (fastembed/ONNX, CPU-bound), not network I/O; cold model load is unbounded.
     "kb.retrieve": ToolDefinition("kb.retrieve", KbArgs, True, _retrieve_kb, "Retrieve grounded knowledge-base results.", tier="default", external_io=True),
@@ -1895,6 +1996,9 @@ ROLE_TOOL_ALLOWLIST: dict[str, frozenset[UserRole]] = {
     "customers.operational_history": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "customers.create": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "customers.update": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "customers.set_state": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "customers.archive": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "customers.unarchive": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "cases.list": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "kb.retrieve": frozenset({UserRole.ADMIN, UserRole.OPERADOR, UserRole.TECNICO}),
     "kb.propose_document": frozenset({UserRole.ADMIN}),

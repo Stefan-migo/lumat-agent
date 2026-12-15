@@ -539,6 +539,9 @@ _CANONICAL_ARGUMENT_SAMPLES = {
     "project.merge": {"source": "s", "target": "t"},
     "customers.create": {"phone": "+56912345678"},
     "customers.update": {"customer_id": 1, "name": "Ana"},
+    "customers.set_state": {"customer_id": 1, "state": "contactado", "reason": "manual"},
+    "customers.archive": {"customer_id": 1},
+    "customers.unarchive": {"customer_id": 1},
 }
 
 
