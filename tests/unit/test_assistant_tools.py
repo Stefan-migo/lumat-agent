@@ -2257,7 +2257,22 @@ def test_upcoming_appointments_fail_closed_for_tecnico_without_an_authenticated_
 
 
 def test_memory_read_is_bounded_and_uses_memory_service(monkeypatch):
-    memories = [SimpleNamespace(id=index, topic_key="topic") for index in range(30)]
+    memories = [
+        SimpleNamespace(
+            id=index,
+            topic_key="topic",
+            scope="customer",
+            entity_id="42",
+            titulo="t",
+            tipo="preference",
+            contenido="c",
+            pin=False,
+            review_after=None,
+            created_at=None,
+            updated_at=None,
+        )
+        for index in range(30)
+    ]
     monkeypatch.setattr(
         "app.chat.assistant.tools.registry.memory.list_for_entity",
         lambda *args, **kwargs: memories,
