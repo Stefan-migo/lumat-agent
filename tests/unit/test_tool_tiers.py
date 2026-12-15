@@ -27,6 +27,7 @@ DEFAULT_TOOLS = {
     "analytics.chatbot_conversations",
     "conversations.transcript",
     "settings.update",
+    "settings.read",
     "settings.revert",
     "project.list",
     "project.find",
@@ -114,6 +115,7 @@ EXPECTED_APPROVAL_TABLE = {
         "class": "approved_write",
         "justification": "Changes the live WhatsApp bot's answers for every customer conversation.",
     },
+    "settings.read": {"class": "read_only", "justification": ""},
     "settings.revert": {
         "class": "approved_write",
         "justification": "Changes the live WhatsApp bot's settings for every customer conversation.",

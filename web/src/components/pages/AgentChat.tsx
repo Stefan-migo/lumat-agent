@@ -1167,11 +1167,13 @@ export function AgentChat({ role, userId, userName, threadId, onThreadOpened }: 
       decidedApprovalTokenRef.current = approval.token;
       setApproval({ ...approval, status: reject ? "rejected" : "consumed" });
       setPlan((current) => (current ? { ...current, status: result.status } : current));
-      setMessages((current) =>
-        current.some((item) => item.id === result.message.id)
-          ? current
-          : [...current, result.message],
-      );
+      if (result.message) {
+        setMessages((current) =>
+          current.some((item) => item.id === result.message.id)
+            ? current
+            : [...current, result.message],
+        );
+      }
       if (!reject) void openStream(thread.id, runId);
       else setProcessing(false);
     } catch (reason: unknown) {

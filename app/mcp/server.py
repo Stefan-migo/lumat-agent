@@ -519,6 +519,9 @@ def _tools_call(
             role=role,
             proyecto="default" if project is None else project.slug,
             project_id=project_id,
+            # S2: the shared layer scopes `assistant.capabilities` to this connection's
+            # advertised catalog, never the role's global whitelist.
+            whitelist=frozenset(allowed),
         )
     except ToolValidationError as exc:
         # A refusal or an invalid argument is the tool's answer, not a protocol failure, and

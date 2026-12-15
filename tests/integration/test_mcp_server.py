@@ -241,6 +241,14 @@ def _tools_call(client: TestClient, token: str, name: str, arguments: dict):
     return response.json()["result"]
 
 
+def _capability_names(capabilities_text: str) -> list[str]:
+    """The tool names listed by `assistant.capabilities`."""
+    lines = capabilities_text.splitlines()
+    if lines and lines[0].startswith("Available in this turn's scope:"):
+        lines = lines[1:]
+    return [line.split(" — ", 1)[0] for line in lines if line]
+
+
 def _personal_memory(user_id: int, content: str) -> int:
     with SessionLocal() as session:
         row = tukulpan.upsert(
@@ -490,6 +498,59 @@ def test_an_out_of_catalog_tool_is_refused_by_name_and_writes_nothing(monkeypatc
         ) == 0
 
 
+def test_capabilities_over_mcp_lists_exactly_the_tools_this_connection_advertises(monkeypatch):
+    from app.services.prompts import load_assistant_config
+
+    client = _client(monkeypatch)
+    token = _access_token(_user(role="admin"))
+    advertised = [tool["name"] for tool in _result(_rpc(client, token, "tools/list"))["tools"]]
+
+    # The catalog stays closed at the seventeen S11 tools; settings.read is not part of it.
+    assert len(advertised) == 17
+    assert set(advertised) == set(CATALOG)
+
+    result = _tools_call(client, token, "assistant.capabilities", {})
+    assert result["isError"] is False
+    capabilities = json.loads(result["content"][0]["text"])["result"]
+    names = _capability_names(capabilities["capabilities"])
+
+    assert capabilities["tool_count"] == len(advertised)
+    assert set(names) == set(advertised)
+    assert len(names) == len(advertised)
+    # The global role whitelist is much larger; the MCP answer must never report it.
+    global_whitelist = load_assistant_config(role="admin").tools_whitelist
+    assert len(global_whitelist) > len(advertised)
+    assert capabilities["tool_count"] != len(global_whitelist)
+
+
+def test_capabilities_over_mcp_follows_a_narrowed_connection_catalog(monkeypatch):
+    import app.mcp.catalog as catalog
+    import app.mcp.server as server
+
+    client = _client(monkeypatch)
+    token = _access_token(_user(role="admin"))
+    narrowed = ("assistant.capabilities", "memory.read", "memory.search")
+    monkeypatch.setattr(server, "tool_names_for", lambda *args, **kwargs: narrowed)
+    monkeypatch.setattr(catalog, "tool_names_for", lambda *args, **kwargs: narrowed)
+
+    advertised = [tool["name"] for tool in _result(_rpc(client, token, "tools/list"))["tools"]]
+    assert set(advertised) == set(narrowed)
+
+    result = _tools_call(client, token, "assistant.capabilities", {})
+    assert result["isError"] is False
+    capabilities = json.loads(result["content"][0]["text"])["result"]
+    names = _capability_names(capabilities["capabilities"])
+
+    assert capabilities["tool_count"] == len(narrowed)
+    assert set(names) == set(advertised)
+    assert len(names) < 17
+
+    # A catalog tool outside the narrowed connection catalog stays refused.
+    refused = _tools_call(client, token, "customers.list", {"limit": 10})
+    assert refused["isError"] is True
+    assert "customers.list" in refused["content"][0]["text"]
+
+
 def test_a_tool_failure_is_is_error_and_not_a_stack_trace(monkeypatch):
     client = _client(monkeypatch)
     token = _access_token(_user())
@@ -517,6 +578,17 @@ def test_invalid_tool_arguments_are_is_error_and_not_a_protocol_error(monkeypatc
     result = body["result"]
     assert result["isError"] is True
     assert "invalid arguments for memory.read" in result["content"][0]["text"]
+
+
+def test_settings_read_is_not_part_of_the_mcp_catalog(monkeypatch):
+    client = _client(monkeypatch)
+    token = _access_token(_user(role="admin"))
+    advertised = {tool["name"] for tool in _result(_rpc(client, token, "tools/list"))["tools"]}
+
+    assert "settings.read" not in advertised
+    refused = _tools_call(client, token, "settings.read", {})
+    assert refused["isError"] is True
+    assert "settings.read" in refused["content"][0]["text"]
 
 
 def test_two_users_of_the_same_role_get_their_own_personal_memory_through_the_server(monkeypatch):

@@ -10,7 +10,8 @@ does four things and refuses to do a fifth:
   personal memory scope because that scope derives its entity from the authenticated owner
   (S16). The shared handler still enforces the personal-scope rule; this is the outer refusal
   that keeps the argument from even reaching it;
-* passes `owner_id`, `role`, `proyecto` and `project_id` from the authenticated connection;
+* passes `owner_id`, `role`, `proyecto`, `project_id` and the connection's `whitelist` from the
+  authenticated connection;
 * returns `execute_tool`'s dict untouched.
 
 There is no allowlist, ceiling, approval or audit logic here. All of that lives in the shared
@@ -62,6 +63,7 @@ def call_tool(
     role: str,
     proyecto: str = "default",
     project_id: int | None = None,
+    whitelist: set[str] | frozenset[str] | None = None,
 ) -> dict:
     """Execute one catalog tool for an authenticated connection.
 
@@ -82,6 +84,11 @@ def call_tool(
         role=role,
         proyecto=proyecto,
         project_id=project_id,
+        # S2: the connection's advertised catalog travels to the shared layer as its whitelist,
+        # so `assistant.capabilities` reports the connection's tools instead of the role's
+        # global list. `execute_tool` owns enforcement; this is a pass-through, not a second
+        # permission layer.
+        whitelist=None if whitelist is None else frozenset(whitelist),
         # S19: `execute_tool` defaults `cost_allowed` to True, so the paid-tool decision has to
         # travel with the call. The server also refuses a paid name at its own boundary; this
         # line is what makes the guarantee hold at the shared layer instead of only in front of it.

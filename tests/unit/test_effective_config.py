@@ -35,6 +35,7 @@ DEFAULT_TOOLS = {
     "analytics.chatbot_conversations",
     "conversations.transcript",
     "settings.update",
+    "settings.read",
     "settings.revert",
     "project.list",
     "project.find",

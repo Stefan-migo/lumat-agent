@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from enum import Enum
 from itertools import zip_longest
+import json
 import logging
 from typing import Annotated, Any, Callable, Literal
 
@@ -152,6 +153,11 @@ class SettingsRevertArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     key: str = Field(min_length=1, max_length=100)
     version: int = Field(ge=0)
+
+
+class SettingsReadArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    key: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class _MemoryReadBase(BaseModel):
@@ -784,6 +790,41 @@ def _update_setting(session, args: SettingsUpdateArgs):
         raise ToolValidationError(str(exc)) from exc
     settings_service.set_setting(session, args.key, value, actor="assistant")
     return {"key": args.key, "value": value, "updated": True}
+
+
+def _read_setting(session, args: SettingsReadArgs):
+    from app.services import settings as settings_service
+
+    if args.key is not None:
+        if args.key not in ASSISTANT_WRITABLE_SETTINGS:
+            raise ToolValidationError(f"setting key is not assistant-readable: {args.key!r}")
+        keys = [args.key]
+    else:
+        keys = sorted(ASSISTANT_WRITABLE_SETTINGS)
+    # Four writable keys have no SETTINGS_DEFAULTS row; their effective value is what the
+    # runtime getter resolves (the shipped conduct/texts or `{}`), never a bare null.
+    effective_readers = {
+        settings_service.CAPTURE_QUESTIONS_KEY: settings_service.get_capture_questions,
+        settings_service.REPLY_TEXTS_KEY: settings_service.get_reply_texts,
+        settings_service.CHAT_CONDUCT_KEY: settings_service.get_conduct,
+        settings_service.PERSONA_TEXTS_KEY: settings_service.get_persona_texts,
+    }
+
+    def effective(key: str):
+        reader = effective_readers.get(key)
+        if reader is not None:
+            return reader(session)
+        return settings_service.get_setting(session, key)
+
+    # `assistant.capabilities` answered this same question the same way: an inventory with more
+    # entries than MAX_ITEMS cannot travel as a dict or list, because `_plain` cuts it at that
+    # bound in silence and the 26 readable keys would lose the last six without a word. Each
+    # line carries the exact key and its effective value, JSON-encoded so types survive intact.
+    lines = [
+        f"{key}: {json.dumps(effective(key), ensure_ascii=False, default=str)}"
+        for key in keys
+    ]
+    return {"count": len(keys), "settings": "\n".join(lines)}
 
 
 def _revert_setting(session, args: SettingsRevertArgs):
@@ -1582,6 +1623,15 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         approval=ApprovalClass.APPROVED_WRITE,
         justification="Changes the live WhatsApp bot's answers for every customer conversation.",
     ),
+    "settings.read": ToolDefinition(
+        "settings.read",
+        SettingsReadArgs,
+        True,
+        _read_setting,
+        "Read the current effective value of the assistant-writable chatbot settings (the stored value, or the built-in default when unset). Pass key to read one setting, or omit it for every readable key. Never writes: changes go through settings.update. Valid keys: "
+        + ", ".join(sorted(ASSISTANT_WRITABLE_SETTINGS)),
+        tier="default",
+    ),
     "settings.revert": ToolDefinition(
         "settings.revert",
         SettingsRevertArgs,
@@ -1749,6 +1799,7 @@ ROLE_TOOL_ALLOWLIST: dict[str, frozenset[UserRole]] = {
     "analytics.chatbot_conversations": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "conversations.transcript": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "settings.update": frozenset({UserRole.ADMIN}),
+    "settings.read": frozenset({UserRole.ADMIN}),
     "settings.revert": frozenset({UserRole.ADMIN}),
     "web.search": frozenset(UserRole),
     "web.fetch": frozenset(UserRole),
