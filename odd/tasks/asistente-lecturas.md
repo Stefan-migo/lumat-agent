@@ -24,8 +24,9 @@ explícita de campos permitidos, en el formato `{"fields": [...], "rows": [[...]
 `conversations.list` (necesario para que 20 filas con valores máximos entren en el presupuesto de
 listado de 5.400 caracteres). Campos permitidos: `id, customer_id, conversation_id, service,
 summary, status, priority, emergency, responsible_id, created_at, closed_at`. `service` y `summary`
-se acotan como preview (`40` y `60` caracteres, elegidos con la medición: 20 filas peores quedan en
-~4.9k caracteres renderizados, dentro de los 5.400 del share de listado) y los timestamps usan
+se acotan como preview (`service 30`, `summary 40`, `status 16`, `priority 12`, medidos con los
+largos máximos de columna: `status` String(50), `priority` String(20), ids BigInteger; 20 filas
+peores quedan dentro de los 5.400 del share de listado) y los timestamps usan
 precisión de minuto. Excluidos: `origin_case_id, simulated, amount, escalated_at,
 evaluation_started_at, evaluation_started_by, archived_at, notified_at, acknowledged_at, ack_by,
 reminder_count, bundle` y cualquier columna futura. Los argumentos (`limit`) y el filtro de casos
@@ -484,6 +485,8 @@ No interpretes esta autorización como permiso para publicar, mergear, desplegar
 El objetivo es construir capacidades operativas de negocio seguras, reutilizables y coherentes entre Lumat, su asistente y su futuro catálogo ampliado de MCP."
 
 L2: Consentimiento de worktree Slice 0: "Sí, crear worktree y ejecutar Slice 0 — Ficha ODD del Slice 0 + trabajo: medir respuestas efectivas (asistente y MCP), reemplazar el volcado ORM por proyecciones explícitas en cases.list y memory.read (sin embedding/bundle/campos técnicos), documentar campos eliminados y consumidores, tests de presupuesto/privacidad/compatibilidad MCP y de no-fuga de columnas futuras. Sin herramientas nuevas." Worktree ../lumat-agent-odd-asistente-lecturas, rama odd/asistente-lecturas, base origin/main 04fce3c1c.
+
+L5: Verify independiente (16-12-2026, primera pasada FAIL): encontró que con largos máximos de columna (status 50, priority 20, ids de 19 dígitos) 20 filas renderizaban 6.581 > 5.400, un escenario openspec contradictorio ("Full entity-scoped memory projection") y tests/docs faltantes. Corregido en el commit de caps (`service 30 / summary 40 / status 16 / priority 12`), escenario reemplazado por "Explicit customer memory digest", campos eliminados documentados en tools.md y memoria-tukulpan.md, y tests nuevos (máximos de columna, atributo ORM desconocido, integración MCP de memory.read customer + catálogo 17 read-only).
 
 L4: Verificación (16-12-2026): tests nuevos 5/5 RED→GREEN (tests/unit/test_assistant_read_projections.py). `bash scripts/test.sh quick` exit 0. Suite focalizada con DB (asistente, memoria, MCP, aislamiento): 585 passed. Un test existente (test_memory_read_is_bounded_and_uses_memory_service) fabricaba filas con sólo id/topic_key; se actualizó el fixture a la forma del digest sin cambiar su aserción.
 
