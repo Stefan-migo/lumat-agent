@@ -46,7 +46,10 @@ memory use `{"scope":"customer","entity_id":"customer:42"}` with optional
 `topic` and `limit`. For own memory, omit `entity_id` or set it to `null`. For the
 signed-in user's own memory use `{"scope":"personal"}`: identity comes from the
 server, so an `entity_id` there is an error, and rows come back as a short digest
-(`id`, `tipo`, `titulo`, `contenido`, `topic_key`, `updated_at`).
+(`id`, `tipo`, `titulo`, `contenido`, `topic_key`, `updated_at`). A customer read returns an
+explicit digest of that customer's memory rows (`id`, `scope`, `entity_id`, `topic_key`, `titulo`,
+`tipo`, `contenido` bounded to 500 characters, `pin`, `review_after`, `created_at`, `updated_at`);
+embeddings and storage metadata are never returned.
 
 ```json
 {"query":"deployment decision","limit":5}

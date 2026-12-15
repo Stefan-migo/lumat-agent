@@ -28,7 +28,7 @@ The assistant MUST expose the existing typed, exact-argument tools over domain s
 
 ### Requirement: AT-8 — Scoped Memory Contract
 
-The `memory.read` and `memory.search` tools MUST accept only the public `scope="own"` or `scope="customer"` contracts. An own read MUST omit `entity_id`; the server MUST derive the trusted current thread axis and project-qualified agent axis, reject any model-supplied entity, preserve their interleave order, and return a digest whose `contenido` is bounded to 500 characters. A customer read MUST use `entity_id="customer:<customer id>"` or a legacy numeric customer id and MUST retain its full projection. `memory.search` MUST bound each returned `contenido` field before it becomes tool evidence.
+The `memory.read` and `memory.search` tools MUST accept only the public `scope="own"` or `scope="customer"` contracts. An own read MUST omit `entity_id`; the server MUST derive the trusted current thread axis and project-qualified agent axis, reject any model-supplied entity, preserve their interleave order, and return a digest whose `contenido` is bounded to 500 characters. A customer read MUST use `entity_id="customer:<customer id>"` or a legacy numeric customer id and MUST return an explicit digest (`id`, `scope`, `entity_id`, `topic_key`, `titulo`, `tipo`, `contenido` bounded to 500 characters, `pin`, `review_after`, `created_at`, `updated_at`), never storage metadata or embeddings. `memory.search` MUST bound each returned `contenido` field before it becomes tool evidence.
 
 #### Scenario: Valid scoped memory read
 - GIVEN an own memory read without `entity_id`, or a customer read with a matching customer entity identifier

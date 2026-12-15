@@ -66,6 +66,17 @@ use the exact argument shape the catalog gives you.
 - A tool denied for the current role stays denied. Do not retry it or look for a
   workaround.
 
+## Read projections
+
+- `cases.list` returns `{"fields": [...], "rows": [[...]]}` with exactly these columns:
+  `id, customer_id, conversation_id, service, summary, status, priority, emergency,
+  responsible_id, created_at, closed_at`. `service` and `summary` are short previews. The detail
+  (`amount`, evaluation fields, ack fields, archive fields, origin case) is not part of the listing;
+  read it per case instead of assuming it is absent.
+- `memory.read` with `scope="customer"` returns the same digest shape as own reads: `id, scope,
+  entity_id, topic_key, titulo, tipo, contenido` (bounded to 500 characters), `pin, review_after,
+  created_at, updated_at`. Embeddings and internal bookkeeping columns are never returned.
+
 ## Artifacts and versions
 
 - `artifact.save` creates a downloadable file in this thread. `artifact.update`
