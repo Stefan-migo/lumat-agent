@@ -116,7 +116,7 @@ suman estas tools: el catálogo del MCP sigue en sus 17.
 
 T1 | S1, S2 | writer | 3dbce3092
 T2 | S3, S4 | writer | 9ad6ac4a4
-T3 | S5, S6 | writer | —
+T3 | S5, S6 | writer | efddc4acb
 T4 | S7 | verify | —
 
 ## Log
