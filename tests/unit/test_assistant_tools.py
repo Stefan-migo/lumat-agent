@@ -752,6 +752,505 @@ def test_customer_search_tools_project_only_public_fields(monkeypatch, tool_name
     assert not forbidden.intersection(result[0])
 
 
+def test_customer_write_tools_are_typed_approved_default_writes():
+    from app.chat.assistant.tools.registry import APPROVED_WRITE_ALLOWLIST, ApprovalClass
+
+    expected = {
+        "customers.create": {"phone"},
+        "customers.update": {"customer_id"},
+        "customers.set_state": {"customer_id", "state"},
+        "customers.archive": {"customer_id"},
+        "customers.unarchive": {"customer_id"},
+        "customers.merge": {"customer_id", "other_customer_id"},
+    }
+    for name, required in expected.items():
+        assert name in tool_schemas()
+        tool = get_tool(name)
+        assert tool.tier == "default"
+        assert tool.read_only is False
+        assert tool.approval is ApprovalClass.APPROVED_WRITE
+        assert tool.justification.strip()
+        assert name in APPROVED_WRITE_ALLOWLIST
+        assert required <= set(tool.schema()["properties"])
+        assert set(tool.schema().get("required", [])) == required
+
+
+def test_customer_create_args_require_phone_and_forbid_extra_fields():
+    tool = get_tool("customers.create")
+    with pytest.raises(ValueError):
+        tool.args_model.model_validate({})
+    with pytest.raises(ValueError):
+        tool.args_model.model_validate({"phone": "+56912345678", "extra": True})
+    assert tool.args_model.model_validate({"phone": "+56912345678"}).phone == "+56912345678"
+
+
+def test_customer_update_args_require_customer_id_and_a_profile_field():
+    tool = get_tool("customers.update")
+    for payload in (
+        {"customer_id": 1},
+        {"name": "Ana"},
+        {"customer_id": 0, "name": "Ana"},
+        {"customer_id": 1, "name": "Ana", "extra": True},
+    ):
+        with pytest.raises(ValueError):
+            tool.args_model.model_validate(payload)
+
+    explicit_none = tool.args_model.model_validate({"customer_id": 1, "name": None})
+    assert explicit_none.model_fields_set == {"customer_id", "name"}
+
+
+def test_customer_update_handler_writes_only_provided_fields_and_audits_changes(monkeypatch):
+    customer = SimpleNamespace(
+        id=7,
+        name="Ana",
+        email="old@example.com",
+        comuna="Santiago",
+        address="Calle 1",
+        phone_e164="+56911112222",
+        state="nuevo",
+        consent_status=False,
+        archived_at=None,
+    )
+
+    class Session:
+        def get(self, _model, key):
+            assert key == 7
+            return customer
+
+        def flush(self):
+            pass
+
+    updates = []
+    audits = []
+
+    def fake_update(_session, row, **kwargs):
+        updates.append(kwargs)
+        for field, value in kwargs.items():
+            if value is not None:
+                setattr(row, field, value)
+        return row
+
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.customers.update_captured_data",
+        fake_update,
+    )
+    monkeypatch.setattr(
+        "app.services.audit.record_audit",
+        lambda *args, **kwargs: audits.append(kwargs),
+    )
+
+    tool = get_tool("customers.update")
+    parsed = tool.args_model.model_validate(
+        {"customer_id": 7, "name": "Ana Nueva", "comuna": None}
+    )
+    result = tool.handler(Session(), parsed)
+
+    assert updates == [{"name": "Ana Nueva", "comuna": None}]
+    assert audits == [{
+        "actor": "assistant",
+        "action": "customer.profile_updated",
+        "entity": "customer",
+        "entity_id": "7",
+        "before": {"name": "Ana"},
+        "after": {"name": "Ana Nueva"},
+    }]
+    assert result == {
+        "id": 7,
+        "name": "Ana Nueva",
+        "phone_e164": "+56911112222",
+        "state": "nuevo",
+        "consent_status": False,
+        "email": "old@example.com",
+        "comuna": "Santiago",
+        "address": "Calle 1",
+        "archived_at": None,
+    }
+
+
+def test_customer_create_handler_maps_duplicate_phone_to_a_readable_error(monkeypatch):
+    tool = get_tool("customers.create")
+
+    def duplicate(*_args, **_kwargs):
+        raise __import__("app.services.customers", fromlist=["PhoneAlreadyExists"]).PhoneAlreadyExists(42)
+
+    monkeypatch.setattr("app.chat.assistant.tools.registry.customers.create_customer", duplicate)
+
+    with pytest.raises(ToolValidationError) as refused:
+        tool.handler(SimpleNamespace(), tool.args_model.model_validate({"phone": "+56911112222"}))
+
+    assert "42" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "nuevo", "contactado", "pendiente", "agendado",
+        "en_evaluacion", "finalizado", "cancelado", "postventa",
+    ],
+)
+def test_customer_set_state_accepts_every_customer_state(state):
+    tool = get_tool("customers.set_state")
+    parsed = tool.args_model.model_validate({"customer_id": 1, "state": state})
+    assert (parsed.customer_id, parsed.state, parsed.reason) == (1, state, None)
+
+
+def test_customer_lifecycle_args_are_strict_and_bounded():
+    set_tool = get_tool("customers.set_state")
+    parsed = set_tool.args_model.model_validate(
+        {"customer_id": 7, "state": "agendado", "reason": "visita confirmada"}
+    )
+    assert (parsed.customer_id, parsed.state, parsed.reason) == (7, "agendado", "visita confirmada")
+    for payload in (
+        {"customer_id": 1},
+        {"customer_id": 1, "state": "desconocido"},
+        {"customer_id": 0, "state": "nuevo"},
+        {"customer_id": 1, "state": "nuevo", "reason": "x" * 501},
+        {"customer_id": 1, "state": "nuevo", "extra": True},
+    ):
+        with pytest.raises(ValueError):
+            set_tool.args_model.model_validate(payload)
+
+    for tool_name in ("customers.archive", "customers.unarchive"):
+        tool = get_tool(tool_name)
+        assert tool.args_model.model_validate({"customer_id": 1}).customer_id == 1
+        for payload in ({}, {"customer_id": 0}, {"customer_id": 1, "extra": True}):
+            with pytest.raises(ValueError):
+                tool.args_model.model_validate(payload)
+
+
+def test_customer_set_state_handler_delegates_and_returns_resulting_state(monkeypatch):
+    from app.models import CustomerState
+
+    customer = SimpleNamespace(id=7, state="nuevo")
+    calls = []
+
+    class Session:
+        def get(self, _model, key):
+            assert key == 7
+            return customer
+
+        def flush(self):
+            pass
+
+    def fake_set_state(_session, row, new_state, *, actor, reason):
+        calls.append((row.id, new_state, actor, reason))
+        row.state = new_state
+        return row
+
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.customers.set_customer_state",
+        fake_set_state,
+    )
+    tool = get_tool("customers.set_state")
+    parsed = tool.args_model.model_validate(
+        {"customer_id": 7, "state": "contactado", "reason": "llamada"}
+    )
+    result = tool.handler(Session(), parsed)
+
+    assert calls == [(7, CustomerState.CONTACTADO, "assistant", "llamada")]
+    assert result == {"customer_id": 7, "state": "contactado"}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "InvalidStateTransition",
+        "ValueError",
+    ],
+)
+def test_customer_set_state_handler_preserves_service_error_message(monkeypatch, error):
+    customer = SimpleNamespace(id=7, state="nuevo")
+    session = SimpleNamespace(get=lambda _model, _key: customer)
+    service_customers = __import__("app.services.customers", fromlist=["InvalidStateTransition"])
+    raised = (
+        service_customers.InvalidStateTransition("invalid customer transition nuevo -> postventa")
+        if error == "InvalidStateTransition"
+        else ValueError(
+            "No se puede cerrar el cliente mientras existan casos abiertos o visitas reservadas sin resolver."
+        )
+    )
+    tool = get_tool("customers.set_state")
+
+    def refuse(*_args, **_kwargs):
+        raise raised
+
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.customers.set_customer_state",
+        refuse,
+    )
+    with pytest.raises(ToolValidationError) as refused:
+        tool.handler(session, tool.args_model.model_validate({"customer_id": 7, "state": "finalizado"}))
+
+    assert str(refused.value) == str(raised)
+
+
+def test_customer_archive_and_unarchive_handlers_delegate_and_return_archived_at(monkeypatch):
+    archived_at = datetime(2026, 12, 15, 12, 30, tzinfo=timezone.utc)
+    customer = SimpleNamespace(
+        id=7,
+        name="Ana",
+        phone_e164="+56911112222",
+        state="nuevo",
+        consent_status=False,
+        email=None,
+        comuna=None,
+        address=None,
+        archived_at=None,
+    )
+    calls = []
+
+    class Session:
+        def get(self, _model, key):
+            assert key == 7
+            return customer
+
+        def flush(self):
+            pass
+
+    def fake_archive(_session, row, *, actor):
+        calls.append(("archive", actor))
+        row.archived_at = archived_at
+        return row
+
+    def fake_unarchive(_session, row, *, actor):
+        calls.append(("unarchive", actor))
+        row.archived_at = None
+        return row
+
+    monkeypatch.setattr("app.chat.assistant.tools.registry.customers.archive_customer", fake_archive)
+    monkeypatch.setattr("app.chat.assistant.tools.registry.customers.unarchive_customer", fake_unarchive)
+
+    archive = get_tool("customers.archive")
+    archived = archive.handler(Session(), archive.args_model.model_validate({"customer_id": 7}))
+    assert archived == {"customer_id": 7, "archived_at": archived_at.isoformat()}
+
+    unarchive = get_tool("customers.unarchive")
+    restored = unarchive.handler(Session(), unarchive.args_model.model_validate({"customer_id": 7}))
+    assert restored == {"customer_id": 7, "archived_at": None}
+    assert calls == [("archive", "assistant"), ("unarchive", "assistant")]
+
+
+def test_customer_lifecycle_handlers_report_missing_customer(monkeypatch):
+    session = SimpleNamespace(get=lambda _model, _key: None)
+    for tool_name, payload in (
+        ("customers.set_state", {"customer_id": 999, "state": "contactado"}),
+        ("customers.archive", {"customer_id": 999}),
+        ("customers.unarchive", {"customer_id": 999}),
+        ("customers.merge_preview", {"customer_id": 999, "other_customer_id": 1000}),
+        ("customers.merge", {"customer_id": 999, "other_customer_id": 1000}),
+    ):
+        tool = get_tool(tool_name)
+        with pytest.raises(ToolValidationError, match="^customer not found$"):
+            tool.handler(session, tool.args_model.model_validate(payload))
+
+
+def test_customer_archive_handlers_preserve_service_errors(monkeypatch):
+    customer = SimpleNamespace(id=7, archived_at=None)
+    session = SimpleNamespace(get=lambda _model, _key: customer)
+    for tool_name, attr in (
+        ("customers.archive", "archive_customer"),
+        ("customers.unarchive", "unarchive_customer"),
+    ):
+        tool = get_tool(tool_name)
+
+        def refuse(*_args, **_kwargs):
+            raise ValueError("service refused")
+
+        monkeypatch.setattr(f"app.chat.assistant.tools.registry.customers.{attr}", refuse)
+        with pytest.raises(ToolValidationError, match="^service refused$"):
+            tool.handler(session, tool.args_model.model_validate({"customer_id": 7}))
+
+
+def test_customer_merge_preview_is_typed_read_only_default_tool():
+    from app.chat.assistant.tools.registry import APPROVED_WRITE_ALLOWLIST, ApprovalClass
+
+    assert "customers.merge_preview" in tool_schemas()
+    tool = get_tool("customers.merge_preview")
+    assert tool.tier == "default"
+    assert tool.read_only is True
+    assert tool.approval is ApprovalClass.READ_ONLY
+    assert tool.justification == ""
+    assert "customers.merge_preview" not in APPROVED_WRITE_ALLOWLIST
+    assert "customers.merge_preview" in load_assistant_config().tools_whitelist
+    assert set(tool.schema().get("required", [])) == {"customer_id", "other_customer_id"}
+    for payload in (
+        {},
+        {"customer_id": 1},
+        {"customer_id": 0, "other_customer_id": 2},
+        {"customer_id": 1, "other_customer_id": 0},
+        {"customer_id": 1, "other_customer_id": 2, "extra": True},
+    ):
+        with pytest.raises(ValueError):
+            tool.args_model.model_validate(payload)
+
+
+def test_customer_merge_args_are_strict_and_allow_equal_pair_for_service_refusal():
+    tool = get_tool("customers.merge")
+    parsed = tool.args_model.model_validate({"customer_id": 1, "other_customer_id": 2})
+    assert (parsed.customer_id, parsed.other_customer_id) == (1, 2)
+    # Equal ids are refused by the service with its own message, not as a schema error.
+    assert tool.args_model.model_validate({"customer_id": 1, "other_customer_id": 1}).customer_id == 1
+    for payload in (
+        {},
+        {"customer_id": 1},
+        {"customer_id": 0, "other_customer_id": 2},
+        {"customer_id": 1, "other_customer_id": 0},
+        {"customer_id": 1, "other_customer_id": 2, "extra": True},
+    ):
+        with pytest.raises(ValueError):
+            tool.args_model.model_validate(payload)
+
+
+def test_customer_merge_preview_handler_delegates_and_returns_service_dict(monkeypatch):
+    first = SimpleNamespace(id=7)
+    second = SimpleNamespace(id=8)
+    session = SimpleNamespace(get=lambda _model, key: first if key == 7 else second)
+    preview = {
+        "survivor_id": 7,
+        "loser_id": 8,
+        "moved": {
+            "conversations": 1,
+            "cases": 2,
+            "customer_notes": 0,
+            "customer_equipment": 0,
+            "appointments": 0,
+        },
+        "memory_conflicts": 1,
+        "scalar_conflicts": ["name", "email"],
+    }
+    calls = []
+
+    def fake_preview(_session, a, b):
+        calls.append((a, b))
+        return preview
+
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.customers.preview_customer_merge",
+        fake_preview,
+    )
+    tool = get_tool("customers.merge_preview")
+    result = tool.handler(
+        session, tool.args_model.model_validate({"customer_id": 7, "other_customer_id": 8})
+    )
+
+    assert calls == [(first, second)]
+    assert result == preview
+
+
+def test_customer_merge_handler_previews_then_merges_and_returns_projection_and_moved(monkeypatch):
+    first = SimpleNamespace(id=7)
+    second = SimpleNamespace(id=8)
+    survivor = SimpleNamespace(
+        id=7,
+        name="Ana",
+        phone_e164="+56911111111",
+        state="nuevo",
+        consent_status=False,
+        email="ana@example.com",
+        comuna="Providencia",
+        address="Calle 2",
+        archived_at=None,
+    )
+    moved = {
+        "conversations": 1,
+        "cases": 2,
+        "customer_notes": 3,
+        "customer_equipment": 4,
+        "appointments": 5,
+    }
+    session = SimpleNamespace(
+        get=lambda _model, key: first if key == 7 else second,
+        flush=lambda: None,
+    )
+    calls = []
+
+    def fake_preview(_session, a, b):
+        calls.append(("preview", a, b))
+        return {
+            "survivor_id": 7,
+            "loser_id": 8,
+            "moved": moved,
+            "memory_conflicts": 0,
+            "scalar_conflicts": [],
+        }
+
+    def fake_merge(_session, a, b, *, actor):
+        calls.append(("merge", a, b, actor))
+        return survivor
+
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.customers.preview_customer_merge", fake_preview
+    )
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.customers.merge_customers", fake_merge
+    )
+    tool = get_tool("customers.merge")
+    result = tool.handler(
+        session, tool.args_model.model_validate({"customer_id": 7, "other_customer_id": 8})
+    )
+
+    assert calls == [("preview", first, second), ("merge", first, second, "assistant")]
+    assert result == {
+        "survivor": {
+            "id": 7,
+            "name": "Ana",
+            "phone_e164": "+56911111111",
+            "state": "nuevo",
+            "consent_status": False,
+            "email": "ana@example.com",
+            "comuna": "Providencia",
+            "address": "Calle 2",
+            "archived_at": None,
+        },
+        "moved": moved,
+    }
+
+
+def test_customer_merge_handlers_preserve_service_error_message(monkeypatch):
+    first = SimpleNamespace(id=7)
+    second = SimpleNamespace(id=8)
+    session = SimpleNamespace(get=lambda _model, key: first if key == 7 else second)
+
+    preview_tool = get_tool("customers.merge_preview")
+
+    def refuse_preview(*_args, **_kwargs):
+        raise ValueError("cannot merge a customer into itself")
+
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.customers.preview_customer_merge",
+        refuse_preview,
+    )
+    with pytest.raises(ToolValidationError, match="^cannot merge a customer into itself$"):
+        preview_tool.handler(
+            session,
+            preview_tool.args_model.model_validate({"customer_id": 7, "other_customer_id": 8}),
+        )
+
+    merge_tool = get_tool("customers.merge")
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.customers.preview_customer_merge",
+        lambda _session, _a, _b: {
+            "survivor_id": 7,
+            "loser_id": 8,
+            "moved": {},
+            "memory_conflicts": 0,
+            "scalar_conflicts": [],
+        },
+    )
+
+    def refuse_merge(*_args, **_kwargs):
+        raise ValueError("cannot merge a customer tombstone")
+
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.customers.merge_customers", refuse_merge
+    )
+    with pytest.raises(ToolValidationError, match="^cannot merge a customer tombstone$"):
+        merge_tool.handler(
+            session,
+            merge_tool.args_model.model_validate({"customer_id": 7, "other_customer_id": 8}),
+        )
+
+
 def test_registry_exposes_the_single_url_reader_as_a_read_only_tool():
     schemas = tool_schemas()
     assert "web.fetch" in schemas

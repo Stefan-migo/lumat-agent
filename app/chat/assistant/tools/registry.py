@@ -17,7 +17,7 @@ from typing import Annotated, Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator, model_validator
 from sqlalchemy.exc import SQLAlchemyError
-from app.models import AssistantAttachment, InternalChatThread, KbVisibility, MemoryVisibility, UserRole
+from app.models import AssistantAttachment, CustomerState, InternalChatThread, KbVisibility, MemoryVisibility, UserRole
 from app.chat.assistant.approval import issue_approval, validate_execution
 from app.chat.assistant.budgets import PROJECT_READ_FILE_PAGE_LIMIT
 from app.chat.assistant.tools import fetch as webfetch
@@ -98,6 +98,57 @@ class OperationalHistoryArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     customer_id: int = Field(gt=0)
     limit: int = Field(default=10, ge=1, le=MAX_ITEMS)
+
+
+class CustomerCreateArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    phone: str = Field(max_length=40)
+    name: str | None = Field(default=None, max_length=200)
+    email: str | None = Field(default=None, max_length=200)
+    comuna: str | None = Field(default=None, max_length=100)
+    address: str | None = Field(default=None, max_length=2000)
+
+
+class CustomerUpdateArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    customer_id: int = Field(gt=0)
+    name: str | None = Field(default=None, max_length=200)
+    email: str | None = Field(default=None, max_length=200)
+    comuna: str | None = Field(default=None, max_length=100)
+    address: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def require_profile_field(self):
+        if not (self.model_fields_set & {"name", "email", "comuna", "address"}):
+            raise ValueError("at least one profile field is required")
+        return self
+
+
+class CustomerSetStateArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    customer_id: int = Field(gt=0)
+    state: Literal[
+        "nuevo",
+        "contactado",
+        "pendiente",
+        "agendado",
+        "en_evaluacion",
+        "finalizado",
+        "cancelado",
+        "postventa",
+    ]
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class CustomerIdArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    customer_id: int = Field(gt=0)
+
+
+class CustomerMergeArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    customer_id: int = Field(gt=0)
+    other_customer_id: int = Field(gt=0)
 
 
 class KbArgs(BaseModel):
@@ -647,6 +698,152 @@ def _appointment_projection(appointment):
 
 def _open_cases(session, args: CasesArgs):
     return [case for case, _customer in cases.list_open_cases(session, args.limit)]
+
+
+def _customer_projection(customer) -> dict:
+    state = getattr(customer, "state", None)
+    archived_at = getattr(customer, "archived_at", None)
+    return {
+        "id": customer.id,
+        "name": customer.name,
+        "phone_e164": customer.phone_e164,
+        "state": state.value if isinstance(state, Enum) else state,
+        "consent_status": customer.consent_status,
+        "email": customer.email,
+        "comuna": customer.comuna,
+        "address": customer.address,
+        "archived_at": archived_at.isoformat() if isinstance(archived_at, datetime) else archived_at,
+    }
+
+
+_CUSTOMER_PROFILE_FIELDS = ("name", "email", "comuna", "address")
+
+
+def _create_customer(session, args: CustomerCreateArgs):
+    try:
+        customer = customers.create_customer(
+            session,
+            args.phone,
+            name=args.name,
+            email=args.email,
+            comuna=args.comuna,
+            address=args.address,
+            actor="assistant",
+        )
+    except customers.PhoneAlreadyExists as exc:
+        raise ToolValidationError(f"phone already belongs to customer {exc.customer_id}") from exc
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    return _customer_projection(customer)
+
+
+def _update_customer(session, args: CustomerUpdateArgs):
+    from app.services.audit import record_audit
+
+    customer = session.get(customers.Customer, args.customer_id)
+    if customer is None:
+        raise ToolValidationError("customer not found")
+    provided = args.model_fields_set
+    changes = {
+        field: getattr(args, field)
+        for field in _CUSTOMER_PROFILE_FIELDS
+        if field in provided
+    }
+    if any(value is not None and not value.strip() for value in changes.values()):
+        raise ToolValidationError("profile fields cannot be empty")
+    before = {
+        field: getattr(customer, field)
+        for field, value in changes.items()
+        if value is not None and getattr(customer, field) != value
+    }
+    after = {field: changes[field] for field in before}
+    if changes:
+        customers.update_captured_data(session, customer, **changes)
+    if before:
+        record_audit(
+            session,
+            actor="assistant",
+            action="customer.profile_updated",
+            entity="customer",
+            entity_id=str(customer.id),
+            before=before,
+            after=after,
+        )
+    if hasattr(session, "flush"):
+        session.flush()
+    return _customer_projection(customer)
+
+
+def _customer_or_validation_error(session, customer_id: int):
+    customer = session.get(customers.Customer, customer_id)
+    if customer is None:
+        raise ToolValidationError("customer not found")
+    return customer
+
+
+def _set_customer_state(session, args: CustomerSetStateArgs):
+    customer = _customer_or_validation_error(session, args.customer_id)
+    try:
+        customers.set_customer_state(
+            session,
+            customer,
+            CustomerState(args.state),
+            actor="assistant",
+            reason=args.reason,
+        )
+    except (customers.InvalidStateTransition, ValueError) as exc:
+        raise ToolValidationError(str(exc)) from exc
+    if hasattr(session, "flush"):
+        session.flush()
+    state = customer.state
+    return {
+        "customer_id": customer.id,
+        "state": state.value if isinstance(state, Enum) else state,
+    }
+
+
+def _archive_customer(session, args: CustomerIdArgs):
+    customer = _customer_or_validation_error(session, args.customer_id)
+    try:
+        customers.archive_customer(session, customer, actor="assistant")
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    if hasattr(session, "flush"):
+        session.flush()
+    return {"customer_id": customer.id, "archived_at": _customer_projection(customer)["archived_at"]}
+
+
+def _unarchive_customer(session, args: CustomerIdArgs):
+    customer = _customer_or_validation_error(session, args.customer_id)
+    try:
+        customers.unarchive_customer(session, customer, actor="assistant")
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    if hasattr(session, "flush"):
+        session.flush()
+    return {"customer_id": customer.id, "archived_at": _customer_projection(customer)["archived_at"]}
+
+
+def _merge_preview_customer(session, args: CustomerMergeArgs):
+    first = _customer_or_validation_error(session, args.customer_id)
+    second = _customer_or_validation_error(session, args.other_customer_id)
+    try:
+        return customers.preview_customer_merge(session, first, second)
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+
+
+def _merge_customer(session, args: CustomerMergeArgs):
+    first = _customer_or_validation_error(session, args.customer_id)
+    second = _customer_or_validation_error(session, args.other_customer_id)
+    try:
+        preview = customers.preview_customer_merge(session, first, second)
+        survivor = customers.merge_customers(session, first, second, actor="assistant")
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    if hasattr(session, "flush"):
+        session.flush()
+    return {"survivor": _customer_projection(survivor), "moved": preview["moved"]}
 
 
 def _operational_history(session, args: OperationalHistoryArgs):
@@ -1554,6 +1751,74 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
     "conversations.list": ToolDefinition("conversations.list", QueryArgs, True, _search_conversations, "List panel conversations.", tier="default"),
     "appointments.upcoming": ToolDefinition("appointments.upcoming", AppointmentArgs, True, _upcoming_appointments, "List upcoming appointments.", tier="default"),
     "customers.operational_history": ToolDefinition("customers.operational_history", OperationalHistoryArgs, True, _operational_history, "Read one customer's cases (including closed) and appointments (including past).", tier="default"),
+    "customers.create": ToolDefinition(
+        "customers.create",
+        CustomerCreateArgs,
+        False,
+        _create_customer,
+        "Create a customer record from a phone number. Rejects a phone already in use and returns the created record.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Creates a customer record every operator can see.",
+    ),
+    "customers.update": ToolDefinition(
+        "customers.update",
+        CustomerUpdateArgs,
+        False,
+        _update_customer,
+        "Update a customer's profile fields (name, email, comuna, address). Only the provided fields are written; blank values are rejected.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Changes the profile of a customer every operator can see.",
+    ),
+    "customers.set_state": ToolDefinition(
+        "customers.set_state",
+        CustomerSetStateArgs,
+        False,
+        _set_customer_state,
+        "Change a customer's lifecycle state. Invalid transitions and closing with open cases or booked visits are rejected.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Changes the lifecycle state of a customer every operator can see.",
+    ),
+    "customers.archive": ToolDefinition(
+        "customers.archive",
+        CustomerIdArgs,
+        False,
+        _archive_customer,
+        "Archive a customer record. Archiving an already archived customer keeps its first archive timestamp.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Archives a customer record every operator can see.",
+    ),
+    "customers.unarchive": ToolDefinition(
+        "customers.unarchive",
+        CustomerIdArgs,
+        False,
+        _unarchive_customer,
+        "Restore an archived customer record to the active list.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Restores an archived customer record every operator can see.",
+    ),
+    "customers.merge_preview": ToolDefinition(
+        "customers.merge_preview",
+        CustomerMergeArgs,
+        True,
+        _merge_preview_customer,
+        "Preview merging one customer into another: returns the survivor, moved activity counts, memory conflicts, and scalar conflicts without changing data.",
+        tier="default",
+    ),
+    "customers.merge": ToolDefinition(
+        "customers.merge",
+        CustomerMergeArgs,
+        False,
+        _merge_customer,
+        "Merge one customer into another, moving activity, notes, equipment, visits, cases, conversations, and memories. The loser becomes a tombstone and leaves every list.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Merges one customer into another: the loser becomes a tombstone and leaves every list.",
+    ),
     "cases.list": ToolDefinition("cases.list", CasesArgs, True, _open_cases, "List open cases.", tier="default"),
     # Embedding is local (fastembed/ONNX, CPU-bound), not network I/O; cold model load is unbounded.
     "kb.retrieve": ToolDefinition("kb.retrieve", KbArgs, True, _retrieve_kb, "Retrieve grounded knowledge-base results.", tier="default", external_io=True),
@@ -1775,6 +2040,13 @@ ROLE_TOOL_ALLOWLIST: dict[str, frozenset[UserRole]] = {
     "conversations.list": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "appointments.upcoming": frozenset({UserRole.ADMIN, UserRole.OPERADOR, UserRole.TECNICO}),
     "customers.operational_history": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "customers.create": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "customers.update": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "customers.set_state": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "customers.archive": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "customers.unarchive": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "customers.merge_preview": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "customers.merge": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "cases.list": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "kb.retrieve": frozenset({UserRole.ADMIN, UserRole.OPERADOR, UserRole.TECNICO}),
     "kb.propose_document": frozenset({UserRole.ADMIN}),

@@ -26,7 +26,17 @@ def test_capabilities_hides_tools_the_role_cannot_execute(client, make_user):
     names = {tool["name"] for tool in response.json()["tools"]}
     # operador keeps every business read but no privileged write (D2/D7).
     assert "automation.create_rule" not in names
-    assert {"customers.search", "kb.retrieve"} <= names
+    assert {
+        "customers.search",
+        "customers.create",
+        "customers.update",
+        "customers.set_state",
+        "customers.archive",
+        "customers.unarchive",
+        "customers.merge_preview",
+        "customers.merge",
+        "kb.retrieve",
+    } <= names
 
 
 def test_technician_capabilities_exclude_every_business_read(client, make_user):
@@ -45,6 +55,13 @@ def test_technician_capabilities_exclude_every_business_read(client, make_user):
             "conversations.search",
             "conversations.list",
             "customers.operational_history",
+            "customers.create",
+            "customers.update",
+            "customers.set_state",
+            "customers.archive",
+            "customers.unarchive",
+            "customers.merge_preview",
+            "customers.merge",
             "cases.list",
             "dashboard.summary",
             "automation.create_rule",

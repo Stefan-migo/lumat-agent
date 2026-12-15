@@ -9,6 +9,13 @@ DEFAULT_TOOLS = {
     "customers.search",
     "customers.list",
     "customers.operational_history",
+    "customers.create",
+    "customers.update",
+    "customers.set_state",
+    "customers.archive",
+    "customers.unarchive",
+    "customers.merge_preview",
+    "customers.merge",
     "conversations.search",
     "conversations.list",
     "appointments.upcoming",
@@ -79,6 +86,31 @@ EXPECTED_APPROVAL_TABLE = {
     "conversations.list": {"class": "read_only", "justification": ""},
     "appointments.upcoming": {"class": "read_only", "justification": ""},
     "customers.operational_history": {"class": "read_only", "justification": ""},
+    "customers.create": {
+        "class": "approved_write",
+        "justification": "Creates a customer record every operator can see.",
+    },
+    "customers.update": {
+        "class": "approved_write",
+        "justification": "Changes the profile of a customer every operator can see.",
+    },
+    "customers.set_state": {
+        "class": "approved_write",
+        "justification": "Changes the lifecycle state of a customer every operator can see.",
+    },
+    "customers.archive": {
+        "class": "approved_write",
+        "justification": "Archives a customer record every operator can see.",
+    },
+    "customers.unarchive": {
+        "class": "approved_write",
+        "justification": "Restores an archived customer record every operator can see.",
+    },
+    "customers.merge_preview": {"class": "read_only", "justification": ""},
+    "customers.merge": {
+        "class": "approved_write",
+        "justification": "Merges one customer into another: the loser becomes a tombstone and leaves every list.",
+    },
     "cases.list": {"class": "read_only", "justification": ""},
     "kb.retrieve": {"class": "read_only", "justification": ""},
     "kb.propose_document": {
