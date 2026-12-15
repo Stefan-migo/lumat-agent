@@ -696,8 +696,61 @@ def _appointment_projection(appointment):
     }
 
 
+CASE_LIST_FIELDS = (
+    "id",
+    "customer_id",
+    "conversation_id",
+    "service",
+    "summary",
+    "status",
+    "priority",
+    "emergency",
+    "responsible_id",
+    "created_at",
+    "closed_at",
+)
+# Caps chosen by measurement: twenty worst-case rows stay inside the listing share of the evidence
+# budget. The detail (amount, evaluation, ack, archive) belongs to cases.get, not to a listing.
+CASE_LIST_SERVICE_PREVIEW_CHARS = 30
+CASE_LIST_SUMMARY_PREVIEW_CHARS = 40
+CASE_LIST_STATUS_PREVIEW_CHARS = 16
+CASE_LIST_PRIORITY_PREVIEW_CHARS = 12
+
+
+def _preview_text(value, limit: int):
+    if value is None:
+        return None
+    text = str(value)
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+def _case_list_row(case) -> list:
+    """Explicit listing projection: only these fields can ever leave the tool."""
+    return [
+        case.id,
+        case.customer_id,
+        case.conversation_id,
+        _preview_text(case.service, CASE_LIST_SERVICE_PREVIEW_CHARS),
+        _preview_text(case.summary, CASE_LIST_SUMMARY_PREVIEW_CHARS),
+        _preview_text(case.status, CASE_LIST_STATUS_PREVIEW_CHARS),
+        _preview_text(case.priority, CASE_LIST_PRIORITY_PREVIEW_CHARS),
+        bool(case.emergency),
+        case.responsible_id,
+        _conversation_stamp(case.created_at),
+        _conversation_stamp(case.closed_at),
+    ]
+
+
 def _open_cases(session, args: CasesArgs):
-    return [case for case, _customer in cases.list_open_cases(session, args.limit)]
+    return {
+        "fields": list(CASE_LIST_FIELDS),
+        "rows": [
+            _case_list_row(case)
+            for case, _customer in cases.list_open_cases(session, args.limit)
+        ][: args.limit],
+    }
 
 
 def _customer_projection(customer) -> dict:
@@ -1067,6 +1120,38 @@ def _personal_memory_entity(parsed, *, owner_id: int | None, operation: str) -> 
     return memory.user_memory_entity(owner_id)
 
 
+CUSTOMER_MEMORY_READ_FIELDS = (
+    "id",
+    "scope",
+    "entity_id",
+    "topic_key",
+    "titulo",
+    "tipo",
+    "contenido",
+    "pin",
+    "review_after",
+    "created_at",
+    "updated_at",
+)
+
+
+def _customer_memory_projection(row) -> dict:
+    """Explicit digest: embedding and storage metadata never leave the tool."""
+    return {
+        "id": row.id,
+        "scope": row.scope,
+        "entity_id": row.entity_id,
+        "topic_key": row.topic_key,
+        "titulo": row.titulo,
+        "tipo": row.tipo,
+        "contenido": (row.contenido or "")[:MEMORY_READ_DIGEST_CONTENT_LIMIT],
+        "pin": bool(getattr(row, "pin", False)),
+        "review_after": row.review_after,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
 def _read_memory(session, args: MemoryArgs, *, trusted_thread_id: int | None, proyecto: str = "default", owner_id: int | None = None):
     parsed = args.root
     if parsed.scope == "own":
@@ -1141,7 +1226,7 @@ def _read_memory(session, args: MemoryArgs, *, trusted_thread_id: int | None, pr
     rows = memory.list_for_entity(session, scope=parsed.scope, entity_id=entity_id)
     if parsed.topic:
         rows = [row for row in rows if row.topic_key == parsed.topic]
-    return rows[: parsed.limit]
+    return [_customer_memory_projection(row) for row in rows[: parsed.limit]]
 
 
 def _search_memory(session, args: MemorySearchArgs, *, trusted_thread_id: int | None, proyecto: str = "default", owner_id: int | None = None):
