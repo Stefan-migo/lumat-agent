@@ -71,9 +71,9 @@ siguen verdes.
 
 ## Tasks
 
-T1 | S1, S3 | cases.list proyección + tests | 7f00392c4
+T1 | S1, S3 | cases.list proyección + tests | 7f00392c4, 39d7c1131
 T2 | S2, S3 | memory.read customer proyección + tests | 7f00392c4
-T3 | S3 | docs (skills, openspec) + cierre | 9a1be4bb0
+T3 | S3 | docs (skills, openspec) + cierre | 9a1be4bb0, 57890fe6e
 
 ## Log
 
@@ -485,6 +485,8 @@ No interpretes esta autorización como permiso para publicar, mergear, desplegar
 El objetivo es construir capacidades operativas de negocio seguras, reutilizables y coherentes entre Lumat, su asistente y su futuro catálogo ampliado de MCP."
 
 L2: Consentimiento de worktree Slice 0: "Sí, crear worktree y ejecutar Slice 0 — Ficha ODD del Slice 0 + trabajo: medir respuestas efectivas (asistente y MCP), reemplazar el volcado ORM por proyecciones explícitas en cases.list y memory.read (sin embedding/bundle/campos técnicos), documentar campos eliminados y consumidores, tests de presupuesto/privacidad/compatibilidad MCP y de no-fuga de columnas futuras. Sin herramientas nuevas." Worktree ../lumat-agent-odd-asistente-lecturas, rama odd/asistente-lecturas, base origin/main 04fce3c1c.
+
+L7: Native review RDD (16-12-2026, lineage review-af539e6e827e30cb, lentes risk/readability/reliability, high risk por escalación item 3): aprobada y acknowledgeada; autoridad quemada. Advisory no bloqueantes: R2-001 (CASE_LIST_FIELDS define el orden público y _case_list_row repite la lista posicional: pueden desalinearse en silencio), R2-002 (CUSTOMER_MEMORY_READ_FIELDS se declara y no se usa; _customer_memory_projection arma el contrato con un dict literal aparte). No bloquean ni reabren el review; quedan como trabajo posterior.
 
 L6: Cierre (16-12-2026). Verify independiente segunda pasada (mxp3020a-d-ysgo): PASS S1-S3 (presupuesto con máximos de columna 5.141 ≤ 5.400; own/personal/schemas/argumentos idénticos al baseline). Suite completa (`pytest tests/` con env del repo principal): 5309 passed in 816.89s, exit 0.
 
