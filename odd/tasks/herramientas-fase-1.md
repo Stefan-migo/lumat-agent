@@ -72,3 +72,11 @@ review-3aa076d694796f7f; 2 sugerencias advisory de readability (default=str y fo
 1 CRITICAL refutado por el refuter (R3-001 afirmaba tests pinneados sin actualizar; pasan). Full
 suite de cierre: `pytest tests/ -p no:warnings` → 5191 passed en 873.54s, exit 0 (log
 /tmp/gpX78pP0/full-fase1.log). Commits de la branch: 4e6f8ffd0, aa5b88f1f, 1f1c73108, eeb12915b.
+
+L5: CI del PR #972 encontró un flake en `AgentChat.test.tsx` (mock posicional que al cruzar el POST
+de aprobación con el fetch de `tool-policy` devolvía el payload equivocado y `result.message` era
+undefined); corregido en a09a31f8a (mock ruteado por URL + guard en AgentChat para respuesta sin
+message), re-review aprobada (review-3cef10194088d531). `origin/main` avanzó a 390827cbe; mergeado
+en 411e73526 y candidato re-reviewado y aprobado (review-a9b52c2b96306cf2, 4 advisory no
+bloqueantes; nota: el encoding de líneas no escapa U+2028/U+2029 — follow-up). Gates post-merge:
+full backend 5197 passed en 933.02s (exit 0) y web build + 1698 tests Vitest passed. PR #972.
