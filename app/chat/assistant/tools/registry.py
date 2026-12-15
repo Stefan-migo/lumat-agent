@@ -2267,7 +2267,8 @@ def execute_tool(
     except Exception as exc:
         raise ToolValidationError(f"invalid arguments for {name}") from exc
     actor = None
-    had_transaction = callable(getattr(session, "in_transaction", None)) and session.in_transaction()
+    has_transaction_api = callable(getattr(session, "in_transaction", None))
+    had_transaction = has_transaction_api and session.in_transaction()
     if owner_id is not None and callable(getattr(session, "get", None)):
         actor = session.get(User, owner_id)
     parsed_arguments = parsed.model_dump()
@@ -2279,7 +2280,7 @@ def execute_tool(
         actor_role=role,
         scope={"thread_id": trusted_thread_id, "proyecto": proyecto},
     )
-    if definition.external_io and not had_transaction:
+    if definition.external_io and has_transaction_api and not had_transaction:
         # The turn transaction was already released before this external-I/O wait. The actor and
         # context lookups must not pin a pooled connection for the whole wait: detach the actor
         # so it stays readable, then end the short lookup transaction before the handler runs.
