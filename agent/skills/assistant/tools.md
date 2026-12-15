@@ -70,12 +70,17 @@ use the exact argument shape the catalog gives you.
 
 - `cases.list` returns `{"fields": [...], "rows": [[...]]}` with exactly these columns:
   `id, customer_id, conversation_id, service, summary, status, priority, emergency,
-  responsible_id, created_at, closed_at`. `service` and `summary` are short previews. The detail
-  (`amount`, evaluation fields, ack fields, archive fields, origin case) is not part of the listing;
-  read it per case instead of assuming it is absent.
+  responsible_id, created_at, closed_at`. `service` (30), `summary` (40), `status` (16) and
+  `priority` (12) are short previews with an ellipsis when truncated. Excluded from the listing:
+  `origin_case_id`, `simulated`, `amount`, `escalated_at`, `evaluation_started_at`,
+  `evaluation_started_by`, `archived_at`, `notified_at`, `acknowledged_at`, `ack_by`,
+  `reminder_count`, `bundle`. The detail (`amount`, evaluation, ack, archive, origin) is not part of
+  the listing; read it per case instead of assuming it is absent.
 - `memory.read` with `scope="customer"` returns the same digest shape as own reads: `id, scope,
   entity_id, topic_key, titulo, tipo, contenido` (bounded to 500 characters), `pin, review_after,
-  created_at, updated_at`. Embeddings and internal bookkeeping columns are never returned.
+  created_at, updated_at`. Excluded: `owner_id`, `proyecto`, `embedding`, `normalized_hash`,
+  `duplicate_count`, `last_seen_at`, `handoff`, `status`, `producer`, `origin_thread_id`,
+  `visibility`.
 
 ## Artifacts and versions
 

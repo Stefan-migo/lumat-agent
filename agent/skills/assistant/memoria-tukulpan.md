@@ -49,7 +49,9 @@ server, so an `entity_id` there is an error, and rows come back as a short diges
 (`id`, `tipo`, `titulo`, `contenido`, `topic_key`, `updated_at`). A customer read returns an
 explicit digest of that customer's memory rows (`id`, `scope`, `entity_id`, `topic_key`, `titulo`,
 `tipo`, `contenido` bounded to 500 characters, `pin`, `review_after`, `created_at`, `updated_at`);
-embeddings and storage metadata are never returned.
+embeddings and storage metadata are never returned. Excluded from the customer digest:
+`owner_id`, `proyecto`, `embedding`, `normalized_hash`, `duplicate_count`, `last_seen_at`, `handoff`,
+`status`, `producer`, `origin_thread_id`, `visibility`.
 
 ```json
 {"query":"deployment decision","limit":5}

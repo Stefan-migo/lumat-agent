@@ -166,14 +166,27 @@ def test_cases_list_returns_explicit_fields_and_rows_without_orm_columns(monkeyp
         assert excluded not in serialized
 
 
-def test_cases_list_truncates_long_service_and_summary_with_an_ellipsis(monkeypatch):
-    long_case = _case(1, service="S" * 200, summary="R" * 300)
+def test_cases_list_truncates_long_listing_fields_with_an_ellipsis(monkeypatch):
+    long_case = _case(1, service="S" * 200, summary="R" * 300, status="E" * 50, priority="P" * 20)
     response = _run_cases_list(monkeypatch, [(long_case, None)], 1)
 
-    service = response["result"]["rows"][0][CASE_LIST_FIELDS.index("service")]
-    summary = response["result"]["rows"][0][CASE_LIST_FIELDS.index("summary")]
-    assert len(service) == 40 and service.endswith("…")
-    assert len(summary) == 60 and summary.endswith("…")
+    row = response["result"]["rows"][0]
+    expected = {"service": 30, "summary": 40, "status": 16, "priority": 12}
+    for field, limit in expected.items():
+        value = row[CASE_LIST_FIELDS.index(field)]
+        assert len(value) == limit and value.endswith("…"), field
+
+    canonical = _case(2, status="en_evaluacion", priority="urgente")
+    canonical_row = _run_cases_list(monkeypatch, [(canonical, None)], 1)["result"]["rows"][0]
+    assert canonical_row[CASE_LIST_FIELDS.index("status")] == "en_evaluacion"
+    assert canonical_row[CASE_LIST_FIELDS.index("priority")] == "urgente"
+
+
+def test_cases_list_ignores_unknown_row_attributes(monkeypatch):
+    case = _case(1)
+    case.new_orm_column = "NEW_ORM_SENTINEL"
+    response = _run_cases_list(monkeypatch, [(case, None)], 1)
+    assert "NEW_ORM_SENTINEL" not in json.dumps(response["result"], default=str)
 
 
 def test_cases_list_stays_within_its_evidence_share_at_max_rows_and_values(monkeypatch):
@@ -204,6 +217,42 @@ def test_cases_list_stays_within_its_evidence_share_at_max_rows_and_values(monke
     capped, truncated = cap_payload(response)
     assert truncated is False
     assert json.loads(render_payload(capped))["result"]["fields"] == CASE_LIST_FIELDS
+
+
+def test_cases_list_stays_within_share_at_database_column_maximum_lengths(monkeypatch):
+    rows = [
+        (
+            _case(
+                10**18 + index,
+                customer_id=10**18 + index,
+                conversation_id=10**18 + index,
+                responsible_id=10**18 + index,
+                service="S" * 100,
+                summary="R" * 10000,
+                status="E" * 50,
+                priority="P" * 20,
+                created_at=datetime(2026, 1, 1, 12, 34, tzinfo=timezone.utc),
+                closed_at=datetime(2026, 1, 2, 1, 2, tzinfo=timezone.utc),
+            ),
+            None,
+        )
+        for index in range(1, MAX_ITEMS + 1)
+    ]
+    response = _run_cases_list(monkeypatch, rows, MAX_ITEMS)
+    rendered = _render_tool_evidence(
+        {
+            "tool_results": [
+                {
+                    "tool": "cases.list",
+                    "status": "completed",
+                    "arguments": {"limit": MAX_ITEMS},
+                    "result": response["result"],
+                }
+            ]
+        }
+    )
+    assert len(rendered) <= _TOOL_EVIDENCE_LIMIT * _LISTING_EVIDENCE_SHARE
+    assert len(response["result"]["rows"]) == MAX_ITEMS
 
 
 def _run_memory_read(monkeypatch, rows, arguments):

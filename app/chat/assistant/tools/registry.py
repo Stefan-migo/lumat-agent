@@ -711,8 +711,10 @@ CASE_LIST_FIELDS = (
 )
 # Caps chosen by measurement: twenty worst-case rows stay inside the listing share of the evidence
 # budget. The detail (amount, evaluation, ack, archive) belongs to cases.get, not to a listing.
-CASE_LIST_SERVICE_PREVIEW_CHARS = 40
-CASE_LIST_SUMMARY_PREVIEW_CHARS = 60
+CASE_LIST_SERVICE_PREVIEW_CHARS = 30
+CASE_LIST_SUMMARY_PREVIEW_CHARS = 40
+CASE_LIST_STATUS_PREVIEW_CHARS = 16
+CASE_LIST_PRIORITY_PREVIEW_CHARS = 12
 
 
 def _preview_text(value, limit: int):
@@ -732,8 +734,8 @@ def _case_list_row(case) -> list:
         case.conversation_id,
         _preview_text(case.service, CASE_LIST_SERVICE_PREVIEW_CHARS),
         _preview_text(case.summary, CASE_LIST_SUMMARY_PREVIEW_CHARS),
-        case.status,
-        case.priority,
+        _preview_text(case.status, CASE_LIST_STATUS_PREVIEW_CHARS),
+        _preview_text(case.priority, CASE_LIST_PRIORITY_PREVIEW_CHARS),
         bool(case.emergency),
         case.responsible_id,
         _conversation_stamp(case.created_at),

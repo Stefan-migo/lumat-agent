@@ -55,10 +55,10 @@ The `memory.read` and `memory.search` tools MUST accept only the public `scope="
 - WHEN the assistant executes it
 - THEN the trusted thread and project axes are interleaved before the limit is applied, each item includes its identifying metadata, and `contenido` is truncated to at most 500 characters
 
-#### Scenario: Full entity-scoped memory projection
+#### Scenario: Explicit customer memory digest
 - GIVEN a valid customer memory read with an entity identifier
 - WHEN the assistant executes it
-- THEN the result retains the existing full memory projection without the own-read digest bound
+- THEN each row is an explicit digest (`id`, `scope`, `entity_id`, `topic_key`, `titulo`, `tipo`, `contenido` bounded to 500 characters, `pin`, `review_after`, `created_at`, `updated_at`) and storage metadata and embeddings are never returned
 
 #### Scenario: Own search entity rejection
 - GIVEN an own memory search whose model-supplied entity identifier is present
