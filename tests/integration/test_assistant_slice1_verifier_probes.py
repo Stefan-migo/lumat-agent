@@ -130,9 +130,14 @@ def test_probe_recomputed_digest_tamper_still_fails_validate_execution(migrated_
 def test_probe_dispatch_operation_id_as_request_id_and_no_collision(migrated_db, monkeypatch):
     import inspect
     for name, definition in TOOL_REGISTRY.items():
+        # Slice 1 S1 delivers server-resolved actor/operation_id/request_id only to handlers
+        # that declare them; no args model may accept identity or execution context.
         tokens = set(inspect.signature(definition.handler).parameters) & {
-            "actor", "request_id", "operation_id", "expected_version", "preconditions"}
+            "expected_version", "preconditions"}
         assert tokens == set(), (name, tokens)
+        for forbidden in ("actor", "role", "owner_id", "request_id", "operation_id",
+                          "expected_version", "preconditions"):
+            assert forbidden not in definition.args_model.model_fields, (name, forbidden)
     with SessionLocal() as session:
         owner = _owner(session); session.commit()
     class _NoArgs(BaseModel):

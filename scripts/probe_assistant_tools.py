@@ -24,7 +24,7 @@ from sqlalchemy import select
 from app.chat.assistant.tools.registry import TOOL_REGISTRY, execute_tool, is_tool_allowed_for_role
 from app.config import get_settings
 from app.db import SessionLocal
-from app.models import AssistantAttachment, Conversation, Customer, InternalChatThread, Project, ProjectFile, User
+from app.models import AssistantAttachment, Case, Conversation, Customer, InternalChatThread, Project, ProjectFile, User
 
 # A fixture exists for each tool, including writes. Write fixtures are validated
 # against their args models but never passed to execute_tool.
@@ -34,6 +34,8 @@ ARGUMENT_FIXTURES: dict[str, dict[str, Any]] = {
     "customers.list": {"query": None, "limit": 1},
     "conversations.search": {"query": "probe", "limit": 1},
     "conversations.list": {"query": None, "limit": 1},
+    "conversations.get": {"conversation_id": 1},
+    "conversations.failed_messages": {"limit": 1},
     "appointments.upcoming": {"limit": 1},
     "customers.operational_history": {"customer_id": 1, "limit": 1},
     "customers.create": {"phone": "+56912345678", "name": "probe"},
@@ -44,6 +46,8 @@ ARGUMENT_FIXTURES: dict[str, dict[str, Any]] = {
     "customers.merge_preview": {"customer_id": 1, "other_customer_id": 2},
     "customers.merge": {"customer_id": 1, "other_customer_id": 2},
     "cases.list": {"limit": 1},
+    "cases.get": {"case_id": 1},
+    "users.assignable": {"domain": "cases", "limit": 1},
     "kb.retrieve": {"query": "probe", "top_k": 1},
     "kb.propose_document": {"title": "probe document", "content": "probe content", "visibility": "internal"},
     "chatbot.simulate": {"messages": ["Necesito revisar una caldera"]},
@@ -106,7 +110,11 @@ def _summary(result: Any) -> str:
         if "files" in result and isinstance(result["files"], list):
             return f"keys={','.join(sorted(result))} files={len(result['files'])}"
         if "cases" in result or "appointments" in result:
-            return f"keys={','.join(sorted(result))} cases={len(result.get('cases', []))} appointments={len(result.get('appointments', []))}"
+            def _section_count(section):
+                if isinstance(section, dict):
+                    return len(section.get("rows", []))
+                return len(section)
+            return f"keys={','.join(sorted(result))} cases={_section_count(result.get('cases', []))} appointments={_section_count(result.get('appointments', []))}"
         keys = sorted(result)
         return f"keys={','.join(keys[:20])}"
     if result is None:
@@ -122,11 +130,16 @@ def _tool_args(session, name: str, project_id: int | None, owner_id: int | None,
         if value is None:
             return None, "no customer rows"
         args["customer_id"] = value
-    elif name == "conversations.transcript":
+    elif name in {"conversations.transcript", "conversations.get"}:
         value = _bounded_id(session, Conversation)
         if value is None:
             return None, "no conversation rows"
         args["conversation_id"] = value
+    elif name == "cases.get":
+        value = _bounded_id(session, Case)
+        if value is None:
+            return None, "no case rows"
+        args["case_id"] = value
     elif name == "read_project_file":
         if project_id is None or owner_id is None:
             return None, "no project files"

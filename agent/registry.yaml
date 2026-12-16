@@ -76,8 +76,12 @@ assistant:
     - customers.list
     - conversations.search
     - conversations.list
+    - conversations.get
+    - conversations.failed_messages
     - appointments.upcoming
     - cases.list
+    - cases.get
+    - users.assignable
     - customers.operational_history
     - customers.create
     - customers.update
