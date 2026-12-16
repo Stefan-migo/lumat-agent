@@ -114,12 +114,65 @@ def _matches(conditions: dict, payload: dict) -> bool:
     return all(payload.get(key) == value for key, value in conditions.items())
 
 
-def _resolve_recipient(session: Session, rule: AutomationRule, event: DomainEvent):
-    if rule.recipient_target == "admin":
-        key = "notify.owner_whatsapp" if rule.channel == "whatsapp" else "notify.owner_email"
+def resolve_recipient(
+    session: Session, *, recipient_target: str | None, channel: str | None, payload: dict | None
+) -> str | None:
+    """Read-only recipient resolution shared by evaluation and the preview."""
+    if recipient_target == "admin":
+        key = "notify.owner_whatsapp" if channel == "whatsapp" else "notify.owner_email"
         return get_setting(session, key)
-    payload = event.payload or {}
+    payload = payload or {}
     return payload.get("recipient") or payload.get("phone") or payload.get("email")
+
+
+def _resolve_recipient(session: Session, rule: AutomationRule, event: DomainEvent):
+    return resolve_recipient(
+        session, recipient_target=rule.recipient_target, channel=rule.channel, payload=event.payload
+    )
+
+
+def cooldown_blocks(
+    session: Session,
+    *,
+    rule: AutomationRule,
+    recipe,
+    entity_type: str,
+    entity_id: str,
+    payload: dict | None,
+    now: datetime,
+) -> bool:
+    """Read-only check: would the recipe/rule cooldown skip this occurrence?
+
+    Cooldown only counts `enqueued` executions and is scoped either to the same
+    source entity (default) or to the customer across visits. Shared by
+    `evaluate_event` and the panel preview so both resolve it identically.
+    """
+    cooldown_scope = recipe.cooldown_scope if recipe is not None else "source_entity"
+    cooldown_seconds = (
+        recipe.cooldown_seconds
+        if recipe is not None and cooldown_scope == "customer"
+        else rule.cooldown_seconds
+    )
+    if not cooldown_seconds:
+        return False
+    window_start = now - timedelta(seconds=cooldown_seconds)
+    customer_id = (payload or {}).get("customer_id")
+    if cooldown_scope == "customer" and customer_id is not None:
+        query = select(AutomationExecution.id).join(DomainEvent, AutomationExecution.event_id == DomainEvent.id).where(
+            AutomationExecution.rule_id == rule.id,
+            AutomationExecution.outcome == "enqueued",
+            DomainEvent.payload["customer_id"].as_string() == str(customer_id),
+            AutomationExecution.created_at > window_start,
+        )
+    else:
+        query = select(AutomationExecution.id).join(DomainEvent, AutomationExecution.event_id == DomainEvent.id).where(
+            AutomationExecution.rule_id == rule.id,
+            AutomationExecution.outcome == "enqueued",
+            DomainEvent.entity_type == entity_type,
+            DomainEvent.entity_id == entity_id,
+            AutomationExecution.created_at >= window_start,
+        )
+    return session.scalar(query.limit(1)) is not None
 
 
 def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
@@ -143,12 +196,6 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
             ).with_for_update())
             rule = session.scalar(select(AutomationRule).where(AutomationRule.id == rule.id))
         recipe = get_recipe(installation.recipe_id) if installation is not None else None
-        cooldown_scope = recipe.cooldown_scope if recipe is not None else "source_entity"
-        cooldown_seconds = (
-            recipe.cooldown_seconds
-            if recipe is not None and cooldown_scope == "customer"
-            else rule.cooldown_seconds
-        )
         execution_key = f"automation:{rule.id}:event:{event.id}"
         existing = session.scalar(select(AutomationExecution).where(AutomationExecution.execution_key == execution_key))
         if existing is not None:
@@ -176,28 +223,10 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
         elif not _matches(rule.conditions or {}, event.payload or {}):
             outcome, reason = "skipped", "conditions_not_matched"
         else:
-            # Cooldown only counts enqueued executions and is scoped either to
-            # the same source entity (default) or to the customer across visits.
-            recent = None
-            if cooldown_seconds:
-                window_start = now - timedelta(seconds=cooldown_seconds)
-                customer_id = (event.payload or {}).get("customer_id")
-                if cooldown_scope == "customer" and customer_id is not None:
-                    recent = session.scalar(select(AutomationExecution.id).join(DomainEvent, AutomationExecution.event_id == DomainEvent.id).where(
-                        AutomationExecution.rule_id == rule.id,
-                        AutomationExecution.outcome == "enqueued",
-                        DomainEvent.payload["customer_id"].as_string() == str(customer_id),
-                        AutomationExecution.created_at > window_start,
-                    ).limit(1))
-                else:
-                    recent = session.scalar(select(AutomationExecution.id).join(DomainEvent, AutomationExecution.event_id == DomainEvent.id).where(
-                        AutomationExecution.rule_id == rule.id,
-                        AutomationExecution.outcome == "enqueued",
-                        DomainEvent.entity_type == event.entity_type,
-                        DomainEvent.entity_id == event.entity_id,
-                        AutomationExecution.created_at >= window_start,
-                    ).limit(1))
-            if recent is not None:
+            if cooldown_blocks(
+                session, rule=rule, recipe=recipe, entity_type=event.entity_type,
+                entity_id=event.entity_id, payload=event.payload, now=now,
+            ):
                 outcome, reason = "skipped", "cooldown"
             else:
                 payload = event.payload or {}
