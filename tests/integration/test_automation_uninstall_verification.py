@@ -6,7 +6,7 @@ from _testdb import admin_database_url
 
 from app.db import SessionLocal
 from app.models import AuditLog, AutomationExecution, AutomationInstallation, AutomationRule
-from app.services.automation_installations import RecipeAlreadyInstalled, install, uninstall
+from app.services.automation_installations import RecipeAlreadyInstalled, install, set_enabled, uninstall
 from app.services.events import publish_event
 
 A = "appointment_confirmation"
@@ -15,7 +15,10 @@ PARAMS = {"channel": "whatsapp"}
 
 
 def _install(session, recipe_id, enabled=False):
-    return install(session, recipe_id, dict(PARAMS), actor="admin", enabled=enabled)
+    installation = install(session, recipe_id, dict(PARAMS), actor="admin")
+    if enabled:
+        set_enabled(session, installation, True, actor="admin")
+    return installation
 
 
 def test_isolation_and_dependency_order(migrated_db):

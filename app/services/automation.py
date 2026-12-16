@@ -24,6 +24,10 @@ class RuleValidationError(ValueError):
         super().__init__(detail)
 
 
+class RuleManagedByInstallation(ValueError):
+    """Raised when a compiled installation rule is toggled directly."""
+
+
 def validate_rule_input(data: dict) -> dict:
     """Validate the bounded authoring contract without changing evaluation policy."""
     for field in ("name", "event_type", "channel"):
@@ -76,7 +80,7 @@ def create_rule(
     if actor == "assistant" and not executor_origin:
         raise PermissionError("assistant rules must originate from the approved tool executor")
     values = validate_rule_input(data)
-    rule = AutomationRule(**values, enabled=True, created_by=actor)
+    rule = AutomationRule(**values, enabled=False, created_by=actor)
     session.add(rule)
     session.flush()
     record_audit(session, actor=actor, action="automation.rule.create", entity="automation_rule", entity_id=str(rule.id), after=rule_snapshot(rule))
@@ -94,6 +98,10 @@ def update_rule(session: Session, rule: AutomationRule, data: dict, *, actor: st
 
 
 def set_rule_enabled(session: Session, rule: AutomationRule, enabled: bool, *, actor: str) -> AutomationRule:
+    if rule.installation_id is not None:
+        raise RuleManagedByInstallation(
+            "automation rule is managed by an installation; enable or disable the installation instead"
+        )
     before = rule_snapshot(rule)
     rule.enabled = enabled
     session.flush()

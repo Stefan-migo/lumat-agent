@@ -20,6 +20,7 @@ def installation_snapshot(installation: AutomationInstallation) -> dict:
         "recipe_id": installation.recipe_id,
         "parameters": installation.parameters or {},
         "enabled": installation.enabled,
+        "activated_at": installation.activated_at.isoformat() if installation.activated_at else None,
         "created_by": installation.created_by,
         "created_at": installation.created_at.isoformat() if installation.created_at else None,
         "updated_at": installation.updated_at.isoformat() if installation.updated_at else None,
@@ -56,7 +57,6 @@ def install(
     *,
     actor: str,
     executor_origin: bool = False,
-    enabled: bool = False,
 ) -> AutomationInstallation:
     if actor == "assistant" and not executor_origin:
         raise PermissionError("assistant installations must originate from the approved tool executor")
@@ -66,7 +66,7 @@ def install(
     if session.scalar(select(AutomationInstallation).where(AutomationInstallation.recipe_id == recipe_id, AutomationInstallation.removed_at.is_(None))) is not None:
         raise RecipeAlreadyInstalled("recipe already installed")
     validated = recipe.validate_parameters(parameters)
-    installation = AutomationInstallation(recipe_id=recipe_id, parameters=validated, enabled=enabled, created_by=actor)
+    installation = AutomationInstallation(recipe_id=recipe_id, parameters=validated, enabled=False, created_by=actor)
     session.add(installation)
     session.flush()
     _compile(session, installation, actor)
@@ -122,6 +122,8 @@ def set_enabled(session: Session, installation: AutomationInstallation, enabled:
     installation = _lock_installation(session, installation.id)
     before = installation_snapshot(installation)
     installation.enabled = enabled
+    if enabled:
+        installation.activated_at = datetime.now(timezone.utc)
     _compile(session, installation, actor)
     counts = cancel_pending(session, installation) if not enabled else {"cancelled": 0, "in_flight": 0}
     session.flush()

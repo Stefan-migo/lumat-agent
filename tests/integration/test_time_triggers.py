@@ -11,16 +11,18 @@ from app.models import (
     Appointment, AppointmentStatus, AutomationInstallation, Case, Customer,
     DomainEvent, NotificationOperation, User, UserRole,
 )
-from app.services.automation_installations import install
+from app.services.automation_installations import install, set_enabled
 from app.services.recipes import get_recipe
 from app.services.settings import set_setting
 from app.services.time_triggers import evaluate_time_triggers
 
 
 def _install(session, recipe_id="appointment_review_request", **parameters):
-    return install(
-        session, recipe_id, {"channel": "whatsapp", **parameters}, actor="test", enabled=True
+    installation = install(
+        session, recipe_id, {"channel": "whatsapp", **parameters}, actor="test"
     )
+    set_enabled(session, installation, True, actor="test")
+    return installation
 
 
 def _appointment(session, customer, ends_at, status=AppointmentStatus.COMPLETED):

@@ -17,8 +17,8 @@ from app.models import (
     NotificationTemplateVersion, User, UserRole,
 )
 from app.services import notifications, notify, recipes, scheduling
-from app.services.automation import evaluate_event, create_rule
-from app.services.automation_installations import install
+from app.services.automation import evaluate_event, create_rule, set_rule_enabled
+from app.services.automation_installations import install, set_enabled
 from app.services.events import publish_event
 from app.services.settings import get_setting
 from app.services.time_triggers import evaluate_time_triggers
@@ -62,7 +62,10 @@ def _appt(session, *, starts_at, created_at=None, status=AppointmentStatus.BOOKE
 
 
 def _install(session, rid, channel="whatsapp", enabled=True):
-    return install(session, rid, {"channel": channel}, actor="admin", enabled=enabled)
+    installation = install(session, rid, {"channel": channel}, actor="admin")
+    if enabled:
+        set_enabled(session, installation, True, actor="admin")
+    return installation
 
 
 def _tpl(session, event, approved=True):
@@ -216,8 +219,9 @@ def test_s2_recipe_without_template_event_uses_generic_path(migrated_db, monkeyp
 def test_s2_manual_rule_without_installation_uses_generic_path(migrated_db, monkeypatch):
     calls = []
     with SessionLocal() as session:
-        create_rule(session, {"name": "manual", "event_type": "appointment.cancelled",
-                              "channel": "whatsapp", "cooldown_seconds": 0, "conditions": {}}, actor="admin")
+        rule = create_rule(session, {"name": "manual", "event_type": "appointment.cancelled",
+                                     "channel": "whatsapp", "cooldown_seconds": 0, "conditions": {}}, actor="admin")
+        set_rule_enabled(session, rule, True, actor="admin")
         ev = publish_event(session, event_type="appointment.cancelled", entity_type="appointment",
                            entity_id="m1", payload={"recipient": "+56900002", "content": "manual"}, dedupe_key="dm1")
         session.flush()

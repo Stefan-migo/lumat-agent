@@ -22,7 +22,7 @@ from app.models import (
 )
 from app.services import notifications, recipes, scheduling
 from app.services.automation import evaluate_event
-from app.services.automation_installations import install
+from app.services.automation_installations import install, set_enabled
 from app.services.events import publish_event
 from app.services.time_triggers import evaluate_time_triggers
 from _testdb import admin_database_url
@@ -98,7 +98,8 @@ def test_recipe_without_conditions_still_compiles_to_empty_conditions():
 
 def test_confirmation_recipe_fires_only_for_panel_bookings(migrated_db):
     with SessionLocal() as session:
-        install(session, "appointment_confirmation", {"channel": "whatsapp"}, actor="admin", enabled=True)
+        installation = install(session, "appointment_confirmation", {"channel": "whatsapp"}, actor="admin")
+        set_enabled(session, installation, True, actor="admin")
         session.flush()
 
         assistant = publish_event(
@@ -164,7 +165,8 @@ def test_recipe_with_template_event_delivers_through_its_renderer(migrated_db, m
         lambda session, operation: "rendered",
     )
     with SessionLocal() as session:
-        install(session, TEMPLATE_RECIPE.recipe_id, {"channel": "whatsapp"}, actor="admin", enabled=True)
+        installation = install(session, TEMPLATE_RECIPE.recipe_id, {"channel": "whatsapp"}, actor="admin")
+        set_enabled(session, installation, True, actor="admin")
         event = publish_event(
             session, event_type="case.created", entity_type="case", entity_id="tpl-1",
             payload={"recipient": "+56900000009"}, dedupe_key="tpl:event",
@@ -209,7 +211,8 @@ def test_followup_recipes_declare_delay_and_template(recipe_id, event_type, temp
 def test_time_trigger_publishes_reminder_for_a_visit_booked_more_than_24h_ahead(migrated_db):
     now = datetime.now(timezone.utc)
     with SessionLocal() as session:
-        install(session, "appointment_reminder", {"channel": "whatsapp"}, actor="admin", enabled=True)
+        installation = install(session, "appointment_reminder", {"channel": "whatsapp"}, actor="admin")
+        set_enabled(session, installation, True, actor="admin")
         appointment, customer = _reminder_appointment(
             session, starts_at=now + timedelta(hours=20), created_at=now - timedelta(days=2)
         )
@@ -232,7 +235,8 @@ def test_time_trigger_publishes_reminder_for_a_visit_booked_more_than_24h_ahead(
 def test_time_trigger_skips_reminder_for_short_notice_and_cancelled_visits(migrated_db):
     now = datetime.now(timezone.utc)
     with SessionLocal() as session:
-        install(session, "appointment_reminder", {"channel": "whatsapp"}, actor="admin", enabled=True)
+        installation = install(session, "appointment_reminder", {"channel": "whatsapp"}, actor="admin")
+        set_enabled(session, installation, True, actor="admin")
         # Booked now for a visit inside 24h: no reminder.
         short_notice, _ = _reminder_appointment(
             session, starts_at=now + timedelta(hours=20), created_at=now
@@ -254,7 +258,8 @@ def test_time_trigger_skips_reminder_for_short_notice_and_cancelled_visits(migra
 
 def test_evaluate_event_delays_the_followup_by_the_recipe_delay(migrated_db):
     with SessionLocal() as session:
-        install(session, "appointment_followup", {"channel": "whatsapp"}, actor="admin", enabled=True)
+        installation = install(session, "appointment_followup", {"channel": "whatsapp"}, actor="admin")
+        set_enabled(session, installation, True, actor="admin")
         before = datetime.now(timezone.utc)
         event = publish_event(
             session, event_type="appointment.completed", entity_type="appointment", entity_id="999",
