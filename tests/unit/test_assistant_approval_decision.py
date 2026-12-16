@@ -543,6 +543,12 @@ _CANONICAL_ARGUMENT_SAMPLES = {
     "customers.archive": {"customer_id": 1},
     "customers.unarchive": {"customer_id": 1},
     "customers.merge": {"customer_id": 1, "other_customer_id": 2},
+    "cases.create": {"customer_id": 1, "service": "reparacion", "summary": "Probe"},
+    "cases.update": {"case_id": 1, "status": "en_evaluacion"},
+    "cases.archive": {"case_id": 1},
+    "cases.unarchive": {"case_id": 1},
+    "cases.ack": {"case_id": 1},
+    "cases.start_evaluation": {"case_id": 1},
 }
 
 

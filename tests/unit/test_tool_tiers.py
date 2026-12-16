@@ -23,6 +23,12 @@ DEFAULT_TOOLS = {
     "appointments.upcoming",
     "cases.list",
     "cases.get",
+    "cases.create",
+    "cases.update",
+    "cases.archive",
+    "cases.unarchive",
+    "cases.ack",
+    "cases.start_evaluation",
     "users.assignable",
     "kb.retrieve",
     "kb.propose_document",
@@ -119,6 +125,30 @@ EXPECTED_APPROVAL_TABLE = {
     },
     "cases.list": {"class": "read_only", "justification": ""},
     "cases.get": {"class": "read_only", "justification": ""},
+    "cases.create": {
+        "class": "approved_write",
+        "justification": "Creates a case every operator can see.",
+    },
+    "cases.update": {
+        "class": "approved_write",
+        "justification": "Changes a case every operator can see.",
+    },
+    "cases.archive": {
+        "class": "approved_write",
+        "justification": "Archives a closed case every operator can see.",
+    },
+    "cases.unarchive": {
+        "class": "approved_write",
+        "justification": "Restores an archived case every operator can see.",
+    },
+    "cases.ack": {
+        "class": "approved_write",
+        "justification": "Acknowledges an emergency case every operator can see.",
+    },
+    "cases.start_evaluation": {
+        "class": "approved_write",
+        "justification": "Starts a case evaluation every operator can see and recalculates the customer state.",
+    },
     "users.assignable": {"class": "read_only", "justification": ""},
     "kb.retrieve": {"class": "read_only", "justification": ""},
     "kb.propose_document": {

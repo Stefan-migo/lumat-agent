@@ -352,6 +352,9 @@ def acknowledge_case(session: Session, case: Case, actor: str) -> bool:
     """
     if not case.emergency or case.acknowledged_at is not None:
         return False
+    from app.services.cases import validate_actor_identifier
+
+    actor = validate_actor_identifier(actor)
     case.acknowledged_at = datetime.now(timezone.utc)
     case.ack_by = actor
     record_audit(

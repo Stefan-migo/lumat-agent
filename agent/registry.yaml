@@ -81,6 +81,12 @@ assistant:
     - appointments.upcoming
     - cases.list
     - cases.get
+    - cases.create
+    - cases.update
+    - cases.archive
+    - cases.unarchive
+    - cases.ack
+    - cases.start_evaluation
     - users.assignable
     - customers.operational_history
     - customers.create

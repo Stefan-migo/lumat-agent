@@ -671,3 +671,53 @@ def test_start_evaluation_is_operator_only_idempotent_audited_and_recalculates_c
             action="case.evaluation_started", entity_id=str(case_id)
         ).count() == 1
         assert session.query(Case).filter_by(id=case_id).one().closed_at is None
+
+
+def test_panel_update_still_accepts_a_legacy_status_outside_the_canonical_vocabulary(
+    client, make_user
+):
+    """D1: the assistant vocabulary does not tighten the panel's existing HTTP contract."""
+    case_id = _seed_case(status="escalado")
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    resp = client.post(
+        f"/panel/api/cases/{case_id}/update",
+        json={"status": "en_atencion"},
+        follow_redirects=False,
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["case"]["status"] == "en_atencion"
+    assert _case_row(case_id).status == "en_atencion"
+    with SessionLocal() as session:
+        audit = session.scalar(select(AuditLog).where(AuditLog.action == "case.updated"))
+    assert audit is not None
+    assert audit.actor == "oper"
+    assert audit.before["status"] == "escalado"
+    assert audit.after["status"] == "en_atencion"
+
+
+def test_panel_priority_update_writes_one_audit_and_clears_with_null(client, make_user):
+    case_id = _seed_case(status="escalado")
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    changed = client.post(
+        f"/panel/api/cases/{case_id}/update", json={"priority": "urgente"}, follow_redirects=False
+    )
+    assert changed.status_code == 200
+    assert changed.json()["case"]["priority"] == "urgente"
+    with SessionLocal() as session:
+        audits = session.scalars(select(AuditLog).where(AuditLog.action == "case.updated")).all()
+    assert len(audits) == 1
+    assert audits[0].actor == "oper"
+    assert audits[0].before == {"priority": None}
+    assert audits[0].after == {"priority": "urgente"}
+
+    cleared = client.post(
+        f"/panel/api/cases/{case_id}/update", json={"priority": None}, follow_redirects=False
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["case"]["priority"] is None
+    assert _case_row(case_id).priority is None
