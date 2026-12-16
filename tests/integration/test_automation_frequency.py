@@ -338,7 +338,7 @@ def test_internal_notices_have_no_global_limit_and_dedupe_only_by_event(migrated
         installation = _activate(
             session,
             "case_new_request",
-            {"channel": "whatsapp"},
+            {"channel": "whatsapp", "recipient_whatsapps": ["+56900000999"]},
             activated_at=now - timedelta(hours=1),
         )
         rule_id = _rule_id(session, installation)
@@ -392,7 +392,7 @@ def test_completed_appointment_enqueues_one_followup_across_ticks(migrated_db):
         installation = _activate(
             session,
             "appointment_followup",
-            {"channel": "whatsapp"},
+            {"channel": "whatsapp", "recipient_whatsapps": ["+56900000999"]},
             activated_at=now - timedelta(hours=1),
         )
         rule_id = _rule_id(session, installation)
@@ -454,7 +454,7 @@ def test_daily_summary_enqueues_once_per_local_date(migrated_db):
         installation = _activate(
             session,
             "admin_daily_summary",
-            {"channel": "email", "time": "11:00"},
+            {"channel": "email", "time": "11:00", "recipient_emails": ["owner@example.com"]},
             activated_at=datetime(2026, 10, 9, tzinfo=timezone.utc),
         )
         rule_id = _rule_id(session, installation)

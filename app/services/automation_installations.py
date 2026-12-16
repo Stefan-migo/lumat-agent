@@ -14,6 +14,10 @@ class RecipeAlreadyInstalled(ValueError):
     """Raised when the catalog recipe already has a persisted installation."""
 
 
+class IncompleteRecipientConfiguration(ValueError):
+    """Raised when an admin-targeted installation has no valid recipient list."""
+
+
 def installation_snapshot(installation: AutomationInstallation) -> dict:
     return {
         "id": installation.id,
@@ -27,6 +31,17 @@ def installation_snapshot(installation: AutomationInstallation) -> dict:
         "removed_at": installation.removed_at.isoformat() if installation.removed_at else None,
         "removed_by": installation.removed_by,
     }
+
+
+def _recipient_configuration_error(installation: AutomationInstallation) -> str | None:
+    recipe = get_recipe(installation.recipe_id)
+    if recipe is None or recipe.recipient_target != "admin":
+        return None
+    try:
+        recipe.validate_parameters(installation.parameters or {})
+    except ValueError as error:
+        return str(error)
+    return None
 
 
 def _compile(session: Session, installation: AutomationInstallation, actor: str) -> AutomationRule:
@@ -128,6 +143,11 @@ def cancel_pending(session: Session, installation: AutomationInstallation) -> di
 
 def set_enabled(session: Session, installation: AutomationInstallation, enabled: bool, *, actor: str) -> AutomationInstallation:
     installation = _lock_installation(session, installation.id)
+    recipient_error = _recipient_configuration_error(installation)
+    if enabled and recipient_error is not None:
+        raise IncompleteRecipientConfiguration(
+            f"recipient configuration is incomplete: {recipient_error}"
+        )
     before = installation_snapshot(installation)
     was_enabled = installation.enabled
     installation.enabled = enabled
@@ -136,7 +156,14 @@ def set_enabled(session: Session, installation: AutomationInstallation, enabled:
         # A repeated enable (double POST /enable, two concurrent requests) keeps
         # the existing stamp so it cannot drop the eligible window.
         installation.activated_at = datetime.now(timezone.utc)
-    _compile(session, installation, actor)
+    if recipient_error is None:
+        _compile(session, installation, actor)
+    else:
+        # An incomplete legacy admin row cannot be recompiled until edited,
+        # but it must still be possible to disable it safely.
+        rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id))
+        if rule is not None:
+            rule.enabled = installation.enabled
     counts = cancel_pending(session, installation) if not enabled else {"cancelled": 0, "in_flight": 0}
     session.flush()
     action = "automation.installation.enable" if enabled else "automation.installation.disable"

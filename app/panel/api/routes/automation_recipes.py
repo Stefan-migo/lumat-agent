@@ -99,6 +99,9 @@ def _set_enabled(installation_id: int, enabled: bool, session: Session, current:
     except HTTPException:
         session.rollback()
         raise
+    except automation_installations.IncompleteRecipientConfiguration as error:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=str(error))
     except ValueError:
         session.rollback()
         raise _not_found()

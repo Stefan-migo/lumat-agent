@@ -12,10 +12,12 @@ from app.services.events import publish_event
 A = "appointment_confirmation"
 B = "appointment_no_show"
 PARAMS = {"channel": "whatsapp"}
+ADMIN_PARAMS = {"channel": "whatsapp", "recipient_whatsapps": ["+56912345678"]}
 
 
 def _install(session, recipe_id, enabled=False):
-    installation = install(session, recipe_id, dict(PARAMS), actor="admin")
+    parameters = ADMIN_PARAMS if recipe_id == B else PARAMS
+    installation = install(session, recipe_id, dict(parameters), actor="admin")
     if enabled:
         set_enabled(session, installation, True, actor="admin")
     return installation

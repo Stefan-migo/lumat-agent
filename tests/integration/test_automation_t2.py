@@ -231,7 +231,8 @@ def test_weekly_summary_does_not_fire_retroactively_after_friday_activation(migr
         set_setting(session, "hours.timezone", "America/Santiago")
         installation = install(
             session, "admin_weekly_summary",
-            {"channel": "email", "weekday": 1, "time": "07:00"}, actor="test",
+            {"channel": "email", "weekday": 1, "time": "07:00", "recipient_emails": ["ops@example.com"]},
+            actor="test",
         )
         installation.created_at = friday - timedelta(days=20)
         set_enabled(session, installation, True, actor="test")
@@ -258,7 +259,8 @@ def test_daily_summary_does_not_fire_retroactively_after_due_time(migrated_db):
         set_setting(session, "hours.timezone", "UTC")
         installation = install(
             session, "admin_daily_summary",
-            {"channel": "email", "time": "11:00"}, actor="test",
+            {"channel": "email", "time": "11:00", "recipient_emails": ["ops@example.com"]},
+            actor="test",
         )
         installation.created_at = datetime(2026, 10, 9, tzinfo=timezone.utc)
         set_enabled(session, installation, True, actor="test")

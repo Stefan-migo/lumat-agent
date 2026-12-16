@@ -151,7 +151,12 @@ def test_worker_processes_due_review_into_notification_operation(migrated_db):
 
 
 def _schedule(session, recipe_id, **parameters):
-    return _install(session, recipe_id, **parameters)
+    channel = parameters.pop("channel", "whatsapp")
+    if channel == "whatsapp" and "recipient_whatsapps" not in parameters:
+        parameters["recipient_whatsapps"] = ["+56900000999"]
+    elif channel == "email" and "recipient_emails" not in parameters:
+        parameters["recipient_emails"] = ["ops@example.com"]
+    return _install(session, recipe_id, channel=channel, **parameters)
 
 
 def test_daily_summary_trigger_publishes_digest_and_deduplicates(migrated_db):
@@ -323,10 +328,13 @@ def test_worker_processes_daily_summary_for_admin(migrated_db):
     from app.ops.worker import run_cycle
 
     with SessionLocal() as session:
-        set_setting(session, "notify.owner_whatsapp", "+15559990000")
+        set_setting(session, "notify.owner_whatsapp", "+15550000000")
         set_setting(session, "hours.timezone", "UTC")
         now = datetime.now(timezone.utc)
-        installation = _schedule(session, "admin_daily_summary", time=_due_time(now))
+        installation = _schedule(
+            session, "admin_daily_summary", time=_due_time(now),
+            recipient_whatsapps=["+56955559900"],
+        )
         installation.created_at = now - timedelta(days=1)
         session.commit()
         expected = build_digest(session, period="daily", now=now)
@@ -335,7 +343,7 @@ def test_worker_processes_daily_summary_for_admin(migrated_db):
     with SessionLocal() as session:
         operation = session.scalar(select(NotificationOperation))
         assert operation.content == expected
-        assert operation.recipient == "+15559990000"
+        assert operation.recipient == "+56955559900"
 
 
 def test_invalid_installation_does_not_block_other_due_triggers(migrated_db):

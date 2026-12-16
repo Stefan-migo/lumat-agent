@@ -62,7 +62,14 @@ def _appt(session, *, starts_at, created_at=None, status=AppointmentStatus.BOOKE
 
 
 def _install(session, rid, channel="whatsapp", enabled=True):
-    installation = install(session, rid, {"channel": channel}, actor="admin")
+    parameters = {"channel": channel}
+    recipe = recipes.get_recipe(rid)
+    if recipe is not None and recipe.recipient_target == "admin":
+        if channel == "whatsapp":
+            parameters["recipient_whatsapps"] = ["+56900000999"]
+        else:
+            parameters["recipient_emails"] = ["ops@example.com"]
+    installation = install(session, rid, parameters, actor="admin")
     if enabled:
         set_enabled(session, installation, True, actor="admin")
     return installation

@@ -74,7 +74,7 @@ def last_activation(installation: AutomationInstallation) -> datetime:
 
 
 def _review_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime, floor: datetime):
-    parameters = recipe.validate_parameters(installation.parameters or {})
+    parameters = recipe.validate_parameters(installation.parameters or {}, require_recipients=False)
     offset = parameters["days_after"]
     lower = _shift(floor, days=-offset)
     upper = _shift(now, days=-offset)
@@ -98,7 +98,7 @@ def _review_due(session: Session, installation: AutomationInstallation, recipe: 
 
 
 def _maintenance_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime, floor: datetime):
-    parameters = recipe.validate_parameters(installation.parameters or {})
+    parameters = recipe.validate_parameters(installation.parameters or {}, require_recipients=False)
     offset = parameters["months"]
     latest = (
         select(Appointment.customer_id.label("customer_id"), func.max(Appointment.ends_at).label("ends_at"))
@@ -124,7 +124,7 @@ def _maintenance_due(session: Session, installation: AutomationInstallation, rec
 
 
 def _reminder_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime, floor: datetime):
-    parameters = recipe.validate_parameters(installation.parameters or {})
+    parameters = recipe.validate_parameters(installation.parameters or {}, require_recipients=False)
     horizon = now + timedelta(hours=24)
     rows = session.execute(
         select(Appointment, Customer)
@@ -148,7 +148,7 @@ def _reminder_due(session: Session, installation: AutomationInstallation, recipe
 
 
 def _summary_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime, floor: datetime):
-    parameters = recipe.validate_parameters(installation.parameters or {})
+    parameters = recipe.validate_parameters(installation.parameters or {}, require_recipients=False)
     period = "daily" if recipe.recipe_id == "admin_daily_summary" else "weekly"
     tz = ZoneInfo(get_hours_timezone(session))
     local_now = now.astimezone(tz)

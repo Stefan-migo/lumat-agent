@@ -14,7 +14,7 @@ from app.webhook.ingest import NormalizedMessage, persist_message
 from app.services.events import publish_event
 from app.services import cases, scheduling
 from app.services.automation_installations import install, set_enabled
-from app.services.settings import get_setting
+from app.services.settings import set_setting
 from app.services import recipes
 from _testdb import admin_database_url
 
@@ -102,7 +102,7 @@ def test_retry_reuses_operation_and_publishers_rollback_without_event(migrated_d
         assert evaluate_event(session, event) == [rule.id]
         session.commit()
         assert session.scalar(select(NotificationOperation).where(NotificationOperation.event_id == event.id)) is not None
-        assert session.scalar(select(NotificationOperation).where(NotificationOperation.event_id == event.id)).idempotency_key == f"automation:{rule.id}:event:{event.id}"
+        assert session.scalar(select(NotificationOperation).where(NotificationOperation.event_id == event.id)).idempotency_key == f"automation:{rule.id}:event:{event.id}:+56911111111"
         assert len(session.scalars(select(NotificationOperation)).all()) == 1
 
     with SessionLocal() as session:
@@ -134,8 +134,8 @@ def test_event_fanout_creates_one_operation_per_policy_channel(migrated_db):
     with SessionLocal() as session:
         operations = session.scalars(select(NotificationOperation).where(NotificationOperation.event_id == event.id).order_by(NotificationOperation.id)).all()
         assert [(operation.channel, operation.idempotency_key) for operation in operations] == [
-            ("whatsapp", "automation:1:event:1"),
-            ("email", "automation:2:event:1"),
+            ("whatsapp", "automation:1:event:1:+56911111111"),
+            ("email", "automation:2:event:1:+56911111111"),
         ]
 
 
@@ -190,12 +190,17 @@ def test_recipe_event_targets_customer_and_uses_recipe_content(migrated_db):
         assert (operation.recipient, operation.content) == ("+56912345678", recipe.content)
 
 
-def test_recipe_event_targets_admin_setting_and_uses_recipe_content(migrated_db):
+def test_recipe_event_targets_admin_recipients_and_uses_recipe_content(migrated_db):
     from app.services.automation import evaluate_event
 
     recipe = recipes.get_recipe("case_new_request")
     with SessionLocal() as session:
-        installation = install(session, recipe.recipe_id, {"channel": "whatsapp"}, actor="admin")
+        set_setting(session, "notify.owner_whatsapp", "+56900000999")
+        installation = install(
+            session, recipe.recipe_id,
+            {"channel": "whatsapp", "recipient_whatsapps": ["+56912340001"]},
+            actor="admin",
+        )
         set_enabled(session, installation, True, actor="admin")
         rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id))
         rule.enabled = True
@@ -205,9 +210,7 @@ def test_recipe_event_targets_admin_setting_and_uses_recipe_content(migrated_db)
         )
         evaluate_event(session, event)
         operation = session.scalar(select(NotificationOperation).where(NotificationOperation.event_id == event.id))
-        assert (operation.recipient, operation.content) == (
-            get_setting(session, "notify.owner_whatsapp"), recipe.content,
-        )
+        assert (operation.recipient, operation.content) == ("+56912340001", recipe.content)
 
 
 def test_manual_case_created_event_includes_customer_recipient(migrated_db):

@@ -34,7 +34,7 @@ from app.services.automation import create_rule, evaluate_event, set_rule_enable
 from app.services.automation_installations import install, set_enabled, uninstall
 from app.services.events import publish_event
 from app.services.recipes import get_recipe
-from app.services.settings import get_setting, set_setting
+from app.services.settings import set_setting
 from app.services.time_triggers import evaluate_time_triggers
 
 PREVIEW_KEYS = {
@@ -409,15 +409,20 @@ def test_preview_resolves_admin_recipients_for_schedule_recipes(migrated_db):
     moment = datetime(2026, 10, 10, 15, 0, tzinfo=timezone.utc)
     with SessionLocal() as session:
         set_setting(session, "hours.timezone", "UTC")
-        set_setting(session, "notify.owner_email", "owner@lumat.example")
+        set_setting(session, "notify.owner_email", "owner@global.example")
+        set_setting(session, "notify.owner_whatsapp", "+56900000999")
         daily = install(
-            session, "admin_daily_summary", {"channel": "email", "time": "11:00"}, actor="admin",
+            session, "admin_daily_summary",
+            {"channel": "email", "time": "11:00", "recipient_emails": ["owner@lumat.example"]},
+            actor="admin",
         )
         set_enabled(session, daily, True, actor="admin")
         daily.activated_at = moment - timedelta(days=2)
         weekly = install(
             session, "admin_weekly_summary",
-            {"channel": "whatsapp", "weekday": 6, "time": "11:00"}, actor="admin",
+            {"channel": "whatsapp", "weekday": 6, "time": "11:00",
+             "recipient_whatsapps": ["+56911112222"]},
+            actor="admin",
         )
         set_enabled(session, weekly, True, actor="admin")
         weekly.activated_at = moment - timedelta(days=2)
@@ -437,7 +442,7 @@ def test_preview_resolves_admin_recipients_for_schedule_recipes(migrated_db):
         assert (daily_items[0]["outcome"], daily_items[0]["reason"]) == ("enqueue", None)
         assert daily_items[0]["customer_id"] is None and daily_items[0]["appointment_id"] is None
         assert weekly_items[0]["dedupe_key"] == "schedule:admin_weekly_summary:W2026-41"
-        assert weekly_items[0]["recipient"] == get_setting(session, "notify.owner_whatsapp")
+        assert weekly_items[0]["recipient"] == "+56911112222"
         assert (weekly_items[0]["outcome"], weekly_items[0]["reason"]) == ("enqueue", None)
         session.commit()
 
@@ -882,10 +887,14 @@ def test_legacy_rule_without_installation_creates_inactive_enables_and_is_idempo
         session.commit()
 
 
-def test_case_created_admin_notification_uses_owner_email_recipe(migrated_db):
+def test_case_created_admin_notification_uses_configured_recipients(migrated_db):
     with SessionLocal() as session:
-        set_setting(session, "notify.owner_email", "ops@lumat.example")
-        installation = install(session, "case_new_request", {"channel": "email"}, actor="admin")
+        set_setting(session, "notify.owner_email", "global@lumat.example")
+        installation = install(
+            session, "case_new_request",
+            {"channel": "email", "recipient_emails": ["ops@lumat.example"]},
+            actor="admin",
+        )
         set_enabled(session, installation, True, actor="admin")
         event = publish_event(
             session, event_type="case.created", entity_type="case", entity_id="case-1",
@@ -909,12 +918,18 @@ def test_daily_and_weekly_summaries_enqueue_once_per_period(migrated_db, monkeyp
     with SessionLocal() as session:
         set_setting(session, "hours.timezone", "UTC")
         set_setting(session, "notify.owner_email", "owner@lumat.example")
-        daily = install(session, "admin_daily_summary", {"channel": "email", "time": "11:00"}, actor="admin")
+        daily = install(
+            session, "admin_daily_summary",
+            {"channel": "email", "time": "11:00", "recipient_emails": ["owner@lumat.example"]},
+            actor="admin",
+        )
         set_enabled(session, daily, True, actor="admin")
         daily.activated_at = moment - timedelta(days=2)
         weekly = install(
             session, "admin_weekly_summary",
-            {"channel": "email", "weekday": 6, "time": "11:00"}, actor="admin",
+            {"channel": "email", "weekday": 6, "time": "11:00",
+             "recipient_emails": ["owner@lumat.example"]},
+            actor="admin",
         )
         set_enabled(session, weekly, True, actor="admin")
         weekly.activated_at = moment - timedelta(days=2)
