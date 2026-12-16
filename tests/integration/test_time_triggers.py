@@ -185,6 +185,104 @@ def test_weekly_summary_uses_iso_week_dedupe_key(migrated_db):
         assert event.dedupe_key == f"schedule:admin_weekly_summary:W{iso.year}-{iso.week:02d}"
 
 
+def test_daily_summary_resolves_fall_back_fold_to_earlier_occurrence(migrated_db):
+    # Santiago repeats 2026-04-04 23:00-23:59 when DST ends.
+    # Local 23:30 occurs first at 2026-04-05 02:30 UTC (UTC-3) and again at 03:30 UTC (UTC-4).
+    with SessionLocal() as session:
+        set_setting(session, "hours.timezone", "America/Santiago")
+        installation = _schedule(session, "admin_daily_summary", time="23:30")
+        installation.created_at = datetime(2026, 4, 4, 0, 0, tzinfo=timezone.utc)
+        session.flush()
+
+        # 02:29 UTC = 2026-04-04 23:29 local (fold=0): before the earlier due instant.
+        assert evaluate_time_triggers(session, datetime(2026, 4, 5, 2, 29, tzinfo=timezone.utc)) == 0
+        assert session.scalar(select(func.count()).select_from(DomainEvent)) == 0
+
+        # 03:15 UTC = 2026-04-04 23:15 local (fold=1): wall clock is before 23:30,
+        # but the earlier due instant (02:30 UTC) has already passed, so it fires.
+        assert evaluate_time_triggers(session, datetime(2026, 4, 5, 3, 15, tzinfo=timezone.utc)) == 1
+        assert evaluate_time_triggers(session, datetime(2026, 4, 5, 3, 45, tzinfo=timezone.utc)) == 1
+        events = session.scalars(select(DomainEvent)).all()
+        assert len(events) == 1
+        assert events[0].dedupe_key == "schedule:admin_daily_summary:2026-04-04"
+
+
+def test_daily_summary_resolves_spring_forward_gap_to_first_valid_instant(migrated_db):
+    # Santiago jumps 2026-09-06 00:00 -> 01:00, so local 00:30 does not exist.
+    # The first valid local instant after the gap is 01:00 = 2026-09-06 04:00 UTC.
+    with SessionLocal() as session:
+        set_setting(session, "hours.timezone", "America/Santiago")
+        installation = _schedule(session, "admin_daily_summary", time="00:30")
+        installation.created_at = datetime(2026, 9, 6, 0, 0, tzinfo=timezone.utc)
+        session.flush()
+
+        # 03:59:59 UTC is 2026-09-05 23:59:59 local; the previous day's due instant
+        # predates installation.created_at, so nothing fires before the gap resolves.
+        assert evaluate_time_triggers(
+            session, datetime(2026, 9, 6, 3, 59, 59, tzinfo=timezone.utc)
+        ) == 0
+        assert session.scalar(select(func.count()).select_from(DomainEvent)) == 0
+
+        assert evaluate_time_triggers(session, datetime(2026, 9, 6, 4, 0, tzinfo=timezone.utc)) == 1
+        assert evaluate_time_triggers(session, datetime(2026, 9, 6, 4, 5, tzinfo=timezone.utc)) == 1
+        events = session.scalars(select(DomainEvent)).all()
+        assert len(events) == 1
+        assert events[0].dedupe_key == "schedule:admin_daily_summary:2026-09-06"
+
+
+def test_gap_due_instant_uses_resolved_utc_for_installation_floor(migrated_db):
+    # Due for local 2026-09-06 00:30 resolves to 04:00 UTC (first valid instant
+    # after the gap), not the 04:30 UTC implied by a naive fold=0 attach.
+    # An installation created at 04:15 UTC must therefore skip that day's summary.
+    with SessionLocal() as session:
+        set_setting(session, "hours.timezone", "America/Santiago")
+        installation = _schedule(session, "admin_daily_summary", time="00:30")
+        installation.created_at = datetime(2026, 9, 6, 4, 15, tzinfo=timezone.utc)
+        session.flush()
+
+        assert evaluate_time_triggers(session, datetime(2026, 9, 6, 4, 15, tzinfo=timezone.utc)) == 0
+        assert session.scalar(select(func.count()).select_from(DomainEvent)) == 0
+
+
+def test_weekly_summary_resolves_fall_back_fold_to_earlier_occurrence(migrated_db):
+    # 2026-04-04 is Saturday (ISO weekday 6); local 23:30 occurs twice.
+    with SessionLocal() as session:
+        set_setting(session, "hours.timezone", "America/Santiago")
+        installation = _schedule(session, "admin_weekly_summary", weekday=6, time="23:30")
+        installation.created_at = datetime(2026, 4, 4, 0, 0, tzinfo=timezone.utc)
+        session.flush()
+
+        assert evaluate_time_triggers(session, datetime(2026, 4, 5, 2, 29, tzinfo=timezone.utc)) == 0
+        assert session.scalar(select(func.count()).select_from(DomainEvent)) == 0
+
+        assert evaluate_time_triggers(session, datetime(2026, 4, 5, 3, 15, tzinfo=timezone.utc)) == 1
+        assert evaluate_time_triggers(session, datetime(2026, 4, 5, 3, 45, tzinfo=timezone.utc)) == 1
+        events = session.scalars(select(DomainEvent)).all()
+        assert len(events) == 1
+        assert events[0].dedupe_key == "schedule:admin_weekly_summary:W2026-14"
+
+
+def test_weekly_summary_resolves_spring_forward_gap_to_first_valid_instant(migrated_db):
+    # 2026-09-06 is Sunday (ISO weekday 7); local 00:30 does not exist.
+    # Before the gap, local date 2026-09-05 maps to the upcoming Sunday due instant.
+    with SessionLocal() as session:
+        set_setting(session, "hours.timezone", "America/Santiago")
+        installation = _schedule(session, "admin_weekly_summary", weekday=7, time="00:30")
+        installation.created_at = datetime(2026, 9, 5, 0, 0, tzinfo=timezone.utc)
+        session.flush()
+
+        assert evaluate_time_triggers(
+            session, datetime(2026, 9, 6, 3, 59, 59, tzinfo=timezone.utc)
+        ) == 0
+        assert session.scalar(select(func.count()).select_from(DomainEvent)) == 0
+
+        assert evaluate_time_triggers(session, datetime(2026, 9, 6, 4, 0, tzinfo=timezone.utc)) == 1
+        assert evaluate_time_triggers(session, datetime(2026, 9, 6, 4, 5, tzinfo=timezone.utc)) == 1
+        events = session.scalars(select(DomainEvent)).all()
+        assert len(events) == 1
+        assert events[0].dedupe_key == "schedule:admin_weekly_summary:W2026-36"
+
+
 def _due_time(now: datetime) -> str:
     """The HH:MM to store so the trigger is already due at `now`.
 

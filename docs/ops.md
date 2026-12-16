@@ -551,10 +551,12 @@ crontab /tmp/cron && rm /tmp/cron)
 
 ### 2.8.1 Appointment reminder sweep cron
 
-Run the durable notification sweep every five minutes so reminders due between
-API process starts are delivered. Install it under **`deploy`'s own crontab**
+Run the durable notification sweep every five minutes so due
+`notification_operations` (reminders, follow-ups and automation sends) are
+delivered between API process starts. Install it under **`deploy`'s own crontab**
 (the app runs in the container; deploys create no host virtualenv) with the
-append form — never a replace:
+append form — never a replace; the versioned bootstrap in §2.8.2 installs this
+entry together with the worker and transcribe ones:
 
 ```bash
 ( crontab -l 2>/dev/null; echo '*/5 * * * * /usr/bin/docker exec lumat-api-1 python -m app.ops.sweep >> /home/deploy/lumat-sweep.log 2>&1' ) | crontab -
@@ -578,12 +580,16 @@ gains one `Delivered N notification operation(s)` line per run.
 ### 2.8.2 Automation worker cron (A1)
 
 The worker tick runs `app.ops.worker.run_cycle`, which evaluates the time-offset
-and calendar-summary automation recipes (`evaluate_time_triggers`) and drains the
-`domain_events` outbox. Without it, the **time- and calendar-driven** recipes
-never fire in production, and the daily/weekly admin digests (§2.8) are never
-delivered. Event-driven recipes do not depend on this cron — they are evaluated
-by the api pipeline. Install it under **`deploy`'s own crontab** with the append
-form — never a replace, and never `docker compose … exec` (§2.8.1):
+and calendar-summary automation recipes (`evaluate_time_triggers`), then drains
+the `domain_events` outbox. `app.services.automation.evaluate_event` has exactly
+one caller — `app/ops/worker.py:26` — so **event-driven** recipes are evaluated
+by this tick too; the api pipeline does not evaluate them. The real chain is:
+the worker tick evaluates time triggers and drains `domain_events` (enqueuing
+`notification_operations`), and `app.ops.sweep` (§2.8.1) delivers those
+due operations. Without the worker cron, time- and calendar-driven recipes,
+event-driven recipes and the daily/weekly admin digests (§2.8) never fire in
+production. Install it under **`deploy`'s own crontab** with the append form —
+never a replace, and never `docker compose … exec` (§2.8.1):
 
 ```bash
 ( crontab -l 2>/dev/null; echo '*/5 * * * * /usr/bin/docker exec lumat-api-1 python -m app.ops.worker >> /home/deploy/lumat-worker.log 2>&1' ) | crontab -
@@ -597,6 +603,26 @@ nothing). The runner requires the deployed image to carry both
 `app/ops/worker.py` and `app/services/time_triggers.py` — the latter first shipped
 in `v2026.10.2`, so on `v2026.10.1` and earlier this cron is a no-op for the
 time/calendar recipes.
+
+**Fresh host: versioned bootstrap.** Do not install the three `deploy` crons by
+hand. The executable, idempotent script `infra/cron/install-lumat-crons.sh`
+preserves every existing crontab line, skips entries already present, prints
+what it added, and fails loudly if `crontab` is unavailable. Run it as `deploy`
+(defaults: container `lumat-api-1`, log directory `/home/deploy`):
+
+```bash
+sudo -u deploy /opt/lumat/infra/cron/install-lumat-crons.sh
+# already as deploy:
+/opt/lumat/infra/cron/install-lumat-crons.sh
+# overrides, via env or flags:
+LUMAT_CONTAINER=lumat-api-1 LUMAT_LOG_DIR=/home/deploy \
+  /opt/lumat/infra/cron/install-lumat-crons.sh
+/opt/lumat/infra/cron/install-lumat-crons.sh --container lumat-api-1 --log-dir /home/deploy
+```
+
+It installs the `app.ops.sweep` (§2.8.1), `app.ops.worker` (this section) and
+`app.ops.transcribe` (§2.8.4) entries for the invoking user; a second run is a
+no-op reporting `no changes`.
 
 ### 2.8.3 Panel web push (VAPID)
 
@@ -673,7 +699,8 @@ deliveries.
 The audio sweep runs outside the webhook path and processes only recent inbound
 audio while `transcription.enabled` is true (the default is false). Install it
 under **`deploy`'s own crontab** with the append form, alongside the other
-containerized jobs:
+containerized jobs (the versioned bootstrap in §2.8.2 installs this entry
+together with the worker and sweep ones):
 
 ```bash
 ( crontab -l 2>/dev/null; echo '*/5 * * * * /usr/bin/docker exec lumat-api-1 python -m app.ops.transcribe >> /home/deploy/lumat-transcribe.log 2>&1' ) | crontab -
