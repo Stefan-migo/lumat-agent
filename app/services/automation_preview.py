@@ -103,6 +103,12 @@ def preview_pending(
                 payload=payload,
                 parameters=installation.parameters,
             )
+            if recipe.trigger_kind == "schedule" and payload.get("recipient"):
+                # Scheduled summaries already yield one recipient-scoped
+                # occurrence per destination (S22); only keep it while the
+                # recipient is still configured.
+                pinned = payload["recipient"]
+                recipients = [pinned] if pinned in recipients else []
             for recipient in (recipients or [None]):
                 outcome, reason = _outcome(
                     session,

@@ -436,12 +436,12 @@ def test_preview_resolves_admin_recipients_for_schedule_recipes(migrated_db):
         assert _counts(session) == before
         assert len(daily_items) == 1 and len(weekly_items) == 1
         assert daily_items[0]["event_type"] == "admin.daily_summary_due"
-        assert daily_items[0]["dedupe_key"] == "schedule:admin_daily_summary:2026-10-10"
+        assert daily_items[0]["dedupe_key"] == "schedule:admin_daily_summary:2026-10-10:owner@lumat.example"
         assert daily_items[0]["recipient"] == "owner@lumat.example"
         assert daily_items[0]["due_at"] == datetime(2026, 10, 10, 11, 0, tzinfo=timezone.utc).isoformat()
         assert (daily_items[0]["outcome"], daily_items[0]["reason"]) == ("enqueue", None)
         assert daily_items[0]["customer_id"] is None and daily_items[0]["appointment_id"] is None
-        assert weekly_items[0]["dedupe_key"] == "schedule:admin_weekly_summary:W2026-41"
+        assert weekly_items[0]["dedupe_key"] == "schedule:admin_weekly_summary:W2026-41:+56911112222"
         assert weekly_items[0]["recipient"] == "+56911112222"
         assert (weekly_items[0]["outcome"], weekly_items[0]["reason"]) == ("enqueue", None)
         session.commit()
@@ -939,8 +939,8 @@ def test_daily_and_weekly_summaries_enqueue_once_per_period(migrated_db, monkeyp
         assert evaluate_time_triggers(session, moment) == 2
         events = session.scalars(select(DomainEvent).order_by(DomainEvent.id)).all()
         assert [event.dedupe_key for event in events] == [
-            "schedule:admin_daily_summary:2026-10-10",
-            "schedule:admin_weekly_summary:W2026-41",
+            "schedule:admin_daily_summary:2026-10-10:owner@lumat.example",
+            "schedule:admin_weekly_summary:W2026-41:owner@lumat.example",
         ]
         assert all(event.payload["content"] for event in events)
         session.commit()

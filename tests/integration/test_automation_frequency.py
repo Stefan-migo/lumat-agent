@@ -465,7 +465,7 @@ def test_daily_summary_enqueues_once_per_local_date(migrated_db):
             select(DomainEvent).where(DomainEvent.event_type == "admin.daily_summary_due")
         ).all()
         assert len(events) == 1
-        assert events[0].dedupe_key == "schedule:admin_daily_summary:2026-10-10"
+        assert events[0].dedupe_key == "schedule:admin_daily_summary:2026-10-10:owner@example.com"
 
         assert evaluate_event(session, events[0]) == [rule_id]
         assert evaluate_event(session, events[0]) == [rule_id]

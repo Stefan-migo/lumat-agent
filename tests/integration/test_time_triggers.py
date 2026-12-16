@@ -169,7 +169,7 @@ def test_daily_summary_trigger_publishes_digest_and_deduplicates(migrated_db):
         assert evaluate_time_triggers(session, now) == 1
         events = session.scalars(select(DomainEvent)).all()
         assert len(events) == 1
-        assert events[0].dedupe_key == "schedule:admin_daily_summary:2026-10-10"
+        assert events[0].dedupe_key == "schedule:admin_daily_summary:2026-10-10:+56900000999"
         assert events[0].payload["content"]
 
 
@@ -191,7 +191,7 @@ def test_weekly_summary_uses_iso_week_dedupe_key(migrated_db):
         session.flush()
         assert evaluate_time_triggers(session, now) == 1
         event = session.scalar(select(DomainEvent))
-        assert event.dedupe_key == f"schedule:admin_weekly_summary:W{iso.year}-{iso.week:02d}"
+        assert event.dedupe_key == f"schedule:admin_weekly_summary:W{iso.year}-{iso.week:02d}:+56900000999"
 
 
 def test_daily_summary_resolves_fall_back_fold_to_earlier_occurrence(migrated_db):
@@ -213,7 +213,7 @@ def test_daily_summary_resolves_fall_back_fold_to_earlier_occurrence(migrated_db
         assert evaluate_time_triggers(session, datetime(2026, 4, 5, 3, 45, tzinfo=timezone.utc)) == 1
         events = session.scalars(select(DomainEvent)).all()
         assert len(events) == 1
-        assert events[0].dedupe_key == "schedule:admin_daily_summary:2026-04-04"
+        assert events[0].dedupe_key == "schedule:admin_daily_summary:2026-04-04:+56900000999"
 
 
 def test_daily_summary_resolves_spring_forward_gap_to_first_valid_instant(migrated_db):
@@ -236,7 +236,7 @@ def test_daily_summary_resolves_spring_forward_gap_to_first_valid_instant(migrat
         assert evaluate_time_triggers(session, datetime(2026, 9, 6, 4, 5, tzinfo=timezone.utc)) == 1
         events = session.scalars(select(DomainEvent)).all()
         assert len(events) == 1
-        assert events[0].dedupe_key == "schedule:admin_daily_summary:2026-09-06"
+        assert events[0].dedupe_key == "schedule:admin_daily_summary:2026-09-06:+56900000999"
 
 
 def test_gap_due_instant_uses_resolved_utc_for_installation_floor(migrated_db):
@@ -268,7 +268,7 @@ def test_weekly_summary_resolves_fall_back_fold_to_earlier_occurrence(migrated_d
         assert evaluate_time_triggers(session, datetime(2026, 4, 5, 3, 45, tzinfo=timezone.utc)) == 1
         events = session.scalars(select(DomainEvent)).all()
         assert len(events) == 1
-        assert events[0].dedupe_key == "schedule:admin_weekly_summary:W2026-14"
+        assert events[0].dedupe_key == "schedule:admin_weekly_summary:W2026-14:+56900000999"
 
 
 def test_weekly_summary_resolves_spring_forward_gap_to_first_valid_instant(migrated_db):
@@ -289,7 +289,7 @@ def test_weekly_summary_resolves_spring_forward_gap_to_first_valid_instant(migra
         assert evaluate_time_triggers(session, datetime(2026, 9, 6, 4, 5, tzinfo=timezone.utc)) == 1
         events = session.scalars(select(DomainEvent)).all()
         assert len(events) == 1
-        assert events[0].dedupe_key == "schedule:admin_weekly_summary:W2026-36"
+        assert events[0].dedupe_key == "schedule:admin_weekly_summary:W2026-36:+56900000999"
 
 
 def _due_time(now: datetime) -> str:

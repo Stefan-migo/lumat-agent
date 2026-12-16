@@ -168,14 +168,23 @@ def _resolve_recipients(
     rule: AutomationRule,
     event: DomainEvent,
     installation: AutomationInstallation | None,
+    recipe=None,
 ) -> list[str]:
-    return resolve_recipients(
+    resolved = resolve_recipients(
         session,
         recipient_target=rule.recipient_target,
         channel=rule.channel,
         payload=event.payload,
         parameters=installation.parameters if installation is not None else None,
     )
+    if recipe is not None and recipe.trigger_kind == "schedule":
+        # Scheduled summaries publish one occurrence per recipient (S22). If the
+        # occurrence pins a recipient, keep it only while still configured so a
+        # removed recipient is never contacted.
+        pinned = (event.payload or {}).get("recipient")
+        if pinned:
+            return [pinned] if pinned in resolved else []
+    return resolved
 
 
 def cooldown_blocks(
@@ -187,12 +196,15 @@ def cooldown_blocks(
     entity_id: str,
     payload: dict | None,
     now: datetime,
+    exclude_event_id: int | None = None,
 ) -> bool:
     """Read-only check: would the recipe/rule cooldown skip this occurrence?
 
     Cooldown only counts `enqueued` executions and is scoped either to the same
     source entity (default) or to the customer across visits. Shared by
     `evaluate_event` and the panel preview so both resolve it identically.
+    `exclude_event_id` lets a partial fan-out resume its own missing recipients
+    without the already-created sibling executions consuming the cooldown.
     """
     cooldown_scope = recipe.cooldown_scope if recipe is not None else "source_entity"
     cooldown_seconds = (
@@ -219,6 +231,8 @@ def cooldown_blocks(
             DomainEvent.entity_id == entity_id,
             AutomationExecution.created_at >= window_start,
         )
+    if exclude_event_id is not None:
+        query = query.where(AutomationExecution.event_id != exclude_event_id)
     return session.scalar(query.limit(1)) is not None
 
 
@@ -250,20 +264,34 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
                 operation_rule_ids.append(rule.id)
             continue
 
-        recipients = _resolve_recipients(session, rule, event, installation)
-        recipient_execution_keys = {
-            f"{execution_key}:{recipient}": recipient for recipient in recipients
-        }
+        recipients = _resolve_recipients(session, rule, event, installation, recipe=recipe)
+        recipient_execution_keys = [
+            f"{execution_key}:{recipient}" for recipient in recipients
+        ]
+        existing_recipient_executions = {}
         if recipient_execution_keys:
-            existing_recipient_executions = session.scalars(
+            for row in session.scalars(
                 select(AutomationExecution).where(
-                    AutomationExecution.execution_key.in_(list(recipient_execution_keys))
+                    AutomationExecution.execution_key.in_(recipient_execution_keys)
                 )
-            ).all()
-            if existing_recipient_executions:
-                if any(row.operation_id is not None for row in existing_recipient_executions):
-                    operation_rule_ids.append(rule.id)
-                continue
+            ).all():
+                existing_recipient_executions[row.execution_key] = row
+        # Recipient execution keys are the source of truth: a partially
+        # evaluated event resumes only the recipients that still have no row,
+        # and a fully evaluated one creates nothing new.
+        pending_recipients = [
+            recipient
+            for recipient in recipients
+            if f"{execution_key}:{recipient}" not in existing_recipient_executions
+        ]
+        has_existing_operations = any(
+            row.operation_id is not None
+            for row in existing_recipient_executions.values()
+        )
+        if recipients and not pending_recipients:
+            if has_existing_operations:
+                operation_rule_ids.append(rule.id)
+            continue
 
         installation_skip_reason = None
         if rule.installation_id is not None:
@@ -288,6 +316,7 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
         elif cooldown_blocks(
             session, rule=rule, recipe=recipe, entity_type=event.entity_type,
             entity_id=event.entity_id, payload=event.payload, now=now,
+            exclude_event_id=event.id,
         ):
             outcome, reason = "skipped", "cooldown"
         elif not recipients:
@@ -297,7 +326,7 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
             content = payload.get("content") or payload.get("text") or rule.content
             delay = recipe.delay_seconds if recipe else 0
             extra = {"next_attempt_at": now + timedelta(seconds=delay)} if delay else {}
-            for recipient in recipients:
+            for recipient in pending_recipients:
                 recipient_key = f"{execution_key}:{recipient}"
                 operation = create_operation(
                     session,
@@ -342,5 +371,7 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
                 operation_id=None,
             ))
             record_audit(session, actor="system", action="automation.evaluated", entity="automation_rule", entity_id=str(rule.id), after={"event_id": event.id, "outcome": outcome, "reason": reason})
+            if has_existing_operations:
+                operation_rule_ids.append(rule.id)
     session.flush()
     return operation_rule_ids

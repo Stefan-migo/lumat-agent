@@ -247,7 +247,7 @@ def test_weekly_summary_does_not_fire_retroactively_after_friday_activation(migr
         events = session.scalars(select(DomainEvent)).all()
         assert len(events) == 1
         iso = date(2026, 12, 7).isocalendar()
-        assert events[0].dedupe_key == f"schedule:admin_weekly_summary:W{iso.year}-{iso.week:02d}"
+        assert events[0].dedupe_key == f"schedule:admin_weekly_summary:W{iso.year}-{iso.week:02d}:ops@example.com"
 
         assert evaluate_time_triggers(session, monday) == 1
         assert session.scalar(select(func.count()).select_from(DomainEvent)) == 1
