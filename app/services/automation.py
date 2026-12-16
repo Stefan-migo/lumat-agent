@@ -124,6 +124,7 @@ def _resolve_recipient(session: Session, rule: AutomationRule, event: DomainEven
 
 def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
     """Evaluate every applicable rule and return ids that created/reused work."""
+    from app.services.recipes import get_recipe
     from app.services.time_triggers import last_activation
 
     now = datetime.now(timezone.utc)
@@ -134,10 +135,20 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
     for rule in rules:
         installation = None
         if rule.installation_id is not None:
+            # The installation lock serializes concurrent evaluations of the
+            # same installation, preserving event idempotency and the cooldown
+            # quota below.
             installation = session.scalar(select(AutomationInstallation).where(
                 AutomationInstallation.id == rule.installation_id
             ).with_for_update())
             rule = session.scalar(select(AutomationRule).where(AutomationRule.id == rule.id))
+        recipe = get_recipe(installation.recipe_id) if installation is not None else None
+        cooldown_scope = recipe.cooldown_scope if recipe is not None else "source_entity"
+        cooldown_seconds = (
+            recipe.cooldown_seconds
+            if recipe is not None and cooldown_scope == "customer"
+            else rule.cooldown_seconds
+        )
         execution_key = f"automation:{rule.id}:event:{event.id}"
         existing = session.scalar(select(AutomationExecution).where(AutomationExecution.execution_key == execution_key))
         if existing is not None:
@@ -165,14 +176,27 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
         elif not _matches(rule.conditions or {}, event.payload or {}):
             outcome, reason = "skipped", "conditions_not_matched"
         else:
-            # Cooldown is scoped to the same source entity, not to event ids.
-            recent = session.scalar(select(AutomationExecution).join(DomainEvent, AutomationExecution.event_id == DomainEvent.id).where(
-                AutomationExecution.rule_id == rule.id,
-                AutomationExecution.outcome == "enqueued",
-                DomainEvent.entity_type == event.entity_type,
-                DomainEvent.entity_id == event.entity_id,
-                AutomationExecution.created_at >= now - timedelta(seconds=rule.cooldown_seconds),
-            )) if rule.cooldown_seconds else None
+            # Cooldown only counts enqueued executions and is scoped either to
+            # the same source entity (default) or to the customer across visits.
+            recent = None
+            if cooldown_seconds:
+                window_start = now - timedelta(seconds=cooldown_seconds)
+                customer_id = (event.payload or {}).get("customer_id")
+                if cooldown_scope == "customer" and customer_id is not None:
+                    recent = session.scalar(select(AutomationExecution.id).join(DomainEvent, AutomationExecution.event_id == DomainEvent.id).where(
+                        AutomationExecution.rule_id == rule.id,
+                        AutomationExecution.outcome == "enqueued",
+                        DomainEvent.payload["customer_id"].as_string() == str(customer_id),
+                        AutomationExecution.created_at > window_start,
+                    ).limit(1))
+                else:
+                    recent = session.scalar(select(AutomationExecution.id).join(DomainEvent, AutomationExecution.event_id == DomainEvent.id).where(
+                        AutomationExecution.rule_id == rule.id,
+                        AutomationExecution.outcome == "enqueued",
+                        DomainEvent.entity_type == event.entity_type,
+                        DomainEvent.entity_id == event.entity_id,
+                        AutomationExecution.created_at >= window_start,
+                    ).limit(1))
             if recent is not None:
                 outcome, reason = "skipped", "cooldown"
             else:
@@ -182,13 +206,6 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
                 if not recipient:
                     outcome, reason = "skipped", "missing_recipient"
                 else:
-                    from app.services.recipes import get_recipe
-
-                    installation = (
-                        session.get(AutomationInstallation, rule.installation_id)
-                        if rule.installation_id else None
-                    )
-                    recipe = get_recipe(installation.recipe_id) if installation else None
                     delay = recipe.delay_seconds if recipe else 0
                     extra = {"next_attempt_at": now + timedelta(seconds=delay)} if delay else {}
                     operation = create_operation(session, recipient=recipient, channel=rule.channel, content=content, source_entity=event.entity_type, source_id=event.entity_id, idempotency_key=execution_key, event_id=event.id, **extra)
