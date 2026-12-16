@@ -79,6 +79,64 @@ use the exact argument shape the catalog gives you.
 
 ## Read projections
 
+- `conversations.get` returns one conversation's operational detail as a dict with exactly:
+  `id, customer_id, customer_name, wa_phone, state, responsible_id, version, summary,
+  reply_window, last_message_at, created_at, closed_at`. `summary` is a 2,000-character preview
+  (`…` marks truncation). `reply_window` is `{open, latest_inbound_id, latest_inbound_at,
+  expires_at}` computed from the latest inbound message in the business timezone and the 24-hour
+  reply window; all timestamps are ISO. Excluded: `captured_data`, `bundle`, `turn_count`,
+  `simulated` and any other internal/future column. A missing conversation is the standard tool
+  error (`conversation not found`). This result stays inside the 10,200-character detail budget.
+- `conversations.list` and `conversations.search` return `{"fields", "rows"}` with exactly:
+  `id, customer_name, phone, state, summary, last_message_at, responsible_id, version,
+  reply_window_open`. `customer_name` is a 40-character preview, `summary` a 50-character
+  preview, `last_message_at` minute precision (`YYYY-MM-DDTHH:MM`), and `reply_window_open` is
+  computed for the conversations on the returned page. `limit`/`offset` paging is unchanged and
+  the result stays inside the 5,400-character listing budget.
+- `conversations.failed_messages` returns `{timezone, fields, rows, has_more}` with `fields`
+  exactly `id, conversation_id, customer_id, msg_type, text, delivery_status, delivery_error,
+  delivery_attempts, attempt_at, retryable`. Only outbound messages whose **current**
+  `delivery_status` is `failed` are listed (not `pending`, `sent`, `sending`, or `unknown`), and
+  `attempt_at` is `last_attempt_at` with a `created_at` fallback for legacy rows: it identifies
+  the last recorded attempt (minute precision, UTC), not a full attempt history. `text` is a 48-character preview and
+  `delivery_error` a 30-character preview (`…` marks truncation). `date_from`/`date_to` are
+  inclusive calendar days in the business timezone (`hours.timezone`, DST-aware from the IANA
+  database); `date_from` alone means from that day, `date_to` alone means through that day, and
+  `date_from > date_to` is rejected. `since_hours` is a rolling window from now (1–744), a
+  different contract from calendar days; combining it with `date_from` or `date_to` is rejected.
+  `retryable` means a failed `text` message in a `human` conversation whose latest inbound
+  message is inside the 24-hour reply window — it never executes a retry. `has_more` flags
+  additional matching rows beyond `limit` (max 20). Excluded: `request_id`, `wamid`,
+  `author_id`, media fields, payloads and any other column. Listing budget is 5,400 characters.
+- `cases.get` returns one case's complete operational detail with exactly: `id, customer_id,
+  conversation_id, origin_case_id, service, summary, amount, status, priority, emergency,
+  responsible_id, created_at, escalated_at, closed_at, evaluation_started_at,
+  evaluation_started_by, archived_at, notified_at, acknowledged_at, ack_by, reminder_count`.
+  `summary` is a 6,000-character preview (`…` marks truncation) and `amount` is a number or null.
+  `evaluation_started_by` and `ack_by` are raw historical strings or null — never a user object
+  and never resolved to a username. Excluded: `bundle`, `simulated` and any other internal or
+  future column. Detail budget is 10,200 characters.
+- `users.assignable` returns `{"users": [{"id", "username", "name", "role"}]}` with `name`
+  included only when actually present (absent otherwise). It takes `domain` (`"cases"` or
+  `"conversations"`), optional `query` (case-insensitive substring over username/name) and
+  bounded `limit` (max 20). There is **no `role` argument**: the server decides eligibility —
+  `conversations` offers active operators only, and a non-admin actor (an operator) sees only
+  themself while a missing actor fails closed; `cases` offers active admins, operators and
+  technicians. Username is previewed to 40 characters and name to 60. Excluded: emails, phone,
+  passwords/hashes, internal permissions, last access, position, MCP flags and any other private
+  data. It is a candidate for the MCP catalog in a later slice, not part of it today; eligibility
+  is revalidated when a later write executes. It is not `operators.list`.
+- `conversations.transcript` remains the bounded message/event transcript for one conversation.
+- `customers.operational_history` keeps its object-per-row sections and adds
+  `{"cases": [{...}], "appointments": [{...}], "has_more": {"cases": bool, "appointments": bool}}`.
+  Case fields are `id, service, priority, status, summary, created_at, closed_at, amount,
+  archived_at, responsible_id`; appointment fields are `id, service, status, starts_at, ends_at,
+  local_start, timezone`. Free text is explicitly previewed (`service` 16, `priority` 12,
+  `status` 16, `summary` 24, `timezone` 16, `…` on truncation), `amount` is numeric, timestamps
+  are ISO, each section is capped at 8 rows, and `has_more` flags anything
+  beyond the returned rows (including a service extra row or a limit above eight). Excluded:
+  `customer_id`, `bundle`, `simulated` and other internal columns. Listing budget is 5,400
+  characters.
 - `cases.list` returns `{"fields": [...], "rows": [[...]]}` with exactly these columns:
   `id, customer_id, conversation_id, service, summary, status, priority, emergency,
   responsible_id, created_at, closed_at`. `service` (30), `summary` (40), `status` (16) and
@@ -86,12 +144,16 @@ use the exact argument shape the catalog gives you.
   `origin_case_id`, `simulated`, `amount`, `escalated_at`, `evaluation_started_at`,
   `evaluation_started_by`, `archived_at`, `notified_at`, `acknowledged_at`, `ack_by`,
   `reminder_count`, `bundle`. The detail (`amount`, evaluation, ack, archive, origin) is not part of
-  the listing; read it per case instead of assuming it is absent.
+  the listing; read it per case with `cases.get` instead of assuming it is absent.
 - `memory.read` with `scope="customer"` returns the same digest shape as own reads: `id, scope,
   entity_id, topic_key, titulo, tipo, contenido` (bounded to 500 characters), `pin, review_after,
   created_at, updated_at`. Excluded: `owner_id`, `proyecto`, `embedding`, `normalized_hash`,
   `duplicate_count`, `last_seen_at`, `handoff`, `status`, `producer`, `origin_thread_id`,
   `visibility`.
+
+Listing results are measured against a 5,400-character share of the evidence budget and detail
+results against 10,200; a tool truncates long free text only with a documented cap and an
+ellipsis, and surfaces additional rows through `has_more` instead of silently dropping them.
 
 ## Artifacts and versions
 

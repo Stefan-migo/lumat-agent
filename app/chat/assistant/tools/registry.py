@@ -8,13 +8,14 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
 from itertools import zip_longest
 import inspect
 import json
 import logging
 from typing import Annotated, Any, Callable, Literal
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator, model_validator
 from sqlalchemy.exc import SQLAlchemyError
@@ -30,8 +31,8 @@ from app.db import release_transaction
 from app.chat.assistant.tools import fetch as webfetch
 from app.chat.assistant.tools import search as websearch
 from app.chat.assistant.tools.search import SearchFailure
-from app.services import assistant_artifacts, automation_installations, cases, chat_simulation, chat_regression, customers, kb, project_files, projects, recipes, relations, scheduling, tukulpan as memory
-from app.services.settings import ASSISTANT_WRITABLE_SETTINGS
+from app.services import assistant_artifacts, automation_installations, cases, chat_simulation, chat_regression, customers, kb, project_files, projects, recipes, relations, scheduling, tukulpan as memory, users
+from app.services.settings import ASSISTANT_WRITABLE_SETTINGS, get_hours_timezone
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +199,41 @@ class ConversationTranscriptArgs(BaseModel):
     # Ten messages plus their events is what the detail share holds with readable bodies: forty rows
     # spend almost the whole allowance on structure alone and leave ~20 characters per message. A
     # wider window is still available by asking for it, bounded as everything else is.
+    limit: int = Field(default=10, ge=1, le=MAX_ITEMS)
+
+
+class ConversationGetArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    conversation_id: int = Field(gt=0)
+
+
+class FailedMessagesArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    conversation_id: int | None = Field(default=None, gt=0)
+    customer_id: int | None = Field(default=None, gt=0)
+    date_from: date | None = None
+    date_to: date | None = None
+    since_hours: int | None = Field(default=None, ge=1, le=744)
+    limit: int = Field(default=10, ge=1, le=MAX_ITEMS)
+
+    @model_validator(mode="after")
+    def validate_time_range(self):
+        if self.date_from is not None and self.date_to is not None and self.date_from > self.date_to:
+            raise ValueError("date_from must not be after date_to")
+        if self.since_hours is not None and (self.date_from is not None or self.date_to is not None):
+            raise ValueError("since_hours cannot be combined with date_from or date_to")
+        return self
+
+
+class CaseGetArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    case_id: int = Field(gt=0)
+
+
+class AssignableUsersArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    domain: Literal["cases", "conversations"]
+    query: str | None = Field(default=None, max_length=200)
     limit: int = Field(default=10, ge=1, le=MAX_ITEMS)
 
 
@@ -594,13 +630,24 @@ class ArtifactPdfArgs(BaseModel):
         return value
 
 
+class _ExplicitProjection(dict):
+    """A bounded field projection whose keys are its schema, not a collection of items.
+
+    `_plain` bounds arbitrary dict payloads to MAX_ITEMS entries; a detail tool with more
+    declared fields than that opts out so its last declared fields are not silently lost.
+    """
+
+
 def _plain(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, datetime):
         return value.isoformat()
     if isinstance(value, dict):
-        return {str(k): _plain(v) for k, v in list(value.items())[:MAX_ITEMS]}
+        items = list(value.items())
+        if not isinstance(value, _ExplicitProjection):
+            items = items[:MAX_ITEMS]
+        return {str(k): _plain(v) for k, v in items}
     if isinstance(value, (list, tuple)):
         return [_plain(v) for v in list(value)[:MAX_ITEMS]]
     if hasattr(value, "__table__"):
@@ -627,11 +674,29 @@ def _search_customers(session, args: SearchArgs):
 
 
 CONVERSATION_SUMMARY_PREVIEW_CHARS = 50
+CONVERSATION_LIST_NAME_PREVIEW_CHARS = 40
+CONVERSATION_DETAIL_SUMMARY_LIMIT = 2000
 
 
 def _conversation_stamp(value):
     """Minute precision: a listing says how recent a conversation is, not its microseconds."""
     return value.strftime("%Y-%m-%dT%H:%M") if value is not None else None
+
+
+def _iso(value):
+    return value.isoformat() if isinstance(value, datetime) else value
+
+
+
+def _local_day_start(day: date, timezone_name: str) -> datetime:
+    # ZoneInfo resolves the offset from the tz database per local date, so DST
+    # transitions are handled: a nonexistent midnight maps to the transition instant
+    # and an ambiguous midnight uses fold=0 (the first occurrence).
+    return datetime.combine(day, time.min, tzinfo=ZoneInfo(timezone_name)).astimezone(timezone.utc)
+
+
+def _amount(value):
+    return None if value is None else float(value)
 
 
 def _search_conversations(session, args: QueryArgs):
@@ -643,23 +708,29 @@ def _search_conversations(session, args: QueryArgs):
     # A header plus positional rows, not one object per conversation: the field names would cost more
     # than the data they label at twenty rows. `_plain` never sees these rows, so the item bound cannot
     # cut a conversation out silently, and no database column reaches the responder by accident.
-    fields = ["id", "customer_name", "phone", "state", "summary", "last_message_at"]
+    fields = [
+        "id", "customer_name", "phone", "state", "summary", "last_message_at",
+        "responsible_id", "version", "reply_window_open",
+    ]
+    page = rows[args.offset : args.offset + args.limit]
+    open_by_conversation = conversations.reply_window_open_by_conversation(
+        session, [conversation.id for conversation, _customer_name in page]
+    )
     return {
         "fields": fields,
         "rows": [
             [
                 conversation.id,
-                customer_name,
+                _preview_text(customer_name, CONVERSATION_LIST_NAME_PREVIEW_CHARS),
                 conversation.wa_phone,
                 conversation.state.value,
-                (
-                    conversation.summary[: CONVERSATION_SUMMARY_PREVIEW_CHARS - 1] + "…"
-                    if conversation.summary and len(conversation.summary) > CONVERSATION_SUMMARY_PREVIEW_CHARS
-                    else conversation.summary
-                ),
+                _preview_text(conversation.summary, CONVERSATION_SUMMARY_PREVIEW_CHARS),
                 _conversation_stamp(conversation.last_message_at),
+                getattr(conversation, "responsible_id", None),
+                getattr(conversation, "version", None),
+                open_by_conversation.get(conversation.id, False),
             ]
-            for conversation, customer_name in rows[args.offset : args.offset + args.limit]
+            for conversation, customer_name in page
         ],
     }
 
@@ -906,27 +977,202 @@ def _merge_customer(session, args: CustomerMergeArgs):
     return {"survivor": _customer_projection(survivor), "moved": preview["moved"]}
 
 
-def _operational_history(session, args: OperationalHistoryArgs):
-    def json_value(item):
-        if item is None:
-            return None
-        if isinstance(item, Enum):
-            return item.value
-        if isinstance(item, datetime):
-            return item.isoformat()
-        return item
+OPERATIONAL_HISTORY_SERVICE_PREVIEW_CHARS = 16
+OPERATIONAL_HISTORY_SUMMARY_PREVIEW_CHARS = 24
+OPERATIONAL_HISTORY_STATUS_PREVIEW_CHARS = 16
+OPERATIONAL_HISTORY_PRIORITY_PREVIEW_CHARS = 12
+OPERATIONAL_HISTORY_TIMEZONE_PREVIEW_CHARS = 16
+OPERATIONAL_HISTORY_SECTION_LIMIT = 8
 
-    case_fields = ("id", "service", "priority", "status", "summary", "created_at", "closed_at")
-    appointment_fields = ("id", "service", "status", "starts_at", "ends_at", "local_start", "timezone")
+
+def _operational_history(session, args: OperationalHistoryArgs):
+    fetched_cases = cases.list_cases_for_customer(session, args.customer_id, args.limit + 1)
+    fetched_appointments = scheduling.list_for_customer(session, args.customer_id)
+    section_limit = min(args.limit, OPERATIONAL_HISTORY_SECTION_LIMIT)
+    case_rows, appointment_rows = fetched_cases[:section_limit], fetched_appointments[:section_limit]
+    cases_rows = [
+        {
+            "id": case.id,
+            "service": _preview_text(case.service, OPERATIONAL_HISTORY_SERVICE_PREVIEW_CHARS),
+            "priority": _preview_text(case.priority, OPERATIONAL_HISTORY_PRIORITY_PREVIEW_CHARS),
+            "status": _preview_text(case.status, OPERATIONAL_HISTORY_STATUS_PREVIEW_CHARS),
+            "summary": _preview_text(case.summary, OPERATIONAL_HISTORY_SUMMARY_PREVIEW_CHARS),
+            "created_at": _iso(case.created_at),
+            "closed_at": _iso(case.closed_at),
+            "amount": _amount(getattr(case, "amount", None)),
+            "archived_at": _iso(getattr(case, "archived_at", None)),
+            "responsible_id": getattr(case, "responsible_id", None),
+        }
+        for case in case_rows
+    ]
+    appointment_values = [
+        {
+            "id": appointment.id,
+            "service": _preview_text(getattr(appointment, "service", None), OPERATIONAL_HISTORY_SERVICE_PREVIEW_CHARS),
+            "status": _preview_text(
+                appointment.status.value
+                if isinstance(getattr(appointment, "status", None), Enum)
+                else getattr(appointment, "status", None),
+                OPERATIONAL_HISTORY_STATUS_PREVIEW_CHARS,
+            ),
+            "starts_at": _iso(getattr(appointment, "starts_at", None)),
+            "ends_at": _iso(getattr(appointment, "ends_at", None)),
+            "local_start": _iso(getattr(appointment, "local_start", None)),
+            "timezone": _preview_text(getattr(appointment, "timezone", None), OPERATIONAL_HISTORY_TIMEZONE_PREVIEW_CHARS),
+        }
+        for appointment in appointment_rows
+    ]
     return {
-        "cases": [
-            {field: json_value(getattr(row, field)) for field in case_fields}
-            for row in cases.list_cases_for_customer(session, args.customer_id, args.limit)[:args.limit]
-        ],
-        "appointments": [
-            {field: json_value(getattr(row, field)) for field in appointment_fields}
-            for row in scheduling.list_for_customer(session, args.customer_id)[:args.limit]
-        ],
+        "cases": cases_rows,
+        "appointments": appointment_values,
+        "has_more": {
+            "cases": len(fetched_cases) > len(case_rows),
+            "appointments": len(fetched_appointments) > len(appointment_rows),
+        },
+    }
+CASE_DETAIL_SUMMARY_LIMIT = 6000
+FAILED_MESSAGE_TEXT_PREVIEW_CHARS = 48
+FAILED_MESSAGE_ERROR_PREVIEW_CHARS = 30
+FAILED_MESSAGE_FIELDS = (
+    "id", "conversation_id", "customer_id", "msg_type", "text",
+    "delivery_status", "delivery_error", "delivery_attempts", "attempt_at", "retryable",
+)
+ASSIGNABLE_USERNAME_PREVIEW_CHARS = 40
+ASSIGNABLE_NAME_PREVIEW_CHARS = 60
+
+
+def _get_conversation(session, args: ConversationGetArgs):
+    from app.services import conversations
+
+    conversation = conversations.get_conversation(session, args.conversation_id)
+    if conversation is None:
+        raise ToolValidationError("conversation not found")
+    customer = session.get(customers.Customer, conversation.customer_id)
+    window = conversations.reply_window(session, conversation)
+    return {
+        "id": conversation.id,
+        "customer_id": conversation.customer_id,
+        "customer_name": customer.name if customer is not None else None,
+        "wa_phone": conversation.wa_phone,
+        "state": conversation.state.value,
+        "responsible_id": conversation.responsible_id,
+        "version": conversation.version,
+        "summary": _preview_text(conversation.summary, CONVERSATION_DETAIL_SUMMARY_LIMIT),
+        "reply_window": {
+            "open": window["open"],
+            "latest_inbound_id": window["latest_inbound_id"],
+            "latest_inbound_at": _iso(window["latest_inbound_at"]),
+            "expires_at": _iso(window["expires_at"]),
+        },
+        "last_message_at": _iso(conversation.last_message_at),
+        "created_at": _iso(conversation.created_at),
+        "closed_at": _iso(conversation.closed_at),
+    }
+
+
+def _failed_messages(session, args: FailedMessagesArgs):
+    from app.services import conversations
+
+    timezone_name = get_hours_timezone(session)
+    now = datetime.now(timezone.utc)
+    attempt_from = None
+    attempt_to = None
+    if args.date_from is not None or args.date_to is not None:
+        if args.date_from is not None:
+            attempt_from = _local_day_start(args.date_from, timezone_name)
+        if args.date_to is not None:
+            attempt_to = _local_day_start(args.date_to + timedelta(days=1), timezone_name)
+    elif args.since_hours is not None:
+        attempt_from = now - timedelta(hours=args.since_hours)
+    rows = conversations.list_failed_messages(
+        session,
+        conversation_id=args.conversation_id,
+        customer_id=args.customer_id,
+        attempt_from=attempt_from,
+        attempt_to=attempt_to,
+        limit=args.limit + 1,
+    )
+    has_more = len(rows) > args.limit
+    rows = rows[: args.limit]
+    inbound_times = conversations.latest_inbound_times(
+        session, [conversation.id for _message, conversation in rows]
+    )
+    projected_rows = []
+    for message, conversation in rows:
+        projected_rows.append([
+            message.id,
+            message.conversation_id,
+            conversation.customer_id,
+            message.msg_type.value,
+            _preview_text(message.text, FAILED_MESSAGE_TEXT_PREVIEW_CHARS),
+            message.delivery_status.value,
+            _preview_text(message.delivery_error, FAILED_MESSAGE_ERROR_PREVIEW_CHARS),
+            message.delivery_attempts,
+            _conversation_stamp(message.last_attempt_at or message.created_at),
+            conversations.assistant_retry_eligible(
+                message=message,
+                conversation=conversation,
+                latest_inbound_at=inbound_times.get(conversation.id),
+                now=now,
+            ),
+        ])
+    return {
+        "timezone": timezone_name,
+        "fields": list(FAILED_MESSAGE_FIELDS),
+        "rows": projected_rows,
+        "has_more": has_more,
+    }
+
+
+def _get_case(session, args: CaseGetArgs):
+    case = cases.get_case(session, args.case_id)
+    if case is None:
+        raise ToolValidationError("case not found")
+    return _ExplicitProjection({
+        "id": case.id,
+        "customer_id": case.customer_id,
+        "conversation_id": case.conversation_id,
+        "origin_case_id": case.origin_case_id,
+        "service": case.service,
+        "summary": _preview_text(case.summary, CASE_DETAIL_SUMMARY_LIMIT),
+        "amount": _amount(case.amount),
+        "status": case.status,
+        "priority": case.priority,
+        "emergency": bool(case.emergency),
+        "responsible_id": case.responsible_id,
+        "created_at": _iso(case.created_at),
+        "escalated_at": _iso(case.escalated_at),
+        "closed_at": _iso(case.closed_at),
+        "evaluation_started_at": _iso(case.evaluation_started_at),
+        "evaluation_started_by": case.evaluation_started_by,
+        "archived_at": _iso(case.archived_at),
+        "notified_at": _iso(case.notified_at),
+        "acknowledged_at": _iso(case.acknowledged_at),
+        "ack_by": case.ack_by,
+        "reminder_count": case.reminder_count,
+    })
+
+
+def _assignable_users(session, args: AssignableUsersArgs, *, role=None, actor=None):
+    if args.domain == "conversations" and role == UserRole.OPERADOR.value and actor is None:
+        raise ToolValidationError("assignable users require the authenticated actor")
+    rows = users.list_assignable_users(
+        session,
+        domain=args.domain,
+        actor=actor,
+        query=args.query,
+        limit=args.limit,
+    )
+    return {
+        "users": [
+            {
+                "id": user.id,
+                "username": _preview_text(user.username, ASSIGNABLE_USERNAME_PREVIEW_CHARS),
+                **({"name": _preview_text(user.name, ASSIGNABLE_NAME_PREVIEW_CHARS)} if user.name is not None else {}),
+                "role": user.role.value,
+            }
+            for user in rows
+        ]
     }
 
 
@@ -1841,6 +2087,8 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
     "customers.list": ToolDefinition("customers.list", SearchArgs, True, _search_customers, "List customer records. Use offset to page forward through results.", tier="default"),
     "conversations.search": ToolDefinition("conversations.search", QueryArgs, True, _search_conversations, "Search panel conversations.", tier="default"),
     "conversations.list": ToolDefinition("conversations.list", QueryArgs, True, _search_conversations, "List panel conversations.", tier="default"),
+    "conversations.get": ToolDefinition("conversations.get", ConversationGetArgs, True, _get_conversation, "Read one conversation's operational detail: customer link, state, version, responsible operator, summary preview and the 24h reply window (open flag, latest inbound id/timestamp, expiry). Use the version and reply window before proposing conversation writes.", tier="default"),
+    "conversations.failed_messages": ToolDefinition("conversations.failed_messages", FailedMessagesArgs, True, _failed_messages, "List outbound messages whose current delivery_status is failed, optionally filtered by conversation_id or customer_id and by business-timezone calendar days (date_from/date_to inclusive) or a rolling since_hours window (never both). attempt_at is last_attempt_at with created_at fallback for legacy rows; it is not a full attempt history. retryable means a failed text message in a human conversation inside the 24h reply window; has_more flags additional results.", tier="default"),
     "appointments.upcoming": ToolDefinition("appointments.upcoming", AppointmentArgs, True, _upcoming_appointments, "List upcoming appointments.", tier="default"),
     "customers.operational_history": ToolDefinition("customers.operational_history", OperationalHistoryArgs, True, _operational_history, "Read one customer's cases (including closed) and appointments (including past).", tier="default"),
     "customers.create": ToolDefinition(
@@ -1912,6 +2160,8 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         justification="Merges one customer into another: the loser becomes a tombstone and leaves every list.",
     ),
     "cases.list": ToolDefinition("cases.list", CasesArgs, True, _open_cases, "List open cases.", tier="default"),
+    "cases.get": ToolDefinition("cases.get", CaseGetArgs, True, _get_case, "Read one case's full operational detail: extended summary, amount, relevant dates, evaluation, emergency acknowledgement, archive state and responsible. evaluation_started_by and ack_by are raw historical strings or null, never user objects.", tier="default"),
+    "users.assignable": ToolDefinition("users.assignable", AssignableUsersArgs, True, _assignable_users, "List active users assignable as responsible for a domain ('cases' or 'conversations'): id, username, name when present and role. The server decides eligibility from the domain and the authenticated actor; there is no role argument. Returns no emails or private data.", tier="default"),
     # Embedding is local (fastembed/ONNX, CPU-bound), not network I/O; cold model load is unbounded.
     "kb.retrieve": ToolDefinition("kb.retrieve", KbArgs, True, _retrieve_kb, "Retrieve grounded knowledge-base results.", tier="default", external_io=True),
     "kb.propose_document": ToolDefinition(
@@ -2130,6 +2380,8 @@ ROLE_TOOL_ALLOWLIST: dict[str, frozenset[UserRole]] = {
     "customers.list": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "conversations.search": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "conversations.list": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "conversations.get": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "conversations.failed_messages": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "appointments.upcoming": frozenset({UserRole.ADMIN, UserRole.OPERADOR, UserRole.TECNICO}),
     "customers.operational_history": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "customers.create": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
@@ -2140,6 +2392,8 @@ ROLE_TOOL_ALLOWLIST: dict[str, frozenset[UserRole]] = {
     "customers.merge_preview": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "customers.merge": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "cases.list": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "cases.get": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "users.assignable": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "kb.retrieve": frozenset({UserRole.ADMIN, UserRole.OPERADOR, UserRole.TECNICO}),
     "kb.propose_document": frozenset({UserRole.ADMIN}),
     "chatbot.simulate": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),

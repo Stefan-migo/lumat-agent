@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +20,7 @@ def test_conversation_tool_projection_stays_within_evidence_share_and_has_no_raw
                 id=index, wa_phone=f"+569{index:08d}", state=SimpleNamespace(value="bot"),
                 summary="Needs repair",
                 last_message_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                responsible_id=40 + index, version=index,
                 captured_data={"private": "must not leak"},
             ),
             f"Ana {index}",
@@ -28,6 +30,10 @@ def test_conversation_tool_projection_stays_within_evidence_share_and_has_no_raw
     monkeypatch.setattr(
         "app.services.conversations.list_conversations",
         lambda _session, _query, limit: conversations[:limit],
+    )
+    monkeypatch.setattr(
+        "app.services.conversations.reply_window_open_by_conversation",
+        lambda _session, ids: {conversation_id: True for conversation_id in ids},
     )
     result = execute_tool(
         SimpleNamespace(), tool_name,
@@ -41,6 +47,7 @@ def test_conversation_tool_projection_stays_within_evidence_share_and_has_no_raw
     assert len(rendered) <= _TOOL_EVIDENCE_LIMIT * _LISTING_EVIDENCE_SHARE
     assert result["result"]["fields"] == [
         "id", "customer_name", "phone", "state", "summary", "last_message_at",
+        "responsible_id", "version", "reply_window_open",
     ]
     assert len(result["result"]["rows"]) == MAX_ITEMS
     serialized = json.dumps(result["result"])
@@ -324,3 +331,166 @@ def test_customer_search_and_upcoming_appointments_stay_within_the_listing_share
     )
     appointments_result = execute_tool(SimpleNamespace(), "appointments.upcoming", {}, role="admin")["result"]
     assert len(_one_result("appointments.upcoming", appointments_result)) <= _TOOL_EVIDENCE_LIMIT * _LISTING_EVIDENCE_SHARE
+
+
+def test_conversations_get_detail_stays_within_the_detail_share(monkeypatch):
+    max_bigint = 9_223_372_036_854_775_807
+    conversation = SimpleNamespace(
+        id=max_bigint, customer_id=max_bigint, wa_phone="+" + "5" * 19,
+        state=SimpleNamespace(value="closed"), responsible_id=max_bigint,
+        version=999_999_999, summary="S" * 5000,
+        last_message_at=datetime(2026, 1, 1, 12, 30, 45, 123456, tzinfo=timezone.utc),
+        created_at=datetime(2026, 1, 1, 10, 0, 0, 123456, tzinfo=timezone.utc),
+        closed_at=datetime(2026, 1, 2, 10, 0, 0, 123456, tzinfo=timezone.utc),
+        captured_data={"private": "must not leak"},
+    )
+    customer = SimpleNamespace(id=max_bigint, name="C" * 200)
+    monkeypatch.setattr(
+        "app.services.conversations.get_conversation",
+        lambda _session, _conversation_id: conversation,
+    )
+    monkeypatch.setattr(
+        "app.services.conversations.reply_window",
+        lambda _session, _conversation: {
+            "open": True,
+            "latest_inbound_id": max_bigint,
+            "latest_inbound_at": datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=timezone.utc),
+            "expires_at": datetime(2026, 1, 2, 12, 0, 0, 123456, tzinfo=timezone.utc),
+        },
+    )
+    result = execute_tool(
+        SimpleNamespace(get=lambda model, ident: customer),
+        "conversations.get", {"conversation_id": max_bigint}, role="admin",
+    )["result"]
+
+    assert len(_one_result("conversations.get", result)) <= _TOOL_EVIDENCE_LIMIT * _DETAIL_EVIDENCE_SHARE
+
+
+def test_cases_get_detail_stays_within_the_detail_share(monkeypatch):
+    max_bigint = 9_223_372_036_854_775_807
+    stamp = datetime(2026, 1, 1, 0, 0, 0, 123456, tzinfo=timezone.utc)
+    case = SimpleNamespace(
+        id=max_bigint, customer_id=max_bigint, conversation_id=max_bigint,
+        origin_case_id=max_bigint, service="S" * 100, summary="M" * 20000,
+        amount=Decimal("99999999.99"), status="S" * 50, priority="P" * 20,
+        emergency=True, responsible_id=max_bigint, created_at=stamp,
+        escalated_at=stamp, closed_at=stamp, evaluation_started_at=stamp,
+        evaluation_started_by="E" * 100, archived_at=stamp, notified_at=stamp,
+        acknowledged_at=stamp, ack_by="A" * 100, reminder_count=999_999_999,
+        bundle={"private": "must not leak"},
+    )
+    monkeypatch.setattr(
+        "app.services.cases.get_case",
+        lambda _session, _case_id: case,
+    )
+    result = execute_tool(
+        SimpleNamespace(), "cases.get", {"case_id": max_bigint}, role="admin"
+    )["result"]
+
+    assert len(_one_result("cases.get", result)) <= _TOOL_EVIDENCE_LIMIT * _DETAIL_EVIDENCE_SHARE
+
+
+def test_failed_messages_listing_stays_within_the_listing_share(monkeypatch):
+    max_bigint = 9_223_372_036_854_775_807
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.get_hours_timezone",
+        lambda _session: "America/Santiago",
+    )
+    rows = [
+        (SimpleNamespace(
+            id=max_bigint - index, conversation_id=max_bigint,
+            msg_type=SimpleNamespace(value="contacts"), text="T" * 500,
+            delivery_status=SimpleNamespace(value="failed"), delivery_error="E" * 500,
+            delivery_attempts=9_999_999_999,
+            last_attempt_at=datetime(2026, 1, 1, 12, 34, tzinfo=timezone.utc),
+            created_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        ), SimpleNamespace(id=max_bigint, customer_id=max_bigint))
+        for index in range(MAX_ITEMS)
+    ]
+    monkeypatch.setattr(
+        "app.services.conversations.list_failed_messages",
+        lambda _session, **_kwargs: rows,
+    )
+    monkeypatch.setattr(
+        "app.services.conversations.latest_inbound_times",
+        lambda _session, _ids: {},
+    )
+    monkeypatch.setattr(
+        "app.services.conversations.assistant_retry_eligible",
+        lambda **_kwargs: False,
+    )
+    result = execute_tool(
+        SimpleNamespace(), "conversations.failed_messages", {"limit": MAX_ITEMS}, role="admin"
+    )["result"]
+
+    assert len(result["rows"]) == MAX_ITEMS
+    assert len(_one_result("conversations.failed_messages", result)) <= _TOOL_EVIDENCE_LIMIT * _LISTING_EVIDENCE_SHARE
+
+
+def test_users_assignable_listing_stays_within_the_listing_share(monkeypatch):
+    max_bigint = 9_223_372_036_854_775_807
+    rows = [
+        SimpleNamespace(
+            id=max_bigint - index, username="U" * 100, name="N" * 200,
+            role=SimpleNamespace(value="tecnico"),
+        )
+        for index in range(MAX_ITEMS)
+    ]
+    monkeypatch.setattr(
+        "app.services.users.list_assignable_users",
+        lambda _session, **_kwargs: rows,
+    )
+    actor = SimpleNamespace(id=1, role="admin")
+    result = execute_tool(
+        SimpleNamespace(get=lambda model, ident: actor),
+        "users.assignable", {"domain": "cases", "limit": MAX_ITEMS},
+        role="admin", owner_id=1,
+    )["result"]
+
+    assert len(result["users"]) == MAX_ITEMS
+    assert len(_one_result("users.assignable", result)) <= _TOOL_EVIDENCE_LIMIT * _LISTING_EVIDENCE_SHARE
+
+
+def test_operational_history_listing_at_limit_stays_within_the_listing_share(monkeypatch):
+    max_bigint = 9_223_372_036_854_775_807
+    cases_rows = [
+        SimpleNamespace(
+            id=max_bigint - index, service="S" * 100, priority="P" * 20,
+            status="S" * 50, summary="M" * 1000,
+            created_at=datetime(2026, 1, 1, 12, 30, 45, 123456, tzinfo=timezone.utc),
+            closed_at=datetime(2026, 1, 2, 12, 30, 45, 123456, tzinfo=timezone.utc),
+            amount=Decimal("99999999.99"),
+            archived_at=datetime(2026, 1, 3, 12, 30, 45, 123456, tzinfo=timezone.utc),
+            responsible_id=max_bigint,
+        )
+        for index in range(20)
+    ]
+    appointment_rows = [
+        SimpleNamespace(
+            id=max_bigint - index, service="S" * 100,
+            status=SimpleNamespace(value="completed"),
+            starts_at=datetime(2026, 1, 1, 12, 30, 45, 123456, tzinfo=timezone.utc),
+            ends_at=datetime(2026, 1, 2, 12, 30, 45, 123456, tzinfo=timezone.utc),
+            local_start=datetime(2026, 1, 2, 10, 0, 0, 123456),
+            timezone="T" * 100,
+        )
+        for index in range(20)
+    ]
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.cases.list_cases_for_customer",
+        lambda _session, _customer_id, _limit: cases_rows,
+    )
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.scheduling.list_for_customer",
+        lambda _session, _customer_id: appointment_rows,
+    )
+    result = execute_tool(
+        SimpleNamespace(),
+        "customers.operational_history",
+        {"customer_id": max_bigint, "limit": MAX_ITEMS},
+        role="admin",
+    )["result"]
+
+    assert len(result["cases"]) == len(result["appointments"]) == 8
+    assert result["has_more"] == {"cases": True, "appointments": True}
+    assert len(_one_result("customers.operational_history", result)) <= _TOOL_EVIDENCE_LIMIT * _LISTING_EVIDENCE_SHARE
