@@ -1,0 +1,390 @@
+# Asistente — Slice 2: lecturas operativas nuevas y ampliaciones
+
+Lecturas nuevas (`conversations.get`, `conversations.failed_messages`, `cases.get`,
+`users.assignable`), ampliaciones de lecturas existentes (`customers.operational_history`,
+`conversations.list`) y presupuestos de evidencia, sin escrituras nuevas, sin cambios de permisos
+globales, sin cambios de esquema, sin tocar contratos del panel y sin ampliar el catálogo MCP.
+Extiende el plan maestro aprobado en `odd/tasks/asistente-lecturas.md` (Log L1: decisiones D1/D3/D4/
+D5/D7, puntos 2.1–2.5, alcance y orden de slices).
+
+## Specs
+
+### S1 — `conversations.get`
+
+> "Lecturas nuevas
+>
+> - conversations.get"
+
+> "conversations.get (incluye version/responsible_id/reply_window para las escrituras de Slice 4)."
+
+> "Detalles dentro del presupuesto de 10.200 caracteres."
+
+`conversations.get` es una lectura nueva, read-only y `tier="default"`, que devuelve el detalle
+operativo de una conversación identificada por `id` dentro del ámbito autenticado del actor, con
+proyección explícita de campos permitidos (sin entidades ORM ni columnas internas; las columnas
+futuras no aparecen automáticamente). Incluye `version`, `responsible_id` y `reply_window`, que
+serán las precondiciones/ventana que usen las escrituras de Conversaciones del Slice 4: `version`
+es el contador de versión que incrementan `change_state` y `assign`; `responsible_id` el operador
+responsable actual; `reply_window` la ventana de atención de 24 horas calculada con la zona horaria
+del negocio y el último mensaje entrante relevante (la misma lógica que usan
+`conversations.reply`/`retry_message` del panel) expuesta de forma determinista (p. ej. estado y
+vencimiento en UTC/ISO y minutos restantes) sin prometer precisión que el modelo no guarda. La
+respuesta entra en el presupuesto de detalle (≤ 10.200 caracteres con valores de longitud máxima).
+Una conversación inexistente o fuera del ámbito del actor devuelve el error de tool estándar sin
+filtrar datos de otro ámbito.
+
+### S2 — `conversations.failed_messages` con intervalos temporales explícitos
+
+> "## 2.4 Consultas temporales de mensajes fallidos
+>
+> El escenario "Mostrame los mensajes que fallaron ayer" no queda correctamente resuelto mediante since_hours=24.
+>
+> Ampliar el diseño de conversations.failed_messages para admitir intervalos temporales explícitos.
+>
+> Evaluar un contrato equivalente a:
+>
+> conversations.failed_messages(
+>     conversation_id?: int,
+>     customer_id?: int,
+>     date_from?: date,
+>     date_to?: date,
+>     since_hours?: int,
+>     limit?: int
+> )
+>
+> Reglas:
+>
+> - Utilizar la zona horaria configurada para el negocio.
+> - Distinguir días calendario de ventanas móviles.
+> - Definir límites inclusivos/exclusivos sin ambigüedad.
+> - Respetar cambios de horario de verano.
+> - Evitar combinaciones contradictorias de filtros temporales.
+> - Mantener consultas acotadas.
+> - Preservar el límite máximo de consulta justificado por el proyecto.
+>
+> Para "mensajes que fallaron ayer", utilizar la fecha del intento fallido cuando el modelo de datos permita identificarla correctamente, no necesariamente la fecha de creación del mensaje.
+>
+> Verificar si last_attempt_at y delivery_status permiten responder esa consulta con precisión.
+>
+> Si solamente se puede identificar mensajes actualmente fallidos cuyo último intento ocurrió ayer, documentar esa semántica explícitamente.
+>
+> No prometer un historial completo de intentos si no existe evidencia persistida para reconstruirlo.
+>
+> Distinguir mensajes fallidos de mensajes efectivamente reintentables."
+
+> "conversations.failed_messages con intervalos temporales explícitos (2.4: date_from/date_to, since_hours, zona horaria de negocio, días calendario vs ventana móvil, DST, combinaciones contradictorias, límite acotado; usar fecha del intento fallido cuando el modelo la permita — revisar last_attempt_at/delivery_status; documentar semántica si sólo cubre actualmente fallidos y distinguir fallidos de reintentables)."
+
+`conversations.failed_messages` es una lectura nueva, read-only y `tier="default"`, con el contrato
+`conversation_id?`, `customer_id?`, `date_from?`, `date_to?`, `since_hours?`, `limit?` (se evalúa y
+se documenta el contrato final; no se aceptan argumentos de identidad). Reglas observables:
+- `date_from`/`date_to` son días calendario en la zona horaria configurada del negocio; el rango es
+  inclusivo en ambos extremos (`date_from` ≤ fecha local del intento ≤ `date_to`), con
+  `date_from` solo = desde ese día y `date_to` solo = hasta ese día; `date_from` > `date_to` es un
+  argumento inválido, no una lista vacía.
+- `since_hours` es una ventana móvil (últimas N horas desde "ahora"), distinta de los días
+  calendario; `since_hours` debe ser positivo y acotado; combinar `since_hours` con
+  `date_from`/`date_to` es contradictorio y se rechaza explícitamente.
+- La conversión a fecha local respeta los cambios de horario de verano (se calcula con la zona del
+  negocio, no con un offset fijo).
+- La fecha del intento fallido es `last_attempt_at` cuando el modelo la permite identificar; si sólo
+  existe evidencia del estado actual `delivery_status` fallido y su último intento, la semántica se
+  documenta explícitamente como "mensajes actualmente fallidos cuyo último intento ocurrió en el
+  rango" y no se promete un historial completo de intentos.
+- La respuesta distingue mensajes fallidos de mensajes efectivamente reintentables (según la regla
+  de reintento: estado HUMAN y ventana de 24 horas, texto), sin ejecutar reintentos.
+- `limit` acotado al máximo justificado del proyecto; la respuesta usa proyección explícita y
+  entra en el presupuesto de listado (≤ 5.400 caracteres), con indicación explícita de resultados
+  adicionales cuando corresponda.
+- Se verifica el comportamiento con la zona horaria del negocio y con pruebas de límites
+  inclusivos/exclusivos, DST, combinaciones contradictorias y filas con valores de longitud máxima.
+
+### S3 — `cases.get`
+
+> "## 2.3 Corregir evaluation_started_by
+>
+> El modelo actual almacena evaluation_started_by como String(100), no como clave foránea.
+>
+> Por tanto, cases.get y las respuestas relacionadas deben representar:
+>
+> evaluation_started_by: string | null
+>
+> No devolver un objeto ficticio {id, username}.
+>
+> - No inventar identificadores.
+> - No inferir relaciones inexistentes.
+> - No añadir consultas de resolución ambiguas por username.
+> - Preservar los valores históricos.
+> - No introducir migraciones para solucionar esta representación.
+>
+> Mantener la misma disciplina para otros campos históricos como ack_by, que pueden contener identificadores de origen distintos de un usuario."
+
+> "cases.get:
+>
+> - Detalle operativo completo.
+> - Resumen ampliado.
+> - Monto.
+> - Fechas relevantes.
+> - Evaluación.
+> - Reconocimiento de emergencia.
+> - Archivo.
+> - Responsable.
+> - Demás campos justificados.
+>
+> Definir las proyecciones finales a partir de los flujos reales y del presupuesto medido, no solamente de estimaciones.
+>
+> Garantizar:
+>
+> - Listados dentro del presupuesto de 5.400 caracteres.
+> - Detalles dentro del presupuesto de 10.200 caracteres."
+
+> "cases.get (detalle operativo completo: resumen ampliado, monto, fechas, evaluación, ack, archivo, responsable; evaluation_started_by: string | null, sin objetos ficticios ni migraciones — 2.3; ack_by con la misma disciplina histórica)."
+
+`cases.get` es una lectura nueva, read-only y `tier="default"`, que devuelve el detalle operativo
+completo de un caso identificado por `id` dentro del ámbito autenticado, con proyección explícita
+de campos permitidos que cubre, como mínimo: identificación y vínculos (id, customer_id,
+conversation_id, origin_case_id si corresponde al contrato operativo), resumen ampliado,
+clasificación y estado (status, priority, emergency), monto (`amount`), fechas relevantes
+(created_at, closed_at, escalated_at, evaluation_started_at, archived_at, notified_at,
+acknowledged_at), evaluación (`evaluation_started_at`, `evaluation_started_by`), reconocimiento de
+emergencia, archivo (`archived_at`) y responsable (`responsible_id`). `evaluation_started_by` se
+representa como `string | null` (nunca un objeto `{id, username}`, sin inventar ids ni resolver
+username); `ack_by` sigue la misma disciplina histórica (valor literal almacenado o `null`, sin
+objeto ficticio). No hay migraciones ni cambios de esquema; los valores históricos se preservan.
+La respuesta usa proyección explícita (sin entidades ORM, `bundle` ni columnas futuras
+automáticas), acota longitudes de texto libre de forma explícita y documentada cuando el
+presupuesto lo requiera (sin truncamiento silencioso engañoso) y entra en el presupuesto de
+detalle (≤ 10.200 caracteres con valores de longitud máxima). Un caso inexistente o fuera del
+ámbito devuelve el error de tool estándar.
+
+### S4 — `users.assignable`
+
+> "## 2.2 Reemplazar operators.list por users.assignable
+>
+> La herramienta propuesta devuelve potencialmente administradores, operadores y técnicos, por lo que operators.list no representa correctamente su responsabilidad.
+>
+> Utilizar:
+>
+> users.assignable(
+>     domain: "cases" | "conversations",
+>     query?: string,
+>     limit?: int
+> )
+>
+> Comportamiento:
+>
+> domain="conversations":
+> - Únicamente operadores activos elegibles para conversaciones.
+> - Respetar también las restricciones del actor autenticado.
+> - Un operador no debe recibir candidatos que no pueda asignar.
+>
+> domain="cases":
+> - Usuarios activos elegibles como responsables de casos.
+> - Admin, operador y técnico según las reglas confirmadas del dominio.
+>
+> Respuesta mínima:
+>
+> {
+>   "users": [
+>     {
+>       "id": 12,
+>       "username": "carlos",
+>       "name": "Carlos",
+>       "role": "tecnico"
+>     }
+>   ]
+> }
+>
+> Incluir name únicamente si existe realmente en el modelo.
+>
+> Excluir emails, información privada, permisos internos, último acceso, credenciales y cualquier dato innecesario.
+>
+> - No aceptar role como argumento para determinar la identidad del actor.
+> - El servidor determina los roles elegibles según el dominio.
+> - No ampliar permisos mediante la herramienta.
+> - Revalidar elegibilidad al ejecutar la escritura.
+> - Resolver ambigüedades de nombres antes de proponer una asignación.
+>
+> Clasificación:
+>
+> - read-only.
+> - tier="default".
+> - Admin y operador como ejecutores.
+> - Candidata a MCP en Slice 6.
+>
+> No crear simultáneamente operators.list y users.assignable."
+
+> "users.assignable(domain: "cases" | "conversations", query?, limit?) (2.2: conversations sólo operadores activos elegibles y respetando restricciones del actor; cases admin/operador/técnico según reglas del dominio; respuesta mínima {users:[{id,username,name,role}]} con name sólo si existe; excluir emails/privados/permisos/último acceso/credenciales; nunca aceptar role como argumento; el servidor determina elegibles; read-only tier default, admin y operador; candidata MCP sólo se incorpora en Slice 6; no crear operators.list)."
+
+`users.assignable` es una lectura nueva, read-only, `tier="default"`, ejecutable por admin y
+operador (nunca por técnico), con argumentos `domain: "cases" | "conversations"`, `query?`, `limit?`
+(ningún argumento `role` ni de identidad). El servidor determina los elegibles según el dominio:
+`conversations` devuelve únicamente operadores activos elegibles para conversaciones aplicando
+además las restricciones del actor autenticado (un operador no recibe candidatos que no pueda
+asignar); `cases` devuelve usuarios activos elegibles como responsables de casos (admin, operador y
+técnico según las reglas del dominio). La respuesta es `{"users": [{"id", "username", "name",
+"role"}]}` con `name` incluido únicamente si el modelo lo tiene realmente (sin inventar campos),
+excluyendo emails, datos privados, permisos internos, último acceso, credenciales y cualquier dato
+innecesario; `query` filtra por nombre/username de forma determinista y `limit` está acotado. La
+herramienta no amplía permisos: la elegibilidad se revalida al ejecutar las escrituras de los
+slices siguientes con las reglas del dominio. No se crea `operators.list`. Se documenta como
+candidata MCP para Slice 6 y no entra al catálogo MCP en este slice.
+
+### S5 — Ampliaciones de lecturas existentes
+
+> "Lecturas existentes a ampliar
+>
+> - customers.operational_history
+> - cases.list
+> - conversations.list"
+
+> "cases.list ya quedó en Slice 0."
+
+> "Ampliar customers.operational_history (amount/archived_at/responsible_id) y conversations.list (cases.list ya quedó en Slice 0)."
+
+> "no tocar customers.* fuera de la ampliación de operational_history."
+
+`customers.operational_history` amplía su proyección explícita de casos con `amount`,
+`archived_at` y `responsible_id` (campos permitidos; las columnas futuras siguen sin aparecer
+automáticamente), preservando los campos, argumentos y la estructura de respuesta existentes y la
+compatibilidad con `memory.read` y el resto de `customers.*`, que no se tocan. `conversations.list`
+amplía su proyección explícita con los campos operativos definidos desde los flujos reales y el
+presupuesto medido (p. ej. responsable y ventana/último entrante cuando corresponda al flujo de
+selección), preservando argumentos y estructura `{"fields", "rows"}` existentes. `cases.list` no
+cambia en este slice (quedó en Slice 0). Ambas ampliaciones entran en el presupuesto de listado
+(≤ 5.400 caracteres con cantidad máxima de filas y valores de longitud máxima).
+
+### S6 — Presupuestos de evidencia y presupuestos medidos
+
+> "## 2.5 Presupuesto de evidencia de cases.list
+>
+> La proyección propuesta para cases.list contiene demasiados campos para una herramienta de búsqueda y podría superar el presupuesto de evidencia actual.
+>
+> Separar responsabilidades:
+>
+> cases.list:
+> - Identificación.
+> - Clasificación resumida.
+> - Estado.
+> - Prioridad.
+> - Responsable.
+> - Indicadores operativos necesarios.
+> - Información mínima para seleccionar un caso.
+>
+> cases.get:
+> - Detalle operativo completo.
+> - Resumen ampliado.
+> - Monto.
+> - Fechas relevantes.
+> - Evaluación.
+> - Reconocimiento de emergencia.
+> - Archivo.
+> - Responsable.
+> - Demás campos justificados.
+>
+> Definir las proyecciones finales a partir de los flujos reales y del presupuesto medido, no solamente de estimaciones.
+>
+> Garantizar:
+>
+> - Listados dentro del presupuesto de 5.400 caracteres.
+> - Detalles dentro del presupuesto de 10.200 caracteres.
+> - Respeto del límite global de evidencia.
+> - Pruebas con cantidad máxima de filas y valores de longitud máxima.
+> - Ningún truncamiento silencioso que produzca información engañosa.
+> - Paginación o indicación explícita de resultados adicionales cuando corresponda.
+>
+> Verificar también los presupuestos de conversaciones, historial operativo y mensajes fallidos."
+
+> "Presupuestos (2.5): listados ≤5.400 y detalles ≤10.200 caracteres, pruebas con cantidad máxima de filas y valores de longitud máxima, sin truncamiento silencioso engañoso, paginación/indicación explícita de resultados adicionales, verificar también presupuestos de conversaciones, historial operativo y mensajes fallidos."
+
+Todas las proyecciones (listados `conversations.list`, `customers.operational_history`,
+`conversations.failed_messages` y el existente `cases.list`; detalles `conversations.get` y
+`cases.get`) se definen y verifican contra los presupuestos reales: listados ≤ 5.400 caracteres,
+detalles ≤ 10.200 caracteres, con pruebas de cantidad máxima de filas y valores de longitud máxima
+por columna. Ninguna respuesta trunca texto en silencio de forma engañosa: si un campo de texto
+libre se acota, la cota es explícita y documentada (marca/indicador reconocible); si hay más
+resultados que el límite, la respuesta lo indica explícitamente (paginación o indicación de
+resultados adicionales) en lugar de recortar filas en silencio. Se respeta el límite global de
+evidencia existente.
+
+### S7 — Registro, permisos, pruebas pinneadas, documentación y control de alcance
+
+> "Al sumar tools: TOOL_REGISTRY + ROLE_TOOL_ALLOWLIST + agent/registry.yaml (whitelist assistant; nunca tecnico) + ARGUMENT_FIXTURES en scripts/probe_assistant_tools.py + _CANONICAL_ARGUMENT_SAMPLES en tests/unit/test_assistant_approval_decision.py (sólo no-read-only) + tests pinneados (test_tool_tiers.py DEFAULT_TOOLS/EXPECTED_APPROVAL_TABLE, test_effective_config.py, test_assistant_tool_roles.py, tests/functional/test_api_assistant_capabilities.py, test_assistant_tool_loop.py, test_probe_tool_fixtures.py, tests/integration/test_mcp_catalog.py catálogo fijo en 17) + agent/skills/assistant/tools.md; CATALOG_NAMES de MCP no cambia salvo Slice 6."
+
+> "# 4. Control de alcance
+>
+> Mantener los siete slices definidos anteriormente.
+>
+> Evitar refactorizaciones laterales que no sean necesarias para garantizar las invariantes de esta iniciativa.
+>
+> En particular:
+>
+> - No migrar automáticamente todas las herramientas customers.* a un nuevo contrato de auditoría dentro del Slice 1.
+> - No modificar permisos globales.
+> - No introducir cambios de esquema sin necesidad verificada.
+> - No modificar silenciosamente contratos existentes del panel.
+> - No implementar las mejoras independientes del panel dentro de estos slices.
+> - No incorporar nuevas herramientas fuera del alcance aprobado.
+> - No realizar operaciones reales contra Meta ni producción."
+
+> "Control de alcance: no incorporar tools fuera del alcance aprobado; no cambiar permisos globales; no introducir cambios de esquema sin necesidad verificada; no modificar contratos del panel; no implementar las mejoras independientes del panel (homologar validaciones D1 y retry D5 quedan como mejoras aparte); no crear worktrees de slices siguientes; no tocar customers.* fuera de la ampliación de operational_history."
+
+Al sumar las cuatro lecturas nuevas se actualizan, en la misma unidad de trabajo que corresponda:
+`TOOL_REGISTRY`, `ROLE_TOOL_ALLOWLIST` (lecturas nuevas: admin y operador; `users.assignable` no
+para técnico; sin cambios de permisos globales de otras tools), `agent/registry.yaml` (whitelist
+del asistente; nunca técnico), `ARGUMENT_FIXTURES` de `scripts/probe_assistant_tools.py`,
+`_CANONICAL_ARGUMENT_SAMPLES` de `tests/unit/test_assistant_approval_decision.py` (sólo tools no
+read-only; las lecturas nuevas no lo requieren), los tests pinneados listados
+(`test_tool_tiers.py` con `DEFAULT_TOOLS`/`EXPECTED_APPROVAL_TABLE`, `test_effective_config.py`,
+`test_assistant_tool_roles.py`, `tests/functional/test_api_assistant_capabilities.py`,
+`test_assistant_tool_loop.py`, `test_probe_tool_fixtures.py`,
+`tests/integration/test_mcp_catalog.py` con el catálogo fijo en 17) y
+`agent/skills/assistant/tools.md` (semántica de cada lectura, presupuestos, campos excluidos,
+semántica de mensajes fallidos vs reintentables y candidata MCP futura de `users.assignable`). El
+`CATALOG_NAMES` del MCP no cambia en este slice (sólo lectura, 17 tools; las lecturas nuevas no se
+incorporan hasta Slice 6). Esta ficha se abre antes del primer cambio de código; su Log registra
+consentimiento de worktree, brief de exploración, evidencia TDD, verify, suite full y review RDD.
+
+## Tasks
+
+T1 | S1-S7 | abrir ficha del Slice 2 con specs verbatim del owner y consentimiento de worktree | pendiente
+T2 | S1 | `conversations.get` (proyección explícita, version/responsible_id/reply_window) + registro/allowlist/tests | pendiente
+T3 | S2 | `conversations.failed_messages` con intervalos temporales (zona de negocio, días calendario vs ventana móvil, DST, contradicciones, semántica fallidos/reintentables) + registro/tests | pendiente
+T4 | S3 | `cases.get` (detalle operativo, `evaluation_started_by: string | null`, `ack_by` histórico, sin migraciones) + registro/tests | pendiente
+T5 | S4 | `users.assignable(domain, query?, limit?)` (elegibles por dominio y actor, minimización, sin `operators.list`) + registro/tests | pendiente
+T6 | S5 | ampliar `customers.operational_history` (amount/archived_at/responsible_id) y `conversations.list` | pendiente
+T7 | S6 | presupuestos medidos listado ≤5.400 / detalle ≤10.200 con filas y valores máximos, sin truncamiento silencioso, indicación de resultados adicionales | pendiente
+T8 | S7 | docs (`agent/skills/assistant/tools.md`), tests pinneados y probes de fixtures | pendiente
+T9 | S7 | verify independiente, suite full, native review RDD y cierre | pendiente
+
+## Log
+
+L1: "Handoff — Slice 2 (asistente Lumat: lecturas operativas y ampliaciones)
+
+Estado del repo (16-12-2026): origin/main = 634810a8d (merge de PR #975, Slice 1 mergeado). main local sigue en 81e1c9af6 con cambios preexistentes sin resolver (.agents/skills/component-adapter/SKILL.md y design-agent-lead/SKILL.md modificadas, odd/tasks/lumat-mcp.md sin trackear) — no tocar. Worktrees remanentes ajenos: ../lumat-agent-odd-baseline-antes, ../lumat-agent-odd-lumat-mcp. RDD (review mode) encendido (global). Sin worktree ni rama del Slice 1 (limpiados); no crear worktrees de slices siguientes sin consentimiento.
+
+Documento fuente: el plan maestro completo (decisiones D1/D3/D4/D5/D7, 2.1–2.5, alcance, orden de slices) está en el Log L1 de odd/tasks/asistente-lecturas.md (mensaje del owner citado verbatim). Leelo antes de redactar la ficha del Slice 2. Ficha cerrada del Slice 1 (evidencia, commits, advisories): odd/tasks/asistente-fundamentos.md.
+
+Qué sigue — Slice 2: lecturas operativas nuevas y ampliaciones (sin escrituras nuevas). Según el owner: Slice 2 — Lecturas operativas nuevas y ampliaciones.
+- conversations.get (incluye version/responsible_id/reply_window para las escrituras de Slice 4).
+- conversations.failed_messages con intervalos temporales explícitos (2.4: date_from/date_to, since_hours, zona horaria de negocio, días calendario vs ventana móvil, DST, combinaciones contradictorias, límite acotado; usar fecha del intento fallido cuando el modelo la permita — revisar last_attempt_at/delivery_status; documentar semántica si sólo cubre actualmente fallidos y distinguir fallidos de reintentables).
+- cases.get (detalle operativo completo: resumen ampliado, monto, fechas, evaluación, ack, archivo, responsable; evaluation_started_by: string | null, sin objetos ficticios ni migraciones — 2.3; ack_by con la misma disciplina histórica).
+- users.assignable(domain: "cases" | "conversations", query?, limit?) (2.2: conversations sólo operadores activos elegibles y respetando restricciones del actor; cases admin/operador/técnico según reglas del dominio; respuesta mínima {users:[{id,username,name,role}]} con name sólo si existe; excluir emails/privados/permisos/último acceso/credenciales; nunca aceptar role como argumento; el servidor determina elegibles; read-only tier default, admin y operador; candidata MCP sólo se incorpora en Slice 6; no crear operators.list).
+- Ampliar customers.operational_history (amount/archived_at/responsible_id) y conversations.list (cases.list ya quedó en Slice 0).
+- Presupuestos (2.5): listados ≤5.400 y detalles ≤10.200 caracteres, pruebas con cantidad máxima de filas y valores de longitud máxima, sin truncamiento silencioso engañoso, paginación/indicación explícita de resultados adicionales, verificar también presupuestos de conversaciones, historial operativo y mensajes fallidos.
+- Al sumar tools: TOOL_REGISTRY + ROLE_TOOL_ALLOWLIST + agent/registry.yaml (whitelist assistant; nunca tecnico) + ARGUMENT_FIXTURES en scripts/probe_assistant_tools.py + _CANONICAL_ARGUMENT_SAMPLES en tests/unit/test_assistant_approval_decision.py (sólo no-read-only) + tests pinneados (test_tool_tiers.py DEFAULT_TOOLS/EXPECTED_APPROVAL_TABLE, test_effective_config.py, test_assistant_tool_roles.py, tests/functional/test_api_assistant_capabilities.py, test_assistant_tool_loop.py, test_probe_tool_fixtures.py, tests/integration/test_mcp_catalog.py catálogo fijo en 17) + agent/skills/assistant/tools.md; CATALOG_NAMES de MCP no cambia salvo Slice 6.
+- Control de alcance: no incorporar tools fuera del alcance aprobado; no cambiar permisos globales; no introducir cambios de esquema sin necesidad verificada; no modificar contratos del panel; no implementar las mejoras independientes del panel (homologar validaciones D1 y retry D5 quedan como mejoras aparte); no crear worktrees de slices siguientes; no tocar customers.* fuera de la ampliación de operational_history.
+
+Fundamentos ya disponibles del Slice 1:
+- execute_tool resuelve actor: User una vez desde owner_id/sesión y despacha kwargs por firma declarada del handler (declarar actor/operation_id/request_id los entrega).
+- approval.py: EXECUTION_CONTEXT_PROVIDERS[tool](session, arguments, *, actor, scope) -> {preconditions, effects, recipient}; issue_approval(context=...); context_sha256; approve_plan rechaza ApprovalStaleError (409) y persiste contexto/digest/operation_id en el UPDATE condicional; validate_execution(current_context=...) rechaza obsoleto; replay de consumidas sin re-ejecutar; external_io no auto-reintenta; conversations._reject/change_state/assign/send_* aceptan commit=False.
+- Follow-ups/advisories no bloqueantes del Slice 1 en ficha L7 (R2-001..R4-002 y los del verify), incluidos normalizar actor hacia providers y comparar effects antes de introducir providers reales.
+
+Cómo trabajar acá (reglas y gotchas):
+- AGENTS.md: ficha ODD en odd/tasks/<feature>.md + worktree sibling con consentimiento explícito por feature antes de `rapso worktree create <slug> --yes` (ramifica desde origin/main; sugerencia slug asistente-lecturas-operativas → ../lumat-agent-odd-asistente-lecturas-operativas, rama odd/asistente-lecturas-operativas). Commits convencionales por unidad con tests/docs, sin Co-Authored-By.
+- Entorno: worktree nuevo → ln -sfn /home/stefan/repos/lumat-agent/.venv <worktree>/.venv. DB de test: eval "$(../lumat-agent/infra/test-db.sh env)". Correr .venv/bin/python -m pytest -p no:warnings <paths> (pyproject ya trae -q: no sumar otro -q; juzgar por exit code, no por pipe que lo enmascare; una suite por vez). Full: .venv/bin/python -m pytest tests/ -p no:warnings en background (~14 min; puede colgarse una vez en test_seed_dev, stall conocido: relanzar).
+- Verify independiente con gentle-ai-verify (declarar Risk: item 3 si cambia contrato compartido). Native review RDD al final: gentle_review assess con escalate → gentle_review_run con baseRef origin/main, committedOnly: true; usar bindings exactos copiados del STATUS fresco (no retipear de memoria; si se rechaza por binding, pedir STATUS nuevo y re-colectar). Push/PR/merge requieren autorización del owner (PR rama odd/<slug>, sin labels, sin issue obligatorio, cuerpo Summary / Risk / Verification / Notes; merge commit, luego borrar rama y worktree).
+- Memoria Engram: 7453 (odd/clientes-ciclo/tasks), 7455 (assistant/conversaciones-casos-spec-refinement), 7458 (odd/asistente-lecturas/tasks), 7459 (odd/asistente-fundamentos/tasks), 7462 (assistant/slice-2-handoff).
+
+Primer paso del nuevo chat: git fetch y verificar origin/main (634810a8d); leer L1 de odd/tasks/asistente-lecturas.md; pedir consentimiento para crear el worktree del Slice 2; redactar la ficha con las specs del Slice 2 citando verbatim las decisiones del owner; arrancar TDD por las lecturas nuevas, sus presupuestos y proyecciones."
+
+L2: Consentimiento de worktree Slice 2 (16-12-2026): "Sí, crear worktree y ejecutar Slice 2" — worktree ../lumat-agent-odd-asistente-lecturas-operativas, rama odd/asistente-lecturas-operativas, base origin/main 634810a8d. Plan maestro leído en L1 de odd/tasks/asistente-lecturas.md (D1/D3/D4/D5/D7, 2.1–2.5, alcance y orden de slices).
