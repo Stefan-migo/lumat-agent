@@ -1,5 +1,7 @@
 """F2/T1 API coverage — recipient validation, persistence, audit and auth."""
 
+import pytest
+
 from app.db import SessionLocal
 from app.models import AuditLog, AutomationInstallation
 
@@ -171,3 +173,55 @@ def test_recipient_flows_keep_admin_only_permissions(client, make_user):
     _login(client, make_user, "recipient-admin", "admin-pass", "admin")
     created = client.post(url, json=body)
     assert created.status_code == 201, created.text
+
+
+@pytest.mark.parametrize(
+    ("channel", "recipe_id", "recipient_key", "recipient"),
+    [
+        ("whatsapp", "appointment_no_show", "recipient_whatsapps", "+56911112222"),
+        ("email", "case_new_request", "recipient_emails", "team@example.com"),
+    ],
+)
+def test_pre_f2_team_installation_is_readable_blocked_and_repairable_over_api(
+    client, make_user, channel, recipe_id, recipient_key, recipient
+):
+    with SessionLocal() as session:
+        legacy = AutomationInstallation(
+            recipe_id=recipe_id,
+            parameters={"channel": channel},
+            enabled=False,
+            created_by="legacy",
+        )
+        session.add(legacy)
+        session.commit()
+        installation_id = legacy.id
+
+    _login(client, make_user, "legacy-admin", "admin-pass", "admin")
+    url = "/panel/api/automation-installations"
+
+    listed = client.get(url)
+    assert listed.status_code == 200, listed.text
+    entry = next(
+        item for item in listed.json()["installations"] if item["id"] == installation_id
+    )
+    assert entry["parameters"] == {"channel": channel}
+    assert entry["enabled"] is False
+
+    blocked = client.post(f"{url}/{installation_id}/enable")
+    assert blocked.status_code in {409, 422}, blocked.text
+    assert "recipient" in blocked.json()["detail"].lower()
+    with SessionLocal() as session:
+        assert session.get(AutomationInstallation, installation_id).enabled is False
+
+    repaired = client.patch(
+        f"{url}/{installation_id}",
+        json={"parameters": {"channel": channel, recipient_key: [recipient]}},
+    )
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["installation"]["parameters"] == {
+        "channel": channel,
+        recipient_key: [recipient],
+    }
+    enabled = client.post(f"{url}/{installation_id}/enable")
+    assert enabled.status_code == 200, enabled.text
+    assert enabled.json()["installation"]["enabled"] is True

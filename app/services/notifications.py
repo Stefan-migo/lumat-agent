@@ -100,26 +100,11 @@ def _send_appointment_followup(
         appointment.local_start.strftime("%d/%m/%Y"),
         appointment.local_start.strftime("%H:%M"),
     ]
-    try:
-        return notify.send_template(operation.recipient, params, template_name=template_name)
-    except Exception as whatsapp_error:
-        address = get_setting(session, "notify.owner_email")
-        subject = "Seguimiento de visita Lumat"
-        body = (
-            f"La visita de {customer.name} del {params[1]} a las {params[2]} quedó cerrada como completada. "
-            "Contacta al cliente para hacer el seguimiento."
-            if outcome == "completed"
-            else f"La visita de {customer.name} del {params[1]} a las {params[2]} quedó marcada como no asistida. "
-            "Contacta al cliente para reagendar."
-        )
-        try:
-            notify.send_email(session, address, subject, body)
-        except Exception:
-            raise
-        record_audit(session, actor="system", action="notification.followup_email_fallback",
-                     entity="notification_operation", entity_id=str(operation.id),
-                     after={"recipient": address, "whatsapp_error": str(whatsapp_error)[:2000]})
-        return f"email:{address}"
+    # S17: a failed team follow-up must not be redirected to any global
+    # address. The exception propagates to process_operation, which keeps the
+    # operation retryable with backoff and, when attempts are exhausted, ends
+    # permanently_failed with the standard audit + admin panel notice.
+    return notify.send_template(operation.recipient, params, template_name=template_name)
 
 
 _TEMPLATE_RENDERERS = {
@@ -356,6 +341,9 @@ def _fallback_channel(session: Session, operation: NotificationOperation) -> str
 
 
 def _process_push_fallback(session: Session, operation: NotificationOperation) -> None:
+    """Inert by design: push operations have no event_id, so `_fallback_channel`
+    always returns None and no cross-channel fallback can be created today.
+    Kept as a guarded hook rather than expanded into a new fallback policy."""
     channel = _fallback_channel(session, operation)
     if channel is None:
         return

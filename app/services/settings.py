@@ -482,8 +482,10 @@ DEFAULT_EMERGENCY_NOTIFY_MESSAGE: str = (
 # EM-4 (T4.3): owner/technician notification channel defaults. The WhatsApp
 # utility template goes to the owner number (business-initiated send outside
 # any 24h window — design D9); the email fallback / reminders use owner_email.
+# S16/F2: the WhatsApp owner number has no placeholder default. When unset,
+# consumers report/skip it instead of sending to a fake number.
 DEFAULT_OWNER_EMAIL: str = "emergencias@lumat.cl"
-DEFAULT_OWNER_WHATSAPP: str = "+56912345678"
+DEFAULT_OWNER_WHATSAPP: str = ""
 DEFAULT_SMTP_HOST: str = "localhost"
 # Defaults keep the pre-WU-E behavior (a plain `smtplib.SMTP("localhost")` used
 # port 25 with no auth/TLS), so an unconfigured install sends exactly as before.

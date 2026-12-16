@@ -51,6 +51,7 @@ from app.services.settings import (  # noqa: E402
     DEFAULT_SMTP_FROM,
     DEFAULT_SMTP_HOST,
     SETTINGS_DEFAULTS,
+    set_setting,
 )
 from app.webhook import ingest  # noqa: E402
 from _testdb import admin_database_url  # noqa: E402
@@ -163,10 +164,19 @@ def _turn(conv_id: int, text: str, wamid: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+OWNER_WHATSAPP = "+56900000999"
+
+
+def _configure_owner_whatsapp(value: str = OWNER_WHATSAPP) -> None:
+    with SessionLocal() as session:
+        set_setting(session, "notify.owner_whatsapp", value)
+        session.commit()
+
+
 def test_notify_settings_defaults_registered():
     # unconfigured keys must behave out of the box (SS "works first run")
     assert SETTINGS_DEFAULTS["notify.owner_email"] == DEFAULT_OWNER_EMAIL
-    assert SETTINGS_DEFAULTS["notify.owner_whatsapp"] == DEFAULT_OWNER_WHATSAPP
+    assert SETTINGS_DEFAULTS["notify.owner_whatsapp"] == DEFAULT_OWNER_WHATSAPP == ""
     assert SETTINGS_DEFAULTS["notify.smtp_host"] == DEFAULT_SMTP_HOST
     assert SETTINGS_DEFAULTS["notify.smtp_from"] == DEFAULT_SMTP_FROM
 
@@ -194,6 +204,7 @@ def _call_notification(case_id: int, context: str, **conv_data) -> dict:
 
 
 def test_template_goes_to_owner_with_phone_and_context(mock_meta_send):
+    _configure_owner_whatsapp()
     case_id, _, _ = _seed_case()
     result = _call_notification(case_id, "hay una fuga de gas en el calefont")
 
@@ -201,7 +212,7 @@ def test_template_goes_to_owner_with_phone_and_context(mock_meta_send):
     assert result["wamid"] == "wamid.out123"
 
     body = _template_body(mock_meta_send.calls.last.request)
-    assert body["to"] == DEFAULT_OWNER_WHATSAPP
+    assert body["to"] == OWNER_WHATSAPP
     assert body["type"] == "template"
     assert body["template"]["name"] == "emergency_alert"
     assert body["template"]["language"]["code"] == "es"
@@ -217,12 +228,13 @@ def test_template_goes_to_owner_with_phone_and_context(mock_meta_send):
     assert len(sent) == 1
     assert sent[0].entity == "case"
     assert sent[0].after["channel"] == "whatsapp"
-    assert sent[0].after["recipient"] == DEFAULT_OWNER_WHATSAPP
+    assert sent[0].after["recipient"] == OWNER_WHATSAPP
     assert sent[0].after["wamid"] == "wamid.out123"
     assert sent[0].after["cost_meta"] == pytest.approx(0.01)
 
 
 def test_template_includes_location_from_captured_data(mock_meta_send):
+    _configure_owner_whatsapp()
     case_id, _, _ = _seed_case()
     _call_notification(case_id, "hay olor a gas", address="Av. Siempre Viva 123, Providencia")
 
@@ -238,6 +250,7 @@ def test_template_includes_location_from_captured_data(mock_meta_send):
 
 def test_email_fallback_on_whatsapp_failure(mock_meta_send, monkeypatch):
     """Meta error / missing template approval -> email to notify.owner_email."""
+    _configure_owner_whatsapp()
     mock_meta_send.routes[0].mock(
         return_value=httpx.Response(400, json={"error": {"code": 100, "message": "invalid"}})
     )
@@ -254,7 +267,7 @@ def test_email_fallback_on_whatsapp_failure(mock_meta_send, monkeypatch):
     # EmailMessage base64-encodes non-ASCII payloads — decode before asserting
     body_text = message_from_string(sent_emails[0][2]).get_payload(decode=True).decode()
     assert "fuga de gas" in body_text
-    assert DEFAULT_OWNER_WHATSAPP in body_text  # customer phone in the body
+    assert "+56912345678" in body_text  # customer phone in the body
 
     with SessionLocal() as session:
         assert session.get(Case, case_id).notified_at is not None
@@ -268,6 +281,7 @@ def test_email_fallback_on_whatsapp_failure(mock_meta_send, monkeypatch):
 
 def test_both_channels_fail_audits_and_never_raises(mock_meta_send, monkeypatch):
     """Total failure: audited (SH-5), notified_at stays None, no exception."""
+    _configure_owner_whatsapp()
     mock_meta_send.routes[0].mock(
         return_value=httpx.Response(400, json={"error": {"code": 100, "message": "invalid"}})
     )
@@ -287,12 +301,43 @@ def test_both_channels_fail_audits_and_never_raises(mock_meta_send, monkeypatch)
         assert operation.status == "retryable"
 
 
+def test_unset_owner_whatsapp_skips_placeholder_and_falls_back_to_email(monkeypatch):
+    """No placeholder phone is ever a silent destination for emergencies."""
+    sent_emails: list = []
+    template_calls: list = []
+    monkeypatch.setattr("app.services.notify.smtplib.SMTP", _capturing_smtp(sent_emails))
+    monkeypatch.setattr(
+        notify,
+        "send_template",
+        lambda phone, params, *, template_name="emergency_alert": template_calls.append(
+            (phone, params, template_name)
+        ) or "wamid-should-not-send",
+    )
+    case_id, _, _ = _seed_case()
+
+    result = _call_notification(case_id, "hay una fuga de gas en el calefont")
+
+    assert result["channel"] == "email"
+    assert result["wamid"] is None
+    assert len(sent_emails) == 1
+    assert sent_emails[0][1] == [DEFAULT_OWNER_EMAIL]
+    assert template_calls == []
+    failed = [a for a in _audit_rows() if a.action == "notification.failed"]
+    assert len(failed) == 1
+    assert failed[0].after["channel"] == "whatsapp"
+    assert failed[0].after["recipient"] == ""
+    assert "notify.owner_whatsapp" in failed[0].after["error"]
+    with SessionLocal() as session:
+        assert session.scalars(select(NotificationOperation)).all() == []
+
+
 # ---------------------------------------------------------------------------
 # Part 2 — graph: the emergency node fires the notification on a strong hit
 # ---------------------------------------------------------------------------
 
 
 def test_emergency_node_fires_notification_on_strong_hit(mock_openai_chat, mock_meta_send):
+    _configure_owner_whatsapp()
     conv_id = _start_conversation()
     replies = _turn(conv_id, "hay una fuga de gas en el calefont", "wamid.nfy1")
 
@@ -303,7 +348,7 @@ def test_emergency_node_fires_notification_on_strong_hit(mock_openai_chat, mock_
         c for c in mock_meta_send.calls if _template_body(c.request)["type"] == "template"
     ]
     assert len(template_calls) == 1
-    assert _template_body(template_calls[0].request)["to"] == DEFAULT_OWNER_WHATSAPP
+    assert _template_body(template_calls[0].request)["to"] == OWNER_WHATSAPP
 
     with SessionLocal() as session:
         case = session.scalar(select(Case).where(Case.conversation_id == conv_id))
@@ -315,6 +360,7 @@ def test_emergency_node_fires_notification_on_strong_hit(mock_openai_chat, mock_
 
 def test_notification_failure_never_blocks_safety_reply(mock_openai_chat, mock_meta_send, monkeypatch):
     """EM-3: reply regardless — notification failures are logged, never blocking."""
+    _configure_owner_whatsapp()
     mock_meta_send.routes[0].mock(
         return_value=httpx.Response(400, json={"error": {"code": 100, "message": "invalid"}})
     )
@@ -393,6 +439,7 @@ def test_ack_ignored_when_already_acknowledged():
 def test_emergency_failure_preserves_existing_ack_and_audits_durable_attempt(
     mock_meta_send, monkeypatch
 ):
+    _configure_owner_whatsapp()
     mock_meta_send.routes[0].mock(
         return_value=httpx.Response(400, json={"error": {"message": "invalid"}})
     )

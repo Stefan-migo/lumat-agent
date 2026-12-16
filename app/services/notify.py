@@ -187,15 +187,31 @@ def send_emergency_notification(
     """EM-4: notify the owner/technician of an emergency; never raises.
 
     Primary channel: the `emergency_alert` WhatsApp template to
-    `notify.owner_whatsapp` (customer phone + location when known + context).
+    `notify.owner_whatsapp` (customer phone + location when known + context);
+    an unset/numberless owner skips WhatsApp and is audited (S16).
     Fallback: email to `notify.owner_email` when Meta fails. `case.notified_at`
     is set when a channel delivers (drives the reminder sweep); every attempt
     is audited (SH-5). Returns {"channel": "whatsapp"|"email"|"none",
     "wamid": str|None}.
     """
-    owner_whatsapp = get_setting(
+    raw_owner_whatsapp = get_setting(
         session, "notify.owner_whatsapp", default=DEFAULT_OWNER_WHATSAPP
     )
+    owner_whatsapp = (
+        raw_owner_whatsapp.strip() if isinstance(raw_owner_whatsapp, str) else ""
+    )
+    if not owner_whatsapp:
+        error = "notify.owner_whatsapp is not configured"
+        logger.warning("emergency WhatsApp notification skipped: %s", error)
+        _audit_notification(
+            session,
+            case,
+            action="notification.failed",
+            channel="whatsapp",
+            recipient="",
+            result={"error": error, "skipped": True, "cost_meta": 0},
+        )
+        return _send_email_fallback(session, case, customer, conversation, context)
     location = _customer_location(conversation) or "sin ubicación"
     unit_cost = meta_message_cost(session)
 
