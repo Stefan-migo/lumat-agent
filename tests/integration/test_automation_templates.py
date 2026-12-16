@@ -213,6 +213,8 @@ def test_time_trigger_publishes_reminder_for_a_visit_booked_more_than_24h_ahead(
     with SessionLocal() as session:
         installation = install(session, "appointment_reminder", {"channel": "whatsapp"}, actor="admin")
         set_enabled(session, installation, True, actor="admin")
+        installation.activated_at = now - timedelta(days=1)
+        session.flush()
         appointment, customer = _reminder_appointment(
             session, starts_at=now + timedelta(hours=20), created_at=now - timedelta(days=2)
         )
@@ -223,7 +225,7 @@ def test_time_trigger_publishes_reminder_for_a_visit_booked_more_than_24h_ahead(
             DomainEvent.entity_id == str(appointment.id),
         ))
         assert event is not None
-        assert event.dedupe_key == f"appointment:{appointment.id}:reminder:24h"
+        assert event.dedupe_key == f"appointment:{appointment.id}:reminder:{appointment.starts_at.isoformat()}"
         assert event.payload == {
             "customer_id": customer.id,
             "appointment_id": appointment.id,
@@ -237,6 +239,8 @@ def test_time_trigger_skips_reminder_for_short_notice_and_cancelled_visits(migra
     with SessionLocal() as session:
         installation = install(session, "appointment_reminder", {"channel": "whatsapp"}, actor="admin")
         set_enabled(session, installation, True, actor="admin")
+        installation.activated_at = now - timedelta(days=1)
+        session.flush()
         # Booked now for a visit inside 24h: no reminder.
         short_notice, _ = _reminder_appointment(
             session, starts_at=now + timedelta(hours=20), created_at=now

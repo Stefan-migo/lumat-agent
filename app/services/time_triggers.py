@@ -52,10 +52,15 @@ def _recipient(customer: Customer, parameters: dict) -> str | None:
     return value or None
 
 
+def last_activation(installation: AutomationInstallation) -> datetime:
+    """The floor for eligibility: the last manual activation, else creation."""
+    return installation.activated_at or installation.created_at
+
+
 def _review_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime):
     parameters = recipe.validate_parameters(installation.parameters or {})
     offset = parameters["days_after"]
-    lower = _shift(installation.created_at, days=-offset)
+    lower = _shift(last_activation(installation), days=-offset)
     upper = _shift(now, days=-offset)
     rows = session.execute(
         select(Appointment, Customer)
@@ -88,7 +93,7 @@ def _maintenance_due(session: Session, installation: AutomationInstallation, rec
     rows = session.execute(
         select(latest.c.customer_id, latest.c.ends_at, Customer)
         .join(Customer, Customer.id == latest.c.customer_id)
-        .where(latest.c.ends_at >= _shift(installation.created_at, months=-offset))
+        .where(latest.c.ends_at >= _shift(last_activation(installation), months=-offset))
     )
     for customer_id, last_ends_at, customer in rows:
         due_at = _shift(last_ends_at, months=offset)
@@ -103,6 +108,7 @@ def _maintenance_due(session: Session, installation: AutomationInstallation, rec
 def _reminder_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime):
     parameters = recipe.validate_parameters(installation.parameters or {})
     horizon = now + timedelta(hours=24)
+    floor = last_activation(installation)
     rows = session.execute(
         select(Appointment, Customer)
         .join(Customer, Customer.id == Appointment.customer_id)
@@ -111,6 +117,7 @@ def _reminder_due(session: Session, installation: AutomationInstallation, recipe
             Appointment.starts_at > now,
             Appointment.starts_at <= horizon,
             Appointment.created_at <= Appointment.starts_at - timedelta(hours=24),
+            Appointment.starts_at >= floor + timedelta(hours=24),
         )
     )
     for appointment, customer in rows:
@@ -119,7 +126,7 @@ def _reminder_due(session: Session, installation: AutomationInstallation, recipe
             yield DueOccurrence(
                 "appointment", str(appointment.id),
                 {"customer_id": customer.id, "appointment_id": appointment.id, "recipient": recipient},
-                f"appointment:{appointment.id}:reminder:24h",
+                f"appointment:{appointment.id}:reminder:{appointment.starts_at.isoformat()}",
             )
 
 
@@ -137,7 +144,7 @@ def _summary_due(session: Session, installation: AutomationInstallation, recipe:
         due_date = local_now.date() - timedelta(days=iso.weekday - parameters["weekday"])
         dedupe_key = f"schedule:{recipe.recipe_id}:W{iso.year}-{iso.week:02d}"
     due = resolve_local_instant(due_date, time(hour, minute), tz)
-    if now.astimezone(timezone.utc) < due or due < installation.created_at:
+    if now.astimezone(timezone.utc) < due or due < last_activation(installation):
         return
     from app.ops.daily_summary import build_digest
 

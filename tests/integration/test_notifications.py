@@ -222,7 +222,7 @@ def test_appointment_reminder_is_appointment_keyed_and_due_in_utc(migrated_db):
         event = _reminder_event(session, appointment)
         assert event is not None
         assert (event.entity_type, event.entity_id) == ("appointment", str(appointment.id))
-        assert event.dedupe_key == f"appointment:{appointment.id}:reminder:24h"
+        assert event.dedupe_key == f"appointment:{appointment.id}:reminder:{appointment.starts_at.isoformat()}"
         assert event.payload == {
             "customer_id": customer.id,
             "appointment_id": appointment.id,

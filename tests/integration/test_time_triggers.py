@@ -22,6 +22,8 @@ def _install(session, recipe_id="appointment_review_request", **parameters):
         session, recipe_id, {"channel": "whatsapp", **parameters}, actor="test"
     )
     set_enabled(session, installation, True, actor="test")
+    # Legacy tests exercise the created_at fallback used before activated_at existed.
+    installation.activated_at = None
     return installation
 
 

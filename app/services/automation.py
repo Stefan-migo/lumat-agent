@@ -124,6 +124,8 @@ def _resolve_recipient(session: Session, rule: AutomationRule, event: DomainEven
 
 def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
     """Evaluate every applicable rule and return ids that created/reused work."""
+    from app.services.time_triggers import last_activation
+
     now = datetime.now(timezone.utc)
     operation_rule_ids: list[int] = []
     rules = session.scalars(
@@ -136,17 +138,26 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
                 AutomationInstallation.id == rule.installation_id
             ).with_for_update())
             rule = session.scalar(select(AutomationRule).where(AutomationRule.id == rule.id))
-            if installation is None or installation.removed_at is not None or not installation.enabled:
-                continue
         execution_key = f"automation:{rule.id}:event:{event.id}"
         existing = session.scalar(select(AutomationExecution).where(AutomationExecution.execution_key == execution_key))
         if existing is not None:
             if existing.operation_id is not None:
                 operation_rule_ids.append(rule.id)
             continue
+        installation_skip_reason = None
+        if rule.installation_id is not None:
+            if installation is None or installation.removed_at is not None:
+                installation_skip_reason = "removed"
+            elif not installation.enabled:
+                installation_skip_reason = "disabled"
+            elif event.occurred_at < last_activation(installation):
+                installation_skip_reason = "before_activation"
         reason = None
         operation = None
-        if not rule.enabled:
+        if installation_skip_reason is not None:
+            outcome, reason = "skipped", installation_skip_reason
+            record_audit(session, actor="system", action="automation.skipped", entity="automation_rule", entity_id=str(rule.id), after={"reason": reason, "event_id": event.id})
+        elif not rule.enabled:
             outcome, reason = "skipped", "disabled"
             record_audit(session, actor="system", action="automation.skipped", entity="automation_rule", entity_id=str(rule.id), after={"reason": reason, "event_id": event.id})
         elif event.event_type not in ALLOWED_EVENTS or rule.channel not in ALLOWED_CHANNELS:
