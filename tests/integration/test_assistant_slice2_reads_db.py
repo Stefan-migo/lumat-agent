@@ -505,6 +505,42 @@ def test_failed_messages_date_range_uses_local_calendar_days_across_dst():
         assert [row[0] for row in previous_day["rows"]] == [before_id]
 
 
+def test_failed_messages_date_range_handles_fall_back_dst_day():
+    with SessionLocal() as session:
+        customer = _customer(session, "+56940000002", "DST back")
+        conversation = _conversation(session, customer, state=ConversationState.HUMAN)
+        # 2026-04-05 00:00 in America/Santiago happens twice (UTC-3 then UTC-4).
+        before_day = datetime(2026, 4, 5, 3, 30, tzinfo=timezone.utc)
+        first_after_local_midnight = datetime(2026, 4, 5, 4, 0, tzinfo=timezone.utc)
+        msg_before = _message(
+            session, conversation, direction=MessageDirection.OUTBOUND, msg_type=MessageType.TEXT,
+            text="local 4", delivery_status=DeliveryStatus.FAILED,
+            last_attempt_at=before_day, created_at=before_day,
+        )
+        msg_after = _message(
+            session, conversation, direction=MessageDirection.OUTBOUND, msg_type=MessageType.TEXT,
+            text="local 5", delivery_status=DeliveryStatus.FAILED,
+            last_attempt_at=first_after_local_midnight, created_at=first_after_local_midnight,
+        )
+        session.commit()
+        before_id, after_id = msg_before.id, msg_after.id
+
+    with SessionLocal() as session:
+        april_fifth = execute_tool(
+            session, "conversations.failed_messages",
+            {"date_from": "2026-04-05", "date_to": "2026-04-05"},
+            role="admin",
+        )["result"]
+        assert [row[0] for row in april_fifth["rows"]] == [after_id]
+
+        april_fourth = execute_tool(
+            session, "conversations.failed_messages",
+            {"date_from": "2026-04-04", "date_to": "2026-04-04"},
+            role="admin",
+        )["result"]
+        assert [row[0] for row in april_fourth["rows"]] == [before_id]
+
+
 def test_failed_messages_since_hours_uses_last_attempt_at_with_created_at_fallback():
     now = datetime.now(timezone.utc)
     with SessionLocal() as session:

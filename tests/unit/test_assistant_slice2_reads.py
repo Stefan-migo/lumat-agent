@@ -710,10 +710,10 @@ def test_operational_history_uses_positional_sections_with_new_fields_and_has_mo
     assert result["has_more"] == {"cases": True, "appointments": True}
     assert result["cases"]["rows"][0] == [
         1,
-        "S" * 29 + "…",
+        "S" * 23 + "…",
         "P" * 11 + "…",
         "STATUS",
-        "M" * 59 + "…",
+        "M" * 49 + "…",
         "2026-01-01T12:30:45+00:00",
         None,
         123.45,
@@ -874,7 +874,11 @@ def test_users_assignable_max_rows_and_values_fit_the_listing_share(monkeypatch)
     assert len(rendered) <= _TOOL_EVIDENCE_LIMIT * _LISTING_EVIDENCE_SHARE
 
 
-def test_operational_history_max_rows_and_values_fit_the_listing_share(monkeypatch):
+@pytest.mark.parametrize(
+    "timezone_name",
+    ["America/Santiago", "America/Argentina/Buenos_Aires", "T" * 100],
+)
+def test_operational_history_max_rows_and_values_fit_the_listing_share(monkeypatch, timezone_name):
     cases_rows = [
         SimpleNamespace(
             id=MAX_BIGINT - index,
@@ -898,7 +902,7 @@ def test_operational_history_max_rows_and_values_fit_the_listing_share(monkeypat
             starts_at=datetime(2026, 1, 1, 12, 30, 45, 123456, tzinfo=timezone.utc),
             ends_at=datetime(2026, 1, 2, 12, 30, 45, 123456, tzinfo=timezone.utc),
             local_start=datetime(2026, 1, 2, 10, 0, 0, 123456),
-            timezone="America/Santiago",
+            timezone=timezone_name,
         )
         for index in range(20)
     ]
@@ -996,3 +1000,13 @@ def test_cases_get_max_values_fit_the_detail_share(monkeypatch):
 
     rendered = _render_result("cases.get", arguments, result)
     assert len(rendered) <= _TOOL_EVIDENCE_LIMIT * _DETAIL_EVIDENCE_SHARE
+
+
+@pytest.mark.parametrize("name", NEW_TOOLS)
+def test_new_reads_stay_out_of_the_mcp_catalog_and_adapter(name):
+    from app.mcp.adapter import call_tool
+
+    assert name not in CATALOG_NAMES
+    assert len(CATALOG_NAMES) == 17
+    with pytest.raises(ToolValidationError, match="not part of the MCP catalog"):
+        call_tool(SimpleNamespace(), name, {}, owner_id=1, role="admin")

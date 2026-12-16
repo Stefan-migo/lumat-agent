@@ -472,7 +472,7 @@ def test_operational_history_listing_at_limit_stays_within_the_listing_share(mon
             starts_at=datetime(2026, 1, 1, 12, 30, 45, 123456, tzinfo=timezone.utc),
             ends_at=datetime(2026, 1, 2, 12, 30, 45, 123456, tzinfo=timezone.utc),
             local_start=datetime(2026, 1, 2, 10, 0, 0, 123456),
-            timezone="America/Santiago",
+            timezone="T" * 100,
         )
         for index in range(20)
     ]

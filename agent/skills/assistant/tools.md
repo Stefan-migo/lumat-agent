@@ -98,7 +98,7 @@ use the exact argument shape the catalog gives you.
   delivery_attempts, attempt_at, retryable`. Only outbound messages whose **current**
   `delivery_status` is `failed` are listed (not `pending`, `sent`, `sending`, or `unknown`), and
   `attempt_at` is `last_attempt_at` with a `created_at` fallback for legacy rows: it identifies
-  the last recorded attempt, not a full attempt history. `text` is a 48-character preview and
+  the last recorded attempt (minute precision, UTC), not a full attempt history. `text` is a 48-character preview and
   `delivery_error` a 30-character preview (`…` marks truncation). `date_from`/`date_to` are
   inclusive calendar days in the business timezone (`hours.timezone`, DST-aware from the IANA
   database); `date_from` alone means from that day, `date_to` alone means through that day, and
@@ -132,8 +132,8 @@ use the exact argument shape the catalog gives you.
   "rows": [[...]]}, "has_more": {"cases": bool, "appointments": bool}}`. Case fields are
   `id, service, priority, status, summary, created_at, closed_at, amount, archived_at,
   responsible_id`; appointment fields are `id, service, status, starts_at, ends_at, local_start,
-  timezone`. Free text is explicitly previewed (`service` 30, `priority` 12, `status` 16,
-  `summary` 60, `…` on truncation), `amount` is numeric, timestamps are ISO, each section is
+  timezone`. Free text is explicitly previewed (`service` 24, `priority` 12, `status` 16,
+  `summary` 50, `timezone` 24, `…` on truncation), `amount` is numeric, timestamps are ISO, each section is
   capped at 10 rows, and `has_more` flags anything beyond the returned section (including a
   service extra row or a limit above ten). Excluded: `customer_id`, `bundle`, `simulated` and
   other internal columns. Listing budget is 5,400 characters.

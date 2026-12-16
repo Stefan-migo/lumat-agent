@@ -976,10 +976,11 @@ def _merge_customer(session, args: CustomerMergeArgs):
     return {"survivor": _customer_projection(survivor), "moved": preview["moved"]}
 
 
-OPERATIONAL_HISTORY_SERVICE_PREVIEW_CHARS = 30
-OPERATIONAL_HISTORY_SUMMARY_PREVIEW_CHARS = 60
+OPERATIONAL_HISTORY_SERVICE_PREVIEW_CHARS = 24
+OPERATIONAL_HISTORY_SUMMARY_PREVIEW_CHARS = 50
 OPERATIONAL_HISTORY_STATUS_PREVIEW_CHARS = 16
 OPERATIONAL_HISTORY_PRIORITY_PREVIEW_CHARS = 12
+OPERATIONAL_HISTORY_TIMEZONE_PREVIEW_CHARS = 24
 OPERATIONAL_HISTORY_SECTION_LIMIT = 10
 OPERATIONAL_HISTORY_CASE_FIELDS = (
     "id", "service", "priority", "status", "summary", "created_at",
@@ -1033,7 +1034,10 @@ def _operational_history(session, args: OperationalHistoryArgs):
                     _iso(getattr(appointment, "starts_at", None)),
                     _iso(getattr(appointment, "ends_at", None)),
                     getattr(appointment, "local_start", None),
-                    getattr(appointment, "timezone", None),
+                    _preview_text(
+                        getattr(appointment, "timezone", None),
+                        OPERATIONAL_HISTORY_TIMEZONE_PREVIEW_CHARS,
+                    ),
                 ]
                 for appointment in appointment_rows
             ],
