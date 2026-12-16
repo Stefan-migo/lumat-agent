@@ -15,8 +15,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
-from sqlalchemy import delete, func, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.orm import Session, load_only
 
 from app.config import get_settings
 from app.models import (
@@ -122,6 +122,55 @@ def reset_login_state(session: Session, user: User) -> None:
 def list_users(session: Session) -> list[User]:
     """Return panel users in the stable administrative order."""
     return list(session.scalars(select(User).order_by(User.username.asc(), User.id.asc())))
+
+
+ASSIGNABLE_ROLES_BY_DOMAIN = {
+    "conversations": frozenset({UserRole.OPERADOR}),
+    "cases": frozenset({UserRole.ADMIN, UserRole.OPERADOR, UserRole.TECNICO}),
+}
+
+
+def list_assignable_users(
+    session: Session,
+    *,
+    domain: str,
+    actor: User | None,
+    query: str | None = None,
+    limit: int = 20,
+) -> list[User]:
+    """Active users eligible to be responsible for `domain`, respecting the actor.
+
+    `conversations` is operator-only and an operator can only see themself; a missing
+    actor fails closed. `cases` is open to active admins, operators and technicians.
+    Only identity/display columns are loaded, never emails, phones, positions or
+    credential hashes.
+    """
+    roles = ASSIGNABLE_ROLES_BY_DOMAIN[domain]
+    statement = (
+        select(User)
+        .options(load_only(User.id, User.username, User.name, User.role))
+        .where(User.active.is_(True), User.role.in_(roles))
+    )
+    if domain == "conversations":
+        if actor is None:
+            return []
+        if actor.role != UserRole.ADMIN:
+            statement = statement.where(User.id == actor.id)
+    if query:
+        escaped = (
+            query.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        pattern = f"%{escaped}%"
+        statement = statement.where(
+            or_(
+                User.username.ilike(pattern, escape="\\"),
+                User.name.ilike(pattern, escape="\\"),
+            )
+        )
+    statement = statement.order_by(User.username.asc(), User.id.asc()).limit(limit)
+    return list(session.scalars(statement).all())
 
 
 def active_admin_count(session: Session) -> int:

@@ -54,6 +54,8 @@ def test_technician_capabilities_exclude_every_business_read(client, make_user):
             "customers.list",
             "conversations.search",
             "conversations.list",
+            "conversations.get",
+            "conversations.failed_messages",
             "customers.operational_history",
             "customers.create",
             "customers.update",
@@ -63,6 +65,8 @@ def test_technician_capabilities_exclude_every_business_read(client, make_user):
             "customers.merge_preview",
             "customers.merge",
             "cases.list",
+            "cases.get",
+            "users.assignable",
             "dashboard.summary",
             "automation.create_rule",
         }

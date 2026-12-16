@@ -24,6 +24,10 @@ from app.webhook.ingest import _safe_filename
 
 logger = logging.getLogger(__name__)
 
+# The Meta reply window the panel already enforces for operator sends/retries: a
+# conversation can only be answered within 24 hours of the customer's latest inbound.
+ASSISTANT_REPLY_WINDOW = timedelta(hours=24)
+
 
 def _to_conversation_dict(conversation: Conversation) -> dict:
     # Defer the serializer -> project_config -> tool-registry cycle back to conversations.
@@ -260,6 +264,148 @@ def _latest_inbound(session: Session, conversation_id: int) -> Message | None:
         .where(Message.conversation_id == conversation_id, Message.direction == MessageDirection.INBOUND)
         .order_by(Message.created_at.desc(), Message.id.desc())
     )
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Normalize a stored naive timestamp to UTC without inventing a local offset."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def get_conversation(session: Session, conversation_id: int) -> Conversation | None:
+    return session.get(Conversation, conversation_id)
+
+
+def reply_window(
+    session: Session,
+    conversation: Conversation,
+    *,
+    now: datetime | None = None,
+) -> dict:
+    """Deterministic 24h reply window state for one conversation."""
+    current = _as_utc(now) if now is not None else datetime.now(timezone.utc)
+    inbound = _latest_inbound(session, conversation.id)
+    latest_inbound_id = inbound.id if inbound is not None else None
+    latest_inbound_at = (
+        _as_utc(inbound.created_at)
+        if inbound is not None and inbound.created_at is not None
+        else None
+    )
+    expires_at = (
+        latest_inbound_at + ASSISTANT_REPLY_WINDOW
+        if latest_inbound_at is not None
+        else None
+    )
+    return {
+        "open": expires_at is not None and current < expires_at,
+        "latest_inbound_id": latest_inbound_id,
+        "latest_inbound_at": latest_inbound_at,
+        "expires_at": expires_at,
+    }
+
+
+def latest_inbound_times(session: Session, conversation_ids) -> dict[int, datetime]:
+    """Latest inbound timestamp per conversation id in one grouped query."""
+    ids = [
+        conversation_id
+        for conversation_id in dict.fromkeys(conversation_ids)
+        if conversation_id is not None
+    ]
+    if not ids:
+        return {}
+    statement = (
+        select(Message.conversation_id, func.max(Message.created_at))
+        .where(
+            Message.conversation_id.in_(ids),
+            Message.direction == MessageDirection.INBOUND,
+        )
+        .group_by(Message.conversation_id)
+    )
+    return {
+        conversation_id: _as_utc(created_at)
+        for conversation_id, created_at in session.execute(statement).all()
+        if created_at is not None
+    }
+
+
+def reply_window_open_by_conversation(
+    session: Session,
+    conversation_ids,
+    *,
+    now: datetime | None = None,
+) -> dict[int, bool]:
+    """Whether each conversation's 24h reply window is open; missing means closed."""
+    ids = [
+        conversation_id
+        for conversation_id in dict.fromkeys(conversation_ids)
+        if conversation_id is not None
+    ]
+    if not ids:
+        return {}
+    current = _as_utc(now) if now is not None else datetime.now(timezone.utc)
+    times = latest_inbound_times(session, ids)
+    return {
+        conversation_id: (
+            conversation_id in times
+            and current < times[conversation_id] + ASSISTANT_REPLY_WINDOW
+        )
+        for conversation_id in ids
+    }
+
+
+def assistant_retry_eligible(
+    *,
+    message: Message,
+    conversation: Conversation,
+    latest_inbound_at: datetime | None,
+    now: datetime | None = None,
+) -> bool:
+    """D5: only failed text messages in a HUMAN conversation inside the 24h window retry."""
+    if (
+        conversation.state != ConversationState.HUMAN
+        or message.direction != MessageDirection.OUTBOUND
+        or message.delivery_status != DeliveryStatus.FAILED
+        or message.msg_type != MessageType.TEXT
+        or latest_inbound_at is None
+    ):
+        return False
+    current = _as_utc(now) if now is not None else datetime.now(timezone.utc)
+    return current - _as_utc(latest_inbound_at) < ASSISTANT_REPLY_WINDOW
+
+
+def list_failed_messages(
+    session: Session,
+    *,
+    conversation_id: int | None = None,
+    customer_id: int | None = None,
+    attempt_from: datetime | None = None,
+    attempt_to: datetime | None = None,
+    limit: int,
+) -> list[tuple[Message, Conversation]]:
+    """Currently-failed outbound messages by last attempt (created_at fallback).
+
+    `attempt_from` is inclusive and `attempt_to` exclusive over the attempt timestamp.
+    """
+    attempt_at = func.coalesce(Message.last_attempt_at, Message.created_at)
+    statement = (
+        select(Message, Conversation)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(
+            Message.direction == MessageDirection.OUTBOUND,
+            Message.delivery_status == DeliveryStatus.FAILED,
+        )
+    )
+    if conversation_id is not None:
+        statement = statement.where(Message.conversation_id == conversation_id)
+    if customer_id is not None:
+        statement = statement.where(Conversation.customer_id == customer_id)
+    if attempt_from is not None:
+        statement = statement.where(attempt_at >= attempt_from)
+    if attempt_to is not None:
+        statement = statement.where(attempt_at < attempt_to)
+    statement = statement.order_by(attempt_at.desc(), Message.id.desc()).limit(limit)
+    return [(message, conversation) for message, conversation in session.execute(statement).all()]
 
 
 def send_operator_message(session: Session, conversation_id: int, actor: User, text: str, request_id: str, *, commit: bool = True) -> Message:

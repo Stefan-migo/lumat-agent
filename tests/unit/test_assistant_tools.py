@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import json
 from types import SimpleNamespace
 
@@ -692,7 +693,9 @@ def test_operational_history_projects_bounded_service_results(monkeypatch):
     case_fields = {
         "id": 3, "service": "repair", "priority": "high", "status": "closed",
         "summary": "Completed", "created_at": datetime(2025, 1, 1, tzinfo=timezone.utc),
-        "closed_at": None, "customer_id": 99, "internal": "excluded",
+        "closed_at": None, "amount": Decimal("12.5"),
+        "archived_at": datetime(2025, 1, 3, tzinfo=timezone.utc), "responsible_id": 55,
+        "customer_id": 99, "internal": "excluded",
     }
     appointment_fields = {
         "id": 4, "service": "inspection", "status": "completed",
@@ -715,22 +718,34 @@ def test_operational_history_projects_bounded_service_results(monkeypatch):
 
     result = tool.handler(SimpleNamespace(), tool.args_model(customer_id=7, limit=2))
 
-    assert calls == [("cases", 7, 2), ("appointments", 7)]
-    assert len(result["cases"]) == len(result["appointments"]) == 2
-    assert set(result) == {"cases", "appointments"}
-    assert set(result["cases"][0]) == {
-        "id", "service", "priority", "status", "summary", "created_at", "closed_at"
-    }
-    assert set(result["appointments"][0]) == {
-        "id", "service", "status", "starts_at", "ends_at", "local_start", "timezone"
-    }
-    assert result["cases"][0]["created_at"] == "2025-01-01T00:00:00+00:00"
-    assert result["cases"][0]["closed_at"] is None
-    assert result["appointments"][0]["starts_at"] == "2025-01-02T00:00:00+00:00"
+    assert calls == [("cases", 7, 3), ("appointments", 7)]
+    assert list(result) == ["cases", "appointments", "has_more"]
+    assert set(result["cases"]) == {"fields", "rows"}
+    assert set(result["appointments"]) == {"fields", "rows"}
+    assert result["cases"]["fields"] == [
+        "id", "service", "priority", "status", "summary", "created_at",
+        "closed_at", "amount", "archived_at", "responsible_id",
+    ]
+    assert result["appointments"]["fields"] == [
+        "id", "service", "status", "starts_at", "ends_at", "local_start", "timezone",
+    ]
+    assert len(result["cases"]["rows"]) == len(result["appointments"]["rows"]) == 2
+    assert result["has_more"] == {"cases": True, "appointments": True}
+    assert result["cases"]["rows"][0] == [
+        3, "repair", "high", "closed", "Completed",
+        "2025-01-01T00:00:00+00:00", None, 12.5,
+        "2025-01-03T00:00:00+00:00", 55,
+    ]
+    assert result["appointments"]["rows"][0] == [
+        4, "inspection", "completed",
+        "2025-01-02T00:00:00+00:00", "2025-01-02T01:00:00+00:00",
+        "2025-01-02T10:00", "America/Santiago",
+    ]
     forbidden = {"customer_id", "name", "phone", "email", "address", "comuna", "consent",
-                 "message_text", "media_url", "customer_notes"}
-    assert not forbidden.intersection(result["cases"][0])
-    assert not forbidden.intersection(result["appointments"][0])
+                 "message_text", "media_url", "customer_notes", "internal"}
+    serialized = json.dumps(result)
+    for field_name in forbidden:
+        assert field_name not in serialized
 
 
 @pytest.mark.parametrize("tool_name", ["customers.search", "customers.list"])
@@ -2168,19 +2183,25 @@ def test_conversation_tools_project_public_fields_and_preserve_paging(monkeypatc
     conversation = SimpleNamespace(
         id=1, wa_phone="+56912345678", state=SimpleNamespace(value="bot"),
         summary="S" * 500, last_message_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        responsible_id=40, version=7,
         captured_data={"private": "excluded"},
     )
     rows = [
         (SimpleNamespace(
             id=index, wa_phone=f"+5690000000{index}", state=SimpleNamespace(value="bot"),
-            summary=None, last_message_at=None,
+            summary=None, last_message_at=None, responsible_id=10 + index, version=index,
         ), f"Customer {index}")
         for index in range(2)
     ] + [(conversation, "Ana Example")]
     calls = []
+    open_calls = []
     monkeypatch.setattr(
         "app.services.conversations.list_conversations",
         lambda session, query, limit: calls.append((query, limit)) or rows,
+    )
+    monkeypatch.setattr(
+        "app.services.conversations.reply_window_open_by_conversation",
+        lambda session, ids: open_calls.append(list(ids)) or {conversation_id: True for conversation_id in ids},
     )
 
     arguments = {"limit": 1, "offset": 2}
@@ -2189,11 +2210,15 @@ def test_conversation_tools_project_public_fields_and_preserve_paging(monkeypatc
     result = execute_tool(SimpleNamespace(), tool_name, arguments, role="admin")["result"]
 
     assert calls == [("Ana" if tool_name == "conversations.search" else None, 3)]
-    assert result["fields"] == ["id", "customer_name", "phone", "state", "summary", "last_message_at"]
+    assert open_calls == [[1]]
+    assert result["fields"] == [
+        "id", "customer_name", "phone", "state", "summary", "last_message_at",
+        "responsible_id", "version", "reply_window_open",
+    ]
     assert len(result["rows"]) == 1
     assert result["rows"][0] == [
         1, "Ana Example", "+56912345678", "bot", "S" * 49 + "…",
-        "2026-01-01T00:00",
+        "2026-01-01T00:00", 40, 7, True,
     ]
     assert "captured_data" not in json.dumps(result)
 
@@ -2201,7 +2226,7 @@ def test_conversation_tools_project_public_fields_and_preserve_paging(monkeypatc
 def test_conversations_and_appointments_use_service_seams(monkeypatch):
     conversation = SimpleNamespace(
         id=1, wa_phone="+56912345678", state=SimpleNamespace(value="bot"),
-        summary="summary", last_message_at=None,
+        summary="summary", last_message_at=None, responsible_id=40, version=2,
     )
     appointment = SimpleNamespace(id=2, starts_at=datetime.now(timezone.utc) + timedelta(days=1))
     monkeypatch.setattr(
@@ -2209,12 +2234,19 @@ def test_conversations_and_appointments_use_service_seams(monkeypatch):
         lambda session, query, limit: [(conversation, "Ana")],
     )
     monkeypatch.setattr(
+        "app.services.conversations.reply_window_open_by_conversation",
+        lambda session, ids: {conversation_id: True for conversation_id in ids},
+    )
+    monkeypatch.setattr(
         "app.chat.assistant.tools.registry.scheduling.list_for_range",
         lambda *args, **kwargs: [(appointment, None, None, None, None)],
     )
     assert execute_tool(SimpleNamespace(), "conversations.search", {"query": "a"}, role="admin")["result"] == {
-        "fields": ["id", "customer_name", "phone", "state", "summary", "last_message_at"],
-        "rows": [[1, "Ana", "+56912345678", "bot", "summary", None]],
+        "fields": [
+            "id", "customer_name", "phone", "state", "summary", "last_message_at",
+            "responsible_id", "version", "reply_window_open",
+        ],
+        "rows": [[1, "Ana", "+56912345678", "bot", "summary", None, 40, 2, True]],
     }
     assert execute_tool(SimpleNamespace(), "appointments.upcoming", {}, role="admin")["result"][0]["id"] == 2
 
