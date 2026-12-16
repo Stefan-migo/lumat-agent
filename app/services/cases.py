@@ -31,15 +31,114 @@ from app.services.audit import record_audit
 from app.services.events import publish_event
 
 CLOSING_CASE_STATUSES = frozenset({"closed", "cerrado", "finalizado", "cancelado"})
+# Canonical vocabulary consumed by the assistant's case writes (D1). The panel and
+# historical rows are not constrained by these sets: reads still return legacy values.
+CASE_STATUS_VALUES = frozenset({
+    "abierto", "pendiente", "en_evaluacion", "escalado",
+    "cerrado", "closed", "finalizado", "cancelado",
+})
+CASE_PRIORITY_VALUES = frozenset({"baja", "media", "alta", "urgente"})
+# Case.amount is Numeric and the panel serializes it through float; the exact
+# integer range preserved by an IEEE-754 double is the real technical bound (D3).
+MAX_CLP_AMOUNT = 2**53 - 1
+ACTOR_IDENTIFIER_MAX_LENGTH = 100
+
+
+class CaseValidationError(ValueError):
+    """A case write value is outside the canonical domain contract."""
+
+
+def validate_case_status(value) -> str:
+    if not isinstance(value, str) or value not in CASE_STATUS_VALUES:
+        raise CaseValidationError(
+            "status must be one of: " + ", ".join(sorted(CASE_STATUS_VALUES))
+        )
+    return value
+
+
+def validate_case_priority(value) -> str:
+    if not isinstance(value, str) or value not in CASE_PRIORITY_VALUES:
+        raise CaseValidationError(
+            "priority must be one of: " + ", ".join(sorted(CASE_PRIORITY_VALUES))
+        )
+    return value
+
+
+def validate_clp_amount(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise CaseValidationError("amount must be an integer number of CLP")
+    if value < 0:
+        raise CaseValidationError("amount must be zero or greater")
+    if value > MAX_CLP_AMOUNT:
+        raise CaseValidationError(f"amount must not exceed {MAX_CLP_AMOUNT} CLP")
+    return value
+
+
+def validate_case_amount(value) -> int | None:
+    if value is None:
+        return None
+    return validate_clp_amount(value)
+
+
+def validate_actor_identifier(value) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise CaseValidationError("actor identifier must be a non-empty string")
+    if len(value) > ACTOR_IDENTIFIER_MAX_LENGTH:
+        raise CaseValidationError(
+            f"actor identifier must not exceed {ACTOR_IDENTIFIER_MAX_LENGTH} characters"
+        )
+    return value
+
+
+def validate_case_responsible(session: Session, responsible_id, *, actor=None) -> int | None:
+    if responsible_id is None:
+        return None
+    if isinstance(responsible_id, bool) or not isinstance(responsible_id, int) or responsible_id <= 0:
+        raise CaseValidationError("responsible_id must be a positive integer")
+    from app.services import users
+
+    user = users.eligible_responsible_user(
+        session, domain="cases", user_id=responsible_id, actor=actor
+    )
+    if user is None:
+        raise CaseValidationError("responsible user is not eligible for cases")
+    return responsible_id
 
 
 def get_case(session: Session, case_id: int) -> Case | None:
     return session.get(Case, case_id)
 
 
-def archive_case(session: Session, case: Case, actor: str = "system") -> Case:
+def assert_case_archivable(case: Case) -> Case:
     if case_is_open(case):
-        raise ValueError("only closed cases can be archived")
+        raise CaseValidationError("only closed cases can be archived")
+    return case
+
+
+def assert_case_unarchivable(case: Case) -> Case:
+    if case.archived_at is None:
+        raise CaseValidationError("case is not archived")
+    return case
+
+
+def assert_case_acknowledgeable(case: Case) -> Case:
+    if not case.emergency:
+        raise CaseValidationError("only emergency cases can be acknowledged")
+    if case.acknowledged_at is not None:
+        raise CaseValidationError("case is already acknowledged")
+    return case
+
+
+def assert_case_evaluation_startable(case: Case) -> Case:
+    if not case_is_open(case):
+        raise CaseValidationError("only open cases can start evaluation")
+    if case.evaluation_started_at is not None:
+        raise CaseValidationError("case evaluation has already started")
+    return case
+
+
+def archive_case(session: Session, case: Case, actor: str = "system") -> Case:
+    assert_case_archivable(case)
     if case.archived_at is None:
         case.archived_at = datetime.now(timezone.utc)
         record_audit(session, actor=actor, action="case.archived", entity="case",
@@ -148,14 +247,21 @@ def get_or_create_case(
 
 
 def create_manual_case(
-    session: Session, customer_id: int, service: str, *, summary: str | None = None
+    session: Session,
+    customer_id: int,
+    service: str,
+    *,
+    summary: str | None = None,
+    amount: int | None = None,
 ) -> Case:
     """Create an open case entered by an operator, without a conversation (T4/S4 lineage)."""
+    amount = validate_case_amount(amount)
     case = Case(
         conversation_id=None,
         customer_id=customer_id,
         service=service,
         summary=summary,
+        amount=amount,
         origin_case_id=_latest_case_origin(session, customer_id),
     )
     session.add(case)
@@ -294,7 +400,8 @@ def list_cases_for_customer(session: Session, customer_id: int, limit: int) -> l
 def start_case_evaluation(session: Session, case: Case, *, actor: str) -> Case:
     """Record the explicit, audited start of evaluation for an open case."""
     if not case_is_open(case):
-        raise ValueError("only open cases can start evaluation")
+        raise CaseValidationError("only open cases can start evaluation")
+    actor = validate_actor_identifier(actor)
     if case.evaluation_started_at is not None:
         return case
     now = datetime.now(timezone.utc)
@@ -313,6 +420,29 @@ def start_case_evaluation(session: Session, case: Case, *, actor: str) -> Case:
 
 
 _UNSET = object()  # sentinel: distinguish "keep" from "explicitly clear"
+
+
+def set_case_priority(session: Session, case: Case, priority: str | None, *, actor: str) -> Case:
+    """Write the case priority under the audited contract `update_case` uses (SH-5).
+
+    `update_case` owns status/responsible/amount only, and its snapshot would not name a
+    priority change, so the field gets its own `case.updated` entry instead of a silent write.
+    """
+    if case.priority == priority:
+        return case
+    before = case.priority
+    case.priority = priority
+    record_audit(
+        session,
+        actor=actor,
+        action="case.updated",
+        entity="case",
+        entity_id=str(case.id),
+        before={"priority": before},
+        after={"priority": priority},
+    )
+    session.flush()
+    return case
 
 
 def update_case(
