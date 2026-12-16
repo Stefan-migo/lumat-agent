@@ -3,14 +3,29 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { ApiError } from '../../api';
 import { AutomationRecipesPage } from './AutomationRecipesPage';
 import { ToastProvider } from '../primitives/Toast';
+import type { AutomationInstallation, AutomationRecipe } from '../../types';
 
-const recipes = [
+const recipes: AutomationRecipe[] = [
   { recipe_id: 'appointment_confirmation', name: 'Confirmación de reserva', description: 'Envía un mensaje automático al confirmar una reserva.', category: 'reservas', trigger_kind: 'event', event_type: 'appointment.booked', channel_allowed: ['whatsapp'], recipient_target: 'customer', content: 'Tu visita quedó registrada.', cooldown_seconds: 0, parameters: [{ key: 'channel', label: 'Canal', type: 'channel', required: true, default: 'whatsapp' }] },
   { recipe_id: 'appointment_review_request', name: 'Pedir evaluación', description: 'Solicita una evaluación después de la visita.', category: 'postventa', trigger_kind: 'offset', event_type: 'appointment.review_due', channel_allowed: ['whatsapp'], recipient_target: 'customer', content: '¿Cómo estuvo tu visita?', cooldown_seconds: 0, parameters: [{ key: 'channel', label: 'Canal', type: 'channel', required: true, default: 'whatsapp' }, { key: 'days_after', label: 'Días después de la visita', type: 'number', required: true, default: 3 }] },
 ];
-const installation = { id: 8, recipe_id: recipes[0].recipe_id, parameters: { channel: 'whatsapp' }, enabled: false, created_by: 'ana', created_at: null, updated_at: null };
+const adminRecipe: AutomationRecipe = {
+  recipe_id: 'case_new_request', name: 'Nueva solicitud al equipo', description: 'Notifica automáticamente al equipo al recibir una nueva solicitud.', category: 'operacion', trigger_kind: 'event', event_type: 'case.created', channel_allowed: ['whatsapp', 'email'], recipient_target: 'admin', content: 'Nueva solicitud de un cliente en Lumat.', cooldown_seconds: 0,
+  parameters: [
+    { key: 'channel', label: 'Canal', type: 'channel', required: true, default: 'whatsapp' },
+    { key: 'recipient_whatsapps', label: 'Teléfonos de WhatsApp', type: 'whatsapp_recipients', required: false, default: null },
+    { key: 'recipient_emails', label: 'Correos electrónicos', type: 'email_recipients', required: false, default: null },
+  ],
+};
+const installation: AutomationInstallation = { id: 8, recipe_id: recipes[0].recipe_id, parameters: { channel: 'whatsapp' }, enabled: false, created_by: 'ana', created_at: null, updated_at: null };
+const adminInstallation: AutomationInstallation = { id: 10, recipe_id: adminRecipe.recipe_id, parameters: { channel: 'whatsapp', recipient_whatsapps: ['+56912345678', '+56987654321'] }, enabled: true, created_by: 'ana', created_at: null, updated_at: null };
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
-const page = (loadInstallations = async () => ({ installations: [] as typeof installation[] })) => render(<ToastProvider><AutomationRecipesPage loadRecipes={async () => ({ recipes })} loadInstallations={loadInstallations} /></ToastProvider>);
+const page = (loadInstallations = async () => ({ installations: [] as AutomationInstallation[] }), recipeList: AutomationRecipe[] = recipes) => render(<ToastProvider><AutomationRecipesPage loadRecipes={async () => ({ recipes: recipeList })} loadInstallations={loadInstallations} /></ToastProvider>);
+const rowFor = (name: string) => {
+  const article = screen.getByRole('heading', { name }).closest('article');
+  if (!article) throw new Error(`No encontramos la fila de ${name}`);
+  return article;
+};
 
 describe('AutomationRecipesPage', () => {
   afterEach(() => vi.restoreAllMocks());
@@ -140,6 +155,165 @@ describe('AutomationRecipesPage', () => {
     expect(calls).toEqual(['/panel/api/automation-installations/8:DELETE']);
     expect(await screen.findByText(/Automatización quitada\. Se cancelaron 2 operaciones; 1 envío en curso podría completarse\./, { selector: '.toast__message' })).toBeInTheDocument();
     await waitFor(() => expect(screen.getByText('Aún no hay automatizaciones instaladas')).toBeInTheDocument());
+  });
+
+  it('edits multiple whatsapp recipients, removes a row, and submits recipient_whatsapps as an array', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/automation-installations') && init?.method === 'POST') return json({ installation: { ...adminInstallation, id: 21, parameters: { channel: 'whatsapp', recipient_whatsapps: ['+56 9 8765 4321', '+56 9 1111 2222'] } } }, 201);
+      const path = String(input);
+      return json(path.endsWith('/automation-recipes') ? { recipes: [recipes[0], adminRecipe] } : { installations: [] });
+    });
+    page(undefined, [recipes[0], adminRecipe]);
+    await screen.findByRole('heading', { name: adminRecipe.name });
+    fireEvent.click(within(rowFor(adminRecipe.name)).getByRole('button', { name: '+ Configurar' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('Teléfonos de WhatsApp')).toBeInTheDocument();
+    expect(within(dialog).queryByLabelText('Correo 1')).not.toBeInTheDocument();
+    fireEvent.change(within(dialog).getByLabelText('Teléfono 1'), { target: { value: '+56 9 1234 5678' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Agregar teléfono' }));
+    fireEvent.change(within(dialog).getByLabelText('Teléfono 2'), { target: { value: '+56 9 8765 4321' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Quitar teléfono 1' }));
+    expect(within(dialog).queryByLabelText('Teléfono 2')).not.toBeInTheDocument();
+    expect(within(dialog).getByLabelText('Teléfono 1')).toHaveValue('+56 9 8765 4321');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Agregar teléfono' }));
+    fireEvent.change(within(dialog).getByLabelText('Teléfono 2'), { target: { value: '+56 9 1111 2222' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Configurar' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations', expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ recipe_id: adminRecipe.recipe_id, parameters: { channel: 'whatsapp', recipient_whatsapps: ['+56 9 8765 4321', '+56 9 1111 2222'] } }),
+    })));
+  });
+
+  it('swaps the recipients editor when the channel changes and omits the other channel list', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/automation-installations') && init?.method === 'POST') return json({ installation: { ...adminInstallation, id: 22, parameters: { channel: 'email', recipient_emails: ['ops@example.com', 'team@example.com'] } } }, 201);
+      const path = String(input);
+      return json(path.endsWith('/automation-recipes') ? { recipes: [recipes[0], adminRecipe] } : { installations: [] });
+    });
+    page(undefined, [recipes[0], adminRecipe]);
+    await screen.findByRole('heading', { name: adminRecipe.name });
+    fireEvent.click(within(rowFor(adminRecipe.name)).getByRole('button', { name: '+ Configurar' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('Teléfono 1'), { target: { value: '+56 9 1234 5678' } });
+    fireEvent.change(within(dialog).getByLabelText('Canal'), { target: { value: 'email' } });
+    expect(within(dialog).queryByLabelText('Teléfono 1')).not.toBeInTheDocument();
+    expect(within(dialog).getByText('Correos electrónicos')).toBeInTheDocument();
+    fireEvent.change(within(dialog).getByLabelText('Correo 1'), { target: { value: 'ops@example.com' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Agregar correo' }));
+    fireEvent.change(within(dialog).getByLabelText('Correo 2'), { target: { value: 'team@example.com' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Configurar' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations', expect.objectContaining({ method: 'POST' })));
+    const postCall = fetchMock.mock.calls.find(([input, init]) => String(input).endsWith('/automation-installations') && init?.method === 'POST');
+    const body = JSON.parse(String(postCall?.[1]?.body)) as { parameters: Record<string, unknown> };
+    expect(body.parameters).toEqual({ channel: 'email', recipient_emails: ['ops@example.com', 'team@example.com'] });
+    expect(body.parameters).not.toHaveProperty('recipient_whatsapps');
+  });
+
+  it('does not render a recipients editor for customer-targeted recipes', async () => {
+    page();
+    fireEvent.click((await screen.findAllByRole('button', { name: '+ Configurar' }))[0]);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).queryByText('Teléfonos de WhatsApp')).not.toBeInTheDocument();
+    expect(within(dialog).queryByText('Correos electrónicos')).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole('button', { name: /Agregar (teléfono|correo)/ })).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText(/^(Teléfono|Correo) \d+$/)).not.toBeInTheDocument();
+  });
+
+  it('keeps non-recipient parameters in the payload', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/automation-installations') && init?.method === 'POST') return json({ installation: { ...installation, id: 23, recipe_id: recipes[1].recipe_id, parameters: { channel: 'whatsapp', days_after: 5 } } }, 201);
+      const path = String(input);
+      return json(path.endsWith('/automation-recipes') ? { recipes } : { installations: [] });
+    });
+    page();
+    await screen.findByRole('heading', { name: recipes[1].name });
+    fireEvent.click(within(rowFor(recipes[1].name)).getByRole('button', { name: '+ Configurar' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('Días después de la visita'), { target: { value: '5' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Configurar' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations', expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ recipe_id: recipes[1].recipe_id, parameters: { channel: 'whatsapp', days_after: 5 } }),
+    })));
+  });
+
+  it('shows «Va a» with configured recipients and the dynamic customer', async () => {
+    page(async () => ({ installations: [installation, adminInstallation] }), [recipes[0], adminRecipe]);
+    await screen.findByRole('heading', { name: adminRecipe.name });
+    const catalogAdmin = within(rowFor(adminRecipe.name));
+    expect(catalogAdmin.getByText('Va a')).toBeInTheDocument();
+    expect(catalogAdmin.getByText('+56912345678')).toBeInTheDocument();
+    expect(catalogAdmin.getByText('+56987654321')).toBeInTheDocument();
+    expect(within(rowFor(recipes[0].name)).getByText('el cliente')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Ver instaladas/ }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Instaladas (2)' })).toHaveAttribute('aria-selected', 'true'));
+    await screen.findByRole('heading', { name: adminRecipe.name });
+    const installedAdmin = within(rowFor(adminRecipe.name));
+    expect(installedAdmin.getByText('Va a')).toBeInTheDocument();
+    expect(installedAdmin.getByText('+56912345678')).toBeInTheDocument();
+    expect(installedAdmin.getByText('+56987654321')).toBeInTheDocument();
+    const installedCustomer = within(rowFor(recipes[0].name));
+    expect(installedCustomer.getByText('Va a')).toBeInTheDocument();
+    expect(installedCustomer.getByText('el cliente')).toBeInTheDocument();
+  });
+
+  it('blocks activating an incomplete installation, then edits recipients and activates it', async () => {
+    let current: AutomationInstallation = { id: 11, recipe_id: adminRecipe.recipe_id, parameters: { channel: 'whatsapp' }, enabled: false, created_by: 'ana', created_at: null, updated_at: null };
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const path = String(input);
+      if (path.endsWith('/automation-recipes')) return json({ recipes: [recipes[0], adminRecipe] });
+      if (path.endsWith('/automation-installations/11/enable') && init?.method === 'POST') { current = { ...current, enabled: true }; return json({ ok: true, installation: current }); }
+      if (path.endsWith('/automation-installations/11') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body)) as { parameters: Record<string, unknown> };
+        current = { ...current, parameters: body.parameters };
+        return json({ installation: current });
+      }
+      return json({ installations: [current] });
+    });
+    page(async () => ({ installations: [current] }), [recipes[0], adminRecipe]);
+    fireEvent.click(screen.getByRole('button', { name: /Ver instaladas/ }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Instaladas (1)' })).toHaveAttribute('aria-selected', 'true'));
+    await screen.findByRole('heading', { name: adminRecipe.name });
+    const installedRow = within(rowFor(adminRecipe.name));
+    expect(installedRow.getByRole('button', { name: 'Activar' })).toBeDisabled();
+    expect(installedRow.getByText('Agrega al menos un destinatario para poder activar esta automatización.')).toBeInTheDocument();
+    expect(installedRow.getByText('Sin destinatarios configurados')).toBeInTheDocument();
+    fireEvent.click(installedRow.getByRole('button', { name: 'Editar' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('Teléfono 1'), { target: { value: '+56912345678' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Guardar cambios' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations/11', expect.objectContaining({
+      method: 'PATCH',
+      body: JSON.stringify({ parameters: { channel: 'whatsapp', recipient_whatsapps: ['+56912345678'] } }),
+    })));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await screen.findByRole('heading', { name: adminRecipe.name });
+    await waitFor(() => expect(within(rowFor(adminRecipe.name)).getByRole('button', { name: 'Activar' })).toBeEnabled());
+    const refreshedRow = within(rowFor(adminRecipe.name));
+    expect(refreshedRow.getByText('+56912345678')).toBeInTheDocument();
+    expect(refreshedRow.queryByText('Agrega al menos un destinatario para poder activar esta automatización.')).not.toBeInTheDocument();
+    fireEvent.click(refreshedRow.getByRole('button', { name: 'Activar' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations/11/enable', expect.objectContaining({ method: 'POST' })));
+    expect(await screen.findByText('Automatización activada.', { selector: '.toast__message' })).toBeInTheDocument();
+  });
+
+  it('surfaces a backend 409 activation rejection clearly', async () => {
+    const completeInstallation: AutomationInstallation = { ...adminInstallation, id: 12, enabled: false, parameters: { channel: 'whatsapp', recipient_whatsapps: ['+56912345678'] } };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const path = String(input);
+      if (path.endsWith('/automation-recipes')) return json({ recipes: [recipes[0], adminRecipe] });
+      if (path.endsWith('/automation-installations/12/enable') && init?.method === 'POST') return json({ detail: 'recipient configuration is incomplete: parameter recipient_whatsapps is required for channel whatsapp' }, 409);
+      return json({ installations: [completeInstallation] });
+    });
+    page(async () => ({ installations: [completeInstallation] }), [recipes[0], adminRecipe]);
+    fireEvent.click(screen.getByRole('button', { name: /Ver instaladas/ }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Instaladas (1)' })).toHaveAttribute('aria-selected', 'true'));
+    await screen.findByRole('heading', { name: adminRecipe.name });
+    const installedRow = within(rowFor(adminRecipe.name));
+    const activate = installedRow.getByRole('button', { name: 'Activar' });
+    expect(activate).toBeEnabled();
+    fireEvent.click(activate);
+    expect(await screen.findByText('La configuración de destinatarios está incompleta. Edita la automatización, agrega al menos un destinatario para el canal y vuelve a activarla.')).toBeInTheDocument();
   });
 
   it('keeps the uninstall dialog open and surfaces the error when removal fails', async () => {
