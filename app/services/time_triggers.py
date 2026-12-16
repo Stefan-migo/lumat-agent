@@ -2,7 +2,7 @@
 
 from calendar import monthrange
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 import logging
 from zoneinfo import ZoneInfo
 
@@ -14,6 +14,7 @@ from app.models import (
 )
 from app.services.events import publish_event
 from app.services.recipes import RecipeDefinition, get_recipe
+from app.services.schedule_time import resolve_local_instant
 from app.services.settings import get_hours_timezone
 
 logger = logging.getLogger(__name__)
@@ -129,14 +130,14 @@ def _summary_due(session: Session, installation: AutomationInstallation, recipe:
     local_now = now.astimezone(tz)
     hour, minute = map(int, parameters["time"].split(":"))
     if period == "daily":
-        due = datetime.combine(local_now.date(), time(hour, minute), tzinfo=tz)
-        dedupe_key = f"schedule:{recipe.recipe_id}:{local_now.date().isoformat()}"
+        due_date = local_now.date()
+        dedupe_key = f"schedule:{recipe.recipe_id}:{due_date.isoformat()}"
     else:
         iso = local_now.isocalendar()
         due_date = local_now.date() - timedelta(days=iso.weekday - parameters["weekday"])
-        due = datetime.combine(due_date, time(hour, minute), tzinfo=tz)
         dedupe_key = f"schedule:{recipe.recipe_id}:W{iso.year}-{iso.week:02d}"
-    if local_now < due or due.astimezone(now.tzinfo) < installation.created_at:
+    due = resolve_local_instant(due_date, time(hour, minute), tz)
+    if now.astimezone(timezone.utc) < due or due < installation.created_at:
         return
     from app.ops.daily_summary import build_digest
 

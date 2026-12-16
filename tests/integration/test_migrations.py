@@ -84,6 +84,7 @@ EXPECTED_TABLES = {
     "mcp_authorization_codes",  # 078_mcp_authorization_codes.sql (single-use, hashed codes)
     "mcp_rate_events",  # 079_mcp_rate_events.sql (lumat-mcp S20 rolling quota window)
     "mcp_clients",  # 080_mcp_clients.sql (lumat-mcp S23 DCR-registered OAuth clients)
+    "ops_heartbeats",  # 082_ops_heartbeats.sql (Feature 0 T2 worker/sweep heartbeats)
     "schema_migrations",
 }
 
@@ -841,6 +842,7 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("079_mcp_rate_events",),
         ("080_mcp_clients",),
         ("081_idle_transaction_timeout",),
+        ("082_ops_heartbeats",),
     ]
 
 

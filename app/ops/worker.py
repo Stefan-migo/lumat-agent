@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.db import session_scope
 from app.models import DomainEvent
 from app.services.automation import evaluate_event
+from app.services.ops_health import alert_stale_processes, record_heartbeat
 from app.services.time_triggers import evaluate_time_triggers
 
 logger = logging.getLogger(__name__)
@@ -96,11 +97,41 @@ def health_counts() -> dict[str, int]:
 
 
 def main() -> None:
-    processed = run_cycle(
-        limit=int(os.getenv("H4_WORKER_LIMIT", DEFAULT_BATCH_SIZE)),
-        owner=os.getenv("H4_WORKER_OWNER", "h4-worker"),
-    )
-    counts = health_counts()
+    started_at = datetime.now(timezone.utc)
+    limit = int(os.getenv("H4_WORKER_LIMIT", DEFAULT_BATCH_SIZE))
+    owner = os.getenv("H4_WORKER_OWNER", "h4-worker")
+    try:
+        processed = run_cycle(limit=limit, owner=owner)
+        counts = health_counts()
+    except Exception as exc:
+        finished_at = datetime.now(timezone.utc)
+        with session_scope() as session:
+            record_heartbeat(
+                session,
+                "worker",
+                started_at=started_at,
+                finished_at=finished_at,
+                ok=False,
+                error=str(exc),
+                detail={"limit": limit, "owner": owner},
+            )
+        raise
+    finished_at = datetime.now(timezone.utc)
+    with session_scope() as session:
+        record_heartbeat(
+            session,
+            "worker",
+            started_at=started_at,
+            finished_at=finished_at,
+            ok=True,
+            detail={
+                "processed": processed,
+                "pending": counts["pending"],
+                "failed": counts["failed"],
+                "leased": counts["leased"],
+            },
+        )
+        alert_stale_processes(session, now=finished_at)
     print(
         f"worker cycle: processed={processed} "
         f"pending={counts['pending']} failed={counts['failed']} leased={counts['leased']}",
