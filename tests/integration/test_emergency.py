@@ -210,6 +210,14 @@ def clean_db(migrated_db):
     yield
 
 
+@pytest.fixture(autouse=True)
+def owner_whatsapp(clean_db):
+    """Emergency alerts need an explicitly configured owner number (S16: no placeholder default)."""
+    with SessionLocal() as session:
+        set_setting(session, "notify.owner_whatsapp", "+56912345678")
+        session.commit()
+
+
 def _start_conversation() -> int:
     """Create a customer + open conversation (no messages yet)."""
     with SessionLocal() as session:

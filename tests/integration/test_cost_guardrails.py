@@ -63,6 +63,14 @@ def clean_db(migrated_db):
     yield
 
 
+@pytest.fixture(autouse=True)
+def owner_whatsapp(clean_db):
+    """Emergency alerts need an explicitly configured owner number (S16: no placeholder default)."""
+    with SessionLocal() as session:
+        set_setting(session, "notify.owner_whatsapp", "+56912345678")
+        session.commit()
+
+
 # ---------------------------------------------------------------------------
 # SMTP fakes — the owner alert email must never reach a real SMTP server.
 # ---------------------------------------------------------------------------
