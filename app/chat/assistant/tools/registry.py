@@ -1292,19 +1292,17 @@ def _update_case_tool(session, args: CaseUpdateArgs, *, actor=None):
             amount = cases.validate_case_amount(args.amount)
     except cases.CaseValidationError as exc:
         raise ToolValidationError(str(exc)) from exc
-    if (
-        status_value is not None
-        or responsible is not cases._UNSET
-        or amount is not cases._UNSET
-    ):
-        cases.update_case(
-            session,
-            case,
-            status=status_value,
-            responsible_id=responsible,
-            amount=amount,
-            actor=username,
-        )
+    updates: dict = {}
+    if status_value is not None:
+        updates["status"] = status_value
+    if responsible is not cases._UNSET:
+        updates["responsible_id"] = responsible
+    if amount is not cases._UNSET:
+        updates["amount"] = amount
+    if updates:
+        # Only the provided fields reach the service: an omitted status is never sent as None,
+        # so the domain contract cannot read it as a value to write.
+        cases.update_case(session, case, actor=username, **updates)
     if "priority" in provided:
         cases.set_case_priority(session, case, args.priority, actor=username)
     session.flush()

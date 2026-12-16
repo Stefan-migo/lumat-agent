@@ -557,6 +557,26 @@ def test_cases_update_preserves_legacy_status_and_rejects_noncanonical_status_or
             assert len(_audits(session, "case.updated", str(case.id))) == before_audits
 
 
+def test_cases_update_amount_only_and_responsible_only_preserve_status(migrated_db):
+    with SessionLocal() as session:
+        actor = _user(session)
+        customer = _seed_customer(session)
+        technician = _user(session, role="tecnico", active=True)
+        case = _seed_case(session, customer=customer, status="escalado", priority="alta")
+        session.commit()
+        _execute(session, "cases.update", {"case_id": case.id, "amount": 25000}, actor=actor)
+        session.commit()
+        session.expire_all()
+        assert session.get(Case, case.id).status == "escalado"
+        _execute(
+            session, "cases.update", {"case_id": case.id, "responsible_id": technician.id}, actor=actor
+        )
+        session.commit()
+        session.expire_all()
+        row = session.get(Case, case.id)
+        assert (row.status, row.priority, row.responsible_id) == ("escalado", "alta", technician.id)
+
+
 def test_cases_update_revalidates_responsible_eligibility(migrated_db):
     with SessionLocal() as session:
         actor = _user(session, role="operador")
