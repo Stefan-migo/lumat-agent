@@ -1992,7 +1992,6 @@ def _create_rule(session, args: RecipeArgs):
         args.parameters,
         actor="assistant",
         executor_origin=True,
-        enabled=True,
     )
     return automation_installations.installation_snapshot(installation)
 
@@ -2662,10 +2661,10 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         RecipeArgs,
         False,
         _create_rule,
-        "Install and activate an automation recipe. Valid recipe_id values: " + ", ".join(recipes.RECIPES),
+        "Install an automation recipe inactive (configuration only); manual activation is separate. Valid recipe_id values: " + ", ".join(recipes.RECIPES),
         tier="opt_in",
         approval=ApprovalClass.APPROVED_WRITE,
-        justification="Installs and activates an automation that then runs without the assistant.",
+        justification="Installs an inactive automation configuration; the panel activates it explicitly.",
     ),
     "project.list": ToolDefinition("project.list", ProjectListArgs, True, _project_list, "List project namespaces.", tier="default"),
     "project.find": ToolDefinition("project.find", ProjectFindArgs, True, _project_find, "Find a project namespace.", tier="default"),

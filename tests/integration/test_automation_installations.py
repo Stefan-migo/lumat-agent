@@ -225,7 +225,8 @@ def test_uninstall_preserves_installation_rule_and_execution_history(migrated_db
 
 def test_disable_cancels_pending_and_retryable_but_preserves_in_flight(migrated_db, synthetic_recipe):
     with SessionLocal() as session:
-        installation = install(session, SYNTHETIC.recipe_id, {"channel": "email"}, actor="admin", enabled=True)
+        installation = install(session, SYNTHETIC.recipe_id, {"channel": "email"}, actor="admin")
+        set_enabled(session, installation, True, actor="admin")
         rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id))
         event = publish_event(session, event_type="case.created", entity_type="case", entity_id="cancel", payload={}, dedupe_key="cancel:event")
         operations = [
@@ -252,7 +253,8 @@ def test_disable_cancels_pending_and_retryable_but_preserves_in_flight(migrated_
 
 def test_provider_failure_after_deactivation_does_not_schedule_retry(migrated_db, synthetic_recipe):
     with SessionLocal() as session:
-        installation = install(session, SYNTHETIC.recipe_id, {"channel": "email"}, actor="admin", enabled=True)
+        installation = install(session, SYNTHETIC.recipe_id, {"channel": "email"}, actor="admin")
+        set_enabled(session, installation, True, actor="admin")
         rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id))
         event = publish_event(session, event_type="case.created", entity_type="case", entity_id="retry-race", payload={}, dedupe_key="retry-race:event")
         operation = NotificationOperation(recipient="customer", channel="email", content="Failure", source_entity="case", source_id="retry-race", idempotency_key="retry-race:operation")

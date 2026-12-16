@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 import re
 from typing import Any
 
-from app.services.automation import ALLOWED_CHANNELS, ALLOWED_EVENTS
+from app.services.automation import ALLOWED_CHANNELS, ALLOWED_EVENTS, MAX_AUTHORING_COOLDOWN_SECONDS
 
 _TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
@@ -29,6 +29,7 @@ class RecipeDefinition:
     channel_allowed: frozenset[str]
     parameters: tuple[RecipeParameter, ...]
     cooldown_seconds: int = 0
+    cooldown_scope: str = "source_entity"
     recipient_target: str = "customer"
     content: str = ""
     conditions: dict = field(default_factory=dict)
@@ -72,13 +73,19 @@ class RecipeDefinition:
         values = self.validate_parameters(parameters)
         if self.recipient_target not in {"customer", "admin"}:
             raise ValueError("unsupported recipient target")
+        if self.cooldown_scope not in {"source_entity", "customer"}:
+            raise ValueError("unsupported cooldown scope")
         if "channel" not in values:
             raise ValueError("recipe has no channel parameter")
         fields = {
             "event_type": self.event_type,
             "conditions": dict(self.conditions),
             "channel": values.get("channel"),
-            "cooldown_seconds": self.cooldown_seconds,
+            # The legacy automation_rules column and its CHECK constraint are
+            # bounded to MAX_AUTHORING_COOLDOWN_SECONDS. Longer customer-scoped
+            # policies (review: 90 days) resolve their effective window from
+            # the recipe at evaluation time.
+            "cooldown_seconds": min(self.cooldown_seconds, MAX_AUTHORING_COOLDOWN_SECONDS),
             "recipient_target": self.recipient_target,
             "content": self.content,
         }
@@ -99,6 +106,9 @@ def _event_recipe(
     channel_allowed: frozenset[str],
     description: str,
     content: str,
+    *,
+    cooldown_seconds: int,
+    cooldown_scope: str = "source_entity",
     conditions: dict | None = None,
 ) -> RecipeDefinition:
     return RecipeDefinition(
@@ -110,7 +120,8 @@ def _event_recipe(
         event_type=event_type,
         channel_allowed=channel_allowed,
         parameters=_EVENT_CHANNEL,
-        cooldown_seconds=0,
+        cooldown_seconds=cooldown_seconds,
+        cooldown_scope=cooldown_scope,
         recipient_target=recipient_target,
         content=content,
         conditions=conditions or {},
@@ -127,6 +138,9 @@ def _offset_recipe(
     description: str,
     content: str,
     offset_parameter: RecipeParameter,
+    *,
+    cooldown_seconds: int,
+    cooldown_scope: str = "source_entity",
 ) -> RecipeDefinition:
     return RecipeDefinition(
         recipe_id=recipe_id,
@@ -137,7 +151,8 @@ def _offset_recipe(
         event_type=trigger_event,
         channel_allowed=channel_allowed,
         parameters=(RecipeParameter("channel", "Canal", "channel", True), offset_parameter),
-        cooldown_seconds=0,
+        cooldown_seconds=cooldown_seconds,
+        cooldown_scope=cooldown_scope,
         recipient_target=recipient_target,
         content=content,
     )
@@ -151,6 +166,9 @@ def _schedule_recipe(
     description: str,
     content: str,
     schedule_parameters: tuple[RecipeParameter, ...],
+    *,
+    cooldown_seconds: int,
+    cooldown_scope: str = "source_entity",
 ) -> RecipeDefinition:
     return RecipeDefinition(
         recipe_id=recipe_id,
@@ -161,7 +179,8 @@ def _schedule_recipe(
         event_type=trigger_event,
         channel_allowed=frozenset({"whatsapp", "email"}),
         parameters=(RecipeParameter("channel", "Canal", "channel", True), *schedule_parameters),
-        cooldown_seconds=0,
+        cooldown_seconds=cooldown_seconds,
+        cooldown_scope=cooldown_scope,
         recipient_target="admin",
         content=content,
     )
@@ -175,6 +194,8 @@ RECIPES: dict[str, RecipeDefinition] = {
             "appointment.booked", "customer", frozenset({"whatsapp"}),
             "Envía un mensaje automático al confirmar una reserva.",
             "Tu visita en Lumat quedó registrada. Te esperamos.",
+            cooldown_seconds=0,
+            cooldown_scope="source_entity",
             conditions={"origin": "panel"},
         ),
         _event_recipe(
@@ -182,18 +203,24 @@ RECIPES: dict[str, RecipeDefinition] = {
             "appointment.cancelled", "customer", frozenset({"whatsapp"}),
             "Notifica automáticamente al cancelar una visita.",
             "Tu visita en Lumat fue cancelada.",
+            cooldown_seconds=0,
+            cooldown_scope="source_entity",
         ),
         _event_recipe(
             "appointment_rescheduled", "Reprogramación de visita", "reservas",
             "appointment.rescheduled", "customer", frozenset({"whatsapp"}),
             "Informa automáticamente al reprogramar una visita.",
             "Tu visita en Lumat fue reprogramada. Te contactaremos con el nuevo horario.",
+            cooldown_seconds=0,
+            cooldown_scope="source_entity",
         ),
         _event_recipe(
             "appointment_no_show", "Aviso de no presentación", "reservas",
             "appointment.no_show", "admin", frozenset({"whatsapp", "email"}),
             "Envía un aviso automático al registrar una inasistencia.",
             "Aviso: una visita agendada no se presentó.",
+            cooldown_seconds=0,
+            cooldown_scope="source_entity",
         ),
         RecipeDefinition(
             recipe_id="appointment_reminder",
@@ -204,6 +231,8 @@ RECIPES: dict[str, RecipeDefinition] = {
             event_type="appointment.reminder_due",
             channel_allowed=frozenset({"whatsapp"}),
             parameters=_EVENT_CHANNEL,
+            cooldown_seconds=0,
+            cooldown_scope="source_entity",
             recipient_target="customer",
             content="Appointment reminder",
             template_event="appointment.reminder.24h",
@@ -217,6 +246,8 @@ RECIPES: dict[str, RecipeDefinition] = {
             event_type="appointment.completed",
             channel_allowed=frozenset({"whatsapp", "email"}),
             parameters=_EVENT_CHANNEL,
+            cooldown_seconds=0,
+            cooldown_scope="source_entity",
             recipient_target="admin",
             content="Appointment follow-up: completed visit",
             template_event="appointment.followup.completed",
@@ -231,6 +262,8 @@ RECIPES: dict[str, RecipeDefinition] = {
             event_type="appointment.no_show",
             channel_allowed=frozenset({"whatsapp", "email"}),
             parameters=_EVENT_CHANNEL,
+            cooldown_seconds=0,
+            cooldown_scope="source_entity",
             recipient_target="admin",
             content="Appointment follow-up: no-show visit",
             template_event="appointment.followup.no_show",
@@ -241,6 +274,8 @@ RECIPES: dict[str, RecipeDefinition] = {
             "case.created", "admin", frozenset({"whatsapp", "email"}),
             "Notifica automáticamente al equipo al recibir una nueva solicitud.",
             "Nueva solicitud de un cliente en Lumat.",
+            cooldown_seconds=0,
+            cooldown_scope="source_entity",
         ),
         _offset_recipe(
             "appointment_review_request", "Pedir evaluación", "postventa",
@@ -248,6 +283,8 @@ RECIPES: dict[str, RecipeDefinition] = {
             "Solicita una evaluación automáticamente después de una visita.",
             "¿Cómo estuvo tu visita? Nos encantaría conocer tu opinión.",
             RecipeParameter("days_after", "Días después de la visita", "number", True, 3),
+            cooldown_seconds=7_776_000,
+            cooldown_scope="customer",
         ),
         _offset_recipe(
             "customer_maintenance", "Mantención periódica", "postventa",
@@ -255,12 +292,16 @@ RECIPES: dict[str, RecipeDefinition] = {
             "Envía un recordatorio automático según el intervalo configurado.",
             "Ya pasó un tiempo desde tu última mantención. ¿Agendamos una nueva visita?",
             RecipeParameter("months", "Meses desde el último servicio", "number", True, 6),
+            cooldown_seconds=0,
+            cooldown_scope="source_entity",
         ),
         _schedule_recipe(
             "admin_daily_summary", "Resumen diario", "resumenes",
             "admin.daily_summary_due",
             "Envía un resumen diario de la operación al administrador.", "",
             (RecipeParameter("time", "Hora del resumen", "time", True, "07:00"),),
+            cooldown_seconds=0,
+            cooldown_scope="source_entity",
         ),
         _schedule_recipe(
             "admin_weekly_summary", "Resumen semanal", "resumenes",
@@ -268,6 +309,8 @@ RECIPES: dict[str, RecipeDefinition] = {
             "Envía un resumen semanal de la operación al administrador.", "",
             (RecipeParameter("weekday", "Día de la semana", "weekday", True, 1),
              RecipeParameter("time", "Hora del resumen", "time", True, "07:00")),
+            cooldown_seconds=0,
+            cooldown_scope="source_entity",
         ),
     )
 }

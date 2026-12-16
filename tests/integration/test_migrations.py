@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -84,6 +85,7 @@ EXPECTED_TABLES = {
     "mcp_authorization_codes",  # 078_mcp_authorization_codes.sql (single-use, hashed codes)
     "mcp_rate_events",  # 079_mcp_rate_events.sql (lumat-mcp S20 rolling quota window)
     "mcp_clients",  # 080_mcp_clients.sql (lumat-mcp S23 DCR-registered OAuth clients)
+    "ops_heartbeats",  # 082_ops_heartbeats.sql (Feature 0 T2 worker/sweep heartbeats)
     "schema_migrations",
 }
 
@@ -841,7 +843,39 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("079_mcp_rate_events",),
         ("080_mcp_clients",),
         ("081_idle_transaction_timeout",),
+        ("082_ops_heartbeats",),
+        ("083_automation_activation",),
     ]
+
+
+def test_migration_083_backfills_activation_only_for_live_enabled_installations(tmp_path):
+    with _scratch_migration_db(tmp_path, 82, 83) as (conn, apply_083, _):
+        for recipe_id, enabled, removed_at, created_at, updated_at in (
+            ("mig083-live-enabled", True, None, "2026-01-01T00:00:00+00", "2026-01-02T00:00:00+00"),
+            ("mig083-live-disabled", False, None, "2026-01-03T00:00:00+00", "2026-01-04T00:00:00+00"),
+            ("mig083-removed-enabled", True, "2026-01-05T00:00:00+00", "2026-01-06T00:00:00+00", "2026-01-07T00:00:00+00"),
+        ):
+            conn.execute(
+                "INSERT INTO automation_installations "
+                "(recipe_id, enabled, created_by, created_at, updated_at, removed_at) "
+                "VALUES (%s, %s, 'migration-test', %s, %s, %s)",
+                (recipe_id, enabled, created_at, updated_at, removed_at),
+            )
+
+        result = apply_083()
+        assert result.returncode == 0, f"083 failed:\n{result.stdout}\n{result.stderr}"
+        assert conn.execute(
+            "SELECT data_type, is_nullable, column_default FROM information_schema.columns "
+            "WHERE table_name='automation_installations' AND column_name='activated_at'"
+        ).fetchone() == ("timestamp with time zone", "YES", None)
+        rows = dict(conn.execute(
+            "SELECT recipe_id, activated_at FROM automation_installations ORDER BY recipe_id"
+        ).fetchall())
+        assert rows == {
+            "mig083-live-enabled": datetime(2026, 1, 2, tzinfo=timezone.utc),
+            "mig083-live-disabled": None,
+            "mig083-removed-enabled": None,
+        }
 
 
 def test_migration_060_rewrites_only_the_shipped_acknowledgement(tmp_path):

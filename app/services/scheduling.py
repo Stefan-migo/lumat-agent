@@ -14,7 +14,7 @@ from app.models import Appointment, AppointmentCalendarSync, AppointmentHistory,
 from app.services.audit import record_audit
 from app.services.calendar import ICSProvider, synchronize as synchronize_calendar
 from app.services.events import publish_event
-from app.services.notifications import notify_admins
+from app.services.notifications import cancel_stale_reminder_operations, notify_admins
 from app.services.settings import (
     get_hours_schedule,
     get_hours_timezone,
@@ -453,6 +453,9 @@ def cancel(session: Session, appointment: Appointment, *, actor: str, reason: st
     customer = session.get(Customer, appointment.customer_id)
     dedupe_key = f"appointment:{appointment.id}:cancelled"
     publish_event(session, event_type="appointment.cancelled", entity_type="appointment", entity_id=appointment.id, payload={"customer_id": appointment.customer_id, "case_id": appointment.case_id, "recipient": customer.phone_e164 if customer else None, "reason": reason}, dedupe_key=dedupe_key)
+    cancel_stale_reminder_operations(
+        session, appointment.id, reason="Appointment cancelled before reminder was sent"
+    )
     notify_admins(session, title="Visita cancelada", content=f"Se canceló la visita de {appointment.service}.", source="appointment", event="visits.cancelled", source_id=appointment.id, dedupe_key=dedupe_key, recipient_user_ids=[appointment.technician_id], destination_entity="appointment", destination_id=appointment.id)
     if customer is not None:
         from app.services.customers import recalculate_customer_state
@@ -494,6 +497,7 @@ def reschedule(session: Session, appointment: Appointment, *, local_date: date, 
         raise ValueError("only booked appointments can be rescheduled")
     starts, ends = _validate_slot(session, customer_id=appointment.customer_id, technician_id=technician_id, local_date=local_date, local_time=local_time, timezone_name=timezone_name, duration_minutes=duration_minutes, exclude_appointment_id=appointment.id)
     previous = appointment.status
+    previous_starts_at = appointment.starts_at
     from_start = appointment.local_start.isoformat()
     from_technician_id = appointment.technician_id
     appointment.local_start = datetime.combine(local_date, local_time)
@@ -514,7 +518,7 @@ def reschedule(session: Session, appointment: Appointment, *, local_date: date, 
     record_audit(session, actor=actor, action="appointment.rescheduled", entity="appointment", entity_id=str(appointment.id), after=details)
     _sync_existing_calendar(session, appointment, actor=actor)
     customer = session.get(Customer, appointment.customer_id)
-    dedupe_key = f"appointment:{appointment.id}:rescheduled"
+    dedupe_key = f"appointment:{appointment.id}:rescheduled:{appointment.starts_at.isoformat()}"
     publish_event(
         session,
         event_type="appointment.rescheduled",
@@ -528,6 +532,14 @@ def reschedule(session: Session, appointment: Appointment, *, local_date: date, 
         },
         dedupe_key=dedupe_key,
     )
+    if appointment.starts_at != previous_starts_at:
+        # Only a new start time makes a pending reminder stale; a same-time
+        # reschedule (for example a technician-only change) keeps the same
+        # occurrence, whose reminder event is already emitted, so the pending
+        # reminder must survive.
+        cancel_stale_reminder_operations(
+            session, appointment.id, reason="Appointment rescheduled before reminder was sent"
+        )
     notify_admins(session, title="Visita reagendada", content=f"Se actualizó la fecha de la visita de {appointment.service}.", source="appointment", event="visits.rescheduled", source_id=appointment.id, dedupe_key=dedupe_key, recipient_user_ids=[appointment.technician_id], destination_entity="appointment", destination_id=appointment.id)
     return appointment
 

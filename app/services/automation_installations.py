@@ -20,6 +20,7 @@ def installation_snapshot(installation: AutomationInstallation) -> dict:
         "recipe_id": installation.recipe_id,
         "parameters": installation.parameters or {},
         "enabled": installation.enabled,
+        "activated_at": installation.activated_at.isoformat() if installation.activated_at else None,
         "created_by": installation.created_by,
         "created_at": installation.created_at.isoformat() if installation.created_at else None,
         "updated_at": installation.updated_at.isoformat() if installation.updated_at else None,
@@ -56,7 +57,6 @@ def install(
     *,
     actor: str,
     executor_origin: bool = False,
-    enabled: bool = False,
 ) -> AutomationInstallation:
     if actor == "assistant" and not executor_origin:
         raise PermissionError("assistant installations must originate from the approved tool executor")
@@ -66,7 +66,7 @@ def install(
     if session.scalar(select(AutomationInstallation).where(AutomationInstallation.recipe_id == recipe_id, AutomationInstallation.removed_at.is_(None))) is not None:
         raise RecipeAlreadyInstalled("recipe already installed")
     validated = recipe.validate_parameters(parameters)
-    installation = AutomationInstallation(recipe_id=recipe_id, parameters=validated, enabled=enabled, created_by=actor)
+    installation = AutomationInstallation(recipe_id=recipe_id, parameters=validated, enabled=False, created_by=actor)
     session.add(installation)
     session.flush()
     _compile(session, installation, actor)
@@ -88,7 +88,15 @@ def update_parameters(session: Session, installation: AutomationInstallation, pa
 
 
 def _lock_installation(session: Session, installation_id: int) -> AutomationInstallation:
-    installation = session.scalar(select(AutomationInstallation).where(AutomationInstallation.id == installation_id).with_for_update())
+    # populate_existing refreshes a copy already in the session identity map:
+    # after waiting on the row lock the stale snapshot must not be trusted (a
+    # concurrent enable would otherwise restamp `activated_at`).
+    installation = session.scalar(
+        select(AutomationInstallation)
+        .where(AutomationInstallation.id == installation_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if installation is None:
         raise ValueError("automation installation not found")
     return installation
@@ -121,7 +129,13 @@ def cancel_pending(session: Session, installation: AutomationInstallation) -> di
 def set_enabled(session: Session, installation: AutomationInstallation, enabled: bool, *, actor: str) -> AutomationInstallation:
     installation = _lock_installation(session, installation.id)
     before = installation_snapshot(installation)
+    was_enabled = installation.enabled
     installation.enabled = enabled
+    if enabled and not was_enabled:
+        # Only a disabled -> enabled transition starts a new activation window.
+        # A repeated enable (double POST /enable, two concurrent requests) keeps
+        # the existing stamp so it cannot drop the eligible window.
+        installation.activated_at = datetime.now(timezone.utc)
     _compile(session, installation, actor)
     counts = cancel_pending(session, installation) if not enabled else {"cancelled": 0, "in_flight": 0}
     session.flush()

@@ -1920,7 +1920,7 @@ def test_handler_database_error_rolls_back_savepoint_and_hides_driver_text(monke
     assert "duplicate key" not in result["error"]
 
 
-def test_approved_recipe_install_activates_through_installer(monkeypatch):
+def test_approved_recipe_install_configures_inactive_through_installer(monkeypatch):
     calls = []
     session = SimpleNamespace()
     installation = SimpleNamespace(id=3)
@@ -1930,7 +1930,7 @@ def test_approved_recipe_install_activates_through_installer(monkeypatch):
     )
     monkeypatch.setattr(
         "app.chat.assistant.tools.registry.automation_installations.installation_snapshot",
-        lambda row: {"id": row.id, "enabled": True},
+        lambda row: {"id": row.id, "enabled": False, "activated_at": None},
     )
     arguments = {"recipe_id": "appointment_confirmation", "parameters": {"channel": "whatsapp"}}
     approval = issue_approval({"tool": "automation.create_rule", "arguments": arguments})
@@ -1939,8 +1939,8 @@ def test_approved_recipe_install_activates_through_installer(monkeypatch):
     result = execute_tool(session, "automation.create_rule", arguments, approval=approval, role="admin")
 
     assert result["status"] == "completed"
-    assert calls == [((session, "appointment_confirmation", {"channel": "whatsapp"}), {"actor": "assistant", "executor_origin": True, "enabled": True})]
-    assert result["result"] == {"id": 3, "enabled": True}
+    assert calls == [((session, "appointment_confirmation", {"channel": "whatsapp"}), {"actor": "assistant", "executor_origin": True})]
+    assert result["result"] == {"id": 3, "enabled": False, "activated_at": None}
 
 
 def test_unknown_recipe_install_returns_error_evidence(monkeypatch):

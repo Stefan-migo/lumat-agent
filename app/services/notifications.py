@@ -9,7 +9,7 @@ from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.db import session_scope
-from app.models import Appointment, AutomationExecution, AutomationInstallation, AutomationRule, Customer, NotificationAttempt, NotificationOperation, NotificationPreference, NotificationTemplateVersion, PanelNotification, PushSubscription, User, UserRole
+from app.models import Appointment, AutomationExecution, AutomationInstallation, AutomationRule, Customer, DomainEvent, NotificationAttempt, NotificationOperation, NotificationPreference, NotificationTemplateVersion, PanelNotification, PushSubscription, User, UserRole
 from app.services.audit import record_audit
 from app.services.send import send_text
 from app.services.push import send_push
@@ -177,6 +177,33 @@ def create_operation(session: Session, **values) -> NotificationOperation:
         session.add(PanelNotification(user_id=operation.user_id, operation_id=operation.id, title=operation.source_entity, content=operation.content, source=operation.source_entity, status=operation.status))
         session.flush()
     return operation
+
+
+def cancel_stale_reminder_operations(
+    session: Session, appointment_id: int | str, *, reason: str
+) -> int:
+    """Cancel pending/retryable reminders for one changed appointment.
+
+    Only operations linked to ``appointment.reminder_due`` events of this
+    appointment are cancelled; already ``sending`` operations and unrelated
+    events are untouched.
+    """
+    operations = session.scalars(
+        select(NotificationOperation)
+        .join(DomainEvent, NotificationOperation.event_id == DomainEvent.id)
+        .where(
+            DomainEvent.event_type == "appointment.reminder_due",
+            DomainEvent.entity_type == "appointment",
+            DomainEvent.entity_id == str(appointment_id),
+            NotificationOperation.status.in_(("pending", "retryable")),
+        )
+        .with_for_update()
+    ).all()
+    for operation in operations:
+        operation.status = "cancelled"
+        operation.error = reason
+    session.flush()
+    return len(operations)
 
 
 def create_panel_notification(session: Session, *, user_id: int, operation_id: int, title: str, content: str, source: str, event: str) -> PanelNotification | None:
