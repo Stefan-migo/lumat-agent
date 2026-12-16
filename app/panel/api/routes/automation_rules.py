@@ -74,7 +74,10 @@ def update_rule(rule_id: int, body: RulePatch, session: Session = Depends(get_db
 
 def _status(rule_id: int, enabled: bool, session: Session, current: User) -> dict:
     rule = _get_rule(session, rule_id)
-    automation.set_rule_enabled(session, rule, enabled, actor=current.username)
+    try:
+        automation.set_rule_enabled(session, rule, enabled, actor=current.username)
+    except automation.RuleManagedByInstallation as error:
+        raise HTTPException(status_code=409, detail=str(error))
     session.commit()
     return {"ok": True, "rule": to_automation_rule_dict(rule)}
 

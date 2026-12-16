@@ -1,8 +1,9 @@
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from app.db import SessionLocal
-from app.models import AuditLog, AutomationRule
+from app.models import AuditLog, AutomationInstallation, AutomationRule
+from app.services.automation_installations import install
 
 
 RULE = {
@@ -35,6 +36,65 @@ def _create_rule(client, make_user, username="automation-admin", password="admin
     response = client.post("/panel/api/automation-rules", json=RULE)
     assert response.status_code == 201, response.text
     return response.json()["rule"]
+
+
+def test_created_rule_starts_disabled(client, make_user):
+    rule = _create_rule(client, make_user, username="disabled-admin", password="disabled-pass")
+    assert rule["enabled"] is False
+
+
+def test_legacy_rule_without_installation_still_toggles(client, make_user):
+    rule = _create_rule(client, make_user, username="legacy-admin", password="legacy-pass")
+    assert rule["enabled"] is False
+    enabled = client.post(f"/panel/api/automation-rules/{rule['id']}/enable")
+    assert enabled.status_code == 200
+    assert enabled.json()["rule"]["enabled"] is True
+    disabled = client.post(f"/panel/api/automation-rules/{rule['id']}/disable")
+    assert disabled.status_code == 200
+    assert disabled.json()["rule"]["enabled"] is False
+
+
+def test_installation_owned_rule_cannot_be_toggled_through_rule_routes(client, make_user):
+    _create_rule(client, make_user, username="install-admin", password="install-pass")
+    with SessionLocal() as session:
+        installation = install(
+            session, "appointment_confirmation", {"channel": "whatsapp"}, actor="install-admin"
+        )
+        session.commit()
+        owned = session.scalar(
+            select(AutomationRule).where(AutomationRule.installation_id == installation.id)
+        )
+        owned_id, installation_id = owned.id, installation.id
+
+    for action in ("enable", "disable"):
+        response = client.post(f"/panel/api/automation-rules/{owned_id}/{action}")
+        assert response.status_code == 409
+        detail = response.json()["detail"].lower()
+        assert "installation" in detail
+        assert "enable" in detail and "disable" in detail
+
+    with SessionLocal() as session:
+        owned = session.get(AutomationRule, owned_id)
+        installation = session.get(AutomationInstallation, installation_id)
+        assert owned.enabled is False
+        assert installation.enabled is False
+        assert installation.activated_at is None
+        assert session.scalars(
+            select(AuditLog.action).where(
+                AuditLog.entity == "automation_rule",
+                AuditLog.entity_id == str(owned_id),
+                AuditLog.action.in_(("automation.rule.enable", "automation.rule.disable")),
+            )
+        ).all() == []
+
+    activated = client.post(f"/panel/api/automation-installations/{installation_id}/enable")
+    assert activated.status_code == 200
+    with SessionLocal() as session:
+        owned = session.get(AutomationRule, owned_id)
+        installation = session.get(AutomationInstallation, installation_id)
+        assert installation.enabled is True
+        assert installation.activated_at is not None
+        assert owned.enabled is True
 
 
 def test_automation_api_requires_json_auth_and_operator_reads_are_forbidden(client, make_user):
@@ -89,9 +149,10 @@ def test_admin_crud_preserves_creator_and_audits_snapshots(client, make_user):
         ]
         assert audits[0].before is None
         assert audits[0].after["created_by"] == "automation-admin"
+        assert audits[0].after["enabled"] is False
         assert audits[1].before["name"] == RULE["name"]
         assert audits[1].after["name"] == "Updated notice"
-        assert audits[2].before["enabled"] is True
+        assert audits[2].before["enabled"] is False
         assert audits[2].after["enabled"] is False
 
 

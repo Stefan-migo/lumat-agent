@@ -442,7 +442,7 @@ def test_reschedule_publishes_event_accepted_by_automation():
         ).all()
         assert len(events) == 1
         event = events[0]
-        assert event.dedupe_key == f"appointment:{moved.id}:rescheduled"
+        assert event.dedupe_key == f"appointment:{moved.id}:rescheduled:{moved.starts_at.isoformat()}"
         assert event.payload == {
             "customer_id": customer.id, "case_id": case.id,
             "recipient": customer.phone_e164,

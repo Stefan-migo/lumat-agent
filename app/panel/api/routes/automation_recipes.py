@@ -7,7 +7,7 @@ from app.models import User
 from app.panel.api.deps import require_admin_json
 from app.panel.api.serializers import to_installation_dict, to_recipe_dict
 from app.panel.deps import get_db
-from app.services import automation_installations
+from app.services import automation_installations, automation_preview
 from app.services.recipes import RECIPES
 
 router = APIRouter(tags=["panel-api-automation-recipes"])
@@ -121,6 +121,22 @@ def disable_installation(installation_id: int, session: Session = Depends(get_db
 def installation_impact(installation_id: int, session: Session = Depends(get_db), current: User = Depends(require_admin_json)) -> dict:
     installation = _installation(session, installation_id)
     return automation_installations.cancellation_counts(session, installation)
+
+
+@router.get("/automation-installations/{installation_id}/preview")
+def installation_preview(installation_id: int, session: Session = Depends(get_db), current: User = Depends(require_admin_json)) -> dict:
+    """Read-only preview of the sends the installation would enqueue if enabled now.
+
+    Works for inactive installations (nothing historical is promised, S4/S14).
+    Unknown ids answer 404; a removed installation also answers 404 with a
+    distinct detail because a removed recipe slot is historical and can never be
+    activated again (reinstalling creates a new id)."""
+    installation = automation_installations.get_installation(session, installation_id)
+    if installation is None:
+        raise _not_found()
+    if installation.removed_at is not None:
+        raise HTTPException(status_code=404, detail="automation installation removed")
+    return automation_preview.preview_pending(session, installation)
 
 
 @router.delete("/automation-installations/{installation_id}")

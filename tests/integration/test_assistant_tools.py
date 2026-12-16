@@ -9,6 +9,7 @@ from app.db import SessionLocal
 from app.models import AuditLog, AutomationInstallation, AutomationRule, InternalChatMessage, InternalChatThread, User
 from app.services import automation
 from app.services.agent_chat import approve_plan
+from app.services.automation_installations import set_enabled
 from app.services.events import publish_event
 from app.services.users import hash_password
 
@@ -49,11 +50,12 @@ def test_approved_assistant_rule_is_persisted_audited_and_worker_visible(migrate
             AutomationInstallation.recipe_id == "appointment_confirmation"
         ))
         assert installation is not None
-        assert installation.enabled is True
+        assert installation.enabled is False
+        assert installation.activated_at is None
         assistant_rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id))
         assert assistant_rule is not None
         assert assistant_rule.installation_id == installation.id
-        assert assistant_rule.enabled is True
+        assert assistant_rule.enabled is False
         assert assistant_rule.created_by == "assistant"
         audit = session.scalar(
             select(AuditLog).where(
@@ -64,6 +66,7 @@ def test_approved_assistant_rule_is_persisted_audited_and_worker_visible(migrate
         assert audit is not None
         assert audit.actor == "assistant"
 
+        set_enabled(session, installation, True, actor="admin")
         event = publish_event(
             session,
             event_type="appointment.booked",

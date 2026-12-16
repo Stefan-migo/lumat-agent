@@ -1,6 +1,13 @@
-"""Publish due occurrences for installed time-offset automation recipes."""
+"""Publish due occurrences for installed time-offset automation recipes.
+
+`due_occurrences` is the single read-only rule source shared by the real
+publish path (`evaluate_time_triggers`) and the panel preview
+(`app.services.automation_preview`): the preview must never re-implement the
+window rules.
+"""
 
 from calendar import monthrange
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 import logging
@@ -31,6 +38,7 @@ class DueOccurrence:
     entity_id: str
     payload: dict
     dedupe_key: str
+    due_at: datetime | None = None
 
 
 def _add_months(value: datetime, months: int) -> datetime:
@@ -52,10 +60,23 @@ def _recipient(customer: Customer, parameters: dict) -> str | None:
     return value or None
 
 
-def _review_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime):
+def _customer_payload(recipient: str | None, **values) -> dict:
+    """Occurrence payload, omitting an absent recipient (keeps published shape stable)."""
+    payload = dict(values)
+    if recipient:
+        payload["recipient"] = recipient
+    return payload
+
+
+def last_activation(installation: AutomationInstallation) -> datetime:
+    """The floor for eligibility: the last manual activation, else creation."""
+    return installation.activated_at or installation.created_at
+
+
+def _review_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime, floor: datetime):
     parameters = recipe.validate_parameters(installation.parameters or {})
     offset = parameters["days_after"]
-    lower = _shift(installation.created_at, days=-offset)
+    lower = _shift(floor, days=-offset)
     upper = _shift(now, days=-offset)
     rows = session.execute(
         select(Appointment, Customer)
@@ -68,15 +89,15 @@ def _review_due(session: Session, installation: AutomationInstallation, recipe: 
     )
     for appointment, customer in rows:
         recipient = _recipient(customer, parameters)
-        if recipient:
-            yield DueOccurrence(
-                "appointment", str(appointment.id),
-                {"customer_id": customer.id, "appointment_id": appointment.id, "recipient": recipient},
-                f"appointment:{appointment.id}:review",
-            )
+        yield DueOccurrence(
+            "appointment", str(appointment.id),
+            _customer_payload(recipient, customer_id=customer.id, appointment_id=appointment.id),
+            f"appointment:{appointment.id}:review",
+            _shift(appointment.ends_at, days=offset),
+        )
 
 
-def _maintenance_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime):
+def _maintenance_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime, floor: datetime):
     parameters = recipe.validate_parameters(installation.parameters or {})
     offset = parameters["months"]
     latest = (
@@ -88,19 +109,21 @@ def _maintenance_due(session: Session, installation: AutomationInstallation, rec
     rows = session.execute(
         select(latest.c.customer_id, latest.c.ends_at, Customer)
         .join(Customer, Customer.id == latest.c.customer_id)
-        .where(latest.c.ends_at >= _shift(installation.created_at, months=-offset))
+        .where(latest.c.ends_at >= _shift(floor, months=-offset))
     )
     for customer_id, last_ends_at, customer in rows:
         due_at = _shift(last_ends_at, months=offset)
         recipient = _recipient(customer, parameters)
-        if due_at <= now and recipient:
+        if due_at <= now:
             yield DueOccurrence(
-                "customer", str(customer_id), {"customer_id": customer_id, "recipient": recipient},
+                "customer", str(customer_id),
+                _customer_payload(recipient, customer_id=customer_id),
                 f"customer:{customer_id}:maintenance:{last_ends_at.date().isoformat()}",
+                due_at,
             )
 
 
-def _reminder_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime):
+def _reminder_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime, floor: datetime):
     parameters = recipe.validate_parameters(installation.parameters or {})
     horizon = now + timedelta(hours=24)
     rows = session.execute(
@@ -111,19 +134,20 @@ def _reminder_due(session: Session, installation: AutomationInstallation, recipe
             Appointment.starts_at > now,
             Appointment.starts_at <= horizon,
             Appointment.created_at <= Appointment.starts_at - timedelta(hours=24),
+            Appointment.starts_at >= floor + timedelta(hours=24),
         )
     )
     for appointment, customer in rows:
         recipient = _recipient(customer, parameters)
-        if recipient:
-            yield DueOccurrence(
-                "appointment", str(appointment.id),
-                {"customer_id": customer.id, "appointment_id": appointment.id, "recipient": recipient},
-                f"appointment:{appointment.id}:reminder:24h",
-            )
+        yield DueOccurrence(
+            "appointment", str(appointment.id),
+            _customer_payload(recipient, customer_id=customer.id, appointment_id=appointment.id),
+            f"appointment:{appointment.id}:reminder:{appointment.starts_at.isoformat()}",
+            appointment.starts_at - timedelta(hours=24),
+        )
 
 
-def _summary_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime):
+def _summary_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime, floor: datetime):
     parameters = recipe.validate_parameters(installation.parameters or {})
     period = "daily" if recipe.recipe_id == "admin_daily_summary" else "weekly"
     tz = ZoneInfo(get_hours_timezone(session))
@@ -137,11 +161,13 @@ def _summary_due(session: Session, installation: AutomationInstallation, recipe:
         due_date = local_now.date() - timedelta(days=iso.weekday - parameters["weekday"])
         dedupe_key = f"schedule:{recipe.recipe_id}:W{iso.year}-{iso.week:02d}"
     due = resolve_local_instant(due_date, time(hour, minute), tz)
-    if now.astimezone(timezone.utc) < due or due < installation.created_at:
+    if now.astimezone(timezone.utc) < due or due < floor:
         return
     from app.ops.daily_summary import build_digest
 
-    yield DueOccurrence("summary", recipe.recipe_id, {"content": build_digest(session, period=period, now=now)}, dedupe_key)
+    yield DueOccurrence(
+        "summary", recipe.recipe_id, {"content": build_digest(session, period=period, now=now)}, dedupe_key, due,
+    )
 
 
 _EVALUATORS = {
@@ -151,6 +177,28 @@ _EVALUATORS = {
     "admin_daily_summary": _summary_due,
     "admin_weekly_summary": _summary_due,
 }
+
+
+def due_occurrences(
+    session: Session,
+    installation: AutomationInstallation,
+    recipe: RecipeDefinition,
+    now: datetime,
+    *,
+    floor: datetime | None = None,
+) -> Iterator[DueOccurrence]:
+    """Read-only generator of the occurrences due at `now` on or after `floor`.
+
+    `floor` defaults to `last_activation` (the real publish path); the preview
+    passes the activation instant it is simulating. Occurrences whose customer
+    contact is missing are still yielded so the preview can report them; the
+    publish path drops them before creating an event.
+    """
+    evaluator = _EVALUATORS.get(installation.recipe_id)
+    if evaluator is None:
+        return
+    boundary = last_activation(installation) if floor is None else floor
+    yield from evaluator(session, installation, recipe, now, boundary)
 
 
 def evaluate_time_triggers(session: Session, now: datetime) -> int:
@@ -164,10 +212,9 @@ def evaluate_time_triggers(session: Session, now: datetime) -> int:
             recipe = get_recipe(installation.recipe_id)
             if recipe is None:
                 continue
-            evaluator = _EVALUATORS.get(installation.recipe_id)
-            if evaluator is None:
-                continue
-            for occurrence in evaluator(session, installation, recipe, now):
+            for occurrence in due_occurrences(session, installation, recipe, now):
+                if recipe.recipient_target == "customer" and not occurrence.payload.get("recipient"):
+                    continue
                 publish_event(
                     session, event_type=recipe.event_type, entity_type=occurrence.entity_type,
                     entity_id=occurrence.entity_id, payload=occurrence.payload,

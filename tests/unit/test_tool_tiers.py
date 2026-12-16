@@ -164,7 +164,7 @@ EXPECTED_APPROVAL_TABLE = {
     "web.fetch": {"class": "read_only", "justification": ""},
     "automation.create_rule": {
         "class": "approved_write",
-        "justification": "Installs and activates an automation that then runs without the assistant.",
+        "justification": "Installs an inactive automation configuration; the panel activates it explicitly.",
     },
     "project.list": {"class": "read_only", "justification": ""},
     "project.find": {"class": "read_only", "justification": ""},

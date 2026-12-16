@@ -144,7 +144,8 @@ def test_evaluation_before_deactivation_is_cancelled_in_same_coordination(migrat
 
     recipe = recipes.get_recipe("appointment_confirmation")
     with SessionLocal() as session:
-        installation = install(session, recipe.recipe_id, {"channel": "whatsapp"}, actor="admin", enabled=True)
+        installation = install(session, recipe.recipe_id, {"channel": "whatsapp"}, actor="admin")
+        set_enabled(session, installation, True, actor="admin")
         event = publish_event(session, event_type=recipe.event_type, entity_type="appointment", entity_id="before-disable", payload={"recipient": "+56912345678", "origin": "panel"}, dedupe_key="before-disable:appointment")
         assert evaluate_event(session, event) == [session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id)).id]
         operation = session.scalar(select(NotificationOperation).where(NotificationOperation.event_id == event.id))
@@ -160,7 +161,8 @@ def test_evaluation_after_deactivation_does_not_enqueue(migrated_db):
 
     recipe = recipes.get_recipe("appointment_confirmation")
     with SessionLocal() as session:
-        installation = install(session, recipe.recipe_id, {"channel": "whatsapp"}, actor="admin", enabled=True)
+        installation = install(session, recipe.recipe_id, {"channel": "whatsapp"}, actor="admin")
+        set_enabled(session, installation, True, actor="admin")
         rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id))
         set_enabled(session, installation, False, actor="admin")
         event = publish_event(session, event_type=recipe.event_type, entity_type="appointment", entity_id="deactivated", payload={"recipient": "+56912345678"}, dedupe_key="deactivated:appointment")
@@ -175,7 +177,8 @@ def test_recipe_event_targets_customer_and_uses_recipe_content(migrated_db):
 
     recipe = recipes.get_recipe("appointment_confirmation")
     with SessionLocal() as session:
-        installation = install(session, recipe.recipe_id, {"channel": "whatsapp"}, actor="admin", enabled=True)
+        installation = install(session, recipe.recipe_id, {"channel": "whatsapp"}, actor="admin")
+        set_enabled(session, installation, True, actor="admin")
         rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id))
         rule.enabled = True
         event = publish_event(
@@ -192,7 +195,8 @@ def test_recipe_event_targets_admin_setting_and_uses_recipe_content(migrated_db)
 
     recipe = recipes.get_recipe("case_new_request")
     with SessionLocal() as session:
-        installation = install(session, recipe.recipe_id, {"channel": "whatsapp"}, actor="admin", enabled=True)
+        installation = install(session, recipe.recipe_id, {"channel": "whatsapp"}, actor="admin")
+        set_enabled(session, installation, True, actor="admin")
         rule = session.scalar(select(AutomationRule).where(AutomationRule.installation_id == installation.id))
         rule.enabled = True
         event = publish_event(

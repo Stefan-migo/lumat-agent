@@ -23,7 +23,7 @@ from app.models import (
 )
 from app.services import notifications, notify, scheduling
 from app.services.automation import evaluate_event
-from app.services.automation_installations import install
+from app.services.automation_installations import install, set_enabled
 from app.services.customers import get_or_create_customer
 from app.services.settings import get_setting, set_setting
 from app.services.time_triggers import evaluate_time_triggers
@@ -62,7 +62,9 @@ def _operation(**overrides):
 
 
 def _install_recipe(session, recipe_id, channel="whatsapp"):
-    return install(session, recipe_id, {"channel": channel}, actor="admin", enabled=True)
+    installation = install(session, recipe_id, {"channel": channel}, actor="admin")
+    set_enabled(session, installation, True, actor="admin")
+    return installation
 
 
 def _booked_appointment(session, *, starts_at, created_at=None, status=AppointmentStatus.BOOKED, name="Ana"):
@@ -220,7 +222,7 @@ def test_appointment_reminder_is_appointment_keyed_and_due_in_utc(migrated_db):
         event = _reminder_event(session, appointment)
         assert event is not None
         assert (event.entity_type, event.entity_id) == ("appointment", str(appointment.id))
-        assert event.dedupe_key == f"appointment:{appointment.id}:reminder:24h"
+        assert event.dedupe_key == f"appointment:{appointment.id}:reminder:{appointment.starts_at.isoformat()}"
         assert event.payload == {
             "customer_id": customer.id,
             "appointment_id": appointment.id,
