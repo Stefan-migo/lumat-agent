@@ -33,6 +33,10 @@ from app.services.events import publish_event
 CLOSING_CASE_STATUSES = frozenset({"closed", "cerrado", "finalizado", "cancelado"})
 
 
+def get_case(session: Session, case_id: int) -> Case | None:
+    return session.get(Case, case_id)
+
+
 def archive_case(session: Session, case: Case, actor: str = "system") -> Case:
     if case_is_open(case):
         raise ValueError("only closed cases can be archived")

@@ -101,7 +101,10 @@ def test_conversation_tool_projection_measured_at_twelve_and_twenty_rows(migrate
             ))
             print(f"conversations.list rows={count}: before={before} after={after}")
         projected = execute_tool(session, "conversations.list", {"limit": 20}, role="admin")["result"]
-        assert projected["fields"] == ["id", "customer_name", "phone", "state", "summary", "last_message_at"]
+        assert projected["fields"] == [
+            "id", "customer_name", "phone", "state", "summary", "last_message_at",
+            "responsible_id", "version", "reply_window_open",
+        ]
         assert len(projected["rows"]) == 20
         assert all(row[1] == "Ana Example" for row in projected["rows"])
         session.rollback()
