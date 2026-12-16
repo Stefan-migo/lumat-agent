@@ -78,6 +78,8 @@ assistant:
     - conversations.list
     - conversations.get
     - conversations.failed_messages
+    - conversations.set_state
+    - conversations.assign
     - appointments.upcoming
     - cases.list
     - cases.get

@@ -17,6 +17,7 @@ import logging
 from typing import Annotated, Any, Callable, Literal
 from zoneinfo import ZoneInfo
 
+from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, RootModel, StrictInt, field_validator, model_validator
 from sqlalchemy.exc import SQLAlchemyError
 from app.models import AssistantAttachment, Customer, CustomerState, InternalChatThread, KbVisibility, MemoryVisibility, User, UserRole
@@ -206,6 +207,34 @@ class ConversationTranscriptArgs(BaseModel):
 class ConversationGetArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     conversation_id: int = Field(gt=0)
+
+
+class ConversationSetStateArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    conversation_id: int = Field(gt=0)
+    state: str
+
+    @field_validator("state")
+    @classmethod
+    def validate_state(cls, value):
+        from app.services import conversations
+
+        return conversations.validate_conversation_state(value).value
+
+
+class ConversationAssignArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    conversation_id: int = Field(gt=0)
+    responsible_id: StrictInt | None
+
+    @field_validator("responsible_id")
+    @classmethod
+    def validate_responsible_id(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError("responsible_id must be a positive integer or null")
+        return value
 
 
 class FailedMessagesArgs(BaseModel):
@@ -1114,15 +1143,12 @@ ASSIGNABLE_USERNAME_PREVIEW_CHARS = 40
 ASSIGNABLE_NAME_PREVIEW_CHARS = 60
 
 
-def _get_conversation(session, args: ConversationGetArgs):
+def _conversation_detail_projection(session, conversation):
     from app.services import conversations
 
-    conversation = conversations.get_conversation(session, args.conversation_id)
-    if conversation is None:
-        raise ToolValidationError("conversation not found")
     customer = session.get(customers.Customer, conversation.customer_id)
     window = conversations.reply_window(session, conversation)
-    return {
+    return _ExplicitProjection({
         "id": conversation.id,
         "customer_id": conversation.customer_id,
         "customer_name": customer.name if customer is not None else None,
@@ -1140,7 +1166,16 @@ def _get_conversation(session, args: ConversationGetArgs):
         "last_message_at": _iso(conversation.last_message_at),
         "created_at": _iso(conversation.created_at),
         "closed_at": _iso(conversation.closed_at),
-    }
+    })
+
+
+def _get_conversation(session, args: ConversationGetArgs):
+    from app.services import conversations
+
+    conversation = conversations.get_conversation(session, args.conversation_id)
+    if conversation is None:
+        raise ToolValidationError("conversation not found")
+    return _conversation_detail_projection(session, conversation)
 
 
 def _failed_messages(session, args: FailedMessagesArgs):
@@ -1497,6 +1532,173 @@ def _cases_start_evaluation_context(session, arguments, *, actor=None, scope=Non
         operation="start_evaluation",
         guard=cases.assert_case_evaluation_startable,
     )
+
+
+def _conversation_write_actor(session, actor) -> User:
+    user = actor if isinstance(actor, User) else _provider_actor_user(session, actor)
+    if not isinstance(user, User):
+        raise ToolValidationError("authenticated actor required")
+    return user
+
+
+def _conversation_command_id(request_id, operation_id) -> str:
+    command_id = request_id if isinstance(request_id, str) and request_id else operation_id
+    if not isinstance(command_id, str) or not command_id:
+        raise ToolValidationError("approval operation id required")
+    return command_id
+
+
+def _set_conversation_state_tool(
+    session, args, *, actor=None, operation_id=None, request_id=None
+):
+    from app.services import conversations
+
+    actor_user = _conversation_write_actor(session, actor)
+    command_id = _conversation_command_id(request_id, operation_id)
+    conversation = conversations.get_conversation(session, args.conversation_id)
+    if conversation is None:
+        raise ToolValidationError("conversation not found")
+    try:
+        state = conversations.validate_conversation_state(args.state)
+        updated = conversations.change_state(
+            session,
+            conversation.id,
+            actor_user,
+            state,
+            conversation.version,
+            command_id,
+            commit=False,
+        )
+    except conversations.ConversationValidationError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    except HTTPException as exc:
+        raise ToolValidationError(str(exc.detail)) from exc
+    session.flush()
+    return _conversation_detail_projection(session, updated)
+
+
+def _assign_conversation_tool(
+    session, args, *, actor=None, operation_id=None, request_id=None
+):
+    from app.services import conversations
+
+    actor_user = _conversation_write_actor(session, actor)
+    command_id = _conversation_command_id(request_id, operation_id)
+    conversation = conversations.get_conversation(session, args.conversation_id)
+    if conversation is None:
+        raise ToolValidationError("conversation not found")
+    try:
+        updated = conversations.assign(
+            session,
+            conversation.id,
+            actor_user,
+            args.responsible_id,
+            conversation.version,
+            command_id,
+            commit=False,
+        )
+    except conversations.ConversationValidationError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    except HTTPException as exc:
+        raise ToolValidationError(str(exc.detail)) from exc
+    session.flush()
+    return _conversation_detail_projection(session, updated)
+
+
+def _conversation_snapshot(session, conversation) -> dict:
+    from app.services import conversations
+
+    window = conversations.reply_window(session, conversation)
+    return {
+        "id": conversation.id,
+        "state": conversation.state.value,
+        "version": conversation.version,
+        "responsible_id": conversation.responsible_id,
+        "reply_window": {
+            "open": window["open"],
+            "latest_inbound_id": window["latest_inbound_id"],
+            "latest_inbound_at": _iso(window["latest_inbound_at"]),
+            "expires_at": _iso(window["expires_at"]),
+        },
+    }
+
+
+def _provider_conversation(session, arguments):
+    from app.services import conversations
+
+    conversation_id = arguments.get("conversation_id")
+    if (
+        isinstance(conversation_id, int)
+        and not isinstance(conversation_id, bool)
+        and conversation_id > 0
+    ):
+        conversation = conversations.get_conversation(session, conversation_id)
+    else:
+        conversation = None
+    if conversation is None:
+        raise ToolValidationError("conversation not found")
+    return conversation
+
+
+def _conversations_set_state_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    from app.services import conversations
+
+    conversation = _provider_conversation(session, arguments)
+    try:
+        state = conversations.validate_conversation_state(arguments.get("state"))
+        conversations.assert_legal_transition(conversation, state)
+    except conversations.ConversationValidationError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    return {
+        "preconditions": {"conversation": _conversation_snapshot(session, conversation)},
+        "effects": {
+            "entity": "conversation",
+            "operation": "set_state",
+            "from_state": conversation.state.value,
+            "to_state": state.value,
+        },
+        "recipient": None,
+    }
+
+
+def _conversations_assign_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    from app.services import conversations
+
+    conversation = _provider_conversation(session, arguments)
+    actor_user = _provider_actor_user(session, actor)
+    if not isinstance(actor_user, User):
+        raise ToolValidationError("authenticated actor required")
+    preconditions = {"conversation": _conversation_snapshot(session, conversation)}
+    try:
+        target = conversations.validate_assignment(
+            session,
+            actor=actor_user,
+            responsible_id=arguments.get("responsible_id"),
+            current_responsible_id=conversation.responsible_id,
+        )
+    except conversations.ConversationValidationError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    if target is not None:
+        preconditions["responsible_target"] = {
+            "id": target.id,
+            "username": target.username,
+            "role": target.role.value if isinstance(target.role, Enum) else target.role,
+            "active": True,
+        }
+    return {
+        "preconditions": preconditions,
+        "effects": {
+            "entity": "conversation",
+            "operation": "assign",
+            "from_responsible_id": conversation.responsible_id,
+            "to_responsible_id": arguments.get("responsible_id"),
+        },
+        "recipient": None,
+    }
 
 
 def _assignable_users(session, args: AssignableUsersArgs, *, role=None, actor=None):
@@ -2434,6 +2636,26 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
     "conversations.list": ToolDefinition("conversations.list", QueryArgs, True, _search_conversations, "List panel conversations.", tier="default"),
     "conversations.get": ToolDefinition("conversations.get", ConversationGetArgs, True, _get_conversation, "Read one conversation's operational detail: customer link, state, version, responsible operator, summary preview and the 24h reply window (open flag, latest inbound id/timestamp, expiry). Use the version and reply window before proposing conversation writes.", tier="default"),
     "conversations.failed_messages": ToolDefinition("conversations.failed_messages", FailedMessagesArgs, True, _failed_messages, "List outbound messages whose current delivery_status is failed, optionally filtered by conversation_id or customer_id and by business-timezone calendar days (date_from/date_to inclusive) or a rolling since_hours window (never both). attempt_at is last_attempt_at with created_at fallback for legacy rows; it is not a full attempt history. retryable means a failed text message in a human conversation inside the 24h reply window; has_more flags additional results.", tier="default"),
+    "conversations.set_state": ToolDefinition(
+        "conversations.set_state",
+        ConversationSetStateArgs,
+        False,
+        _set_conversation_state_tool,
+        "Change a customer conversation's state among the canonical states bot, human and closed. Legal transitions: bot -> human; human -> bot or closed; closed -> bot. Setting human takes over the conversation for the operator inbox and auto-assigns the acting operator when it is unassigned; setting bot returns control to the assistant and clears the acting operator's own assignment. State and version preconditions are revalidated at execution. It only changes the conversation state and never sends any message to the customer; messaging is separate and not available here.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Changes the state of a customer conversation every operator can see.",
+    ),
+    "conversations.assign": ToolDefinition(
+        "conversations.assign",
+        ConversationAssignArgs,
+        False,
+        _assign_conversation_tool,
+        "Assign a customer conversation to an eligible responsible user. For conversations the responsible must be an active operator; a non-admin operator may assign only themself and clear only their own assignment, and responsible_id null clears the assignment. State, version and 24h reply-window preconditions are revalidated at execution. It only changes responsible_id and never sends any message to the customer.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Assigns a customer conversation every operator can see to an operator.",
+    ),
     "appointments.upcoming": ToolDefinition("appointments.upcoming", AppointmentArgs, True, _upcoming_appointments, "List upcoming appointments.", tier="default"),
     "customers.operational_history": ToolDefinition("customers.operational_history", OperationalHistoryArgs, True, _operational_history, "Read one customer's cases (including closed) and appointments (including past).", tier="default"),
     "customers.create": ToolDefinition(
@@ -2787,6 +3009,8 @@ ROLE_TOOL_ALLOWLIST: dict[str, frozenset[UserRole]] = {
     "conversations.list": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "conversations.get": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "conversations.failed_messages": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "conversations.set_state": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "conversations.assign": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "appointments.upcoming": frozenset({UserRole.ADMIN, UserRole.OPERADOR, UserRole.TECNICO}),
     "customers.operational_history": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "customers.create": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
@@ -3044,6 +3268,8 @@ def execute_tool(
 
 
 EXECUTION_CONTEXT_PROVIDERS.update({
+    "conversations.set_state": _conversations_set_state_context,
+    "conversations.assign": _conversations_assign_context,
     "cases.create": _cases_create_context,
     "cases.update": _cases_update_context,
     "cases.archive": _cases_archive_context,

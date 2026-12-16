@@ -12,7 +12,8 @@ use the exact argument shape the catalog gives you.
 - Write and destructive tools (`kb.propose_document`, `settings.update`, `settings.revert`,
   `customers.create`, `customers.update`, `customers.set_state`, `customers.archive`,
   `customers.unarchive`, `customers.merge`, `cases.create`, `cases.update`, `cases.archive`,
-  `cases.unarchive`, `cases.ack`, `cases.start_evaluation`, `automation.create_rule`,
+  `cases.unarchive`, `cases.ack`, `cases.start_evaluation`, `conversations.set_state`,
+  `conversations.assign`, `automation.create_rule`,
   `project.create|rename|archive|merge`) require an explicit owner approval of the exact plan
   before they run. Propose the precise arguments; a paraphrase is not an approval.
 - `customers.create` creates a ficha from a required `phone` (optionally `name`, `email`,
@@ -74,6 +75,25 @@ use the exact argument shape the catalog gives you.
   objects — and values longer than the 100-character column are rejected instead of truncated.
   The case write tools return the same explicit projection as `cases.get` (no ORM rows or future
   columns). None of these writes is part of the MCP catalog: MCP stays read-only with 17 tools.
+- `conversations.set_state` takes `conversation_id` and a canonical `state` among `bot`, `human`
+  and `closed`. Legal transitions are `bot -> human`, `human -> bot or closed`, and `closed -> bot`;
+  an illegal transition (including a same-state change) is refused with `illegal conversation state
+  transition`. Setting `human` takes the conversation over for the operator inbox and auto-assigns
+  the acting operator when it is unassigned; setting `bot` returns control to the assistant and
+  clears only the acting operator's own assignment. It only changes state — it never sends any
+  message to the customer.
+- `conversations.assign` takes `conversation_id` and `responsible_id` (required, nullable). For
+  conversations the responsible must be an active operator: an admin may assign any active
+  operator, while a non-admin operator may assign only themself and clear only their own
+  assignment. `responsible_id: null` clears the assignment. It only changes `responsible_id` — it
+  never sends any message to the customer.
+- Both conversation writes freeze server-side preconditions when the approval is issued (the
+  conversation state, version, responsible_id and the 24h reply-window snapshot) and revalidate
+  them, plus assignee eligibility, at execution; changed context or an ineligible target is
+  refused without effects. They return the same explicit projection as `conversations.get`
+  (`id, customer_id, customer_name, wa_phone, state, responsible_id, version, summary,
+  reply_window, last_message_at, created_at, closed_at`), with `summary` previewed to 2,000
+  characters, and neither is part of the MCP catalog: MCP stays read-only with 17 tools.
 - `settings.update` changes a live DB-backed chatbot setting. Its assistant-writable keys
   include `tone.style`, `messages.*`, `hours.*`, `scope_rules`, `chat.conduct`,
   `capture.questions`, `messages.templates`, `reply.texts`, `persona.texts`,

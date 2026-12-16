@@ -122,6 +122,18 @@ def test_case_write_tools_are_allowed_to_admin_and_operator_only():
         assert definition.justification.strip()
 
 
+def test_conversation_write_tools_are_allowed_to_admin_and_operator_only():
+    for name in ("conversations.set_state", "conversations.assign"):
+        assert registry.ROLE_TOOL_ALLOWLIST[name] == frozenset({UserRole.ADMIN, UserRole.OPERADOR})
+        assert name not in ROLE_TOOL_EXPECTATIONS[UserRole.TECNICO]
+        assert registry.is_tool_allowed_for_role(name, "tecnico") is False
+        definition = registry.TOOL_REGISTRY[name]
+        assert definition.tier == "default"
+        assert definition.read_only is False
+        assert definition.approval is registry.ApprovalClass.APPROVED_WRITE
+        assert definition.justification.strip()
+
+
 def test_customer_merge_preview_is_read_only_and_allowed_to_admin_and_operator_only():
     assert registry.ROLE_TOOL_ALLOWLIST["customers.merge_preview"] == frozenset(
         {UserRole.ADMIN, UserRole.OPERADOR}
