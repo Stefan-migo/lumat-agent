@@ -876,7 +876,12 @@ def test_users_assignable_max_rows_and_values_fit_the_listing_share(monkeypatch)
 
 @pytest.mark.parametrize(
     "timezone_name",
-    ["America/Santiago", "America/Argentina/Buenos_Aires", "T" * 100],
+    [
+        "America/Santiago",
+        "America/Argentina/Buenos_Aires",
+        "America/Argentina/ComodRivadavia",
+        "T" * 100,
+    ],
 )
 def test_operational_history_max_rows_and_values_fit_the_listing_share(monkeypatch, timezone_name):
     cases_rows = [
@@ -925,6 +930,10 @@ def test_operational_history_max_rows_and_values_fit_the_listing_share(monkeypat
     assert len(result["cases"]["rows"]) == 10
     assert len(result["appointments"]["rows"]) == 10
     assert result["has_more"] == {"cases": True, "appointments": True}
+    for row in result["appointments"]["rows"]:
+        assert len(row[6]) <= 24
+        if len(timezone_name) > 24:
+            assert row[6].endswith("…")
     rendered = _render_result("customers.operational_history", arguments, result)
     assert len(rendered) <= _TOOL_EVIDENCE_LIMIT * _LISTING_EVIDENCE_SHARE
 
