@@ -506,6 +506,85 @@ def test_reply_window_change_after_approval_is_stale_without_effect(migrated_db)
         assert _audits(session, "conversation.state_changed", str(conversation.id)) == []
 
 
+def test_conversation_write_rejects_concurrent_version_change_after_validation(migrated_db):
+    with SessionLocal() as session:
+        admin = _user(session, role="admin")
+        other_admin = _user(session, role="admin")
+        operator = _user(session, role="operador")
+        customer = _seed_customer(session)
+        conversation = _seed_conversation(
+            session, customer=customer, state=ConversationState.BOT
+        )
+        session.commit()
+
+        arguments = {"conversation_id": conversation.id, "state": "human"}
+        approval = _approve(session, "conversations.set_state", arguments, actor=admin)
+        # The request Session already holds the conversation in its identity map.
+        assert session.get(Conversation, conversation.id).version == 0
+
+        with SessionLocal() as concurrent:
+            conversations.assign(
+                concurrent, conversation.id, other_admin, operator.id, 0, "concurrent-assign"
+            )
+            concurrent.commit()
+
+        with pytest.raises(ToolValidationError, match="^conversation version conflict$"):
+            _run(session, "conversations.set_state", arguments, approval, actor=admin)
+        session.rollback()
+
+        with SessionLocal() as reader:
+            row = reader.get(Conversation, conversation.id)
+            assert row.state == ConversationState.BOT
+            assert row.responsible_id == operator.id
+            assert row.version == 1
+            assert _audits(reader, "conversation.state_changed", str(conversation.id)) == []
+
+
+def test_conversation_write_rejects_reply_window_change_detected_under_lock(migrated_db):
+    with SessionLocal() as session:
+        admin = _user(session, role="admin")
+        customer = _seed_customer(session)
+        conversation = _seed_conversation(
+            session, customer=customer, state=ConversationState.BOT
+        )
+        _seed_inbound(
+            session, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=2),
+        )
+        session.commit()
+
+        arguments = {"conversation_id": conversation.id, "state": "human"}
+        approval = _approve(session, "conversations.set_state", arguments, actor=admin)
+        approved_context = approval["execution_context"]
+        assert approved_context["preconditions"]["conversation"]["reply_window"]["open"] is True
+
+        # A new inbound message changes the approved 24h window after validation passed.
+        with SessionLocal() as concurrent:
+            _seed_inbound(
+                concurrent,
+                concurrent.get(Conversation, conversation.id),
+                created_at=datetime.now(timezone.utc),
+            )
+            concurrent.commit()
+
+        with pytest.raises(ToolValidationError, match="^preconditions are no longer satisfied$"):
+            registry._set_conversation_state_tool(
+                session,
+                registry.ConversationSetStateArgs.model_validate(arguments),
+                actor=admin,
+                operation_id="op-window",
+                request_id="op-window",
+                execution_context=approved_context,
+            )
+        session.rollback()
+
+        with SessionLocal() as reader:
+            row = reader.get(Conversation, conversation.id)
+            assert row.state == ConversationState.BOT
+            assert row.version == 0
+            assert _audits(reader, "conversation.state_changed", str(conversation.id)) == []
+
+
 def test_conversations_assign_by_admin_assigns_active_operator_and_audits(migrated_db):
     with SessionLocal() as session:
         admin = _user(session, role="admin")

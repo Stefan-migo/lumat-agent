@@ -256,8 +256,32 @@ def _reject(session: Session, conversation: Conversation, actor: User, action: s
     raise HTTPException(status_code=status or (409 if "version" in detail or "transition" in detail else 403), detail=detail)
 
 
-def change_state(session: Session, conversation_id: int, actor: User, state: ConversationState, expected_version: int, request_id: str, *, commit: bool = True) -> Conversation:
-    conversation = session.scalar(select(Conversation).where(Conversation.id == conversation_id).with_for_update())
+def _lock_conversation(session: Session, conversation_id: int) -> Conversation | None:
+    """Lock the conversation row and reload it from the database.
+
+    `populate_existing` refreshes the Session identity map, so a concurrent committed
+    change is seen by the version and precondition checks instead of the stale copy
+    loaded during earlier validation.
+    """
+    return session.scalar(
+        select(Conversation)
+        .where(Conversation.id == conversation_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+def _run_precondition_check(session, conversation, precondition_check, actor, action, request_id, payload, *, commit):
+    if precondition_check is None:
+        return
+    try:
+        precondition_check(session, conversation)
+    except ConversationValidationError as exc:
+        _reject(session, conversation, actor, action, request_id, exc.detail, payload, exc.status, commit=commit)
+
+
+def change_state(session: Session, conversation_id: int, actor: User, state: ConversationState, expected_version: int, request_id: str, *, commit: bool = True, precondition_check=None) -> Conversation:
+    conversation = _lock_conversation(session, conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="conversation not found")
     payload = {"state": state.value, "expected_version": expected_version}
@@ -265,6 +289,10 @@ def change_state(session: Session, conversation_id: int, actor: User, state: Con
         return conversation
     if conversation.version != expected_version:
         _reject(session, conversation, actor, "conversation.state_rejected", request_id, "conversation version conflict", payload, commit=commit)
+    _run_precondition_check(
+        session, conversation, precondition_check, actor,
+        "conversation.state_rejected", request_id, payload, commit=commit,
+    )
     try:
         assert_legal_transition(conversation, state)
     except ConversationValidationError as exc:
@@ -286,8 +314,8 @@ def change_state(session: Session, conversation_id: int, actor: User, state: Con
     return conversation
 
 
-def assign(session: Session, conversation_id: int, actor: User, responsible_id: int | None, expected_version: int, request_id: str, *, commit: bool = True) -> Conversation:
-    conversation = session.scalar(select(Conversation).where(Conversation.id == conversation_id).with_for_update())
+def assign(session: Session, conversation_id: int, actor: User, responsible_id: int | None, expected_version: int, request_id: str, *, commit: bool = True, precondition_check=None) -> Conversation:
+    conversation = _lock_conversation(session, conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="conversation not found")
     payload = {"responsible_id": responsible_id, "expected_version": expected_version}
@@ -295,6 +323,10 @@ def assign(session: Session, conversation_id: int, actor: User, responsible_id: 
         return conversation
     if conversation.version != expected_version:
         _reject(session, conversation, actor, "conversation.assignment_rejected", request_id, "conversation version conflict", payload, commit=commit)
+    _run_precondition_check(
+        session, conversation, precondition_check, actor,
+        "conversation.assignment_rejected", request_id, payload, commit=commit,
+    )
     try:
         validate_assignment(
             session,

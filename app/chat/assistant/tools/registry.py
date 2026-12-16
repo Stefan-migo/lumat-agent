@@ -1541,6 +1541,28 @@ def _conversation_write_actor(session, actor) -> User:
     return user
 
 
+def _conversation_approved_snapshot(execution_context) -> dict:
+    preconditions = execution_context.get("preconditions") if isinstance(execution_context, dict) else None
+    snapshot = preconditions.get("conversation") if isinstance(preconditions, dict) else None
+    if not isinstance(snapshot, dict) or type(snapshot.get("version")) is not int:
+        raise ToolValidationError("approval preconditions are required")
+    return snapshot
+
+
+def _conversation_precondition_check(approved_snapshot: dict):
+    """Revalidate the approved snapshot under the row lock, right before the write."""
+
+    def check(session, conversation):
+        from app.services import conversations
+
+        if _conversation_snapshot(session, conversation) != approved_snapshot:
+            raise conversations.ConversationValidationError(
+                "preconditions are no longer satisfied", status=409
+            )
+
+    return check
+
+
 def _conversation_command_id(request_id, operation_id) -> str:
     command_id = request_id if isinstance(request_id, str) and request_id else operation_id
     if not isinstance(command_id, str) or not command_id:
@@ -1549,12 +1571,13 @@ def _conversation_command_id(request_id, operation_id) -> str:
 
 
 def _set_conversation_state_tool(
-    session, args, *, actor=None, operation_id=None, request_id=None
+    session, args, *, actor=None, operation_id=None, request_id=None, execution_context=None
 ):
     from app.services import conversations
 
     actor_user = _conversation_write_actor(session, actor)
     command_id = _conversation_command_id(request_id, operation_id)
+    approved_snapshot = _conversation_approved_snapshot(execution_context)
     conversation = conversations.get_conversation(session, args.conversation_id)
     if conversation is None:
         raise ToolValidationError("conversation not found")
@@ -1565,9 +1588,10 @@ def _set_conversation_state_tool(
             conversation.id,
             actor_user,
             state,
-            conversation.version,
+            approved_snapshot["version"],
             command_id,
             commit=False,
+            precondition_check=_conversation_precondition_check(approved_snapshot),
         )
     except conversations.ConversationValidationError as exc:
         raise ToolValidationError(str(exc)) from exc
@@ -1578,12 +1602,13 @@ def _set_conversation_state_tool(
 
 
 def _assign_conversation_tool(
-    session, args, *, actor=None, operation_id=None, request_id=None
+    session, args, *, actor=None, operation_id=None, request_id=None, execution_context=None
 ):
     from app.services import conversations
 
     actor_user = _conversation_write_actor(session, actor)
     command_id = _conversation_command_id(request_id, operation_id)
+    approved_snapshot = _conversation_approved_snapshot(execution_context)
     conversation = conversations.get_conversation(session, args.conversation_id)
     if conversation is None:
         raise ToolValidationError("conversation not found")
@@ -1593,9 +1618,10 @@ def _assign_conversation_tool(
             conversation.id,
             actor_user,
             args.responsible_id,
-            conversation.version,
+            approved_snapshot["version"],
             command_id,
             commit=False,
+            precondition_check=_conversation_precondition_check(approved_snapshot),
         )
     except conversations.ConversationValidationError as exc:
         raise ToolValidationError(str(exc)) from exc
@@ -3219,6 +3245,9 @@ def execute_tool(
     ):
         raise ToolValidationError("approval does not match exact tool arguments")
     operation_id = approval_operation_id(approval) if approval else None
+    approved_context = (approval or {}).get("execution_context") if isinstance(approval, dict) else None
+    if not isinstance(approved_context, dict):
+        approved_context = current_context
     dispatch_context = {
         "actor": actor,
         "owner_id": owner_id,
@@ -3229,6 +3258,7 @@ def execute_tool(
         "project_id": project_id,
         "operation_id": operation_id,
         "request_id": operation_id,
+        "execution_context": approved_context,
         "_approval": project_approval,
     }
     handler_parameters = inspect.signature(definition.handler).parameters
