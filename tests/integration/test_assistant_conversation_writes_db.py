@@ -458,6 +458,54 @@ def test_stale_conversation_preconditions_reject_execution_without_effect(migrat
         ) == before_audits
 
 
+def test_reply_window_change_after_approval_is_stale_without_effect(migrated_db):
+    with SessionLocal() as session:
+        admin = _user(session, role="admin")
+        customer = _seed_customer(session)
+        conversation = _seed_conversation(
+            session, customer=customer, state=ConversationState.BOT
+        )
+        _seed_inbound(
+            session, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=2),
+        )
+        session.commit()
+
+        arguments = {"conversation_id": conversation.id, "state": "human"}
+        approval = _approve(session, "conversations.set_state", arguments, actor=admin)
+        assert approval["execution_context"]["preconditions"]["conversation"]["reply_window"]["open"] is True
+        stored_plan = {"tool": "conversations.set_state", "arguments": approval["arguments"]}
+
+        # A new inbound message moves the 24h window without touching the version.
+        _seed_inbound(session, conversation, created_at=datetime.now(timezone.utc))
+        session.commit()
+
+        current_inputs = execution_context_inputs(
+            session,
+            "conversations.set_state",
+            arguments,
+            actor=admin,
+            actor_role=admin.role.value,
+            scope=SCOPE,
+        )
+        current_context = {
+            "tool": "conversations.set_state",
+            "arguments": approval["arguments"],
+            **current_inputs,
+        }
+        assert validate_execution(stored_plan, approval, current_context=current_context) is False
+
+        with pytest.raises(
+            ToolValidationError, match="approval does not match exact tool arguments"
+        ):
+            _run(session, "conversations.set_state", arguments, approval, actor=admin)
+
+        row = session.get(Conversation, conversation.id)
+        assert row.state == ConversationState.BOT
+        assert row.version == 0
+        assert _audits(session, "conversation.state_changed", str(conversation.id)) == []
+
+
 def test_conversations_assign_by_admin_assigns_active_operator_and_audits(migrated_db):
     with SessionLocal() as session:
         admin = _user(session, role="admin")
