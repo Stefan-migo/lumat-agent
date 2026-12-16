@@ -719,28 +719,17 @@ def test_operational_history_projects_bounded_service_results(monkeypatch):
     result = tool.handler(SimpleNamespace(), tool.args_model(customer_id=7, limit=2))
 
     assert calls == [("cases", 7, 3), ("appointments", 7)]
-    assert list(result) == ["cases", "appointments", "has_more"]
-    assert set(result["cases"]) == {"fields", "rows"}
-    assert set(result["appointments"]) == {"fields", "rows"}
-    assert result["cases"]["fields"] == [
-        "id", "service", "priority", "status", "summary", "created_at",
-        "closed_at", "amount", "archived_at", "responsible_id",
-    ]
-    assert result["appointments"]["fields"] == [
-        "id", "service", "status", "starts_at", "ends_at", "local_start", "timezone",
-    ]
-    assert len(result["cases"]["rows"]) == len(result["appointments"]["rows"]) == 2
+    assert list(result) == ["cases", "appointments", "has_more"] and len(result["cases"]) == len(result["appointments"]) == 2
     assert result["has_more"] == {"cases": True, "appointments": True}
-    assert result["cases"]["rows"][0] == [
-        3, "repair", "high", "closed", "Completed",
-        "2025-01-01T00:00:00+00:00", None, 12.5,
-        "2025-01-03T00:00:00+00:00", 55,
-    ]
-    assert result["appointments"]["rows"][0] == [
-        4, "inspection", "completed",
-        "2025-01-02T00:00:00+00:00", "2025-01-02T01:00:00+00:00",
-        "2025-01-02T10:00", "America/Santiago",
-    ]
+    assert result["cases"][0] == {
+        "id": 3, "service": "repair", "priority": "high", "status": "closed", "summary": "Completed",
+        "created_at": "2025-01-01T00:00:00+00:00", "closed_at": None, "amount": 12.5,
+        "archived_at": "2025-01-03T00:00:00+00:00", "responsible_id": 55,
+    }
+    assert result["appointments"][0] == {
+        "id": 4, "service": "inspection", "status": "completed", "starts_at": "2025-01-02T00:00:00+00:00",
+        "ends_at": "2025-01-02T01:00:00+00:00", "local_start": "2025-01-02T10:00", "timezone": "America/Santiago",
+    }
     forbidden = {"customer_id", "name", "phone", "email", "address", "comuna", "consent",
                  "message_text", "media_url", "customer_notes", "internal"}
     serialized = json.dumps(result)

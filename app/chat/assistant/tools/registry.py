@@ -684,7 +684,8 @@ def _conversation_stamp(value):
 
 
 def _iso(value):
-    return value.isoformat() if value is not None else None
+    return value.isoformat() if isinstance(value, datetime) else value
+
 
 
 def _local_day_start(day: date, timezone_name: str) -> datetime:
@@ -976,79 +977,59 @@ def _merge_customer(session, args: CustomerMergeArgs):
     return {"survivor": _customer_projection(survivor), "moved": preview["moved"]}
 
 
-OPERATIONAL_HISTORY_SERVICE_PREVIEW_CHARS = 24
-OPERATIONAL_HISTORY_SUMMARY_PREVIEW_CHARS = 50
+OPERATIONAL_HISTORY_SERVICE_PREVIEW_CHARS = 16
+OPERATIONAL_HISTORY_SUMMARY_PREVIEW_CHARS = 24
 OPERATIONAL_HISTORY_STATUS_PREVIEW_CHARS = 16
 OPERATIONAL_HISTORY_PRIORITY_PREVIEW_CHARS = 12
-OPERATIONAL_HISTORY_TIMEZONE_PREVIEW_CHARS = 24
-OPERATIONAL_HISTORY_SECTION_LIMIT = 10
-OPERATIONAL_HISTORY_CASE_FIELDS = (
-    "id", "service", "priority", "status", "summary", "created_at",
-    "closed_at", "amount", "archived_at", "responsible_id",
-)
-OPERATIONAL_HISTORY_APPOINTMENT_FIELDS = (
-    "id", "service", "status", "starts_at", "ends_at", "local_start", "timezone",
-)
+OPERATIONAL_HISTORY_TIMEZONE_PREVIEW_CHARS = 16
+OPERATIONAL_HISTORY_SECTION_LIMIT = 8
 
 
 def _operational_history(session, args: OperationalHistoryArgs):
     fetched_cases = cases.list_cases_for_customer(session, args.customer_id, args.limit + 1)
     fetched_appointments = scheduling.list_for_customer(session, args.customer_id)
     section_limit = min(args.limit, OPERATIONAL_HISTORY_SECTION_LIMIT)
-    case_rows = fetched_cases[:section_limit]
-    appointment_rows = fetched_appointments[:section_limit]
+    case_rows, appointment_rows = fetched_cases[:section_limit], fetched_appointments[:section_limit]
+    cases_rows = [
+        {
+            "id": case.id,
+            "service": _preview_text(case.service, OPERATIONAL_HISTORY_SERVICE_PREVIEW_CHARS),
+            "priority": _preview_text(case.priority, OPERATIONAL_HISTORY_PRIORITY_PREVIEW_CHARS),
+            "status": _preview_text(case.status, OPERATIONAL_HISTORY_STATUS_PREVIEW_CHARS),
+            "summary": _preview_text(case.summary, OPERATIONAL_HISTORY_SUMMARY_PREVIEW_CHARS),
+            "created_at": _iso(case.created_at),
+            "closed_at": _iso(case.closed_at),
+            "amount": _amount(getattr(case, "amount", None)),
+            "archived_at": _iso(getattr(case, "archived_at", None)),
+            "responsible_id": getattr(case, "responsible_id", None),
+        }
+        for case in case_rows
+    ]
+    appointment_values = [
+        {
+            "id": appointment.id,
+            "service": _preview_text(getattr(appointment, "service", None), OPERATIONAL_HISTORY_SERVICE_PREVIEW_CHARS),
+            "status": _preview_text(
+                appointment.status.value
+                if isinstance(getattr(appointment, "status", None), Enum)
+                else getattr(appointment, "status", None),
+                OPERATIONAL_HISTORY_STATUS_PREVIEW_CHARS,
+            ),
+            "starts_at": _iso(getattr(appointment, "starts_at", None)),
+            "ends_at": _iso(getattr(appointment, "ends_at", None)),
+            "local_start": _iso(getattr(appointment, "local_start", None)),
+            "timezone": _preview_text(getattr(appointment, "timezone", None), OPERATIONAL_HISTORY_TIMEZONE_PREVIEW_CHARS),
+        }
+        for appointment in appointment_rows
+    ]
     return {
-        "cases": {
-            "fields": list(OPERATIONAL_HISTORY_CASE_FIELDS),
-            "rows": [
-                [
-                    case.id,
-                    _preview_text(case.service, OPERATIONAL_HISTORY_SERVICE_PREVIEW_CHARS),
-                    _preview_text(case.priority, OPERATIONAL_HISTORY_PRIORITY_PREVIEW_CHARS),
-                    _preview_text(case.status, OPERATIONAL_HISTORY_STATUS_PREVIEW_CHARS),
-                    _preview_text(case.summary, OPERATIONAL_HISTORY_SUMMARY_PREVIEW_CHARS),
-                    _iso(case.created_at),
-                    _iso(case.closed_at),
-                    _amount(getattr(case, "amount", None)),
-                    _iso(getattr(case, "archived_at", None)),
-                    getattr(case, "responsible_id", None),
-                ]
-                for case in case_rows
-            ],
-        },
-        "appointments": {
-            "fields": list(OPERATIONAL_HISTORY_APPOINTMENT_FIELDS),
-            "rows": [
-                [
-                    appointment.id,
-                    _preview_text(
-                        getattr(appointment, "service", None),
-                        OPERATIONAL_HISTORY_SERVICE_PREVIEW_CHARS,
-                    ),
-                    _preview_text(
-                        appointment.status.value
-                        if isinstance(getattr(appointment, "status", None), Enum)
-                        else getattr(appointment, "status", None),
-                        OPERATIONAL_HISTORY_STATUS_PREVIEW_CHARS,
-                    ),
-                    _iso(getattr(appointment, "starts_at", None)),
-                    _iso(getattr(appointment, "ends_at", None)),
-                    getattr(appointment, "local_start", None),
-                    _preview_text(
-                        getattr(appointment, "timezone", None),
-                        OPERATIONAL_HISTORY_TIMEZONE_PREVIEW_CHARS,
-                    ),
-                ]
-                for appointment in appointment_rows
-            ],
-        },
+        "cases": cases_rows,
+        "appointments": appointment_values,
         "has_more": {
             "cases": len(fetched_cases) > len(case_rows),
             "appointments": len(fetched_appointments) > len(appointment_rows),
         },
     }
-
-
 CASE_DETAIL_SUMMARY_LIMIT = 6000
 FAILED_MESSAGE_TEXT_PREVIEW_CHARS = 48
 FAILED_MESSAGE_ERROR_PREVIEW_CHARS = 30

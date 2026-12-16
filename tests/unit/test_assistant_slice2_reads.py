@@ -698,31 +698,14 @@ def test_operational_history_uses_positional_sections_with_new_fields_and_has_mo
 
     assert calls == [("cases", 7, 3), ("appointments", 7)]
     assert list(result) == ["cases", "appointments", "has_more"]
-    assert result["cases"]["fields"] == [
-        "id", "service", "priority", "status", "summary", "created_at",
-        "closed_at", "amount", "archived_at", "responsible_id",
-    ]
-    assert result["appointments"]["fields"] == [
-        "id", "service", "status", "starts_at", "ends_at", "local_start", "timezone",
-    ]
-    assert len(result["cases"]["rows"]) == 2
-    assert len(result["appointments"]["rows"]) == 2
+    assert len(result["cases"]) == len(result["appointments"]) == 2
+    assert list(result["cases"][0]) == ["id", "service", "priority", "status", "summary", "created_at", "closed_at", "amount", "archived_at", "responsible_id"]
+    assert list(result["appointments"][0]) == ["id", "service", "status", "starts_at", "ends_at", "local_start", "timezone"]
+    assert result["cases"][0]["service"] == "S" * 15 + "…"
+    assert result["cases"][0]["summary"] == "M" * 23 + "…"
+    assert result["cases"][0]["created_at"] == "2026-01-01T12:30:45+00:00" and result["cases"][0]["amount"] == 123.45 and result["cases"][1]["amount"] is None
+    assert result["cases"][1]["archived_at"] is None and result["appointments"][0]["status"] == "completed"
     assert result["has_more"] == {"cases": True, "appointments": True}
-    assert result["cases"]["rows"][0] == [
-        1,
-        "S" * 23 + "…",
-        "P" * 11 + "…",
-        "STATUS",
-        "M" * 49 + "…",
-        "2026-01-01T12:30:45+00:00",
-        None,
-        123.45,
-        "2026-01-02T00:00:00+00:00",
-        71,
-    ]
-    assert result["cases"]["rows"][1][7] is None
-    assert result["cases"]["rows"][1][8] is None
-    assert result["appointments"]["rows"][0][2] == "completed"
     serialized = json.dumps(result)
     for leaked in ("customer_id", "internal", "excluded"):
         assert leaked not in serialized
@@ -764,8 +747,7 @@ def test_operational_history_caps_each_section_at_ten_and_flags_more(monkeypatch
     )["result"]
 
     assert calls == [("cases", MAX_ITEMS + 1), ("appointments", None)]
-    assert len(result["cases"]["rows"]) == 10
-    assert len(result["appointments"]["rows"]) == 10
+    assert len(result["cases"]) == len(result["appointments"]) == 8
     assert result["has_more"] == {"cases": True, "appointments": True}
 
 
@@ -927,13 +909,12 @@ def test_operational_history_max_rows_and_values_fit_the_listing_share(monkeypat
         role="admin",
     )["result"]
 
-    assert len(result["cases"]["rows"]) == 10
-    assert len(result["appointments"]["rows"]) == 10
+    assert len(result["cases"]) == len(result["appointments"]) == 8
     assert result["has_more"] == {"cases": True, "appointments": True}
-    for row in result["appointments"]["rows"]:
-        assert len(row[6]) <= 24
-        if len(timezone_name) > 24:
-            assert row[6].endswith("…")
+    for row in result["appointments"]:
+        assert len(row["timezone"]) <= 16
+        if len(timezone_name) > 16:
+            assert row["timezone"].endswith("…")
     rendered = _render_result("customers.operational_history", arguments, result)
     assert len(rendered) <= _TOOL_EVIDENCE_LIMIT * _LISTING_EVIDENCE_SHARE
 

@@ -491,7 +491,6 @@ def test_operational_history_listing_at_limit_stays_within_the_listing_share(mon
         role="admin",
     )["result"]
 
-    assert len(result["cases"]["rows"]) == 10
-    assert len(result["appointments"]["rows"]) == 10
+    assert len(result["cases"]) == len(result["appointments"]) == 8
     assert result["has_more"] == {"cases": True, "appointments": True}
     assert len(_one_result("customers.operational_history", result)) <= _TOOL_EVIDENCE_LIMIT * _LISTING_EVIDENCE_SHARE

@@ -127,16 +127,16 @@ use the exact argument shape the catalog gives you.
   data. It is a candidate for the MCP catalog in a later slice, not part of it today; eligibility
   is revalidated when a later write executes. It is not `operators.list`.
 - `conversations.transcript` remains the bounded message/event transcript for one conversation.
-- `customers.operational_history` returns nested positional sections:
-  `{"cases": {"fields": [...], "rows": [[...]]}, "appointments": {"fields": [...],
-  "rows": [[...]]}, "has_more": {"cases": bool, "appointments": bool}}`. Case fields are
-  `id, service, priority, status, summary, created_at, closed_at, amount, archived_at,
-  responsible_id`; appointment fields are `id, service, status, starts_at, ends_at, local_start,
-  timezone`. Free text is explicitly previewed (`service` 24, `priority` 12, `status` 16,
-  `summary` 50, `timezone` 24, `…` on truncation), `amount` is numeric, timestamps are ISO, each section is
-  capped at 10 rows, and `has_more` flags anything beyond the returned section (including a
-  service extra row or a limit above ten). Excluded: `customer_id`, `bundle`, `simulated` and
-  other internal columns. Listing budget is 5,400 characters.
+- `customers.operational_history` keeps its object-per-row sections and adds
+  `{"cases": [{...}], "appointments": [{...}], "has_more": {"cases": bool, "appointments": bool}}`.
+  Case fields are `id, service, priority, status, summary, created_at, closed_at, amount,
+  archived_at, responsible_id`; appointment fields are `id, service, status, starts_at, ends_at,
+  local_start, timezone`. Free text is explicitly previewed (`service` 16, `priority` 12,
+  `status` 16, `summary` 24, `timezone` 16, `…` on truncation), `amount` is numeric, timestamps
+  are ISO, each section is capped at 8 rows, and `has_more` flags anything
+  beyond the returned rows (including a service extra row or a limit above eight). Excluded:
+  `customer_id`, `bundle`, `simulated` and other internal columns. Listing budget is 5,400
+  characters.
 - `cases.list` returns `{"fields": [...], "rows": [[...]]}` with exactly these columns:
   `id, customer_id, conversation_id, service, summary, status, priority, emergency,
   responsible_id, created_at, closed_at`. `service` (30), `summary` (40), `status` (16) and
