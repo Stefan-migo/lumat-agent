@@ -497,6 +497,7 @@ def reschedule(session: Session, appointment: Appointment, *, local_date: date, 
         raise ValueError("only booked appointments can be rescheduled")
     starts, ends = _validate_slot(session, customer_id=appointment.customer_id, technician_id=technician_id, local_date=local_date, local_time=local_time, timezone_name=timezone_name, duration_minutes=duration_minutes, exclude_appointment_id=appointment.id)
     previous = appointment.status
+    previous_starts_at = appointment.starts_at
     from_start = appointment.local_start.isoformat()
     from_technician_id = appointment.technician_id
     appointment.local_start = datetime.combine(local_date, local_time)
@@ -531,9 +532,14 @@ def reschedule(session: Session, appointment: Appointment, *, local_date: date, 
         },
         dedupe_key=dedupe_key,
     )
-    cancel_stale_reminder_operations(
-        session, appointment.id, reason="Appointment rescheduled before reminder was sent"
-    )
+    if appointment.starts_at != previous_starts_at:
+        # Only a new start time makes a pending reminder stale; a same-time
+        # reschedule (for example a technician-only change) keeps the same
+        # occurrence, whose reminder event is already emitted, so the pending
+        # reminder must survive.
+        cancel_stale_reminder_operations(
+            session, appointment.id, reason="Appointment rescheduled before reminder was sent"
+        )
     notify_admins(session, title="Visita reagendada", content=f"Se actualizó la fecha de la visita de {appointment.service}.", source="appointment", event="visits.rescheduled", source_id=appointment.id, dedupe_key=dedupe_key, recipient_user_ids=[appointment.technician_id], destination_entity="appointment", destination_id=appointment.id)
     return appointment
 

@@ -575,3 +575,33 @@ def test_reschedule_cancels_pending_reminder_operations_only(migrated_db):
         assert "resched" in reminder_operation.error.lower()
         assert sending.status == "sending"
         assert unrelated.status == "pending"
+
+
+def test_same_time_technician_reschedule_keeps_pending_reminder(migrated_db):
+    """A reschedule that keeps the start time must not drop the pending reminder.
+
+    The reminder event is keyed by the visit's start time; a same-time change
+    (for example reassigning the technician) cannot re-emit it, so cancelling
+    the pending operation would lose the customer's 24 h reminder.
+    """
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        _install_reminder(session, now - timedelta(days=3))
+        starts_at = (now + timedelta(hours=20)).replace(microsecond=0)
+        appointment, _, technician = _booked_visit(
+            session, starts_at=starts_at, created_at=now - timedelta(days=2)
+        )
+        _, reminder_operation = _pending_reminder_operation(session, appointment)
+        other = User(username=f"t2-tech2-{uuid4().hex[:8]}", password_hash="x", role=UserRole.TECNICO)
+        session.add(other)
+        session.flush()
+        assert other.id != technician.id
+
+        scheduling.reschedule(
+            session, appointment, local_date=starts_at.date(),
+            local_time=starts_at.timetz().replace(tzinfo=None),
+            timezone_name="UTC", duration_minutes=60, technician_id=other.id, actor="test",
+        )
+        session.flush()
+
+        assert reminder_operation.status in ("pending", "retryable")
