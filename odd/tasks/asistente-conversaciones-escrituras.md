@@ -1,0 +1,228 @@
+# Asistente — Slice 4: Control de Conversaciones
+
+Dos escrituras nuevas del asistente sobre Conversaciones (`conversations.set_state`,
+`conversations.assign`) que requieren aprobación exacta del owner (APPROVED_WRITE), con contexto de
+ejecución confiable calculado server-side, precondiciones server-side y revalidación de elegibilidad
+al ejecutar con las reglas de dominio (2.2). Extiende el plan maestro aprobado en
+`odd/tasks/asistente-lecturas.md` (Log L1: decisiones D1/D3/D4/D5/D7, puntos 2.1–2.5, alcance, orden
+de slices y §4 control de alcance) y reutiliza los fundamentos del Slice 1
+(`odd/tasks/asistente-fundamentos.md`), los servicios del Slice 2
+(`odd/tasks/asistente-lecturas-operativas.md`) y el patrón del Slice 3
+(`odd/tasks/asistente-escrituras-casos.md`). Sin changes de esquema, sin cambios de permisos
+globales, sin tocar contratos del panel, sin MCP, sin `customers.*` y sin mensajería (Slice 5).
+
+## Specs
+
+### S1 — Dos escrituras de Conversaciones con APPROVED_WRITE
+
+> "# 3. Alcance funcional definitivo
+>
+> ...
+>
+> ## Escrituras de Conversaciones
+>
+> - conversations.set_state
+> - conversations.assign"
+
+> "Todas las escrituras requieren APPROVED_WRITE."
+
+> "Ninguna escritura se incorpora al MCP."
+
+> "Las dos herramientas de mensajería son opt_in y external_io=True."
+
+Las dos escrituras se registran como tools del asistente no read-only, con la clasificación de
+aprobación APPROVED_WRITE del Slice 1: toda ejecución exige una aprobación exacta del owner cuyo
+contexto de ejecución confiable (`preconditions`, `effects`, `recipient` cuando corresponda) se
+calcula server-side en la preparación con el actor resuelto por el servidor y el argumento
+`operation_id` provisto por la plataforma, jamás por el modelo. Los `args_model` no aceptan
+identidad, `role`, `owner_id`, `request_id`, `operation_id` ni precondiciones/contexto: el servidor
+los inyecta. Al ejecutar se revalidan las precondiciones server-side y una ejecución con contexto
+cambiado se rechaza como obsoleta (409 / `ApprovalStaleError` del Slice 1) sin efectos. La
+aprobación se consume exactamente una vez: un replay de una aprobación ya consumida devuelve el
+resultado registrado sin re-ejecutar el efecto ni auditar dos veces; ninguna de las dos escrituras
+es `external_io` y no se auto-reintenta. Ninguna escritura entra al catálogo MCP (sigue
+exclusivamente de lectura, 17 herramientas). `conversations.set_state` y `conversations.assign`
+son las dos únicas escrituras nuevas de este slice; las herramientas de mensajería
+(`conversations.reply`, `conversations.retry_message`) pertenecen al Slice 5 y NO se implementan
+acá.
+
+### S2 — Elegibilidad del responsable de conversaciones (2.2)
+
+> "## 2.2 Reemplazar operators.list por users.assignable
+>
+> ...
+>
+> Comportamiento:
+>
+> domain="conversations":
+> - Únicamente operadores activos elegibles para conversaciones.
+> - Respetar también las restricciones del actor autenticado.
+> - Un operador no debe recibir candidatos que no pueda asignar.
+>
+> ...
+>
+> - No aceptar role como argumento para determinar la identidad del actor.
+> - El servidor determina los roles elegibles según el dominio.
+> - No ampliar permisos mediante la herramienta.
+> - Revalidar elegibilidad al ejecutar la escritura.
+> - Resolver ambigüedades de nombres antes de proponer una asignación."
+
+La elegibilidad del responsable de `conversations.assign` se revalida al ejecutar la escritura con
+las reglas de dominio ya reutilizadas por `users.list_assignable_users` (Slice 2) y
+`users.eligible_responsible_user(domain="conversations", actor=...)` (Slice 3):
+`ASSIGNABLE_ROLES_BY_DOMAIN` — para `conversations` sólo operadores activos; y restricciones del
+actor: un operador no admin sólo puede asignarse a sí mismo. El actor proviene del servidor; el
+modelo nunca determina su rol. La propuesta de aprobación y la ejecución aplican la misma regla:
+un responsable que dejó de ser elegible entre la aprobación y la ejecución se rechaza sin efectos.
+La ejecución no amplía permisos: un actor que no puede asignar a ese responsable no obtiene el
+efecto. El dominio expone la regla reutilizable (sin listas de roles duplicadas en el handler).
+
+### S3 — Vocabulario de estados y precondiciones server-side (D1, D7, D5)
+
+> "## D1 — Validaciones canónicas y servicios compartidos
+>
+> Aplicar inicialmente las restricciones de vocabulario de estados, prioridades y responsables a las herramientas del asistente.
+>
+> - Centralizar las reglas reutilizables en el dominio.
+> - No duplicar lógica de negocio en los handlers.
+> - Preservar el contrato HTTP y comportamiento actual del panel.
+> - No modificar silenciosamente los valores admitidos por el panel.
+> - Mantener compatibilidad de lectura con registros históricos.
+> - Registrar la homologación de validaciones del panel como una mejora independiente.
+>
+> La centralización de reglas no implica activar restricciones nuevas sobre todos los consumidores existentes."
+
+> "## D7 — Estados frente a operaciones de negocio
+>
+> Mantener la distinción entre modificar un estado y ejecutar una operación de dominio.
+>
+> ...
+>
+> No introducir restricciones globales nuevas sobre combinaciones que actualmente admite el panel.
+>
+> Las descripciones de herramientas, instrucciones del asistente y propuestas de aprobación deben explicar claramente estas diferencias."
+
+> "## D5 — Retry del panel
+>
+> La regla de producto deseada es que los reintentos respeten el estado HUMAN y la ventana de atención de 24 horas.
+>
+> En esta iniciativa:
+>
+> - Exigir ambas condiciones para el asistente.
+> - Reutilizar la lógica compartida de validación.
+> - Mantener el comportamiento existente del panel mediante una política explícita, sin modificar silenciosamente su contrato.
+> - Registrar la homologación del retry del panel como una corrección independiente.
+> - No retirar la capacidad multimedia existente del panel.
+>
+> El asistente solamente podrá reintentar mensajes de texto elegibles."
+
+Las reglas de vocabulario de estados de conversación y de elegibilidad de responsable viven en el
+dominio (reutilizadas por los handlers, sin duplicar la lista en el handler) y reflejan los valores
+que el dominio y el panel admiten hoy (misma disciplina que Slice 3 S1): no se activa ninguna
+restricción nueva sobre otros consumidores y el contrato HTTP del panel queda idéntico, verificado
+con prueba diferencial contra el código base. Los registros históricos con valores fuera del
+vocabulario siguen siendo legibles sin normalizarlos. `conversations.set_state` aplica la semántica
+de los servicios de conversaciones ya existentes con `commit=False` para el boundary transaccional
+del Slice 1 (no simula operaciones de dominio que no existen ni ejecuta envíos). Las precondiciones
+server-side de ambas escrituras (`conversations.set_state`, `conversations.assign`) incluyen la
+versión, el estado y la ventana de atención/reply window de la conversación, tal como los expone
+`conversations.get` del Slice 2 (`version`, `responsible_id`, `reply_window`); se congelan en el
+contexto de ejecución confiable al preparar la propuesta y se revalidan al ejecutar, con rechazo
+obsoleto (409) sin efectos cuando cambiaron. Cada escritura audita con el contrato de auditoría
+existente del proyecto, con el actor resuelto por el servidor, y devuelve una proyección explícita
+acotada de la conversación resultante (sin entidades ORM ni columnas futuras automáticas). El texto
+de las propuestas de aprobación describe el efecto exacto (precondiciones y campos afectados).
+
+### S4 — Control de alcance (§4) y exclusiones de Slice 5
+
+> "# 4. Control de alcance
+>
+> Mantener los siete slices definidos anteriormente.
+>
+> Evitar refactorizaciones laterales que no sean necesarias para garantizar las invariantes de esta iniciativa.
+>
+> En particular:
+>
+> - No migrar automáticamente todas las herramientas customers.* a un nuevo contrato de auditoría dentro del Slice 1.
+> - No modificar permisos globales.
+> - No introducir cambios de esquema sin necesidad verificada.
+> - No modificar silenciosamente contratos existentes del panel.
+> - No implementar las mejoras independientes del panel dentro de estos slices.
+> - No incorporar nuevas herramientas fuera del alcance aprobado.
+> - No realizar operaciones reales contra Meta ni producción.
+>
+> Registrar las mejoras independientes identificadas para retomarlas posteriormente, sin bloquear el desarrollo autorizado."
+
+> "# 5. Estrategia de implementación
+>
+> ...
+>
+> Slice 4 — Control de Conversaciones.
+>
+> Slice 5 — Mensajería externa."
+
+Este slice implementa únicamente `conversations.set_state` y `conversations.assign`. Quedan fuera de
+alcance (Slice 5 o posterior): `conversations.reply`, `conversations.retry_message` (mensajería
+`opt_in` con `external_io=True`), la garantía de destinatario exacto aprobado (2.1), la homologación
+de validaciones del panel (D1) y la homologación del retry del panel (D5); D3 (montos CLP) no aplica
+a estas dos herramientas; 2.3 (disciplina histórica de `evaluation_started_by`/`ack_by`) ya quedó
+resuelta en el Slice 3 y no se introduce migración alguna. No se tocan `customers.*`, no se cambian
+permisos globales, no hay cambios de esquema, no se modifican contratos del panel, no se agregan
+tools fuera del alcance aprobado y no se ejecutan operaciones reales contra Meta ni producción.
+
+### S5 — Registro, permisos, pruebas pinneadas y documentación
+
+Al sumar las dos escrituras se actualizan, en la misma unidad de trabajo que corresponda:
+`TOOL_REGISTRY`, `ROLE_TOOL_ALLOWLIST` (escrituras de Conversaciones: admin y operador; nunca
+técnico; sin cambios de permisos globales de otras tools), `agent/registry.yaml` (whitelist del
+asistente; nunca técnico), `ARGUMENT_FIXTURES` de `scripts/probe_assistant_tools.py`,
+`_CANONICAL_ARGUMENT_SAMPLES` de `tests/unit/test_assistant_approval_decision.py` (toda tool no
+read-only la requiere), las tablas pinneadas de `tests/unit/test_tool_tiers.py`
+(`DEFAULT_TOOLS`/`EXPECTED_APPROVAL_TABLE`), `tests/unit/test_effective_config.py`,
+`tests/unit/test_assistant_tool_roles.py` (TECNICO explícito), `tests/functional/test_api_assistant_capabilities.py`,
+`tests/unit/test_assistant_tool_loop.py`, `tests/unit/test_probe_tool_fixtures.py`,
+`tests/integration/test_mcp_catalog.py` (catálogo MCP fijo en 17, sin cambios),
+`tests/integration/test_assistant_slice1_verifier_probes.py` (los handlers pueden declarar `actor`;
+los `args_model` siguen sin aceptar identidad ni contexto, y los handlers sin
+`expected_version`/preconditions en firma) y `agent/skills/assistant/tools.md` (semántica de cada
+escritura, vocabulario de estados, elegibilidad de responsable, precondiciones, ausencia de
+mensajería en este slice). Las respuestas de escritura son proyecciones explícitas y no truncan en
+silencio. Mejoras independientes registradas (no implementadas acá): homologación de validaciones
+del panel (D1) y homologación del retry del panel (D5).
+
+## Tasks
+
+T1 | S1-S5 | abrir ficha del Slice 4 con specs verbatim del owner y consentimiento de worktree | pendiente
+T2 | S2, S3 | dominio: elegibilidad de responsable conversations y vocabulario de estados/precondiciones + tests RED→GREEN | pendiente
+T3 | S1 | providers de contexto de ejecución y aprobación APPROVED_WRITE de las dos escrituras | pendiente
+T4 | S1, S2 | handlers, args models, registro/allowlist y tests de las dos tools | pendiente
+T5 | S3, S5 | docs (tools.md, instrucciones del asistente, propuestas), tests pinneados y probes | pendiente
+T6 | S4, S5 | verify independiente, suite full, native review RDD y cierre | pendiente
+
+## Log
+
+L1: "Handoff — Slice 4 (asistente Lumat: Control de Conversaciones)
+
+Estado del repo (16-12-2026): origin/main = c18ad89e4717546f09598d5b0000a9a93d858455 (merge PR #979, Slice 3 mergeado, checks test/panel/GitGuardian verdes; también mergeados automatizaciones-observabilidad y ciclo-seguro: migraciones hasta 083). Sin rama ni worktree del Slice 3 (limpiados). main local sigue en 81e1c9af6 con cambios preexistentes sin resolver (.agents/skills/component-adapter/SKILL.md, design-agent-lead/SKILL.md modificadas; odd/tasks/lumat-mcp.md sin trackear) — no tocar. Worktrees remanentes ajenos: ../lumat-agent-odd-baseline-antes, ../lumat-agent-odd-lumat-mcp, ../lumat-agent-odd-automatizaciones-destinatarios. RDD (review mode) encendido (global). No crear worktrees sin consentimiento.
+
+Documentos fuente: plan maestro completo (decisiones D1/D3/D4/D5/D7, 2.1–2.5, alcance, orden de slices) en Log L1 de odd/tasks/asistente-lecturas.md (en origin/main; mensaje del owner citado verbatim). Fichas cerradas: odd/tasks/asistente-fundamentos.md (Slice 1, L1–L8), odd/tasks/asistente-lecturas-operativas.md (Slice 2, L1–L11), odd/tasks/asistente-escrituras-casos.md (Slice 3, L1–L8: incluye corrección R3-001 y advisories R2-001, R2-002, R2-003, R4-001). Leé L1 de asistente-lecturas.md y L6–L8 de la ficha del Slice 3 antes de redactar la ficha del Slice 4.
+
+Qué sigue — Slice 4: Control de Conversaciones. Según el owner (§3 alcance funcional): conversations.set_state, conversations.assign.
+Todas las escrituras requieren APPROVED_WRITE (aprobación exacta del owner, contexto de ejecución confiable de Slice 1 con preconditions/effects/recipient, operation_id=request id, precondiciones server-side, replay sin re-ejecutar; nunca MCP).
+Relevante: 2.2 users.assignable → revalidar elegibilidad al ejecutar con reglas de dominio: conversations sólo operadores activos; un operador no admin sólo puede asignarse a sí mismo → users.eligible_responsible_user(domain="conversations", actor=...), ASSIGNABLE_ROLES_BY_DOMAIN; conversations.get del Slice 2 ya expone version, responsible_id y reply_window (precondiciones: versión, estado, ventana); servicios conversations del Slice 1 con commit=False para el boundary (_reject/change_state/assign); D5 (retry) y mensajería (conversations.reply/retry_message, external_io=True, opt_in) son Slice 5, no Slice 4; control de alcance §4 (no cambios de esquema, no permisos globales nuevos, no panel, no customers.*).
+
+Fundamentos disponibles:
+- Slice 1: execute_tool resuelve actor: User una vez y lo entrega por firma declarada del handler (actor/operation_id/request_id); approval.py con EXECUTION_CONTEXT_PROVIDERS[tool](session, arguments, *, actor, scope) -> {preconditions, effects, recipient}, issue_approval(context=...), approve_plan con UPDATE condicional + ApprovalStaleError (409), validate_execution(current_context=...), replay de consumidas, external_io no auto-reintenta; conversations._reject/change_state/assign aceptan commit=False.
+- Slice 2: conversations.get_conversation/reply_window/latest_inbound_times/reply_window_open_by_conversation/assistant_retry_eligible/list_failed_messages, users.list_assignable_users, presupuestos listado 5.400 / detalle 10.200, helpers de registry _iso, _amount, _preview_text, _ExplicitProjection.
+- Slice 3 (en origin/main): cases.py con vocabulario canónico/guardas/set_case_priority/validate_actor_identifier; users.eligible_responsible_user; registry con _case_detail_projection, _require_case_write_actor, seis providers registrados con EXECUTION_CONTEXT_PROVIDERS.update al final de registry.py, handlers con actor por firma, guardas de dominio, extra=forbid sin identidad/contexto y CaseUpdateArgs.model_dump con exclude_unset para preservar omitido vs null a través de canonical_arguments/aprobación.
+Tests pinneados al sumar tools: TOOL_REGISTRY, ROLE_TOOL_ALLOWLIST, agent/registry.yaml (whitelist assistant; nunca tecnico), ARGUMENT_FIXTURES en scripts/probe_assistant_tools.py, _CANONICAL_ARGUMENT_SAMPLES en tests/unit/test_assistant_approval_decision.py (toda tool no-read-only), tests/unit/test_tool_tiers.py (DEFAULT_TOOLS/EXPECTED_APPROVAL_TABLE), test_effective_config.py ALL_TOOLS, test_assistant_tool_roles.py (ROLE_TOOL_EXPECTATIONS; TECNICO explícito), tests/functional/test_api_assistant_capabilities.py, test_assistant_tool_loop.py, test_probe_tool_fixtures.py, tests/integration/test_mcp_catalog.py (catálogo fijo en 17), agent/skills/assistant/tools.md; tests/integration/test_assistant_slice1_verifier_probes.py prohíbe identidad/contexto en args_model y expected_version/preconditions en handlers.
+Lecciones de los Slices 2–3: no cambiar la forma de respuestas existentes (R3-001 CRITICAL del Slice 2); TDD RED→GREEN; docs y tests junto al comportamiento; medir presupuestos con filas y valores máximos.
+
+Cómo trabajar acá (reglas y gotchas):
+AGENTS.md: ficha ODD odd/tasks/<feature>.md + worktree sibling con consentimiento explícito por feature antes de `rapso worktree create <slug> --yes` (ramifica desde origin/main; sugerencia slug asistente-conversaciones-escrituras → ../lumat-agent-odd-asistente-conversaciones-escrituras, rama odd/asistente-conversaciones-escrituras). Commits convencionales por unidad con tests/docs, sin Co-Authored-By.
+Entorno: worktree nuevo → ln -sfn /home/stefan/repos/lumat-agent/.venv <worktree>/.venv. DB de test: eval "$(../lumat-agent/infra/test-db.sh env)" — la DB de test es COMPARTIDA entre worktrees del mismo clone: UNA sola suite por vez globalmente (otra suite concurrente trunca tablas y contamina); si otra rama aplicó migraciones extra, resetear schema public y re-aplicar db/migrate.sh de la rama. Correr .venv/bin/python -m pytest -p no:warnings <paths> (pyproject ya trae -q; juzgar por exit code). Full: .venv/bin/python -m pytest tests/ -p no:warnings en background redirigido a archivo (~15–17 min; stalls conocidos: test_seed_dev y test lento tests/functional/test_golden_threads.py ~80s que puede rozar el timeout de 120s bajo carga).
+Verify independiente con gentle-ai-verify (declarar Risk: item 3 si se tocan servicios compartidos). Native review RDD al final: gentle_review assess con escalate → gentle_review_run con workspaceRoot del worktree y baseRef EXPLÍCITO del commit base real (no origin/main si avanzó: el diff contra origin/main puede mezclar merges ajenos), committedOnly: true; si hay corrección, capturar plan con gentle_review_capture (correctionLines en diff lines) y reanudar gentle_review_run + lineageId. Push/PR/merge requieren autorización del owner (PR rama odd/<slug>, sin labels, cuerpo Summary / Risk / Verification / Notes; antes del PR integrar origin/main en la rama, correr bash scripts/test.sh shape origin/main y full sobre el árbol combinado; merge commit, luego borrar rama y worktree). CI puede fallar por Docker Hub toomanyrequests en Initialize containers → gh run rerun --failed con reintentos.
+Memoria Engram: 7474 (odd/asistente-escrituras-casos/tasks, Slice 3 actualizado), 7476 (assistant/slice-4-handoff), 7470 (odd/asistente-lecturas-operativas/tasks, Slice 2), 7459 (odd/asistente-fundamentos/tasks, Slice 1), 7458 (odd/asistente-lecturas/tasks, Slice 0), 7455 (assistant/conversaciones-casos-spec-refinement), 7453 (odd/clientes-ciclo/tasks).
+Primer paso del nuevo chat: git fetch y verificar origin/main = c18ad89e4; leer L1 de odd/tasks/asistente-lecturas.md y L1–L8 de odd/tasks/asistente-escrituras-casos.md; pedir consentimiento para crear el worktree del Slice 4; redactar la ficha citando verbatim las decisiones del owner (D1, D3, D5 fuera de alcance, 2.2, 2.3 y §4 control de alcance); arrancar TDD por las validaciones de dominio (elegibilidad del responsable, precondiciones de versión/estado/ventana) y la aprobación/contexto de conversations.set_state y conversations.assign."
+
+L2: Consentimiento de worktree Slice 4 (16-12-2026): "Sí, crear worktree y ejecutar Slice 4" — worktree ../lumat-agent-odd-asistente-conversaciones-escrituras, rama odd/asistente-conversaciones-escrituras, base origin/main c18ad89e4717546f09598d5b0000a9a93d858455. Plan maestro leído en L1 de odd/tasks/asistente-lecturas.md (secciones 1, 2.1–2.5, 3, 4, 5 y 6) y ficha completa del Slice 3 (L1–L8). Graph Check ejecutado en el worktree (graphify query sobre conversations change_state assign _reject state vocabulary panel routes conversations; graphify-out del worktree es el del baseline y se refresca al cierre de la sesión).
