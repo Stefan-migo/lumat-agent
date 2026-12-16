@@ -1,0 +1,258 @@
+# Asistente — Slice 3: escrituras de Casos
+
+Seis escrituras nuevas del asistente sobre Casos (`cases.create`, `cases.update`, `cases.archive`,
+`cases.unarchive`, `cases.ack`, `cases.start_evaluation`) que requieren aprobación exacta del owner
+(APPROVED_WRITE), con vocabulario canónico de dominio (D1), montos CLP (D3) y separación explícita
+entre estados y operaciones de negocio (D7). Extiende el plan maestro aprobado en
+`odd/tasks/asistente-lecturas.md` (Log L1: decisiones D1/D3/D4/D5/D7, puntos 2.1–2.5, alcance y
+orden de slices) y reutiliza los fundamentos del Slice 1 (`odd/tasks/asistente-fundamentos.md`) y
+los servicios del Slice 2 (`odd/tasks/asistente-lecturas-operativas.md`). Sin changes de esquema,
+sin cambios de permisos globales, sin tocar contratos del panel, sin MCP y sin tocar `customers.*`.
+
+## Specs
+
+### S1 — Validaciones canónicas de dominio (D1)
+
+> "## D1 — Validaciones canónicas y servicios compartidos
+>
+> Aplicar inicialmente las restricciones de vocabulario de estados, prioridades y responsables a las herramientas del asistente.
+>
+> - Centralizar las reglas reutilizables en el dominio.
+> - No duplicar lógica de negocio en los handlers.
+> - Preservar el contrato HTTP y comportamiento actual del panel.
+> - No modificar silenciosamente los valores admitidos por el panel.
+> - Mantener compatibilidad de lectura con registros históricos.
+> - Registrar la homologación de validaciones del panel como una mejora independiente.
+>
+> La centralización de reglas no implica activar restricciones nuevas sobre todos los consumidores existentes."
+
+Las reglas de vocabulario de estados, prioridades y responsables de Casos viven en un único módulo
+de dominio y las consumen los handlers del asistente (sin duplicar la lista en el handler). El
+vocabulario canónico refleja los valores que el dominio y el panel admiten hoy para Casos; no se
+activa ninguna restricción nueva sobre otros consumidores (panel, servicios internos) y el contrato
+HTTP del panel queda idéntico, verificado con prueba diferencial contra el código base. Los
+registros históricos con valores fuera del vocabulario canónico siguen siendo legibles y
+devolviéndose tal cual (sin normalizarlos ni rechazarlos al leerlos). Los valores canónicos y su
+origen se documentan en la ficha (Log) y en `agent/skills/assistant/tools.md`. La homologación de
+las validaciones del panel queda registrada como mejora independiente en el Log, sin implementarse
+en este slice.
+
+### S2 — Montos en CLP para las escrituras del asistente (D3)
+
+> "## D3 — Montos
+>
+> Para las escrituras del asistente, amount representa pesos chilenos (CLP).
+>
+> Reglas:
+>
+> - Entero mayor o igual a cero.
+> - Sin decimales.
+> - Sin negativos.
+> - Rechazar valores no finitos.
+> - Rechazar booleanos y conversiones ambiguas.
+> - No introducir un techo comercial arbitrario de 1.000.000.000 CLP.
+> - Respetar los límites técnicos reales de almacenamiento y representación.
+> - No redondear ni truncar silenciosamente valores inválidos.
+>
+> Preservar la semántica:
+>
+> - Campo omitido: mantener monto existente.
+> - amount=null: eliminar monto.
+> - amount=0: establecer monto cero.
+>
+> No modificar los montos históricos ni introducir restricciones nuevas en el panel dentro de esta iniciativa."
+
+La validación de `amount` para las escrituras del asistente acepta únicamente enteros ≥ 0 dentro de
+los límites reales de la columna (sin techo comercial arbitrario), rechaza decimales, negativos,
+no finitos, booleanos, strings u otras conversiones ambiguas, y nunca redondea ni trunca en
+silencio: un valor inválido es un error de tool explícito. En `cases.update`, `amount` omitido
+conserva el monto existente, `amount=null` lo elimina y `amount=0` fija cero (la distinción
+omitido/null/0 sobrevive al modelo de argumentos y a la ejecución). En `cases.create`,
+`amount` omitido o `null` deja el monto sin valor y `amount=0` guarda cero. Los montos históricos no
+se tocan y el panel no recibe restricciones nuevas.
+
+### S3 — Estados frente a operaciones de negocio (D7)
+
+> "## D7 — Estados frente a operaciones de negocio
+>
+> Mantener la distinción entre modificar un estado y ejecutar una operación de dominio.
+>
+> - cases.update(status="en_evaluacion") modifica únicamente el estado según el comportamiento actual del servicio.
+> - cases.start_evaluation inicia formalmente la evaluación, registra actor y fecha, audita y recalcula el estado del cliente.
+> - cases.update(status="escalado") no ejecuta un handoff real.
+> - Cambiar priority a urgente no activa una emergencia.
+>
+> No introducir restricciones globales nuevas sobre combinaciones que actualmente admite el panel.
+>
+> Las descripciones de herramientas, instrucciones del asistente y propuestas de aprobación deben explicar claramente estas diferencias.
+>
+> Ejemplos:
+>
+> - "Iniciá la evaluación del caso" → cases.start_evaluation.
+> - "Cambiá el estado del caso a en evaluación" → cases.update.
+> - "Derivá el caso a un operador" → no simular una derivación mediante un simple cambio de estado.
+>
+> Si una intención requiere una operación de negocio que todavía no existe, informar la limitación en lugar de simular su ejecución.
+>
+> No incorporar una herramienta de handoff en esta iniciativa."
+
+`cases.update` sólo cambia los campos pedidos con la semántica del servicio actual (no ejecuta
+handoff aunque el estado pase a `escalado`, no activa emergencia aunque la prioridad pase a
+`urgente`, no inicia ni audita evaluación aunque el estado pase a `en_evaluacion`).
+`cases.start_evaluation` ejecuta la operación de dominio completa: registra actor y fecha en la
+evaluación, audita, recalcula el estado del cliente y aplica el estado de caso que corresponde.
+Las descripciones de las tools, las instrucciones del asistente y el texto de las propuestas de
+aprobación explican estas diferencias; no existe tool de handoff ni simulación de derivación por
+cambio de estado. No se agregan restricciones globales sobre combinaciones que el panel ya admite.
+
+### S4 — Seis escrituras de Casos con APPROVED_WRITE
+
+> "## Escrituras de Casos
+>
+> - cases.create
+> - cases.update
+> - cases.archive
+> - cases.unarchive
+> - cases.ack
+> - cases.start_evaluation"
+
+> "Todas las escrituras requieren APPROVED_WRITE."
+
+> "Ninguna escritura se incorpora al MCP."
+
+> "Revalidar elegibilidad al ejecutar la escritura."
+
+Las seis escrituras se registran como tools del asistente no read-only, con la clasificación de
+aprobación APPROVED_WRITE del Slice 1: toda ejecución exige una aprobación exacta del owner cuyo
+contexto de ejecución confiable (`preconditions`, `effects`, `recipient` cuando corresponda) se
+calcula server-side en la preparación con el actor resuelto por el servidor y el argumento
+`operation_id` provisto por la plataforma, jamás por el modelo. Los `args_model` no aceptan
+identidad, `role`, `owner_id`, `request_id`, `operation_id` ni precondiciones/contexto: el servidor
+los inyecta. Al ejecutar se revalidan las precondiciones server-side (existencia y ámbito del
+caso, versión/estado cuando aplique, elegibilidad del responsable con las reglas de dominio
+reutilizadas de `users.list_assignable_users`, cliente y conversación vinculados dentro del ámbito
+del actor) y una ejecución con contexto cambiado se rechaza como obsoleta (409 / `ApprovalStaleError`
+del Slice 1) sin efectos. La aprobación se consume exactamente una vez: un replay de una aprobación
+ya consumida devuelve el resultado registrado sin re-ejecutar el efecto ni auditar dos veces; una
+escritura no es `external_io` y no se auto-reintenta. Cada escritura:
+- `cases.create`: crea el caso en el ámbito del actor con los campos operativos permitidos
+  (cliente, conversación opcional, `service`, `summary`, `status`, `priority`, `emergency`,
+  `responsible_id`, `amount`) con validaciones canónicas de S1/S2 y audita.
+- `cases.update`: modifica `status`/`priority`/`responsible_id`/`service`/`summary`/`emergency`/
+  `amount` con la semántica de S1/S2/S3 sobre el servicio actual, distinguiendo omitido de null.
+- `cases.archive`: archiva el caso (semántica del servicio/panel actual) y audita.
+- `cases.unarchive`: desarchiva el caso y audita.
+- `cases.ack`: reconoce el caso registrando `ack_by`/`acknowledged_at` con actor crudo según S5.
+- `cases.start_evaluation`: ejecuta la operación de dominio de S3/S5.
+Todas auditan con el contrato de auditoría existente del proyecto y devuelven una proyección
+explícita acotada del caso resultante (sin entidades ORM ni columnas futuras automáticas). No se
+crean tools fuera del alcance aprobado, no se cambian permisos globales, no hay cambios de
+esquema, no se tocan contratos del panel ni `customers.*`, y ninguna escritura entra al catálogo
+MCP (sigue exclusivamente de lectura, 17 herramientas).
+
+### S5 — Disciplina histórica de `evaluation_started_by` / `ack_by` (2.3)
+
+> "## 2.3 Corregir evaluation_started_by
+>
+> El modelo actual almacena evaluation_started_by como String(100), no como clave foránea.
+>
+> Por tanto, cases.get y las respuestas relacionadas deben representar:
+>
+> evaluation_started_by: string | null
+>
+> No devolver un objeto ficticio {id, username}.
+>
+> - No inventar identificadores.
+> - No inferir relaciones inexistentes.
+> - No añadir consultas de resolución ambiguas por username.
+> - Preservar los valores históricos.
+> - No introducir migraciones para solucionar esta representación.
+>
+> Mantener la misma disciplina para otros campos históricos como ack_by, que pueden contener identificadores de origen distintos de un usuario."
+
+Las escrituras que registran actor en `evaluation_started_by` (`cases.start_evaluation`) y en
+`ack_by` (`cases.ack`) escriben un string crudo (p. ej. el username/identificador del actor
+resuelto por el servidor) o `null`, nunca un objeto ficticio, y se ajustan a lo que admite la
+columna real (`String(100)`): si el identificador excede el límite de la columna se rechaza con un
+error explícito en lugar de truncarse en silencio. Las respuestas de las escrituras representan
+esos campos como `string | null` con la misma disciplina que `cases.get`. Sin migraciones; los
+valores históricos se preservan sin reinterpretarlos.
+
+### S6 — Registro, permisos, pruebas pinneadas, documentación y control de alcance
+
+> "# 4. Control de alcance
+>
+> Mantener los siete slices definidos anteriormente.
+>
+> Evitar refactorizaciones laterales que no sean necesarias para garantizar las invariantes de esta iniciativa.
+>
+> En particular:
+>
+> - No migrar automáticamente todas las herramientas customers.* a un nuevo contrato de auditoría dentro del Slice 1.
+> - No modificar permisos globales.
+> - No introducir cambios de esquema sin necesidad verificada.
+> - No modificar silenciosamente contratos existentes del panel.
+> - No implementar las mejoras independientes del panel dentro de estos slices.
+> - No incorporar nuevas herramientas fuera del alcance aprobado.
+> - No realizar operaciones reales contra Meta ni producción.
+>
+> Registrar las mejoras independientes identificadas para retomarlas posteriormente, sin bloquear el desarrollo autorizado."
+
+> "Todas las escrituras requieren APPROVED_WRITE.
+>
+> Las dos herramientas de mensajería son opt_in y external_io=True.
+>
+> Ninguna escritura se incorpora al MCP."
+
+Al sumar las seis escrituras se actualizan, en la misma unidad de trabajo que corresponda:
+`TOOL_REGISTRY`, `ROLE_TOOL_ALLOWLIST` (escrituras de Casos: admin y operador; nunca técnico; sin
+cambios de permisos globales de otras tools), `agent/registry.yaml` (whitelist del asistente; nunca
+técnico), `ARGUMENT_FIXTURES` de `scripts/probe_assistant_tools.py`,
+`_CANONICAL_ARGUMENT_SAMPLES` de `tests/unit/test_assistant_approval_decision.py` (toda tool no
+read-only la requiere), las tablas pinneadas de `tests/unit/test_tool_tiers.py`
+(`DEFAULT_TOOLS`/`EXPECTED_APPROVAL_TABLE`), `tests/unit/test_effective_config.py`,
+`tests/unit/test_assistant_tool_roles.py`, `tests/functional/test_api_assistant_capabilities.py`,
+`tests/unit/test_assistant_tool_loop.py`, `tests/unit/test_probe_tool_fixtures.py`,
+`tests/integration/test_mcp_catalog.py` (catálogo MCP fijo en 17, sin cambios),
+`tests/integration/test_assistant_slice1_verifier_probes.py` (los handlers pueden declarar
+`actor`; los `args_model` siguen sin aceptar identidad ni contexto) y
+`agent/skills/assistant/tools.md` (semántica de cada escritura, D1/D3/D7, límites y ausencia de
+handoff). Los embeddings de `formas de respuesta` no cambian: las escrituras devuelven proyecciones
+explícitas y no truncan en silencio. Mejoras independientes registradas (no implementadas acá):
+homologación de validaciones del panel (D1) y homologación del retry del panel (D5).
+
+## Tasks
+
+T1 | S1-S6 | abrir ficha del Slice 3 con specs verbatim del owner y consentimiento de worktree | pendiente
+T2 | S1, S2 | vocabulario canónico de dominio y validación CLP en el dominio + tests RED→GREEN | pendiente
+T3 | S4, S5 | providers de contexto de ejecución y aprobación APPROVED_WRITE de las seis escrituras | pendiente
+T4 | S4 | handlers, args models, registro/allowlist y tests de las seis tools | pendiente
+T5 | S3, S6 | docs (tools.md, instrucciones del asistente, propuestas), tests pinneados y probes | pendiente
+T6 | S6 | verify independiente, suite full, native review RDD y cierre | pendiente
+
+## Log
+
+L1: "Handoff — Slice 3 (asistente Lumat: escrituras de Casos)
+Estado del repo (16-12-2026): origin/main = f7a22cc67529134bbdac1b49d7ee9419460e6067 (merge PR #976, Slice 2 mergeado, checks test/panel/GitGuardian verdes; sin rama ni worktree del Slice 2). main local sigue en 81e1c9af6 con cambios preexistentes sin resolver (.agents/skills/component-adapter/SKILL.md, design-agent-lead/SKILL.md modificadas; odd/tasks/lumat-mcp.md sin trackear) — no tocar. Worktrees remanentes ajenos: ../lumat-agent-odd-baseline-antes, ../lumat-agent-odd-lumat-mcp, ../lumat-agent-odd-automatizaciones-ciclo-seguro, ../lumat-agent-odd-automatizaciones-observabilidad. RDD (review mode) encendido (global). No crear worktrees sin consentimiento.
+Documentos fuente: plan maestro completo (decisiones D1/D3/D4/D5/D7, 2.1–2.5, alcance, orden de slices) en Log L1 de odd/tasks/asistente-lecturas.md (en origin/main; mensaje del owner citado verbatim). Fichas cerradas: odd/tasks/asistente-fundamentos.md (Slice 1, L1–L8) y odd/tasks/asistente-lecturas-operativas.md (Slice 2, L1–L11). Leé L1 de asistente-lecturas.md y el L9 de la ficha del Slice 2 (advisories) antes de redactar la ficha del Slice 3.
+Qué sigue — Slice 3: Escrituras de Casos. Según el owner:
+cases.create, cases.update, cases.archive, cases.unarchive, cases.ack, cases.start_evaluation.
+Todas las escrituras requieren APPROVED_WRITE (aprobación exacta del owner, contexto de ejecución confiable de Slice 1, operation_id=request id, precondiciones server-side, replay sin re-ejecutar; nunca MCP).
+D1: vocabulario canónico de estados/prioridades/responsables centralizado en el dominio, sin duplicar lógica en handlers, preservando el contrato HTTP y comportamiento actual del panel (registrar homologación como mejora independiente); compatibilidad de lectura con históricos.
+D3 — Montos: para escrituras del asistente amount son pesos chilenos (CLP): entero ≥0, sin decimales, sin negativos, rechazar no finitos, rechazar booleanos y conversiones ambiguas, sin techo comercial arbitrario (respetar límites reales de almacenamiento/representación), no redondear/truncar en silencio; semántica: campo omitido mantiene monto existente, amount=null elimina, amount=0 establece cero; no tocar montos históricos ni restringir el panel.
+D7 — Estados vs operaciones: cases.update(status="en_evaluacion") sólo cambia estado; cases.start_evaluation inicia formalmente la evaluación (registra actor y fecha, audita, recalcula estado del cliente); cases.update(status="escalado") no ejecuta handoff real; cambiar priority a urgente no activa emergencia; no introducir restricciones globales nuevas ni un tool de handoff (informar la limitación si se pide derivar). Descripciones de tools, instrucciones del asistente y propuestas de aprobación deben explicar estas diferencias.
+2.3: disciplina histórica para evaluation_started_by/ack_by (string crudo o null, no objetos ficticios, sin migraciones).
+Control de alcance: no incorporar tools fuera del alcance aprobado; no cambiar permisos globales; no introducir cambios de esquema sin necesidad verificada; no modificar contratos del panel; no implementar mejoras independientes del panel; no realizar operaciones reales contra Meta ni producción; no tocar customers.*.
+Fundamentos disponibles:
+Slice 1: execute_tool resuelve actor: User una vez y lo entrega por firma declarada del handler (actor/operation_id/request_id); approval.py con EXECUTION_CONTEXT_PROVIDERS[tool](session, arguments, *, actor, scope) -> {preconditions, effects, recipient}, issue_approval(context=...), approve_plan con UPDATE condicional + ApprovalStaleError (409), validate_execution(current_context=...), replay de consumidas, escrituras external_io no auto-reintentan; servicios de conversaciones con commit=False para el boundary.
+Slice 2 (en origin/main): servicios nuevos cases.get_case, conversations.get_conversation/reply_window/latest_inbound_times/reply_window_open_by_conversation/assistant_retry_eligible/list_failed_messages, users.list_assignable_users (reglas de elegibilidad por dominio/actor reutilizables al revalidar escrituras); helpers de registry _iso, _amount, _preview_text, _ExplicitProjection; presupuestos de listado 5.400 / detalle 10.200; agent/skills/assistant/tools.md documenta proyecciones y topes.
+Tests pinneados al sumar tools: TOOL_REGISTRY, ROLE_TOOL_ALLOWLIST, agent/registry.yaml (whitelist assistant; nunca tecnico), ARGUMENT_FIXTURES en scripts/probe_assistant_tools.py, _CANONICAL_ARGUMENT_SAMPLES en tests/unit/test_assistant_approval_decision.py (toda tool no-read-only), tests/unit/test_tool_tiers.py (DEFAULT_TOOLS/EXPECTED_APPROVAL_TABLE), test_effective_config.py, test_assistant_tool_roles.py, tests/functional/test_api_assistant_capabilities.py, test_assistant_tool_loop.py, test_probe_tool_fixtures.py, tests/integration/test_mcp_catalog.py (catálogo fijo en 17), agent/skills/assistant/tools.md. Ojo con tests/integration/test_assistant_slice1_verifier_probes.py (ya permite handlers que declaren actor, prohíbe identidad/contexto en args_model).
+Lecciones del Slice 2: no cambiar la forma de respuestas existentes (R3-001 CRITICAL en review); medir presupuestos con filas y valores máximos de columna (incluidas columnas String largas como timezone); TDD RED→GREEN; docs y tests junto al comportamiento; un solo pytest por worktree (dos suites concurrentes bloquean TRUNCATE) y guardar el log completo de la full a archivo (no pipe a tail).
+Cómo trabajar acá (reglas y gotchas):
+AGENTS.md: ficha ODD odd/tasks/asistente-escrituras-casos.md + worktree sibling con consentimiento explícito por feature antes de rapso worktree create asistente-escrituras-casos --yes (ramifica desde origin/main; sugerencia ../lumat-agent-odd-asistente-escrituras-casos, rama odd/asistente-escrituras-casos). Commits convencionales por unidad con tests/docs, sin Co-Authored-By.
+Entorno: worktree nuevo → ln -sfn /home/stefan/repos/lumat-agent/.venv <worktree>/.venv. DB de test: eval "$(../lumat-agent/infra/test-db.sh env)". Correr .venv/bin/python -m pytest -p no:warnings <paths> (pyproject ya trae -q: no sumar otro -q; juzgar por exit code; una suite por vez). Full: .venv/bin/python -m pytest tests/ -p no:warnings en background (~15 min; redirigir a archivo; stall conocido en test_seed_dev → relanzar).
+Verify independiente con gentle-ai-verify (declarar Risk: item 3 si cambia contrato compartido). Native review RDD al final: gentle_review assess con escalate → gentle_review_run con workspaceRoot del worktree, baseRef: origin/main, committedOnly: true; si una corrección queda pendiente, reanudar con gentle_review_run + lineageId (deja que el host maneje los bindings; no retipear collectBindings largos de STATUS). Push/PR/merge requieren autorización del owner (PR rama odd/<slug>, sin labels, cuerpo Summary / Risk / Verification / Notes; merge commit, luego borrar rama y worktree).
+Memoria Engram: 7453 (odd/clientes-ciclo/tasks), 7455 (assistant/conversaciones-casos-spec-refinement), 7458 (odd/asistente-lecturas/tasks, Slice 0), 7459 (odd/asistente-fundamentos/tasks, Slice 1), 7462 (handoff Slice 2→3), 7470 (odd/asistente-lecturas-operativas/tasks, Slice 2).
+Primer paso del nuevo chat: git fetch y verificar origin/main = f7a22cc67; leer L1 de odd/tasks/asistente-lecturas.md y L1–L11 de odd/tasks/asistente-lecturas-operativas.md; pedir consentimiento para crear el worktree del Slice 3; redactar la ficha citando verbatim las decisiones del owner (D1/D3/D7 y control de alcance); arrancar TDD por las validaciones canónicas del dominio y la aprobación/contexto de las escrituras de Casos."
+
+L2: Consentimiento de worktree Slice 3 (16-12-2026): "Sí, crear worktree y ejecutar Slice 3" — worktree ../lumat-agent-odd-asistente-escrituras-casos, rama odd/asistente-escrituras-casos, base origin/main f7a22cc67529134bbdac1b49d7ee9419460e6067. Plan maestro leído en L1 de odd/tasks/asistente-lecturas.md (D1/D3/D4/D5/D7, 2.1–2.5, alcance y orden de slices) y ficha completa del Slice 2 (L1–L11, incluido L9 advisories). Graph Check ejecutado en el worktree (graphify query sobre cases write tools approval preconditions validation domain; el reporte de graphify-out está construido desde 81e1c9af y se refresca al cierre de la sesión).
