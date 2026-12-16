@@ -6,10 +6,157 @@ import hashlib
 import json
 import secrets
 from datetime import datetime, timedelta, timezone
+from typing import Callable
 
 
 class ApprovalDecisionError(ValueError):
     """The owner's project decision is missing or is not one this approval offers."""
+
+
+class ApprovalStaleError(ValueError):
+    """The approval's trusted execution context no longer matches the current state."""
+
+
+EXECUTION_CONTEXT_VERSION = 1
+# Foundation hook for later slices: a provider captures domain preconditions, effects, and the
+# technical recipient from server state. No existing tool registers one in this slice.
+EXECUTION_CONTEXT_PROVIDERS: dict[str, Callable] = {}
+
+
+def new_operation_id() -> str:
+    return secrets.token_hex(16)
+
+
+def approval_operation_id(approval: dict) -> str:
+    operation_id = approval.get("operation_id") if isinstance(approval, dict) else None
+    if isinstance(operation_id, str) and operation_id:
+        return operation_id
+    token_sha256 = approval.get("token_sha256") if isinstance(approval, dict) else None
+    if isinstance(token_sha256, str) and token_sha256:
+        return "legacy-" + token_sha256[:40]
+    return ""
+
+
+def _role_value(role):
+    return getattr(role, "value", role) if role is not None else None
+
+
+def actor_binding(actor, role=None, *, actor_id=None, username=None) -> dict | None:
+    """Normalize a User or actor dict into the identity stored in trusted context."""
+    source_id = source_username = source_role = None
+    if isinstance(actor, dict):
+        source_id = actor.get("id")
+        source_username = actor.get("username")
+        source_role = actor.get("role")
+    elif actor is not None:
+        source_id = getattr(actor, "id", None)
+        source_username = getattr(actor, "username", None)
+        source_role = getattr(actor, "role", None)
+    if actor_id is not None:
+        source_id = actor_id
+    if username is not None:
+        source_username = username
+    if role is not None:
+        source_role = role
+    source_role = _role_value(source_role)
+    if source_id is None and not source_username:
+        return None
+    return {"id": source_id, "username": source_username, "role": source_role}
+
+
+def definition_effects(definition) -> dict:
+    if definition is None:
+        return {}
+    return {
+        "read_only": bool(definition.read_only),
+        "external_io": bool(definition.external_io),
+        "approval_class": definition.approval.value,
+    }
+
+
+def _optional_tool_definition(tool):
+    if not isinstance(tool, str) or not tool:
+        return None
+    from app.chat.assistant.tools.registry import get_tool
+
+    try:
+        return get_tool(tool)
+    except Exception:
+        return None
+
+
+def execution_context_inputs(
+    session, tool, arguments, *, actor=None, actor_role=None, scope=None
+) -> dict:
+    """Capture server-side inputs for the trusted approval execution context."""
+    canonical = canonical_arguments(tool, arguments)
+    provided: dict = {}
+    provider = EXECUTION_CONTEXT_PROVIDERS.get(tool)
+    if provider is not None and session is not None:
+        provided = provider(session, canonical, actor=actor, scope=scope) or {}
+    effects = definition_effects(_optional_tool_definition(tool))
+    effects = {**effects, **(provided.get("effects") or {})}
+    return {
+        "actor": actor_binding(actor, actor_role),
+        "scope": dict(scope or {}),
+        "preconditions": provided.get("preconditions") or {},
+        "effects": effects,
+        "recipient": provided.get("recipient"),
+    }
+
+
+def build_execution_context(
+    tool,
+    arguments,
+    *,
+    operation_id=None,
+    actor=None,
+    scope=None,
+    preconditions=None,
+    effects=None,
+    recipient=None,
+) -> dict:
+    return {
+        "version": EXECUTION_CONTEXT_VERSION,
+        "tool": tool,
+        "arguments": canonical_arguments(tool, arguments),
+        "operation_id": operation_id or new_operation_id(),
+        "actor": actor_binding(actor) if actor is not None else None,
+        "scope": dict(scope or {}),
+        "preconditions": preconditions or {},
+        "effects": effects or {},
+        "recipient": recipient,
+    }
+
+
+def execution_context_digest(context: dict) -> str:
+    encoded = json.dumps(context, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def execution_context_mismatch(issued: dict, current: dict) -> str | None:
+    """Return the first human reason the current context no longer matches the issued one."""
+    if issued.get("tool") != current.get("tool"):
+        return "tool differs from approved plan"
+    if (issued.get("arguments") or {}) != (current.get("arguments") or {}):
+        return "arguments differ from approved plan"
+    if issued.get("actor") is not None and issued.get("actor") != current.get("actor"):
+        return "actor differs from approved context"
+    issued_scope = issued.get("scope") or {}
+    current_scope = current.get("scope") or {}
+    for key, value in issued_scope.items():
+        if value is None:
+            continue
+        if current_scope.get(key) != value:
+            return f"scope {key} differs from approved context"
+    if (issued.get("preconditions") or {}) != (current.get("preconditions") or {}):
+        return "preconditions are no longer satisfied"
+    issued_recipient = issued.get("recipient")
+    current_recipient = current.get("recipient")
+    if issued_recipient is not None or current_recipient is not None:
+        if issued_recipient != current_recipient:
+            return "recipient differs from approved context"
+    return None
 
 
 def arguments_digest(tool: str | None, arguments: dict, *, order: int | None = None, task_id: str | None = None) -> str:
@@ -170,7 +317,9 @@ def approved_project_binding(approval: dict, decision: dict) -> dict:
     return {"payload": bound, "sha256": canonical_project_digest({"project_payload": bound})}
 
 
-def issue_approval(plan: dict, *, expires_at: datetime | None = None, candidates=None) -> dict:
+def issue_approval(
+    plan: dict, *, expires_at: datetime | None = None, candidates=None, context: dict | None = None
+) -> dict:
     token = secrets.token_urlsafe(24)
     expiry = expires_at or (datetime.now(timezone.utc) + timedelta(minutes=15))
     if expiry.tzinfo is None:
@@ -180,6 +329,31 @@ def issue_approval(plan: dict, *, expires_at: datetime | None = None, candidates
     # arguments the execution path hands the handler are the same canonical bytes.
     arguments = canonical_arguments(tool, plan.get("arguments") or {})
     canonical_plan = {**plan, "arguments": arguments}
+    operation_id = new_operation_id()
+    if context is None:
+        context_actor = None
+        context_scope: dict = {}
+        context_preconditions: dict = {}
+        context_effects = definition_effects(_optional_tool_definition(tool))
+        context_recipient = None
+    else:
+        context_actor = context.get("actor")
+        context_scope = context.get("scope") or {}
+        context_preconditions = context.get("preconditions") or {}
+        context_effects = context.get("effects")
+        if context_effects is None:
+            context_effects = definition_effects(_optional_tool_definition(tool))
+        context_recipient = context.get("recipient")
+    execution_context = build_execution_context(
+        tool,
+        arguments,
+        operation_id=operation_id,
+        actor=context_actor,
+        scope=context_scope,
+        preconditions=context_preconditions,
+        effects=context_effects,
+        recipient=context_recipient,
+    )
     approval = {
         "token": token,
         "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
@@ -188,6 +362,9 @@ def issue_approval(plan: dict, *, expires_at: datetime | None = None, candidates
         "arguments_sha256": arguments_digest(tool, arguments),
         "expires_at": expiry.isoformat(),
         "status": "pending",
+        "operation_id": operation_id,
+        "execution_context": execution_context,
+        "context_sha256": execution_context_digest(execution_context),
     }
     if str(plan.get("tool", "")).startswith("project."):
         approval["project_payload"] = canonical_project_payload(canonical_plan)
@@ -226,6 +403,26 @@ def validate_approval(plan: dict, approval: dict, token: str) -> bool:
         except Exception:
             return False
         valid = valid and secrets.compare_digest(approval.get("project_sha256", ""), project_sha256)
+    context = approval.get("execution_context")
+    context_sha256 = approval.get("context_sha256")
+    if context is not None or context_sha256 is not None:
+        if not isinstance(context, dict) or not isinstance(context_sha256, str):
+            return False
+        try:
+            digest = execution_context_digest(context)
+        except Exception:
+            return False
+        if not secrets.compare_digest(context_sha256, digest):
+            return False
+        if context.get("tool") != approval.get("tool"):
+            return False
+        if (context.get("arguments") or {}) != (approval.get("arguments") or {}):
+            return False
+        operation_id = context.get("operation_id")
+        if not isinstance(operation_id, str) or not operation_id:
+            return False
+        if operation_id != approval_operation_id(approval):
+            return False
     return valid
 
 
@@ -297,8 +494,8 @@ def _execution_project_payload(plan: dict, approval: dict) -> dict:
     return {"project_payload": bound}
 
 
-def validate_execution(plan: dict, approval: dict) -> bool:
-    """Require a consumed approval matching the persisted plan exactly."""
+def validate_execution(plan: dict, approval: dict, *, current_context: dict | None = None) -> bool:
+    """Require a consumed approval matching the persisted plan and trusted context exactly."""
     canonical_plan = _canonical_plan(plan)
     if canonical_plan is None:
         return False
@@ -315,7 +512,40 @@ def validate_execution(plan: dict, approval: dict) -> bool:
         except Exception:
             return False
         valid = valid and secrets.compare_digest(approval.get("project_sha256", ""), project_sha256)
-    return valid
+    if not valid:
+        return False
+    context = approval.get("execution_context")
+    context_sha256 = approval.get("context_sha256")
+    if not isinstance(context, dict) or not isinstance(context_sha256, str):
+        return False
+    try:
+        digest = execution_context_digest(context)
+    except Exception:
+        return False
+    if not secrets.compare_digest(context_sha256, digest):
+        return False
+    if context.get("tool") != tool:
+        return False
+    if (context.get("arguments") or {}) != (arguments or {}):
+        return False
+    operation_id = context.get("operation_id")
+    if not isinstance(operation_id, str) or not operation_id:
+        return False
+    if operation_id != approval_operation_id(approval):
+        return False
+    if current_context is not None:
+        current = {
+            "tool": tool,
+            "arguments": arguments,
+            "actor": current_context.get("actor"),
+            "scope": current_context.get("scope") or {},
+            "preconditions": current_context.get("preconditions") or {},
+            "effects": current_context.get("effects") or {},
+            "recipient": current_context.get("recipient"),
+        }
+        if execution_context_mismatch(context, current) is not None:
+            return False
+    return True
 
 
 def _approval_is_unexpired(approval: dict) -> bool:

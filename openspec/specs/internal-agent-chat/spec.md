@@ -39,6 +39,22 @@ The agent MUST use the separate `AssistantState` graph for panel requests and pe
 - WHEN the thread resumes
 - THEN the same frozen plan determines only incomplete work
 
+### Requirement: IAC-15 — Trusted Approval Execution Context
+
+The internal chat boundary MUST preserve the approval execution contract of AT-20: the authenticated actor resolved once at dispatch, the server-captured execution context and digest persisted in the same conditional UPDATE that consumes an approval, refusal of obsolete or mismatched approvals, and `operation_id` idempotency. Panel contracts MUST NOT change silently; panel-initiated conversation and messaging services keep their existing behavior.
+
+#### Scenario: Stale approval is refused without execution
+
+- GIVEN a pending approval whose authenticated actor, thread scope, preconditions or recipient changed after issuance
+- WHEN the owner approves it
+- THEN consumption is refused with an explicit error, the approval stays pending, and no tool executes
+
+#### Scenario: Context travels with the consumed approval
+
+- GIVEN an approved write plan
+- WHEN the approval is consumed
+- THEN the stored approval carries its execution context, digest and `operation_id` written by the same conditional UPDATE as the consumed status
+
 ### Requirement: IAC-14 — Grounded Knowledge Responses
 
 The panel assistant MUST answer every non-tool turn through the responder: no fixed sentence may replace

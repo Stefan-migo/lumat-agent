@@ -11,15 +11,22 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from enum import Enum
 from itertools import zip_longest
+import inspect
 import json
 import logging
 from typing import Annotated, Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator, model_validator
 from sqlalchemy.exc import SQLAlchemyError
-from app.models import AssistantAttachment, CustomerState, InternalChatThread, KbVisibility, MemoryVisibility, UserRole
-from app.chat.assistant.approval import issue_approval, validate_execution
+from app.models import AssistantAttachment, CustomerState, InternalChatThread, KbVisibility, MemoryVisibility, User, UserRole
+from app.chat.assistant.approval import (
+    approval_operation_id,
+    execution_context_inputs,
+    issue_approval,
+    validate_execution,
+)
 from app.chat.assistant.budgets import PROJECT_READ_FILE_PAGE_LIMIT
+from app.db import release_transaction
 from app.chat.assistant.tools import fetch as webfetch
 from app.chat.assistant.tools import search as websearch
 from app.chat.assistant.tools.search import SearchFailure
@@ -2259,7 +2266,29 @@ def execute_tool(
         parsed = definition.args_model.model_validate(arguments)
     except Exception as exc:
         raise ToolValidationError(f"invalid arguments for {name}") from exc
-    payload = {"tool": name, "arguments": parsed.model_dump()}
+    actor = None
+    has_transaction_api = callable(getattr(session, "in_transaction", None))
+    had_transaction = has_transaction_api and session.in_transaction()
+    if owner_id is not None and callable(getattr(session, "get", None)):
+        actor = session.get(User, owner_id)
+    parsed_arguments = parsed.model_dump()
+    current_inputs = execution_context_inputs(
+        session,
+        name,
+        parsed_arguments,
+        actor=actor,
+        actor_role=role,
+        scope={"thread_id": trusted_thread_id, "proyecto": proyecto},
+    )
+    if definition.external_io and has_transaction_api and not had_transaction:
+        # The turn transaction was already released before this external-I/O wait. The actor and
+        # context lookups must not pin a pooled connection for the whole wait: detach the actor
+        # so it stays readable, then end the short lookup transaction before the handler runs.
+        if actor is not None and callable(getattr(session, "expunge", None)):
+            session.expunge(actor)
+        release_transaction(session)
+    current_context = {**current_inputs, "tool": name, "arguments": parsed_arguments}
+    payload = {"tool": name, "arguments": parsed_arguments}
     if task_binding is not None:
         payload["task_binding"] = task_binding
     project_approval = None
@@ -2271,7 +2300,7 @@ def execute_tool(
         )
         if isinstance(project_payload, dict):
             payload["project_payload"] = project_payload
-        if not validate_execution(payload, approval):
+        if not validate_execution(payload, approval, current_context=current_context):
             raise ToolValidationError("approval does not match exact tool arguments")
         decision = project_payload.get("decision") if isinstance(project_payload, dict) else None
         if name == "project.create" and (
@@ -2296,41 +2325,32 @@ def execute_tool(
             )
     if approval_class is ApprovalClass.APPROVED_WRITE and not approval:
         raise ToolValidationError("write tool requires consumed exact approval")
-    if approval_class is ApprovalClass.APPROVED_WRITE and not project_approval and not validate_execution(payload, approval or {}):
+    if approval_class is ApprovalClass.APPROVED_WRITE and not project_approval and not validate_execution(
+        payload, approval or {}, current_context=current_context
+    ):
         raise ToolValidationError("approval does not match exact tool arguments")
+    operation_id = approval_operation_id(approval) if approval else None
+    dispatch_context = {
+        "actor": actor,
+        "owner_id": owner_id,
+        "role": role,
+        "whitelist": whitelist,
+        "trusted_thread_id": trusted_thread_id,
+        "proyecto": proyecto,
+        "project_id": project_id,
+        "operation_id": operation_id,
+        "request_id": operation_id,
+        "_approval": project_approval,
+    }
+    handler_parameters = inspect.signature(definition.handler).parameters
+    handler_kwargs = {
+        key: value
+        for key, value in dispatch_context.items()
+        if key in handler_parameters
+    }
     try:
         with _handler_savepoint(session):
-            if name in {"artifact.save", "artifact.pdf", "artifact.update", "artifact.delete", "project_file.save", "project_file.update"}:
-                result = _plain(definition.handler(session, parsed, owner_id=owner_id, trusted_thread_id=trusted_thread_id))
-            elif name == "view_image":
-                result = _plain(definition.handler(session, parsed, owner_id=owner_id, trusted_thread_id=trusted_thread_id, proyecto=proyecto, project_id=project_id))
-            elif name in {"list_project_files", "read_project_file"}:
-                result = _plain(definition.handler(session, parsed, owner_id=owner_id, proyecto=proyecto, project_id=project_id))
-            elif name.startswith("project."):
-                kwargs = {"owner_id": owner_id}
-                if name in {"project.find", "project.create"}:
-                    kwargs["_approval"] = project_approval
-                result = _plain(definition.handler(session, parsed, **kwargs))
-            elif name in {"memory.write", "memory.update", "memory.delete"}:
-                result = _plain(
-                    definition.handler(
-                        session, parsed, trusted_thread_id=trusted_thread_id, proyecto=proyecto, owner_id=owner_id
-                    )
-                )
-            elif name in {"memory.read", "memory.search"}:
-                result = _plain(
-                    definition.handler(
-                        session, parsed, trusted_thread_id=trusted_thread_id, proyecto=proyecto, owner_id=owner_id
-                    )
-                )
-            elif name == "kb.retrieve":
-                result = _plain(definition.handler(session, parsed, project_id=project_id, role=role))
-            elif name == "assistant.capabilities":
-                result = _plain(definition.handler(session, parsed, role=role, whitelist=whitelist))
-            elif name == "appointments.upcoming":
-                result = _plain(definition.handler(session, parsed, role=role, owner_id=owner_id))
-            else:
-                result = _plain(definition.handler(session, parsed))
+            result = _plain(definition.handler(session, parsed, **handler_kwargs))
     except SearchFailure as exc:
         return _tool_error_result(name, definition, str(exc))
     except ToolValidationError:
@@ -2343,7 +2363,7 @@ def execute_tool(
     except Exception as exc:
         return _tool_error_result(name, definition, str(exc))
     if isinstance(result, dict) and result.get("requires_approval"):
-        plan = {"tool": name, "arguments": parsed.model_dump()}
+        plan = {"tool": name, "arguments": parsed_arguments}
         return {
             "tool": name,
             "status": "approval_pending",
@@ -2351,6 +2371,8 @@ def execute_tool(
             "result": result,
             # The candidates the handler just found are the only ones the owner may choose from, so
             # they travel with the approval instead of being re-derived from the client's request.
-            "approval": issue_approval(plan, candidates=result.get("candidates")),
+            "approval": issue_approval(
+                plan, candidates=result.get("candidates"), context=current_inputs
+            ),
         }
     return {"tool": name, "status": "completed", "read_only": definition.read_only, "result": result}

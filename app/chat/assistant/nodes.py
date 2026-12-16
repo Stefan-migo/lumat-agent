@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -10,7 +11,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from pydantic import ValidationError
 
-from app.chat.assistant.approval import validate_execution
+from app.chat.assistant.approval import approval_operation_id, execution_context_inputs, validate_execution
 from app.chat.assistant.evidence import make_evidence
 from app.chat.assistant.markup import ToolCallMarkupSanitizer
 from app.chat.assistant.planner_json import load_planner_payload
@@ -799,6 +800,55 @@ def _needs_approval(tool_name: str | None, thread_id: object) -> bool:
     return approval_required(tool_name, thread_id=thread_id)
 
 
+def _approval_context(state: AssistantState, plan_data: dict) -> dict:
+    actor = (
+        {
+            "id": state.get("user_id"),
+            "username": state.get("actor"),
+            "role": state.get("actor_role"),
+        }
+        if state.get("user_id") is not None
+        else None
+    )
+    # Without an authenticated identity there is no trusted scope to bind; legacy/minimal
+    # contexts stay empty so direct callers that only carried a thread id keep working.
+    scope = (
+        {"thread_id": state.get("thread_id"), "proyecto": _project_slug(state)}
+        if state.get("user_id") is not None
+        else {}
+    )
+    return execution_context_inputs(
+        state.get("session"),
+        plan_data.get("tool"),
+        plan_data.get("arguments") or {},
+        actor=actor,
+        scope=scope,
+    )
+
+
+def _issue_approval(plan_data: dict, state: AssistantState) -> dict:
+    """Issue an approval with the trusted context captured from the server-side state."""
+    from app.chat.assistant import approval as approval_module
+
+    issue = approval_module.issue_approval
+    context = _approval_context(state, plan_data)
+    try:
+        parameters = inspect.signature(issue).parameters
+        accepts_context = "context" in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_context = True
+    if accepts_context:
+        return issue(plan_data, context=context)
+    return issue(plan_data)
+
+
+def _operation_audit(state: AssistantState) -> dict:
+    operation_id = approval_operation_id(state.get("approval") or {})
+    return {"operation_id": operation_id} if operation_id else {}
+
+
 # Verbs that name a write in the operator's own words. Used only to reserve the last step of a chain,
 # never to authorize a write: the approval gate stays the only authority.
 _WRITE_INTENT = (
@@ -859,8 +909,7 @@ def _has_turn_evidence(state: AssistantState) -> bool:
 def guardrails(state: AssistantState) -> AssistantState:
     plan_data = state.get("plan") or {}
     if state.get("legacy_compat"):
-        from app.chat.assistant.approval import issue_approval
-        return {"approval": issue_approval(plan_data), "guardrails": {"whitelisted": True, "arguments_valid": True, "cost_allowed": True, "approval_required": True, "decision": "approval_pending"}, "status": "approval_pending"}
+        return {"approval": _issue_approval(plan_data, state), "guardrails": {"whitelisted": True, "arguments_valid": True, "cost_allowed": True, "approval_required": True, "decision": "approval_pending"}, "status": "approval_pending"}
     if not state.get("planner", {}).get("valid", True):
         return {"guardrails": {"whitelisted": False, "arguments_valid": False, "cost_allowed": True, "approval_required": False, "decision": "fallback"}, "status": "responding"}
     validated_skills = _validated_skills(state)
@@ -938,7 +987,9 @@ def guardrails(state: AssistantState) -> AssistantState:
     # Every approved write needs its own consumed approval, at any step of a chain: the step that
     # just ran spent the previous token, and an approval is bound to the exact plan it was granted
     # for, so it can never authorize the next plan.
-    if needs_approval and not validate_execution(plan_data, state.get("approval") or {}):
+    if needs_approval and not validate_execution(
+        plan_data, state.get("approval") or {}, current_context=_approval_context(state, plan_data)
+    ):
         approval = state.get("approval") or {}
         if approval.get("status") == "rejected" or state.get("status") == "rejected":
             # An operator's rejection is a decision, not a retryable failure. Re-asking or
@@ -952,10 +1003,9 @@ def guardrails(state: AssistantState) -> AssistantState:
                 "status": "rejected",
                 "tool_failure_retryable": False,
             }
-        from app.chat.assistant.approval import issue_approval
         decisions["approval_required"] = True
         decisions["decision"] = "approval_pending"
-        return {"approval": issue_approval(plan_data), "guardrails": decisions, "status": "approval_pending"}
+        return {"approval": _issue_approval(plan_data, state), "guardrails": decisions, "status": "approval_pending"}
     return {"guardrails": decisions, "status": "executing"}
 
 
@@ -1443,8 +1493,12 @@ def _tool_failure_response(tool_name: str, arguments, detail: str) -> str:
     )
 
 
-def _tool_failure_retryable(state: AssistantState) -> bool:
+def _tool_failure_retryable(state: AssistantState, tool_name: str | None = None) -> bool:
     """One continuation per failed step, spent inside the shared tool-step budget."""
+    definition = TOOL_REGISTRY.get(tool_name) if isinstance(tool_name, str) else None
+    if definition is not None and definition.write and definition.external_io:
+        # An uncertain external outcome must never be resent automatically.
+        return False
     approval = state.get("approval") or {}
     if state.get("status") == "rejected" or approval.get("status") == "rejected":
         return False
@@ -1473,6 +1527,7 @@ def _record_tool_failure_audit(state: AssistantState, tool_name: str, detail: st
             "status": "error",
             "error": detail[:_TOOL_FAILURE_AUDIT_ERROR_LIMIT],
             **_audit_arguments(arguments),
+            **_operation_audit(state),
         },
     )
 
@@ -1480,7 +1535,15 @@ def _record_tool_failure_audit(state: AssistantState, tool_name: str, detail: st
 def execute(state: AssistantState) -> AssistantState:
     plan_data = state["plan"]
     tool_already_ran = state.get("status") in {"completed", "degraded", "error", "approval_pending"}
-    if not tool_already_ran and _needs_approval(plan_data.get("tool"), state.get("thread_id")) and not validate_execution(plan_data, state.get("approval") or {}):
+    pre_dispatch_context = None
+    if not tool_already_ran and _needs_approval(plan_data.get("tool"), state.get("thread_id")):
+        try:
+            pre_dispatch_context = _approval_context(state, plan_data)
+        except ToolValidationError:
+            pre_dispatch_context = None
+    if not tool_already_ran and _needs_approval(plan_data.get("tool"), state.get("thread_id")) and not validate_execution(
+        plan_data, state.get("approval") or {}, current_context=pre_dispatch_context
+    ):
         detail = "approval is missing, expired, tampered, or already consumed"
         evidence = make_evidence(tool=plan_data.get("tool"), status="error", detail=detail)
         state.setdefault("evidence", []).append(evidence)
@@ -1492,7 +1555,12 @@ def execute(state: AssistantState) -> AssistantState:
                 action="internal_chat.execution_rejected",
                 entity="internal_chat_thread",
                 entity_id=str(state.get("thread_id")),
-                after={"run_id": state.get("run_id"), "tool": plan_data.get("tool"), "reason": detail},
+                after={
+                    "run_id": state.get("run_id"),
+                    "tool": plan_data.get("tool"),
+                    "reason": detail,
+                    **_operation_audit(state),
+                },
             )
         error = PermissionError(detail)
         error.evidence = [evidence]
@@ -1507,7 +1575,8 @@ def execute(state: AssistantState) -> AssistantState:
                 action="internal_chat.execution_started", entity="internal_chat_thread",
                 entity_id=str(state.get("thread_id")),
                 after={"run_id": state.get("run_id"), "tool": tool_name,
-                       **_audit_arguments(plan_data.get("arguments"))},
+                       **_audit_arguments(plan_data.get("arguments")),
+                       **_operation_audit(state)},
             )
         if definition is not None and definition.external_io:
             # External-I/O tools alone release the turn transaction before their wait.
@@ -1529,7 +1598,7 @@ def execute(state: AssistantState) -> AssistantState:
         except (ToolExecutionError, ToolValidationError) as exc:
             detail = str(exc)
             arguments = plan_data.get("arguments", {})
-            retryable = _tool_failure_retryable(state)
+            retryable = _tool_failure_retryable(state, tool_name)
             failed_result = {"tool": tool_name, "status": "error", "error": detail}
             _record_tool_failure_audit(state, tool_name, detail, arguments)
             return {
@@ -1560,7 +1629,7 @@ def execute(state: AssistantState) -> AssistantState:
                     "status": "degraded",
                 }
             arguments = plan_data.get("arguments", {})
-            retryable = _tool_failure_retryable(state)
+            retryable = _tool_failure_retryable(state, tool_name)
             _record_tool_failure_audit(state, tool_name, detail, arguments)
             return {
                 "tool_result": result,
@@ -1587,7 +1656,8 @@ def execute(state: AssistantState) -> AssistantState:
                 action="internal_chat.execution", entity="internal_chat_thread",
                 entity_id=str(state.get("thread_id")),
                 after={"run_id": state.get("run_id"), "tool": tool_name, "status": "completed",
-                       **_audit_arguments(plan_data.get("arguments"))},
+                       **_audit_arguments(plan_data.get("arguments")),
+                       **_operation_audit(state)},
             )
         return {
             "tool_result": result,
@@ -1681,7 +1751,8 @@ def execute(state: AssistantState) -> AssistantState:
             action="internal_chat.execution",
             entity="internal_chat_thread",
             entity_id=str(state["thread_id"]),
-            after={"run_id": state["run_id"], "tool": plan_data.get("tool"), "status": "completed"},
+            after={"run_id": state["run_id"], "tool": plan_data.get("tool"), "status": "completed",
+                   **_operation_audit(state)},
         )
     return {
         "tool_result": {"status": "completed", "tool": None},
