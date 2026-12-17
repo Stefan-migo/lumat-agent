@@ -79,6 +79,7 @@ def test_external_io_tool_classification_is_explicit():
     marked = {name for name, definition in TOOL_REGISTRY.items() if definition.external_io}
     assert marked == {
         "chatbot.simulate", "chatbot.eval_regression", "web.search", "web.fetch", "kb.retrieve",
+        "conversations.reply", "conversations.retry_message",
     }
     assert not TOOL_REGISTRY["customers.list"].external_io
 

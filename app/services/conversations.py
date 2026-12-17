@@ -623,6 +623,9 @@ def send_operator_message(session: Session, conversation_id: int, actor: User, t
         session.flush()
         return message
     session.commit()
+    if recipient is None:
+        # Panel path: keep the historical call shape exactly (deliver_message reads wa_phone).
+        return deliver_message(message.id)
     return deliver_message(message.id, recipient=recipient)
 
 
@@ -769,4 +772,6 @@ def retry_operator_message(session: Session, conversation_id: int, message_id: i
         session.flush()
         return message
     session.commit()
+    if recipient is None:
+        return deliver_message(message.id)
     return deliver_message(message.id, recipient=recipient)
