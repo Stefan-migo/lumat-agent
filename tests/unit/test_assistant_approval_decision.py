@@ -549,6 +549,8 @@ _CANONICAL_ARGUMENT_SAMPLES = {
     "cases.unarchive": {"case_id": 1},
     "cases.ack": {"case_id": 1},
     "cases.start_evaluation": {"case_id": 1},
+    "conversations.set_state": {"conversation_id": 1, "state": "human"},
+    "conversations.assign": {"conversation_id": 1, "responsible_id": 1},
 }
 
 
