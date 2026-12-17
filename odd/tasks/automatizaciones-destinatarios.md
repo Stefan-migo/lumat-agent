@@ -112,3 +112,4 @@ Feature 2 de la mejora integral de Automatizaciones: destinatarios configurables
   - RDD assess del candidato F2 (`workspaceRoot` = worktree, `baseRef origin/main`, committedOnly): risk medium, `reviewDue=false` (under budget).
   - Push de la rama, PR a `main`, CI (`test` + `panel`) y merge autorizados explícitamente por el owner en la sesión del 2026-12-17.
   - Forma de entrega: PR única de la feature (11 commits, ~3.500 líneas autoradas — mayoría tests y fixtures web sobre el slice de ~400), autorizada por el owner; sin slicing adicional.
+  - CI verde en el primer push (`test` 14m51s, `panel`, GitGuardian), pero `origin/main` avanzó a `8c88fbd37` (PR #980, Slice 4 del asistente) y la rama quedó `BEHIND`; mergeado sin conflictos (`9388de54f`) y gates repetidos sobre el nuevo árbol combinado: frontend `npm run build` OK + `npm test` 128/1705 passed; full backend **5814 passed, 2 warnings** (961.95s, exit 0); assess del candidato sigue medium, `reviewDue=false`.
