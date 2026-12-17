@@ -144,16 +144,10 @@ def test_s1_confirmation_only_panel_origin(migrated_db):
 
 
 def test_s1_recipe_without_conditions_is_not_origin_filtered(migrated_db):
-    with SessionLocal() as session:
-        assert recipes.get_recipe("appointment_cancellation").compile_rule_fields(
-            {"channel": "whatsapp"})["conditions"] == {}
-        _install(session, "appointment_cancellation")
-        ev = publish_event(
-            session, event_type="appointment.cancelled", entity_type="appointment", entity_id="c1",
-            payload={"recipient": "+56900001", "origin": "assistant"}, dedupe_key="dc1")
-        session.flush()
-        assert evaluate_event(session, ev) != []
-        session.commit()
+    assert recipes.get_recipe("appointment_reminder").compile_rule_fields(
+        {"channel": "whatsapp"})["conditions"] == {}
+    assert recipes.get_recipe("appointment_no_show").compile_rule_fields(
+        {"channel": "whatsapp", "recipient_whatsapps": ["+56912345678"]})["conditions"] == {}
 
 
 # ---------------- S2 ----------------

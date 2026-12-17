@@ -40,7 +40,7 @@ The Graph API (`GET /{waba}/message_templates`) returned the 11 templates below 
 | Meta name | Category | Variables (positional order) | Consumer | Registry event | Renderer |
 | --- | --- | --- | --- | --- | --- |
 | `appointment_confirmation` | UTILITY | `{{1}}` fecha, `{{2}}` hora | recipe `appointment_confirmation` | `appointment.confirmation` | `_send_appointment_confirmation` |
-| `appointment_cancellation` | MARKETING | `{{1}}` fecha, `{{2}}` hora | recipe `appointment_cancellation` | `appointment.cancellation` | `_send_appointment_cancellation` |
+| `appointment_cancellation` | MARKETING | `{{1}}` fecha, `{{2}}` hora | recipe `appointment_cancellation` (panel cancellations only) | `appointment.cancellation` | `_send_appointment_cancellation` |
 | `appointment_no_show` | UTILITY | `{{1}}` nombre, `{{2}}` fecha, `{{3}}` hora | recipe `appointment_no_show` (team) | `appointment.no_show` | `_send_appointment_no_show` |
 | `appointment_review_request` | UTILITY | `{{1}}` nombre, `{{2}}` fecha | recipe `appointment_review_request` | `appointment.review_request` | `_send_appointment_review_request` |
 | `customer_maintenance` | MARKETING | `{{1}}` nombre | recipe `customer_maintenance` | `customer.maintenance` | `_send_customer_maintenance` |
@@ -160,10 +160,13 @@ Recipient: the **customer's** WhatsApp number. Date and hour come from the appoi
 | `{{2}}` | visit local time, `HH:MM` |
 | Registry event (panel row) | `appointment.cancellation` |
 | Settings key | `notify.cancellation_template_name` (default `appointment_cancellation`) |
-| Recipe (panel catalog) | `appointment_cancellation` — opt-in; fires on `appointment.cancelled` |
+| Recipe (panel catalog) | `appointment_cancellation` — opt-in; fires on `appointment.cancelled` with condition `origin=panel` |
 | Renderer | `app/services/notifications.py` `_send_appointment_cancellation`, registered in `_TEMPLATE_RENDERERS` |
 
-Recipient: the **customer's** WhatsApp number.
+Recipient: the **customer's** WhatsApp number. The recipe declares `conditions={"origin": "panel"}`:
+visits cancelled from the panel (actor is not `assistant`) publish `origin=panel` and deliver this
+template; a cancellation requested by the customer through the chatbot publishes `origin=assistant`,
+the bot confirms it in-channel, and this recipe does not fire (no duplicate message).
 
 ## Template 6 — `appointment_no_show` (team-facing)
 

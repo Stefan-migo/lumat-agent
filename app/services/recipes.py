@@ -305,6 +305,7 @@ RECIPES: dict[str, RecipeDefinition] = {
             "Tu visita en Lumat fue cancelada.",
             cooldown_seconds=0,
             cooldown_scope="source_entity",
+            conditions={"origin": "panel"},
             template_event="appointment.cancellation",
         ),
         _event_recipe(

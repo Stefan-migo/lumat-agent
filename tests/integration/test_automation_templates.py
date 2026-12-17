@@ -94,9 +94,49 @@ def test_appointment_confirmation_recipe_declares_panel_origin_condition():
     assert fields["conditions"] == {"origin": "panel"}
 
 
-def test_recipe_without_conditions_still_compiles_to_empty_conditions():
+def test_appointment_cancellation_recipe_declares_panel_origin_condition():
     recipe = recipes.get_recipe("appointment_cancellation")
+    fields = recipe.compile_rule_fields({"channel": "whatsapp"})
+    assert fields["conditions"] == {"origin": "panel"}
+
+
+def test_recipe_without_conditions_still_compiles_to_empty_conditions():
+    recipe = recipes.get_recipe("appointment_reminder")
     assert recipe.compile_rule_fields({"channel": "whatsapp"})["conditions"] == {}
+
+
+def test_cancellation_recipe_fires_only_for_panel_cancellations(migrated_db):
+    with SessionLocal() as session:
+        installation = install(
+            session, "appointment_cancellation", {"channel": "whatsapp"}, actor="admin"
+        )
+        set_enabled(session, installation, True, actor="admin")
+        session.flush()
+
+        chat_appointment, _ = _template_appointment(
+            session, starts_at=datetime(2030, 1, 3, 14, 35, tzinfo=timezone.utc), name="Ana",
+        )
+        scheduling.cancel(session, chat_appointment, actor="assistant")
+        chat_event = session.scalar(select(DomainEvent).where(
+            DomainEvent.dedupe_key == f"appointment:{chat_appointment.id}:cancelled"
+        ))
+        assert chat_event.payload["origin"] == "assistant"
+        assert evaluate_event(session, chat_event) == []
+
+        panel_appointment, _ = _template_appointment(
+            session, starts_at=datetime(2030, 1, 4, 10, 0, tzinfo=timezone.utc), name="Bea",
+        )
+        scheduling.cancel(session, panel_appointment, actor="operator1")
+        panel_event = session.scalar(select(DomainEvent).where(
+            DomainEvent.dedupe_key == f"appointment:{panel_appointment.id}:cancelled"
+        ))
+        assert panel_event.payload["origin"] == "panel"
+        assert evaluate_event(session, panel_event) != []
+        operation = session.scalar(select(NotificationOperation).where(
+            NotificationOperation.event_id == panel_event.id
+        ))
+        assert operation is not None
+        assert operation.source_id == str(panel_appointment.id)
 
 
 def test_confirmation_recipe_fires_only_for_panel_bookings(migrated_db):
@@ -430,7 +470,7 @@ def test_cancellation_renderer_sends_date_time_in_default_and_overridden_templat
         )
         operation = _fire_event_recipe(
             session, "appointment_cancellation", appointment, customer,
-            event_type="appointment.cancelled",
+            event_type="appointment.cancelled", extra={"origin": "panel"},
         )
         _approved_template(session, "appointment.cancellation")
         assert notifications.process_operation(session, operation.id, now=operation.next_attempt_at) is True
