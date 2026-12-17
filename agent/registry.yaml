@@ -80,6 +80,8 @@ assistant:
     - conversations.failed_messages
     - conversations.set_state
     - conversations.assign
+    - conversations.reply
+    - conversations.retry_message
     - appointments.upcoming
     - cases.list
     - cases.get

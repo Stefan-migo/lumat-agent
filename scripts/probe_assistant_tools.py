@@ -38,6 +38,8 @@ ARGUMENT_FIXTURES: dict[str, dict[str, Any]] = {
     "conversations.failed_messages": {"limit": 1},
     "conversations.set_state": {"conversation_id": 1, "state": "human"},
     "conversations.assign": {"conversation_id": 1, "responsible_id": 1},
+    "conversations.reply": {"conversation_id": 1, "text": "Hola, te escribo del taller."},
+    "conversations.retry_message": {"conversation_id": 1, "message_id": 1},
     "appointments.upcoming": {"limit": 1},
     "customers.operational_history": {"customer_id": 1, "limit": 1},
     "customers.create": {"phone": "+56912345678", "name": "probe"},

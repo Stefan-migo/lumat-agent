@@ -73,6 +73,8 @@ OPT_IN_TOOLS = {
     "web.search",
     "web.fetch",
     "automation.create_rule",
+    "conversations.reply",
+    "conversations.retry_message",
     "project.create",
     "project.rename",
     "project.archive",
