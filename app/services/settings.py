@@ -600,6 +600,11 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "notify.reminder_template_name": "appointment_reminder_24h",
     "notify.followup_template_name": "appointment_followup",
     "notify.followup_no_show_template_name": "appointment_followup_no_show",
+    "notify.confirmation_template_name": "appointment_confirmation",
+    "notify.cancellation_template_name": "appointment_cancellation",
+    "notify.no_show_template_name": "appointment_no_show",
+    "notify.review_request_template_name": "appointment_review_request",
+    "notify.maintenance_template_name": "customer_maintenance",
     # WU6: technician field quick-action templates (business-initiated; the two
     # Meta templates are created and approved externally — EXT).
     "notify.en_route_template_name": "en_route",

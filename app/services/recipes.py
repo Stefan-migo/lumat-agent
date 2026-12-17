@@ -205,6 +205,7 @@ def _event_recipe(
     cooldown_seconds: int,
     cooldown_scope: str = "source_entity",
     conditions: dict | None = None,
+    template_event: str | None = None,
 ) -> RecipeDefinition:
     return RecipeDefinition(
         recipe_id=recipe_id,
@@ -220,6 +221,7 @@ def _event_recipe(
         recipient_target=recipient_target,
         content=content,
         conditions=conditions or {},
+        template_event=template_event,
     )
 
 
@@ -236,6 +238,7 @@ def _offset_recipe(
     *,
     cooldown_seconds: int,
     cooldown_scope: str = "source_entity",
+    template_event: str | None = None,
 ) -> RecipeDefinition:
     return RecipeDefinition(
         recipe_id=recipe_id,
@@ -250,6 +253,7 @@ def _offset_recipe(
         cooldown_scope=cooldown_scope,
         recipient_target=recipient_target,
         content=content,
+        template_event=template_event,
     )
 
 
@@ -292,6 +296,7 @@ RECIPES: dict[str, RecipeDefinition] = {
             cooldown_seconds=0,
             cooldown_scope="source_entity",
             conditions={"origin": "panel"},
+            template_event="appointment.confirmation",
         ),
         _event_recipe(
             "appointment_cancellation", "Aviso de cancelación", "reservas",
@@ -300,14 +305,7 @@ RECIPES: dict[str, RecipeDefinition] = {
             "Tu visita en Lumat fue cancelada.",
             cooldown_seconds=0,
             cooldown_scope="source_entity",
-        ),
-        _event_recipe(
-            "appointment_rescheduled", "Reprogramación de visita", "reservas",
-            "appointment.rescheduled", "customer", frozenset({"whatsapp"}),
-            "Informa automáticamente al reprogramar una visita.",
-            "Tu visita en Lumat fue reprogramada. Te contactaremos con el nuevo horario.",
-            cooldown_seconds=0,
-            cooldown_scope="source_entity",
+            template_event="appointment.cancellation",
         ),
         _event_recipe(
             "appointment_no_show", "Aviso de no presentación", "reservas",
@@ -316,6 +314,7 @@ RECIPES: dict[str, RecipeDefinition] = {
             "Aviso: una visita agendada no se presentó.",
             cooldown_seconds=0,
             cooldown_scope="source_entity",
+            template_event="appointment.no_show",
         ),
         RecipeDefinition(
             recipe_id="appointment_reminder",
@@ -380,6 +379,7 @@ RECIPES: dict[str, RecipeDefinition] = {
             RecipeParameter("days_after", "Días después de la visita", "number", True, 3),
             cooldown_seconds=7_776_000,
             cooldown_scope="customer",
+            template_event="appointment.review_request",
         ),
         _offset_recipe(
             "customer_maintenance", "Mantención periódica", "postventa",
@@ -389,6 +389,7 @@ RECIPES: dict[str, RecipeDefinition] = {
             RecipeParameter("months", "Meses desde el último servicio", "number", True, 6),
             cooldown_seconds=0,
             cooldown_scope="source_entity",
+            template_event="customer.maintenance",
         ),
         _schedule_recipe(
             "admin_daily_summary", "Resumen diario", "resumenes",

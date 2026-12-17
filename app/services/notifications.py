@@ -107,10 +107,152 @@ def _send_appointment_followup(
     return notify.send_template(operation.recipient, params, template_name=template_name)
 
 
+def _require_approved_whatsapp_template(
+    session: Session, event: str
+) -> NotificationTemplateVersion:
+    from app.services.templates import TemplatePolicyError, validate_channel_policy
+
+    template = session.scalar(select(NotificationTemplateVersion).where(
+        NotificationTemplateVersion.event == event,
+        NotificationTemplateVersion.channel == "whatsapp",
+        NotificationTemplateVersion.locale == "es",
+    ).order_by(NotificationTemplateVersion.version.desc()).limit(1))
+    if template is None:
+        raise TemplatePolicyError(f"{event} WhatsApp template is not published")
+    validate_channel_policy(channel="whatsapp", approved=template.approved, business_initiated=True)
+    return template
+
+
+def _operation_payload(session: Session, operation: NotificationOperation) -> dict:
+    if operation.event_id is None:
+        return {}
+    event = session.get(DomainEvent, operation.event_id)
+    return (event.payload or {}) if event is not None else {}
+
+
+def _resolve_appointment(session: Session, operation: NotificationOperation) -> Appointment:
+    appointment = None
+    try:
+        appointment = session.get(Appointment, int(operation.source_id))
+    except (TypeError, ValueError):
+        appointment = None
+    if appointment is None:
+        payload = _operation_payload(session, operation)
+        if payload.get("appointment_id") is not None:
+            appointment = session.get(Appointment, int(payload["appointment_id"]))
+    if appointment is None:
+        raise RuntimeError("appointment for template notification no longer exists")
+    return appointment
+
+
+def _resolve_customer(
+    session: Session, operation: NotificationOperation, appointment: Appointment | None = None
+) -> Customer:
+    customer = None
+    if appointment is not None:
+        customer = session.get(Customer, appointment.customer_id)
+    else:
+        try:
+            customer = session.get(Customer, int(operation.source_id))
+        except (TypeError, ValueError):
+            customer = None
+        if customer is None:
+            payload = _operation_payload(session, operation)
+            if payload.get("customer_id") is not None:
+                customer = session.get(Customer, int(payload["customer_id"]))
+    if customer is None:
+        raise RuntimeError("customer for template notification no longer exists")
+    return customer
+
+
+def _send_appointment_confirmation(session: Session, operation: NotificationOperation) -> str:
+    from app.services import notify
+    from app.services.settings import get_setting
+
+    appointment = _resolve_appointment(session, operation)
+    _resolve_customer(session, operation, appointment)
+    _require_approved_whatsapp_template(session, "appointment.confirmation")
+    template_name = get_setting(
+        session, "notify.confirmation_template_name", default="appointment_confirmation"
+    )
+    params = [
+        appointment.local_start.strftime("%d/%m/%Y"),
+        appointment.local_start.strftime("%H:%M"),
+    ]
+    return notify.send_template(operation.recipient, params, template_name=template_name)
+
+
+def _send_appointment_cancellation(session: Session, operation: NotificationOperation) -> str:
+    from app.services import notify
+    from app.services.settings import get_setting
+
+    appointment = _resolve_appointment(session, operation)
+    _resolve_customer(session, operation, appointment)
+    _require_approved_whatsapp_template(session, "appointment.cancellation")
+    template_name = get_setting(
+        session, "notify.cancellation_template_name", default="appointment_cancellation"
+    )
+    params = [
+        appointment.local_start.strftime("%d/%m/%Y"),
+        appointment.local_start.strftime("%H:%M"),
+    ]
+    return notify.send_template(operation.recipient, params, template_name=template_name)
+
+
+def _send_appointment_no_show(session: Session, operation: NotificationOperation) -> str:
+    from app.services import notify
+    from app.services.settings import get_setting
+
+    appointment = _resolve_appointment(session, operation)
+    customer = _resolve_customer(session, operation, appointment)
+    _require_approved_whatsapp_template(session, "appointment.no_show")
+    template_name = get_setting(
+        session, "notify.no_show_template_name", default="appointment_no_show"
+    )
+    params = [
+        customer.name,
+        appointment.local_start.strftime("%d/%m/%Y"),
+        appointment.local_start.strftime("%H:%M"),
+    ]
+    return notify.send_template(operation.recipient, params, template_name=template_name)
+
+
+def _send_appointment_review_request(session: Session, operation: NotificationOperation) -> str:
+    from app.services import notify
+    from app.services.settings import get_setting
+
+    appointment = _resolve_appointment(session, operation)
+    customer = _resolve_customer(session, operation, appointment)
+    _require_approved_whatsapp_template(session, "appointment.review_request")
+    template_name = get_setting(
+        session, "notify.review_request_template_name", default="appointment_review_request"
+    )
+    params = [customer.name, appointment.local_start.strftime("%d/%m/%Y")]
+    return notify.send_template(operation.recipient, params, template_name=template_name)
+
+
+def _send_customer_maintenance(session: Session, operation: NotificationOperation) -> str:
+    from app.services import notify
+    from app.services.settings import get_setting
+
+    customer = _resolve_customer(session, operation)
+    _require_approved_whatsapp_template(session, "customer.maintenance")
+    template_name = get_setting(
+        session, "notify.maintenance_template_name", default="customer_maintenance"
+    )
+    params = [customer.name]
+    return notify.send_template(operation.recipient, params, template_name=template_name)
+
+
 _TEMPLATE_RENDERERS = {
     "appointment.reminder.24h": _send_appointment_reminder,
     "appointment.followup.completed": lambda session, operation: _send_appointment_followup(session, operation, "completed"),
     "appointment.followup.no_show": lambda session, operation: _send_appointment_followup(session, operation, "no_show"),
+    "appointment.confirmation": _send_appointment_confirmation,
+    "appointment.cancellation": _send_appointment_cancellation,
+    "appointment.no_show": _send_appointment_no_show,
+    "appointment.review_request": _send_appointment_review_request,
+    "customer.maintenance": _send_customer_maintenance,
 }
 
 

@@ -96,7 +96,7 @@ The mock shows 7 recipes / 3 categories; the **real** catalog is **9 recipes / 4
   Spanish), matching the reference:
   - `appointment_confirmation` → "Envía un mensaje automático al confirmar una reserva."
   - `appointment_cancellation` → "Notifica automáticamente al cancelar una visita."
-  - `appointment_rescheduled` → "Informa automáticamente al reprogramar una visita."
+  - `appointment_rescheduled` → "Informa automáticamente al reprogramar una visita." (retirada del catálogo en `odd/tasks/automatizaciones-templates.md` S4)
   - `appointment_no_show` → "Envía un aviso automático al registrar una inasistencia."
   - `case_new_request` → "Notifica automáticamente al equipo al recibir una nueva solicitud."
   - `appointment_review_request` → "Solicita una evaluación automáticamente después de una visita."

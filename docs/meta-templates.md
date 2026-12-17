@@ -1,7 +1,8 @@
-# Meta WhatsApp template contract — appointments
+# Meta WhatsApp template contract — automations
 
-The three business-initiated templates this system sends, and the exact contract each one must
-match in Meta. Written 2026-09-29, before the templates exist.
+The business-initiated templates this system sends through the automation recipe catalog, and the
+exact contract each one must match in Meta. Written 2026-09-29 for the first three templates and
+extended for the five renderers added in `odd/tasks/automatizaciones-templates.md` (S2/S3).
 
 **Why it exists.** `emergency_alert` was sent without ever going through the template registry, so
 S4 (the 24 h reminder) introduced a policy gate: a WhatsApp send that is business-initiated
@@ -26,7 +27,7 @@ recipe is what makes the catalog the single source of truth for these messages.
 | --- | --- |
 | Language must be exactly **`es`** | `app/services/notify.py:53` — `TEMPLATE_LANGUAGE = "es"` is hardcoded into every `send_template` call. `es_CL` / `es_MX` / `en_US` all fail with a language mismatch. |
 | Placeholder count and order must match the code | The body parameters are positional. A template with 2 placeholders receiving 3 parameters fails, and swapping the order silently sends the time where the date belongs. |
-| Category **Utility** | These are operational notifications tied to a specific appointment, not promotional content. |
+| Category matches Meta | Use the real Meta category recorded in each table below (verified 2026-12-17 against the Graph API): `appointment_reminder_24h`, `appointment_cancellation` and `customer_maintenance` are **MARKETING**; the rest are **UTILITY**. Category is Meta's billing/quality classification, not a send gate in our code. |
 | Names must exist verbatim | The panel settings keys hold the Meta names. A rename is a settings change, not a code change — see the table below. |
 | Same WABA as `META_PHONE_NUMBER_ID` | A template approved on another number or WABA is invisible to this sender. |
 
@@ -36,7 +37,7 @@ recipe is what makes the catalog the single source of truth for these messages.
 | --- | --- |
 | Meta name | `appointment_reminder_24h` |
 | Language | `es` |
-| Category | Utility |
+| Category | Marketing |
 | Body parameters | **2**, positional |
 | `{{1}}` | visit local date, `dd/mm/YYYY` |
 | `{{2}}` | visit local time, `HH:MM` |
@@ -70,8 +71,9 @@ Te recordamos tu visita de Lumat el {{1}} a las {{2}}.
 | Recipe (panel catalog) | `appointment_followup` — opt-in; triggers on `appointment.completed`, delivered 24 h later (`delay_seconds = 86400`) |
 | Renderer | `app/services/notifications.py` `_send_appointment_followup`, registered in `_TEMPLATE_RENDERERS` |
 
-Recipient: the **team's** number (`notify.owner_whatsapp`), not the customer. The customer name is
-the first parameter precisely because the operator has to know who to call back.
+Recipient: the **team's** configured recipients (the installation's `recipient_whatsapps`, resolved
+per installation; no global owner fallback), not the customer. The customer name is the first
+parameter precisely because the operator has to know who to call back.
 
 Body text:
 
@@ -95,13 +97,100 @@ La visita de {{1}} del {{2}} a las {{3}} quedo cerrada como completada. Contacta
 | Recipe (panel catalog) | `appointment_followup_no_show` — opt-in; triggers on `appointment.no_show`, delivered 24 h later (`delay_seconds = 86400`) |
 | Renderer | `app/services/notifications.py` `_send_appointment_followup`, registered in `_TEMPLATE_RENDERERS` |
 
-Recipient: the **team's** number.
+Recipient: the **team's** configured recipients.
 
 Body text:
 
 ```
 La visita de {{1}} del {{2}} a las {{3}} quedo marcada como no asistida. Contacta al cliente para reagendar.
 ```
+
+## Template 4 — `appointment_confirmation` (customer-facing)
+
+| Field | Value |
+| --- | --- |
+| Meta name | `appointment_confirmation` |
+| Language | `es` |
+| Category | Utility |
+| Body parameters | **2**, positional |
+| `{{1}}` | visit local date, `dd/mm/YYYY` |
+| `{{2}}` | visit local time, `HH:MM` |
+| Registry event (panel row) | `appointment.confirmation` |
+| Settings key | `notify.confirmation_template_name` (default `appointment_confirmation`) |
+| Recipe (panel catalog) | `appointment_confirmation` — opt-in; fires on `appointment.booked` when `origin=panel` |
+| Renderer | `app/services/notifications.py` `_send_appointment_confirmation`, registered in `_TEMPLATE_RENDERERS` |
+
+Recipient: the **customer's** WhatsApp number. Date and hour come from the appointment's
+`local_start` (naive local `America/Santiago`).
+
+## Template 5 — `appointment_cancellation` (customer-facing)
+
+| Field | Value |
+| --- | --- |
+| Meta name | `appointment_cancellation` |
+| Language | `es` |
+| Category | Marketing |
+| Body parameters | **2**, positional (same order as template 4) |
+| `{{1}}` | visit local date, `dd/mm/YYYY` |
+| `{{2}}` | visit local time, `HH:MM` |
+| Registry event (panel row) | `appointment.cancellation` |
+| Settings key | `notify.cancellation_template_name` (default `appointment_cancellation`) |
+| Recipe (panel catalog) | `appointment_cancellation` — opt-in; fires on `appointment.cancelled` |
+| Renderer | `app/services/notifications.py` `_send_appointment_cancellation`, registered in `_TEMPLATE_RENDERERS` |
+
+Recipient: the **customer's** WhatsApp number.
+
+## Template 6 — `appointment_no_show` (team-facing)
+
+| Field | Value |
+| --- | --- |
+| Meta name | `appointment_no_show` |
+| Language | `es` |
+| Category | Utility |
+| Body parameters | **3**, positional |
+| `{{1}}` | customer name |
+| `{{2}}` | visit local date, `dd/mm/YYYY` |
+| `{{3}}` | visit local time, `HH:MM` |
+| Registry event (panel row) | `appointment.no_show` |
+| Settings key | `notify.no_show_template_name` (default `appointment_no_show`) |
+| Recipe (panel catalog) | `appointment_no_show` — opt-in; fires on `appointment.no_show` |
+| Renderer | `app/services/notifications.py` `_send_appointment_no_show`, registered in `_TEMPLATE_RENDERERS` |
+
+Recipient: the **team's** configured recipients. The order is name, date, hour — exactly as in the
+S1 matrix.
+
+## Template 7 — `appointment_review_request` (customer-facing)
+
+| Field | Value |
+| --- | --- |
+| Meta name | `appointment_review_request` |
+| Language | `es` |
+| Category | Utility |
+| Body parameters | **2**, positional |
+| `{{1}}` | customer name |
+| `{{2}}` | visit local date, `dd/mm/YYYY` |
+| Registry event (panel row) | `appointment.review_request` |
+| Settings key | `notify.review_request_template_name` (default `appointment_review_request`) |
+| Recipe (panel catalog) | `appointment_review_request` — opt-in; published by the time-trigger scan `appointment.review_due` (`days_after` after a completed visit) |
+| Renderer | `app/services/notifications.py` `_send_appointment_review_request`, registered in `_TEMPLATE_RENDERERS` |
+
+Recipient: the **customer's** WhatsApp number. There is **no time** parameter: order is name, date.
+
+## Template 8 — `customer_maintenance` (customer-facing)
+
+| Field | Value |
+| --- | --- |
+| Meta name | `customer_maintenance` |
+| Language | `es` |
+| Category | Marketing |
+| Body parameters | **1**, positional |
+| `{{1}}` | customer name |
+| Registry event (panel row) | `customer.maintenance` |
+| Settings key | `notify.maintenance_template_name` (default `customer_maintenance`) |
+| Recipe (panel catalog) | `customer_maintenance` — opt-in; published by the time-trigger scan `customer.maintenance_due` (`months` after the last completed visit) |
+| Renderer | `app/services/notifications.py` `_send_customer_maintenance`, registered in `_TEMPLATE_RENDERERS` |
+
+Recipient: the **customer's** WhatsApp number. Only the customer name is sent.
 
 ## After Meta approves: publish the registry rows
 
@@ -147,6 +236,11 @@ clear "not configured yet" into a confusing delivery failure.
 | `notify.reminder_template_name` | `appointment_reminder_24h` |
 | `notify.followup_template_name` | `appointment_followup` |
 | `notify.followup_no_show_template_name` | `appointment_followup_no_show` |
+| `notify.confirmation_template_name` | `appointment_confirmation` |
+| `notify.cancellation_template_name` | `appointment_cancellation` |
+| `notify.no_show_template_name` | `appointment_no_show` |
+| `notify.review_request_template_name` | `appointment_review_request` |
+| `notify.maintenance_template_name` | `customer_maintenance` |
 
 ## Verification once everything is in place
 
@@ -154,13 +248,10 @@ The dispatch path only fails visibly in the operation's audit trail, so verify i
 than assuming: close one visit as `completed` in the panel, confirm the follow-up operation exists
 and is due 24 h later, then either wait for the five-minute sweep cron or read
 `/home/deploy/lumat-sweep.log` on the VPS. A send that reaches Meta marks the operation `sent`; a
-failure leaves it retryable, then falls back to the team email and audits
-`notification.followup_email_fallback`.
+failure leaves it retryable with backoff and, once attempts are exhausted, marks it
+`permanently_failed` with the standard `notification.exhausted` audit entry and admin panel notice.
 
-## Follow-up email fallback language
-
-The follow-up email fallback (`_send_appointment_followup` in `app/services/notifications.py`) is
-Spanish, matching the rest of the flow: subject `"Seguimiento de visita Lumat"`, body
-`"La visita de {name} del {date} a las {time} quedo ..."`. An earlier revision of this document
-recorded an English fallback as a known defect; that no longer applies. The fallback writes
-`notification.followup_email_fallback` to the audit trail.
+A missing or unapproved registry row, or a missing renderer, raises `TemplatePolicyError` with no
+free-form WhatsApp fallback. Follow-up sends have no email fallback: there is no
+`notification.followup_email_fallback` audit action and no redirect to an owner/team address. The
+only template path with an email fallback is the 24 h reminder (`notification.reminder_email_fallback`).

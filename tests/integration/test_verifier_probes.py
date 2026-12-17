@@ -210,15 +210,16 @@ def test_s2_missing_and_unapproved_template_raise_policy_error_no_freeform(migra
 def test_s2_recipe_without_template_event_uses_generic_path(migrated_db, monkeypatch):
     calls = []
     with SessionLocal() as session:
-        _install(session, "appointment_cancellation")
-        ev = publish_event(session, event_type="appointment.cancelled", entity_type="appointment",
-                           entity_id="g1", payload={"recipient": "+56900001"}, dedupe_key="dg1")
+        _install(session, "admin_daily_summary")
+        ev = publish_event(session, event_type="admin.daily_summary_due", entity_type="summary",
+                           entity_id="g1", payload={"content": "manual"}, dedupe_key="dg1")
         session.flush()
         assert evaluate_event(session, ev) != []
         op = session.scalar(select(NotificationOperation))
+        assert op.recipient == "+56900000999"
         monkeypatch.setattr(notifications, "send_whatsapp", lambda r, c: calls.append(r) or "WAMID")
         assert notifications.process_operation(session, op.id) is True
-        assert calls == ["+56900001"]
+        assert calls == ["+56900000999"]
         session.commit()
 
 
