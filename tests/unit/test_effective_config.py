@@ -20,6 +20,8 @@ DEFAULT_TOOLS = {
     "conversations.list",
     "conversations.get",
     "conversations.failed_messages",
+    "conversations.set_state",
+    "conversations.assign",
     "appointments.upcoming",
     "customers.operational_history",
     "customers.create",

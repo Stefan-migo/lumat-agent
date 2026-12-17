@@ -42,6 +42,61 @@ LEGAL_TRANSITIONS = {
     ConversationState.CLOSED: {ConversationState.BOT},
 }
 
+CONVERSATION_STATE_VALUES = frozenset(state.value for state in ConversationState)
+
+
+class ConversationValidationError(ValueError):
+    def __init__(self, detail: str, *, status: int = 422):
+        super().__init__(detail)
+        self.detail = detail
+        self.status = status
+
+
+def validate_conversation_state(value) -> ConversationState:
+    if isinstance(value, ConversationState):
+        return value
+    if isinstance(value, str) and value in CONVERSATION_STATE_VALUES:
+        return ConversationState(value)
+    raise ConversationValidationError("state must be one of: bot, closed, human")
+
+
+def assert_legal_transition(conversation, state: ConversationState) -> None:
+    if state not in LEGAL_TRANSITIONS.get(conversation.state, set()):
+        raise ConversationValidationError("illegal conversation state transition", status=409)
+
+
+def validate_assignment(
+    session: Session,
+    *,
+    actor: User,
+    responsible_id: int | None,
+    current_responsible_id: int | None,
+) -> User | None:
+    if responsible_id is not None and (
+        isinstance(responsible_id, bool) or not isinstance(responsible_id, int)
+    ):
+        raise ConversationValidationError("responsible_id must be an integer or null")
+    if actor.role.value == "operador" and responsible_id not in (None, actor.id):
+        raise ConversationValidationError("operators may assign only themselves", status=403)
+    if (
+        actor.role.value == "operador"
+        and responsible_id is None
+        and current_responsible_id not in (None, actor.id)
+    ):
+        raise ConversationValidationError(
+            "operators may clear only their own assignment", status=403
+        )
+    if responsible_id is None:
+        return None
+    from app.services import users
+
+    target = users.eligible_responsible_user(
+        session, domain="conversations", user_id=responsible_id, actor=actor
+    )
+    if target is None:
+        raise ConversationValidationError("assignment target must be an active operator")
+    return target
+
 
 def list_conversations(session: Session, query: str | None = None, limit: int = 20) -> list[tuple[Conversation, str | None]]:
     """Return conversations with only the joined customer name needed by the assistant tool."""
@@ -201,8 +256,32 @@ def _reject(session: Session, conversation: Conversation, actor: User, action: s
     raise HTTPException(status_code=status or (409 if "version" in detail or "transition" in detail else 403), detail=detail)
 
 
-def change_state(session: Session, conversation_id: int, actor: User, state: ConversationState, expected_version: int, request_id: str, *, commit: bool = True) -> Conversation:
-    conversation = session.scalar(select(Conversation).where(Conversation.id == conversation_id).with_for_update())
+def _lock_conversation(session: Session, conversation_id: int) -> Conversation | None:
+    """Lock the conversation row and reload it from the database.
+
+    `populate_existing` refreshes the Session identity map, so a concurrent committed
+    change is seen by the version and precondition checks instead of the stale copy
+    loaded during earlier validation.
+    """
+    return session.scalar(
+        select(Conversation)
+        .where(Conversation.id == conversation_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+def _run_precondition_check(session, conversation, precondition_check, actor, action, request_id, payload, *, commit):
+    if precondition_check is None:
+        return
+    try:
+        precondition_check(session, conversation)
+    except ConversationValidationError as exc:
+        _reject(session, conversation, actor, action, request_id, exc.detail, payload, exc.status, commit=commit)
+
+
+def change_state(session: Session, conversation_id: int, actor: User, state: ConversationState, expected_version: int, request_id: str, *, commit: bool = True, precondition_check=None) -> Conversation:
+    conversation = _lock_conversation(session, conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="conversation not found")
     payload = {"state": state.value, "expected_version": expected_version}
@@ -210,8 +289,14 @@ def change_state(session: Session, conversation_id: int, actor: User, state: Con
         return conversation
     if conversation.version != expected_version:
         _reject(session, conversation, actor, "conversation.state_rejected", request_id, "conversation version conflict", payload, commit=commit)
-    if state not in LEGAL_TRANSITIONS.get(conversation.state, set()):
-        _reject(session, conversation, actor, "conversation.state_rejected", request_id, "illegal conversation state transition", payload, commit=commit)
+    _run_precondition_check(
+        session, conversation, precondition_check, actor,
+        "conversation.state_rejected", request_id, payload, commit=commit,
+    )
+    try:
+        assert_legal_transition(conversation, state)
+    except ConversationValidationError as exc:
+        _reject(session, conversation, actor, "conversation.state_rejected", request_id, exc.detail, payload, commit=commit)
 
     before = _to_conversation_dict(conversation)
     set_conversation_state(session, conversation, state, cause=f"panel:{request_id}", actor=actor.username)
@@ -229,8 +314,8 @@ def change_state(session: Session, conversation_id: int, actor: User, state: Con
     return conversation
 
 
-def assign(session: Session, conversation_id: int, actor: User, responsible_id: int | None, expected_version: int, request_id: str, *, commit: bool = True) -> Conversation:
-    conversation = session.scalar(select(Conversation).where(Conversation.id == conversation_id).with_for_update())
+def assign(session: Session, conversation_id: int, actor: User, responsible_id: int | None, expected_version: int, request_id: str, *, commit: bool = True, precondition_check=None) -> Conversation:
+    conversation = _lock_conversation(session, conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="conversation not found")
     payload = {"responsible_id": responsible_id, "expected_version": expected_version}
@@ -238,13 +323,19 @@ def assign(session: Session, conversation_id: int, actor: User, responsible_id: 
         return conversation
     if conversation.version != expected_version:
         _reject(session, conversation, actor, "conversation.assignment_rejected", request_id, "conversation version conflict", payload, commit=commit)
-    if actor.role.value == "operador" and responsible_id not in (None, actor.id):
-        _reject(session, conversation, actor, "conversation.assignment_rejected", request_id, "operators may assign only themselves", payload, commit=commit)
-    if actor.role.value == "operador" and responsible_id is None and conversation.responsible_id not in (None, actor.id):
-        _reject(session, conversation, actor, "conversation.assignment_rejected", request_id, "operators may clear only their own assignment", payload, commit=commit)
-    target = session.get(User, responsible_id) if responsible_id is not None else None
-    if responsible_id is not None and (target is None or not target.active or target.role.value != "operador"):
-        _reject(session, conversation, actor, "conversation.assignment_rejected", request_id, "assignment target must be an active operator", payload, 422, commit=commit)
+    _run_precondition_check(
+        session, conversation, precondition_check, actor,
+        "conversation.assignment_rejected", request_id, payload, commit=commit,
+    )
+    try:
+        validate_assignment(
+            session,
+            actor=actor,
+            responsible_id=responsible_id,
+            current_responsible_id=conversation.responsible_id,
+        )
+    except ConversationValidationError as exc:
+        _reject(session, conversation, actor, "conversation.assignment_rejected", request_id, exc.detail, payload, exc.status, commit=commit)
 
     before = _to_conversation_dict(conversation)
     conversation.responsible_id = responsible_id

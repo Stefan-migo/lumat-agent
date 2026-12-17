@@ -20,6 +20,8 @@ DEFAULT_TOOLS = {
     "conversations.list",
     "conversations.get",
     "conversations.failed_messages",
+    "conversations.set_state",
+    "conversations.assign",
     "appointments.upcoming",
     "cases.list",
     "cases.get",
@@ -96,6 +98,14 @@ EXPECTED_APPROVAL_TABLE = {
     "conversations.list": {"class": "read_only", "justification": ""},
     "conversations.get": {"class": "read_only", "justification": ""},
     "conversations.failed_messages": {"class": "read_only", "justification": ""},
+    "conversations.set_state": {
+        "class": "approved_write",
+        "justification": "Changes the state of a customer conversation every operator can see.",
+    },
+    "conversations.assign": {
+        "class": "approved_write",
+        "justification": "Assigns a customer conversation every operator can see to an operator.",
+    },
     "appointments.upcoming": {"class": "read_only", "justification": ""},
     "customers.operational_history": {"class": "read_only", "justification": ""},
     "customers.create": {
