@@ -605,6 +605,7 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "notify.no_show_template_name": "appointment_no_show",
     "notify.review_request_template_name": "appointment_review_request",
     "notify.maintenance_template_name": "customer_maintenance",
+    "notify.case_new_request_template_name": "case_new_request",
     # WU6: technician field quick-action templates (business-initiated; the two
     # Meta templates are created and approved externally — EXT).
     "notify.en_route_template_name": "en_route",

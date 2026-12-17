@@ -152,7 +152,7 @@ TEMPLATE_RECIPE = recipes.RecipeDefinition(
 
 
 def test_recipe_without_template_event_keeps_the_generic_path():
-    assert recipes.get_recipe("case_new_request").template_event is None
+    assert recipes.get_recipe("admin_daily_summary").template_event is None
 
 
 def test_recipe_declares_its_template_event():
@@ -553,3 +553,180 @@ def test_new_template_renderers_reject_missing_or_unapproved_registry_row(
         _approved_template(session, template_event, approved=False)
         with pytest.raises(TemplatePolicyError):
             renderer(session, operation)
+
+
+# --- T4/S5: case_new_request recipe, renderer and emergency_alert contract ---
+
+def test_case_new_request_recipe_declares_template_event_and_keeps_its_settings():
+    recipe = recipes.get_recipe("case_new_request")
+    assert recipe is not None
+    assert recipe.template_event == "case.new_request"
+    assert recipe.event_type == "case.created"
+    assert recipe.recipient_target == "admin"
+    assert recipe.channel_allowed == frozenset({"whatsapp", "email"})
+    assert recipe.cooldown_seconds == 0
+    assert recipe.cooldown_scope == "source_entity"
+    assert recipe.content == "Nueva solicitud de un cliente en Lumat."
+
+
+def test_case_new_request_setting_default_and_renderer_registered():
+    assert SETTINGS_DEFAULTS["notify.case_new_request_template_name"] == "case_new_request"
+    assert "case.new_request" in notifications._TEMPLATE_RENDERERS
+
+
+def _case_and_customer(session, *, name="Ana", phone=None):
+    suffix = uuid4().hex[:10]
+    customer = Customer(phone_e164=phone or f"+56945{suffix[:6]}", name=name)
+    session.add(customer)
+    session.flush()
+    conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
+    session.add(conversation)
+    session.flush()
+    case = Case(conversation_id=conversation.id, customer_id=customer.id, service="calefont")
+    session.add(case)
+    session.flush()
+    return case, customer, conversation
+
+
+def _case_created_operation(session, case, customer):
+    _install_enabled(session, "case_new_request")
+    event = publish_event(
+        session, event_type="case.created", entity_type="case", entity_id=str(case.id),
+        payload={"customer_id": customer.id, "recipient": "+56900000999"},
+        dedupe_key=f"tpl:case_new:{case.id}",
+    )
+    assert evaluate_event(session, event) != []
+    return session.scalar(
+        select(NotificationOperation).where(NotificationOperation.event_id == event.id)
+    )
+
+
+def test_case_new_request_renderer_sends_name_and_phone_default_and_overridden_template(
+    migrated_db, monkeypatch,
+):
+    calls = []
+    monkeypatch.setattr(
+        notify, "send_template",
+        lambda phone, params, *, template_name=None:
+            calls.append((phone, params, template_name)) or "wamid-case",
+    )
+    with SessionLocal() as session:
+        case, customer, _ = _case_and_customer(
+            session, name="Ana", phone="+56945111222",
+        )
+        operation = _case_created_operation(session, case, customer)
+        assert (operation.source_entity, operation.source_id) == ("case", str(case.id))
+        _approved_template(session, "case.new_request")
+        assert notifications.process_operation(session, operation.id, now=operation.next_attempt_at) is True
+        assert calls == [("+56900000999", ["Ana", "+56945111222"], "case_new_request")]
+        assert operation.status == "sent"
+
+        set_setting(session, "notify.case_new_request_template_name", "case_new_request_override")
+        session.flush()
+        notifications._TEMPLATE_RENDERERS["case.new_request"](session, operation)
+        assert calls[-1] == (
+            "+56900000999", ["Ana", "+56945111222"], "case_new_request_override",
+        )
+
+
+def test_case_new_request_renderer_rejects_missing_or_unapproved_registry_row(
+    migrated_db, monkeypatch,
+):
+    monkeypatch.setattr(notify, "send_template", lambda *args, **kwargs: "wamid")
+    with SessionLocal() as session:
+        case, customer, _ = _case_and_customer(session)
+        operation = notifications.create_operation(
+            session, recipient="+56900000999", channel="whatsapp", content="x",
+            source_entity="case", source_id=str(case.id),
+            idempotency_key=f"tpl-gate:case.new_request:{case.id}",
+        )
+        renderer = notifications._TEMPLATE_RENDERERS["case.new_request"]
+        with pytest.raises(TemplatePolicyError):
+            renderer(session, operation)
+        _approved_template(session, "case.new_request", approved=False)
+        with pytest.raises(TemplatePolicyError):
+            renderer(session, operation)
+
+
+def test_case_new_request_dispatch_fails_closed_without_registry_row(
+    migrated_db, monkeypatch,
+):
+    calls = []
+    monkeypatch.setattr(notify, "send_template", lambda *args, **kwargs: calls.append(args) or "wamid")
+    monkeypatch.setattr(
+        notifications, "send_whatsapp",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("free-form used")),
+    )
+    with SessionLocal() as session:
+        case, customer, _ = _case_and_customer(session)
+        operation = _case_created_operation(session, case, customer)
+        assert notifications.process_operation(session, operation.id, now=operation.next_attempt_at) is False
+        assert calls == []
+        assert operation.status in {"retryable", "permanently_failed"}
+        assert "case.new_request" in (operation.error or "")
+
+
+def test_case_new_request_renderer_falls_back_to_event_payload_customer(
+    migrated_db, monkeypatch,
+):
+    calls = []
+    monkeypatch.setattr(
+        notify, "send_template",
+        lambda phone, params, *, template_name=None:
+            calls.append((phone, params, template_name)) or "wamid-fallback",
+    )
+    with SessionLocal() as session:
+        case, customer, _ = _case_and_customer(
+            session, name="Bea", phone="+56945333444",
+        )
+        event = publish_event(
+            session, event_type="case.created", entity_type="case", entity_id="not-a-case-id",
+            payload={"customer_id": customer.id, "recipient": "+56900000999"},
+            dedupe_key=f"tpl:case:fallback:{case.id}",
+        )
+        operation = notifications.create_operation(
+            session, recipient="+56900000999", channel="whatsapp", content="x",
+            source_entity="case", source_id="not-a-case-id", event_id=event.id,
+            idempotency_key=f"tpl-case-fallback:{case.id}",
+        )
+        _approved_template(session, "case.new_request")
+        notifications._TEMPLATE_RENDERERS["case.new_request"](session, operation)
+        assert calls == [("+56900000999", ["Bea", "+56945333444"], "case_new_request")]
+
+
+def test_emergency_alert_contract_sends_fixed_three_positional_params(migrated_db, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        notify, "send_template",
+        lambda phone, params, *, template_name="emergency_alert":
+            calls.append((phone, params, template_name)) or "wamid-emergency",
+    )
+    assert notify.EMERGENCY_TEMPLATE_NAME == "emergency_alert"
+    with SessionLocal() as session:
+        set_setting(session, "notify.owner_whatsapp", "+56900000999")
+        case, customer, conversation = _case_and_customer(session, phone="+56945123456")
+        result = notify.send_emergency_notification(
+            session, case, customer, conversation, context="fuga de gas",
+        )
+        assert result["channel"] == "whatsapp"
+        assert calls == [
+            (
+                "+56900000999",
+                ["+56945123456", "sin ubicación", "fuga de gas"],
+                "emergency_alert",
+            ),
+        ]
+        located_case, located_customer, located_conv = _case_and_customer(
+            session, phone="+56945777888",
+        )
+        located_conv.captured_data = {"address": "Av. Siempre Viva 123"}
+        session.flush()
+        result = notify.send_emergency_notification(
+            session, located_case, located_customer, located_conv, context="incendio",
+        )
+        assert result["channel"] == "whatsapp"
+        assert calls[-1] == (
+            "+56900000999",
+            ["+56945777888", "Av. Siempre Viva 123", "incendio"],
+            "emergency_alert",
+        )

@@ -370,6 +370,7 @@ RECIPES: dict[str, RecipeDefinition] = {
             "Nueva solicitud de un cliente en Lumat.",
             cooldown_seconds=0,
             cooldown_scope="source_entity",
+            template_event="case.new_request",
         ),
         _offset_recipe(
             "appointment_review_request", "Pedir evaluación", "postventa",

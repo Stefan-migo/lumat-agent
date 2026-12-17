@@ -192,6 +192,63 @@ Recipient: the **customer's** WhatsApp number. There is **no time** parameter: o
 
 Recipient: the **customer's** WhatsApp number. Only the customer name is sent.
 
+## Template 9 — `case_new_request` (team-facing) — pending creation in Meta by the owner
+
+| Field | Value |
+| --- | --- |
+| Meta name | `case_new_request` |
+| Language | `es` |
+| Category | Utility |
+| Header | `Nueva solicitud de cliente` |
+| Body parameters | **2**, positional |
+| `{{1}}` | customer name |
+| `{{2}}` | customer phone, `E.164` |
+| Registry event (panel row) | `case.new_request` |
+| Settings key | `notify.case_new_request_template_name` (default `case_new_request`) |
+| Recipe (panel catalog) | `case_new_request` — opt-in; fires on `case.created`, team recipient |
+| Renderer | `app/services/notifications.py` `_send_case_new_request`, registered in `_TEMPLATE_RENDERERS` under `case.new_request` |
+
+Recipient: the **team's** configured recipients. Until the owner creates and Meta approves this
+template, the send fails closed: `_require_approved_whatsapp_template` raises `TemplatePolicyError`
+while the registry row is missing or unapproved, and there is no free-form fallback.
+
+Body text (Spanish, as it must be entered in Meta):
+
+```
+Nueva solicitud de {{1}} ({{2}}) en Lumat. Revisala en el panel.
+```
+
+## Template 10 — `emergency_alert` (owner/technician, outside the recipe catalog) — pending creation in Meta by the owner
+
+| Field | Value |
+| --- | --- |
+| Meta name | `emergency_alert` (constant `EMERGENCY_TEMPLATE_NAME`) |
+| Language | `es` |
+| Category | Utility |
+| Header | `Emergencia Lumat` |
+| Body parameters | **3**, positional |
+| `{{1}}` | customer phone, `E.164` |
+| `{{2}}` | location from captured data, or `sin ubicación` |
+| `{{3}}` | detected emergency context |
+| Registry event (panel row) | — (sent directly by `notify.send_emergency_notification`, no registry gate today) |
+| Settings key | — (constant `EMERGENCY_TEMPLATE_NAME`; recipient comes from `notify.owner_whatsapp`) |
+| Consumer | `app/services/notify.py` `send_emergency_notification` — emergency flow, outside the recipes |
+| Renderer | — (hardcoded send path: content `phone|location|context` split into the 3 positional params) |
+
+Recipient: the configured `notify.owner_whatsapp`. The emergency flow does **not** change: it still
+skips the local registry gate and still falls back to email to `notify.owner_email` when Meta fails.
+Until the owner creates the template in Meta, the WhatsApp send fails and the flow delivers by email;
+the panel status shows it as an expected missing template.
+
+Body text (Spanish, three lines as they must be entered in Meta):
+
+```
+Emergencia detectada por el asistente Lumat.
+Cliente: {{1}}
+Ubicación: {{2}}
+Contexto: {{3}}
+```
+
 ## After Meta approves: publish the registry rows
 
 `POST /panel/api/templates` (operator-authenticated; `app/panel/api/routes/calendar_templates.py:43`).
@@ -241,6 +298,7 @@ clear "not configured yet" into a confusing delivery failure.
 | `notify.no_show_template_name` | `appointment_no_show` |
 | `notify.review_request_template_name` | `appointment_review_request` |
 | `notify.maintenance_template_name` | `customer_maintenance` |
+| `notify.case_new_request_template_name` | `case_new_request` |
 
 ## Verification once everything is in place
 

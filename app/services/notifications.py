@@ -9,7 +9,7 @@ from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.db import session_scope
-from app.models import Appointment, AutomationExecution, AutomationInstallation, AutomationRule, Customer, DomainEvent, NotificationAttempt, NotificationOperation, NotificationPreference, NotificationTemplateVersion, PanelNotification, PushSubscription, User, UserRole
+from app.models import Appointment, AutomationExecution, AutomationInstallation, AutomationRule, Case, Customer, DomainEvent, NotificationAttempt, NotificationOperation, NotificationPreference, NotificationTemplateVersion, PanelNotification, PushSubscription, User, UserRole
 from app.services.audit import record_audit
 from app.services.send import send_text
 from app.services.push import send_push
@@ -244,6 +244,37 @@ def _send_customer_maintenance(session: Session, operation: NotificationOperatio
     return notify.send_template(operation.recipient, params, template_name=template_name)
 
 
+def _resolve_case_customer(
+    session: Session, operation: NotificationOperation
+) -> Customer:
+    case = None
+    try:
+        case = session.get(Case, int(operation.source_id))
+    except (TypeError, ValueError):
+        case = None
+    customer = session.get(Customer, case.customer_id) if case is not None else None
+    if customer is None:
+        payload = _operation_payload(session, operation)
+        if payload.get("customer_id") is not None:
+            customer = session.get(Customer, int(payload["customer_id"]))
+    if customer is None:
+        raise RuntimeError("customer for case template notification no longer exists")
+    return customer
+
+
+def _send_case_new_request(session: Session, operation: NotificationOperation) -> str:
+    from app.services import notify
+    from app.services.settings import get_setting
+
+    customer = _resolve_case_customer(session, operation)
+    _require_approved_whatsapp_template(session, "case.new_request")
+    template_name = get_setting(
+        session, "notify.case_new_request_template_name", default="case_new_request"
+    )
+    params = [customer.name, customer.phone_e164]
+    return notify.send_template(operation.recipient, params, template_name=template_name)
+
+
 _TEMPLATE_RENDERERS = {
     "appointment.reminder.24h": _send_appointment_reminder,
     "appointment.followup.completed": lambda session, operation: _send_appointment_followup(session, operation, "completed"),
@@ -253,6 +284,7 @@ _TEMPLATE_RENDERERS = {
     "appointment.no_show": _send_appointment_no_show,
     "appointment.review_request": _send_appointment_review_request,
     "customer.maintenance": _send_customer_maintenance,
+    "case.new_request": _send_case_new_request,
 }
 
 
