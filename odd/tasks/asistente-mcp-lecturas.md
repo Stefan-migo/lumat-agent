@@ -1,0 +1,170 @@
+# Asistente — Slice 6: Incorporación selectiva de lecturas al MCP
+
+Incorpora al catálogo MCP read-only (hoy fijo en 17 herramientas) solamente las lecturas del
+asistente que superen la revisión previa de privacidad, permisos, aislamiento y minimización de
+datos, con proyección explícita y pruebas de presupuesto. Plan maestro en L1 de
+`odd/tasks/asistente-lecturas.md` (§2.2, §2.5, §3, §4, §5, §6); base `origin/main` `02bc3e06e`
+(merge PR #982, Slice 5).
+
+## Specs
+
+### S1 — Revisión previa de cada lectura candidata (condición del owner)
+
+> "## Alcance MCP de usuarios asignables
+>
+> Apruebo su elegibilidad para MCP en Slice 6, condicionada a que supere la revisión de privacidad, permisos, aislamiento y minimización de datos.
+>
+> No incorporar automáticamente la herramienta al catálogo MCP antes de esa revisión.
+>
+> El MCP continúa siendo exclusivamente de lectura."
+
+> "Las dos herramientas de mensajería son opt_in y external_io=True.
+>
+> Ninguna escritura se incorpora al MCP."
+
+Candidatas a revisar: las lecturas nuevas del §3 (`users.assignable`, `conversations.get`,
+`conversations.failed_messages`, `cases.get`) y las ampliaciones (`customers.operational_history`,
+`cases.list`, `conversations.list`). Cada candidata se evalúa, antes de tocar el catálogo, contra
+cuatro ejes:
+
+- **Privacidad**: sólo campos operativos mínimos; nunca emails, credenciales, permisos internos,
+  último acceso, embeddings, bundles, metadatos técnicos ni columnas ORM no pedidas.
+- **Permisos**: el actor MCP sólo ve lo que su rol ya puede ver en el asistente; la incorporación no
+  amplía permisos globales ni la allowlist de roles (`users.assignable` es read-only, tier default,
+  admin y operador como ejecutores, nunca técnico; sin `role` como argumento; servidor determina
+  elegibilidad por dominio).
+- **Aislamiento**: el filtrado y scope por actor/negocio del MCP se conserva; ninguna candidata
+  puede exponer datos de otro usuario, cliente o conversación fuera de su scope.
+- **Minimización**: proyección explícita, textos acotados, presupuestos de listado (5.400) y
+  detalle (10.200) medidos, y `cap_payload` de 32 KiB sin truncamiento silencioso que produzca
+  información engañosa (indicación explícita o paginación cuando corresponda).
+
+La decisión por candidata (entra al MCP o queda fuera, con motivo y proyección) se registra en el
+Log de esta ficha y en la documentación del catálogo. Una candidata que no supere los cuatro ejes
+no se incorpora.
+
+### S2 — Catálogo MCP read-only actualizado de 17 a N
+
+El catálogo MCP sigue siendo exclusivamente de lectura. Sólo las candidatas que superan S1 se
+suman al catálogo, con los mismos nombres, argumentos y contrato que la herramienta del asistente
+(las ampliaciones no alteran la forma de respuesta existente del asistente). El MCP no gana
+argumentos nuevos, bypass de permisos ni herramientas de escritura: toda escritura (incluidas
+`conversations.reply` y `conversations.retry_message`) queda fuera del catálogo. El catálogo
+actualizado se pinea en `tests/integration/test_mcp_catalog.py` y
+`tests/integration/test_mcp_read_projections.py`, con aserciones de ausencia para las escrituras y
+las candidatas excluidas.
+
+### S3 — Proyecciones, presupuestos y pruebas en el borde MCP
+
+Para cada candidata incorporada: la respuesta del MCP conserva exactamente la proyección explícita
+de S1 (campos permitidos, ausencia de campos excluidos y de columnas ORM futuras); pruebas con
+cantidad máxima de filas y valores de longitud máxima dentro de los presupuestos (5.400 listado /
+10.200 detalle); prueba de comportamiento del `cap_payload` de 32 KiB (sin filas vacías ni
+truncamiento engañoso); pruebas de aislamiento y permisos por actor/rol sobre la superficie MCP
+(`tests/integration/test_mcp_isolation.py`, `test_mcp_limits.py`); y compatibilidad del catálogo
+fijo. Las pruebas existentes de cada tool del asistente siguen verdes sin cambiar su contrato.
+
+### S4 — Documentación y control de alcance
+
+> "# 4. Control de alcance
+>
+> Mantener los siete slices definidos anteriormente.
+>
+> Evitar refactorizaciones laterales que no sean necesarias para garantizar las invariantes de esta iniciativa.
+>
+> En particular:
+>
+> - No migrar automáticamente todas las herramientas customers.* a un nuevo contrato de auditoría dentro del Slice 1.
+> - No modificar permisos globales.
+> - No introducir cambios de esquema sin necesidad verificada.
+> - No modificar silenciosamente contratos existentes del panel.
+> - No implementar las mejoras independientes del panel dentro de estos slices.
+> - No incorporar nuevas herramientas fuera del alcance aprobado.
+> - No realizar operaciones reales contra Meta ni producción.
+>
+> Registrar las mejoras independientes identificadas para retomarlas posteriormente, sin bloquear el desarrollo autorizado."
+
+La documentación que describe el catálogo MCP (openspec, docs, skills del asistente) se actualiza
+en la misma unidad de trabajo que el catálogo, con la decisión por candidata y los campos
+permitidos/excluidos. Quedan fuera: cambios de esquema, permisos globales nuevos, cambios de
+contrato del panel, migraciones de auditoría de `customers.*`, las mejoras independientes (D1
+validaciones del panel, D5 retry del panel) y los advisories de los Slices 4 y 5, y cualquier
+operación real contra Meta o producción.
+
+## Tasks
+
+T1 | S1 | abrir ficha del Slice 6 con specs verbatim del owner y consentimiento de worktree | pendiente
+T2 | S1 | revisión de privacidad, permisos, aislamiento y minimización de cada candidata; decisión registrada | pendiente
+T3 | S2, S3 | catálogo MCP 17 → N con proyección explícita y TDD RED→GREEN de proyección/presupuesto/aislamiento | pendiente
+T4 | S3, S4 | pruebas pinneadas, aislamiento y límites; documentación del catálogo | pendiente
+T5 | S1-S4 | verify independiente, quick+shape+full, native review RDD y cierre | pendiente
+
+## Log
+
+L1: "Handoff — Slice 6 (asistente Lumat: incorporación selectiva de lecturas al MCP)
+
+ Estado del repo (17-12-2026): origin/main = 02bc3e06e06d25d541835033d94dbeb6954d9190 (merge PR #982, Slice 5 mergeado;
+ checks test/panel/GitGuardian verdes). Sin rama ni worktree del Slice 5 (limpiados). main local sigue en 81e1c9af6 con
+ cambios preexistentes sin resolver (.agents/skills/component-adapter/SKILL.md, design-agent-lead/SKILL.md modificadas;
+ odd/tasks/lumat-mcp.md sin trackear) — no tocar. Worktrees remanentes ajenos: ../lumat-agent-odd-automatizaciones-templates,
+ ../lumat-agent-odd-baseline-antes, ../lumat-agent-odd-lumat-mcp. RDD (review mode) encendido (global). No crear worktrees
+ sin consentimiento.
+
+ Documentos fuente: plan maestro completo en Log L1 de odd/tasks/asistente-lecturas.md (D1/D3/D4/D5/D7, puntos 2.1–2.5,
+ §3 alcance funcional, §4 control de alcance, §5 orden de slices, §6). Fichas cerradas: odd/tasks/asistente-lecturas.md
+ (Slice 0), asistente-fundamentos.md (Slice 1), asistente-lecturas-operativas.md (Slice 2), asistente-escrituras-casos.md
+ (Slice 3), asistente-conversaciones-escrituras.md (Slice 4), asistente-mensajeria.md (Slice 5, L1–L8). Leé §3 y §4
+ (\"Alcance MCP de usuarios asignables\") de L1 antes de redactar la ficha del Slice 6.
+
+ Qué sigue — Slice 6: incorporación selectiva de lecturas al MCP. Owner: \"Apruebo su elegibilidad para MCP en Slice 6,
+ condicionada a que supere la revisión de privacidad, permisos, aislamiento y minimización de datos. No incorporar
+ automáticamente la herramienta al catálogo MCP antes de esa revisión. El MCP continúa siendo exclusivamente de lectura.\"
+ Candidatas: users.assignable (read-only, tier default, admin+operador), conversations.get, conversations.failed_messages,
+ cases.get, y las ampliaciones customers.operational_history / cases.list / conversations.list; decidir cuáles entran y con
+ qué proyección y pruebas de presupuesto. El catálogo MCP está fijo en 17 herramientas read-only en
+ tests/integration/test_mcp_catalog.py y tests/integration/test_mcp_read_projections.py (este último ya nombra por
+ ausencia conversations.reply / conversations.retry_message).
+
+ Fundamentos disponibles en main: MCP read-only con cap_payload 32 KiB y catálogo fijo en 17; proyecciones explícitas del
+ asistente (_ExplicitProjection, presupuestos 5.400 listado / 10.200 detalle); users.list_assignable_users y
+ eligible_responsible_user; conversations.get/failed_messages; cases.get (21 campos); aprobaciones y
+ EXECUTION_CONTEXT_PROVIDERS (Slices 1–5); mensajería opt_in external_io del Slice 5 (fuera del MCP).
+
+ Pendientes adicionales registrados: advisories del Slice 5 (R2-001 assistant_plan.md:40 reglas contradictorias; R2-002
+ needs_conversation omite text_only; R2-003 vencimiento 24h duplicado; R3-001 replay de aprobación consumida tras retry
+ exitoso devuelve error; R3-002 providers rechazan elegibilidad antes del mismatch stale; R3-003/R4-001 finalización FAILED
+ del destinatario cambiado no atómica) y advisories del Slice 4 (R1-001/R2-001 descripciones de set_state sin nombrar el
+ side effect de responsible_id; R2-002 rama inalcanzable; R2-003 constante sin usar; R3-002/R4-001 stale classification);
+ mejoras independientes: homologación de validaciones del panel (D1) y homologación del retry del panel (D5).
+
+ Cómo trabajar acá: AGENTS.md — ficha ODD odd/tasks/<feature>.md + worktree sibling con consentimiento explícito por
+ feature antes de rapso worktree create <slug> --yes (sugerencia slug asistente-mcp-lecturas); ln -sfn
+ /home/stefan/repos/lumat-agent/.venv <worktree>/.venv; DB de test COMPARTIDA entre worktrees: una sola suite por vez
+ globalmente, eval \"$(../lumat-agent/infra/test-db.sh env)\"; .venv/bin/python -m pytest -p no:warnings <paths>;
+ bash scripts/test.sh quick (con env) y bash scripts/test.sh shape origin/main; full ~16 min en background (stall conocido
+ tests/functional/test_seed_dev.py: en solitario 10,7 s; si aborta por Timeout, relanzar). Graph Check con graphify query
+ antes de tocar código. Verify independiente con gentle-ai-verify (declarar Risk: item N). Native review RDD: gentle_review
+ assess con escalate → gentle_review_run con workspaceRoot, baseRef EXPLÍCITO del commit base real, committedOnly: true,
+ lentes en ORDEN CANÓNICO 4R [risk, readability, reliability, resilience] y lensesReason CORTO (una frase; orden no canónico
+ o reason largo dan lenses-invalid); relay del forecast y de los advisory findings con sus claims; si hay correction_required
+ capturar el plan con correctionLines en líneas diff. Si se agrega un fix DESPUÉS de una review aprobada, el recibo cubre
+ sólo hasta ese commit: correr assess del rango completo y, si reviewDue, otra gentle_review_run. Push/PR/merge requieren
+ autorización explícita del owner: PR rama odd/<slug>, sin labels, cuerpo Summary / Risk / Verification / Notes; antes del PR
+ integrar origin/main si avanzó, correr shape y full sobre el árbol combinado; merge commit, luego borrar rama local, remota y
+ worktree. CI puede fallar por Docker Hub toomanyrequests → gh run rerun --failed.
+
+ Memoria Engram: 7485 (assistant/slice-6-handoff), 7484 (odd/asistente-mensajeria/tasks), 7483 (slice-5-handoff), 7479
+ (Slice 4 tasks), 7476 (slice-4-handoff), 7474 (Slice 3 tasks), 7470 (Slice 2 tasks), 7459 (Slice 1 tasks), 7458 (Slice 0
+ tasks), 7455 (conversaciones-casos-spec-refinement), 7453 (clientes-ciclo).
+
+ Primer paso del nuevo chat: git fetch y verificar origin/main = 02bc3e06e; leer L1 de odd/tasks/asistente-lecturas.md (§3,
+ §4 alcance MCP) y la ficha del Slice 5 (L1–L8); pedir consentimiento para crear el worktree del Slice 6; redactar la
+ ficha citando verbatim §4 (revisión de privacidad, permisos, aislamiento y minimización antes de sumar al MCP) y §3;
+ arrancar TDD por la revisión de privacidad/permisos/aislamiento/minimización de cada lectura candidata y la actualización
+ del catálogo MCP (17 → N) con pruebas de presupuesto y proyección."
+
+L2: Consentimiento de worktree Slice 6 (17-12-2026): "Sí: crear worktree y ejecutar Slice 6 completo" — worktree
+../lumat-agent-odd-asistente-mcp-lecturas, rama odd/asistente-mcp-lecturas, base origin/main
+02bc3e06e06d25d541835033d94dbeb6954d9190 (merge PR #982). Graph Check ejecutado con graphify-out del baseline en el
+worktree: `graphify query "mcp server tools catalog cap_payload"` → app/mcp/{adapter,catalog,limits,server}.py, registry.py
+(`ToolDefinition`, `execute_tool`, `tool_schemas`, `get_tool`), tests/integration/test_mcp_*.py.
