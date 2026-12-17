@@ -477,7 +477,7 @@ def test_block_e_mcp_does_not_advertise_or_execute_a_tool_outside_the_catalog(mc
     from app.mcp.catalog import list_tools
 
     advertised = {entry["name"] for entry in list_tools()}
-    assert len(advertised) == 17
+    assert len(advertised) == 21
     assert "project_file.save" not in advertised
     assert "memory.write" not in advertised
 

@@ -75,7 +75,7 @@ use the exact argument shape the catalog gives you.
 - `evaluation_started_by` and `ack_by` are raw historical strings or `null` — never invented user
   objects — and values longer than the 100-character column are rejected instead of truncated.
   The case write tools return the same explicit projection as `cases.get` (no ORM rows or future
-  columns). None of these writes is part of the MCP catalog: MCP stays read-only with 17 tools.
+  columns). None of these writes is part of the MCP catalog: MCP stays read-only with 21 tools.
 - `conversations.set_state` takes `conversation_id` and a canonical `state` among `bot`, `human`
   and `closed`. Legal transitions are `bot -> human`, `human -> bot or closed`, and `closed -> bot`;
   an illegal transition (including a same-state change) is refused with `illegal conversation state
@@ -94,7 +94,7 @@ use the exact argument shape the catalog gives you.
   refused without effects. They return the same explicit projection as `conversations.get`
   (`id, customer_id, customer_name, wa_phone, state, responsible_id, version, summary,
   reply_window, last_message_at, created_at, closed_at`), with `summary` previewed to 2,000
-  characters, and neither is part of the MCP catalog: MCP stays read-only with 17 tools.
+  characters, and neither is part of the MCP catalog: MCP stays read-only with 21 tools.
 - `conversations.reply` sends one real WhatsApp text message to the customer of a `human`
   conversation inside the open 24h reply window. It takes `conversation_id` and `text` (1–4096
   characters, not blank). It is `opt_in` and has external I/O: the owner approves the exact text
@@ -163,6 +163,7 @@ use the exact argument shape the catalog gives you.
   reply window; all timestamps are ISO. Excluded: `captured_data`, `bundle`, `turn_count`,
   `simulated` and any other internal/future column. A missing conversation is the standard tool
   error (`conversation not found`). This result stays inside the 10,200-character detail budget.
+  It is part of the read-only MCP catalog (21 tools).
 - `conversations.list` and `conversations.search` return `{"fields", "rows"}` with exactly:
   `id, customer_name, phone, state, summary, last_message_at, responsible_id, version,
   reply_window_open`. `customer_name` is a 40-character preview, `summary` a 50-character
@@ -184,6 +185,7 @@ use the exact argument shape the catalog gives you.
   message is inside the 24-hour reply window — it never executes a retry. `has_more` flags
   additional matching rows beyond `limit` (max 20). Excluded: `request_id`, `wamid`,
   `author_id`, media fields, payloads and any other column. Listing budget is 5,400 characters.
+  It is part of the read-only MCP catalog (21 tools).
 - `cases.get` returns one case's complete operational detail with exactly: `id, customer_id,
   conversation_id, origin_case_id, service, summary, amount, status, priority, emergency,
   responsible_id, created_at, escalated_at, closed_at, evaluation_started_at,
@@ -191,7 +193,8 @@ use the exact argument shape the catalog gives you.
   `summary` is a 6,000-character preview (`…` marks truncation) and `amount` is a number or null.
   `evaluation_started_by` and `ack_by` are raw historical strings or null — never a user object
   and never resolved to a username. Excluded: `bundle`, `simulated` and any other internal or
-  future column. Detail budget is 10,200 characters.
+  future column. Detail budget is 10,200 characters. It is part of the read-only MCP catalog
+  (21 tools).
 - `users.assignable` returns `{"users": [{"id", "username", "name", "role"}]}` with `name`
   included only when actually present (absent otherwise). It takes `domain` (`"cases"` or
   `"conversations"`), optional `query` (case-insensitive substring over username/name) and
@@ -200,8 +203,8 @@ use the exact argument shape the catalog gives you.
   themself while a missing actor fails closed; `cases` offers active admins, operators and
   technicians. Username is previewed to 40 characters and name to 60. Excluded: emails, phone,
   passwords/hashes, internal permissions, last access, position, MCP flags and any other private
-  data. It is a candidate for the MCP catalog in a later slice, not part of it today; eligibility
-  is revalidated when a later write executes. It is not `operators.list`.
+  data. It is part of the read-only MCP catalog (21 tools); eligibility is revalidated when a
+  later write executes. It is not `operators.list`.
 - `conversations.transcript` remains the bounded message/event transcript for one conversation.
 - `customers.operational_history` keeps its object-per-row sections and adds
   `{"cases": [{...}], "appointments": [{...}], "has_more": {"cases": bool, "appointments": bool}}`.

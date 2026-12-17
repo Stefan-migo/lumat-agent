@@ -38,7 +38,7 @@ from app.services import tukulpan
 
 ROLE = "operador"
 
-# S11 verbatim: the closed catalog of v1.
+# S11's closed catalog of v1 (seventeen names) plus the four Slice 6 reviewed reads.
 CATALOG = (
     "assistant.capabilities",
     "customers.search",
@@ -46,9 +46,12 @@ CATALOG = (
     "customers.operational_history",
     "conversations.search",
     "conversations.list",
+    "conversations.get",
+    "conversations.failed_messages",
     "conversations.transcript",
     "appointments.upcoming",
     "cases.list",
+    "cases.get",
     "kb.retrieve",
     "dashboard.summary",
     "analytics.chatbot_metrics",
@@ -57,6 +60,7 @@ CATALOG = (
     "memory.search",
     "project.list",
     "project.find",
+    "users.assignable",
 )
 
 IDENTITY_ARGUMENTS = ("owner_id", "user_id", "owner", "role", "project_id")
@@ -253,7 +257,7 @@ def test_capabilities_through_the_adapter_report_only_the_connection_whitelist()
     with SessionLocal() as session:
         user = _user(session, "adapter-capabilities-user")
         advertised = [entry["name"] for entry in list_tools_for(session, role=ROLE)]
-        assert len(advertised) == 17
+        assert len(advertised) == 21
 
         full = _call_tool(
             session,
@@ -286,7 +290,7 @@ def test_capabilities_through_the_adapter_report_only_the_connection_whitelist()
         assert set(narrowed_names) == set(narrowed)
 
         tecnico_allowed = frozenset(tool_names_for(session, role="tecnico"))
-        assert len(tecnico_allowed) < 17
+        assert len(tecnico_allowed) < 21
         tecnico_advertised = {
             entry["name"] for entry in list_tools_for(session, role="tecnico")
         }

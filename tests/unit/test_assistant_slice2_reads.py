@@ -75,7 +75,7 @@ def test_new_tools_are_registered_read_only_default_and_denied_to_technician(nam
     assert is_tool_allowed_for_role(name, "admin") is True
     assert is_tool_allowed_for_role(name, "operador") is True
     assert is_tool_allowed_for_role(name, "tecnico") is False
-    assert name not in CATALOG_NAMES
+    assert name in CATALOG_NAMES
 
 
 # ---------------------------------------------------------------------------
@@ -993,10 +993,21 @@ def test_cases_get_max_values_fit_the_detail_share(monkeypatch):
 
 
 @pytest.mark.parametrize("name", NEW_TOOLS)
-def test_new_reads_stay_out_of_the_mcp_catalog_and_adapter(name):
+def test_new_reads_are_in_the_mcp_catalog_and_pass_the_adapter_name_gate(monkeypatch, name):
+    import app.chat.assistant.tools.registry as registry
     from app.mcp.adapter import call_tool
 
-    assert name not in CATALOG_NAMES
-    assert len(CATALOG_NAMES) == 17
-    with pytest.raises(ToolValidationError, match="not part of the MCP catalog"):
-        call_tool(SimpleNamespace(), name, {}, owner_id=1, role="admin")
+    calls: list[tuple[tuple, dict]] = []
+
+    def fake_execute_tool(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"delegated": True}
+
+    monkeypatch.setattr(registry, "execute_tool", fake_execute_tool)
+
+    assert name in CATALOG_NAMES
+    assert len(CATALOG_NAMES) == 21
+    result = call_tool(SimpleNamespace(), name, {}, owner_id=1, role="admin")
+    assert result == {"delegated": True}
+    assert len(calls) == 1
+    assert calls[0][0][1] == name
