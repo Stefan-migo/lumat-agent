@@ -93,10 +93,10 @@ operación real contra Meta o producción.
 
 ## Tasks
 
-T1 | S1 | abrir ficha del Slice 6 con specs verbatim del owner y consentimiento de worktree | pendiente
-T2 | S1 | revisión de privacidad, permisos, aislamiento y minimización de cada candidata; decisión registrada | completada
-T3 | S2, S3 | catálogo MCP 17 → N con proyección explícita y TDD RED→GREEN de proyección/presupuesto/aislamiento | completada
-T4 | S3, S4 | pruebas pinneadas, aislamiento y límites; documentación del catálogo | completada
+T1 | S1 | abrir ficha del Slice 6 con specs verbatim del owner y consentimiento de worktree | af4fbd14f
+T2 | S1 | revisión de privacidad, permisos, aislamiento y minimización de cada candidata; decisión registrada | 813f4f7b6
+T3 | S2, S3 | catálogo MCP 17 → N con proyección explícita y TDD RED→GREEN de proyección/presupuesto/aislamiento | 813f4f7b6
+T4 | S3, S4 | pruebas pinneadas, aislamiento y límites; documentación del catálogo | 813f4f7b6
 T5 | S1-S4 | verify independiente, quick+shape+full, native review RDD y cierre | pendiente
 
 ## Log
@@ -222,3 +222,16 @@ sobre superficies editadas/afectadas: `tests/integration/test_mcp_closure_seams.
 → 37 passed in 10.44s; `tests/integration/test_mcp_limits.py tests/integration/test_mcp_isolation.py` → 26 passed in 7.55s.
 Sin cambios de esquema, permisos globales, panel ni operaciones Meta/producción; no se debilitó ningún test de
 presupuesto del asistente (5.400/10.200).
+
+L5: Verify independiente (gentle-ai-verify, task mxrzuyv0-3-o4sg, Risk: item 2, rango 02bc3e06e..813f4f7b6):
+**PASS S1–S4**, sin hallazgos bloqueantes. Evidencia: probe independiente vía `app.mcp.adapter.call_tool` (21
+entradas read-only default; 24 nombres de escritura ausentes de `list_tools` y rechazados por `call_tool` con
+`not part of the MCP catalog`; `tool_names_for(role="tecnico")` excluye las cuatro lecturas nuevas y admin las
+incluye; `role` como argumento rechazado en las cuatro; proyecciones exactas de cada lectura con previews
+2000/6000/48/30, `has_more` en `limit=1` con 2 fallos, sin campos internos; `cap_payload` con 20 filas de longitud
+máxima sin truncar). Focused pytest de 8 archivos: exit 0, 158 passed; `bash scripts/test.sh quick` exit 0; `bash
+scripts/test.sh shape origin/main` exit 0 (sin superficies shape). `git diff 02bc3e06e..HEAD -- app/chat app/services
+app/models app/panel` vacío; tests de presupuesto del asistente (5.400/10.200) intactos. Advisory no bloqueante: los
+tests nuevos de proyección/presupuesto viven en `tests/integration/test_mcp_read_projections.py` en vez de
+`test_mcp_limits.py`/`test_mcp_isolation.py` (que siguen verdes sin cambios). Probe durable del verify incorporado como
+`tests/integration/test_mcp_slice6_verifier_probe.py`.
