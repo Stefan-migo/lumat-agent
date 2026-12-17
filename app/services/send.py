@@ -103,10 +103,22 @@ def send_media(phone_e164: str, media_id: str, msg_type: str, caption: str | Non
     return response.json()["messages"][0]["id"]
 
 
-def deliver_message(message_id: int) -> Message:
-    """Claim one operator message, call Meta, and durably finalize its outcome."""
+APPROVED_RECIPIENT_CHANGED_ERROR = (
+    "approved recipient no longer matches the conversation phone; message not sent"
+)
+
+
+def deliver_message(message_id: int, *, recipient: str | None = None) -> Message:
+    """Claim one operator message, call Meta, and durably finalize its outcome.
+
+    `recipient` is the phone approved for this send (assistant path). The provider call
+    then uses exactly that value and never re-derives it from the conversation row, and a
+    conversation phone that no longer equals it fails the delivery without calling Meta.
+    Without `recipient` the legacy behavior re-reads `Conversation.wa_phone` (panel).
+    """
     customer_id = None
     accepted_reply = False
+    recipient_changed = False
     with session_scope() as session:
         message = session.scalar(select(Message).where(Message.id == message_id).with_for_update())
         if message is None:
@@ -115,17 +127,27 @@ def deliver_message(message_id: int) -> Message:
             return message
         if message.delivery_status in (DeliveryStatus.SENDING, DeliveryStatus.UNKNOWN):
             return message
-        message.delivery_status = DeliveryStatus.SENDING
-        message.delivery_attempts += 1
-        message.last_attempt_at = datetime.now(timezone.utc)
         phone = session.scalar(
             select(Conversation.wa_phone).where(Conversation.id == message.conversation_id)
         )
-        msg_type = message.msg_type
-        stored_path = message.stored_path
-        content_type = message.content_type
-        caption = message.caption
-        filename = message.filename
+        if recipient is not None and phone != recipient:
+            recipient_changed = True
+        else:
+            message.delivery_status = DeliveryStatus.SENDING
+            message.delivery_attempts += 1
+            message.last_attempt_at = datetime.now(timezone.utc)
+            if recipient is not None:
+                phone = recipient
+            msg_type = message.msg_type
+            stored_path = message.stored_path
+            content_type = message.content_type
+            caption = message.caption
+            filename = message.filename
+
+    if recipient_changed:
+        _finalize_delivery(message_id, DeliveryStatus.FAILED, APPROVED_RECIPIENT_CHANGED_ERROR)
+        with session_scope() as session:
+            return session.get(Message, message_id)
 
     try:
         if msg_type == MessageType.TEXT:
