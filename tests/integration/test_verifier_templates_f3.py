@@ -41,7 +41,7 @@ EXPECTED = {
     "arrived": (None, "notify.arrived_template_name", "visit_actions", ("nombre", "tecnico", "fecha", "hora"), "UTILITY", False),
     "appointment_rescheduled": (None, None, "retired", ("fecha", "hora"), "MARKETING", False),
     "case_new_request": ("case.new_request", "notify.case_new_request_template_name", "case_new_request", ("nombre", "telefono"), "UTILITY", True),
-    "emergency_alert": (None, None, "emergency", ("telefono", "ubicacion", "contexto"), "UTILITY", False),
+    "emergency_alert": (None, None, "emergency", ("nombre", "telefono", "ubicacion", "contexto"), "UTILITY", False),
 }
 
 
@@ -269,7 +269,7 @@ def test_s6_emergency_flow_independent(monkeypatch):
         session.add(case); session.flush()
         res = notify.send_emergency_notification(session, case, customer, conv, context="fuga")
         assert res["channel"] == "whatsapp"
-        assert calls[-1] == ("+56900000999", [customer.phone_e164, "sin ubicación", "fuga"], "emergency_alert")
+        assert calls[-1] == ("+56900000999", ["Dan", customer.phone_e164, "sin ubicación", "fuga"], "emergency_alert")
 
         conv2 = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
         session.add(conv2); session.flush()
@@ -278,7 +278,7 @@ def test_s6_emergency_flow_independent(monkeypatch):
         session.add(case2); session.flush()
         res = notify.send_emergency_notification(session, case2, customer, conv2, context="humo")
         assert res["channel"] == "whatsapp"
-        assert calls[-1][1] == [customer.phone_e164, "Calle 1", "humo"]
+        assert calls[-1][1] == ["Dan", customer.phone_e164, "Calle 1", "humo"]
 
         conv3 = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
         session.add(conv3); session.flush()

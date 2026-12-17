@@ -27,6 +27,7 @@ recipe is what makes the catalog the single source of truth for these messages.
 | --- | --- |
 | Language must be exactly **`es`** | `app/services/notify.py:53` — `TEMPLATE_LANGUAGE = "es"` is hardcoded into every `send_template` call. `es_CL` / `es_MX` / `en_US` all fail with a language mismatch. |
 | Placeholder count and order must match the code | The body parameters are positional. A template with 2 placeholders receiving 3 parameters fails, and swapping the order silently sends the time where the date belongs. |
+| No variable at the very start or end of the body | Meta rejects the template (`Variables can't be at the start or end of the template`): keep fixed text before the first `{{1}}` and after the last placeholder. |
 | Category matches Meta | Use the real Meta category recorded in each table below (verified 2026-12-17 against the Graph API): `appointment_reminder_24h`, `appointment_cancellation`, `customer_maintenance` and the retired `appointment_rescheduled` are **MARKETING**; the rest are **UTILITY**. Category is Meta's billing/quality classification, not a send gate in our code. |
 | Names must exist verbatim | The panel settings keys hold the Meta names. A rename is a settings change, not a code change — see the table below. |
 | Same WABA as `META_PHONE_NUMBER_ID` | A template approved on another number or WABA is invisible to this sender. |
@@ -51,7 +52,7 @@ The Graph API (`GET /{waba}/message_templates`) returned the 11 templates below 
 | `arrived` | UTILITY | `{{1}}` nombre, `{{2}}` técnico, `{{3}}` fecha, `{{4}}` hora | `visit_actions` (outside recipes) | — | hardcoded `visit_actions` send |
 | `appointment_rescheduled` | MARKETING | `{{1}}` fecha, `{{2}}` hora | retired recipe (template kept in Meta, no consumer) | — | — |
 | `case_new_request` (to create in Meta) | UTILITY | `{{1}}` nombre, `{{2}}` teléfono | recipe `case_new_request` (team) | `case.new_request` | `_send_case_new_request` |
-| `emergency_alert` (to create in Meta) | UTILITY | `{{1}}` teléfono, `{{2}}` ubicación, `{{3}}` contexto | `notify.send_emergency_notification` (outside recipes) | — | hardcoded emergency send |
+| `emergency_alert` (to create in Meta) | UTILITY | `{{1}}` nombre, `{{2}}` teléfono, `{{3}}` ubicación, `{{4}}` contexto | `notify.send_emergency_notification` (outside recipes) | — | hardcoded emergency send |
 
 The binding catalog lives in `app/services/meta_templates.py` (`META_TEMPLATE_CATALOG`) and is the
 code-side source for expected templates, consumers, parameter names and the panel status view.
@@ -246,6 +247,8 @@ Body text (Spanish, as it must be entered in Meta):
 Nueva solicitud de {{1}} ({{2}}) en Lumat. Revisala en el panel.
 ```
 
+The body starts and ends with fixed text (Meta rejects variables at the start or end of the template).
+
 ## Template 10 — `emergency_alert` (owner/technician, outside the recipe catalog) — pending creation in Meta by the owner
 
 | Field | Value |
@@ -254,28 +257,33 @@ Nueva solicitud de {{1}} ({{2}}) en Lumat. Revisala en el panel.
 | Language | `es` |
 | Category | Utility |
 | Header | `Emergencia Lumat` |
-| Body parameters | **3**, positional |
-| `{{1}}` | customer phone, `E.164` |
-| `{{2}}` | location from captured data, or `sin ubicación` |
-| `{{3}}` | detected emergency context |
+| Body parameters | **4**, positional |
+| `{{1}}` | customer name (fallback `sin nombre` when the ficha has no name) |
+| `{{2}}` | customer phone, `E.164` |
+| `{{3}}` | location from captured data, or `sin ubicación` |
+| `{{4}}` | detected emergency context |
 | Registry event (panel row) | — (sent directly by `notify.send_emergency_notification`, no registry gate today) |
 | Settings key | — (constant `EMERGENCY_TEMPLATE_NAME`; recipient comes from `notify.owner_whatsapp`) |
 | Consumer | `app/services/notify.py` `send_emergency_notification` — emergency flow, outside the recipes |
-| Renderer | — (hardcoded send path: content `phone|location|context` split into the 3 positional params) |
+| Renderer | — (hardcoded send path: explicit 4 positional params `[name, phone, location, context]`) |
 
 Recipient: the configured `notify.owner_whatsapp`. The emergency flow does **not** change: it still
 skips the local registry gate and still falls back to email to `notify.owner_email` when Meta fails.
 Until the owner creates the template in Meta, the WhatsApp send fails and the flow delivers by email;
 the panel status shows it as an expected missing template.
 
-Body text (Spanish, three lines as they must be entered in Meta):
+Body text (Spanish, four lines as they must be entered in Meta):
 
 ```
 Emergencia detectada por el asistente Lumat.
-Cliente: {{1}}
-Ubicación: {{2}}
-Contexto: {{3}}
+Cliente: {{1}} ({{2}})
+Ubicación: {{3}}
+Contexto: {{4}}. Revisa el caso en el panel.
 ```
+
+The body starts with fixed text and ends with the fixed sentence after `{{4}}` (Meta rejects
+variables at the start or end of the template). If Meta rejects the line breaks, submit it as one
+paragraph keeping the same fixed prefix and suffix.
 
 ## After Meta approves: publish the registry rows
 

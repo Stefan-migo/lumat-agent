@@ -734,7 +734,7 @@ def test_case_new_request_renderer_falls_back_to_event_payload_customer(
         assert calls == [("+56900000999", ["Bea", "+56945333444"], "case_new_request")]
 
 
-def test_emergency_alert_contract_sends_fixed_three_positional_params(migrated_db, monkeypatch):
+def test_emergency_alert_contract_sends_fixed_four_positional_params(migrated_db, monkeypatch):
     calls = []
     monkeypatch.setattr(
         notify, "send_template",
@@ -752,7 +752,7 @@ def test_emergency_alert_contract_sends_fixed_three_positional_params(migrated_d
         assert calls == [
             (
                 "+56900000999",
-                ["+56945123456", "sin ubicación", "fuga de gas"],
+                ["Ana", "+56945123456", "sin ubicación", "fuga de gas"],
                 "emergency_alert",
             ),
         ]
@@ -767,6 +767,6 @@ def test_emergency_alert_contract_sends_fixed_three_positional_params(migrated_d
         assert result["channel"] == "whatsapp"
         assert calls[-1] == (
             "+56900000999",
-            ["+56945777888", "Av. Siempre Viva 123", "incendio"],
+            ["Ana", "+56945777888", "Av. Siempre Viva 123", "incendio"],
             "emergency_alert",
         )

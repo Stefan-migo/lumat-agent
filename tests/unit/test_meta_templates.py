@@ -72,7 +72,7 @@ def test_catalog_matches_s1_matrix():
     assert catalog["emergency_alert"].event is None
     assert catalog["emergency_alert"].setting_key is None
     assert catalog["emergency_alert"].consumer == "emergency"
-    assert catalog["emergency_alert"].parameters == ("telefono", "ubicacion", "contexto")
+    assert catalog["emergency_alert"].parameters == ("nombre", "telefono", "ubicacion", "contexto")
 
 
 @respx.mock

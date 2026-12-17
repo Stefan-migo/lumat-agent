@@ -164,7 +164,7 @@ META_TEMPLATE_CATALOG: dict[str, MetaTemplateBinding] = {
             None,
             None,
             "emergency",
-            ("telefono", "ubicacion", "contexto"),
+            ("nombre", "telefono", "ubicacion", "contexto"),
             False,
         ),
     )
