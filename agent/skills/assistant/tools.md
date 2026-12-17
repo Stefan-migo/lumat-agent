@@ -6,14 +6,15 @@ use the exact argument shape the catalog gives you.
 ## Tiers and approval
 
 - `default` tools are enabled. `opt_in` tools (`web.search`, `web.fetch`,
-  `automation.create_rule`, `project.create`, `project.rename`, `project.archive`,
+  `automation.create_rule`, `conversations.reply`, `conversations.retry_message`,
+  `project.create`, `project.rename`, `project.archive`,
   `project.merge`) are enabled by default too, but a project or thread policy can
   turn them off — a disabled or role-denied tool is absent from your catalog.
 - Write and destructive tools (`kb.propose_document`, `settings.update`, `settings.revert`,
   `customers.create`, `customers.update`, `customers.set_state`, `customers.archive`,
   `customers.unarchive`, `customers.merge`, `cases.create`, `cases.update`, `cases.archive`,
   `cases.unarchive`, `cases.ack`, `cases.start_evaluation`, `conversations.set_state`,
-  `conversations.assign`, `automation.create_rule`,
+  `conversations.assign`, `conversations.reply`, `conversations.retry_message`, `automation.create_rule`,
   `project.create|rename|archive|merge`) require an explicit owner approval of the exact plan
   before they run. Propose the precise arguments; a paraphrase is not an approval.
 - `customers.create` creates a ficha from a required `phone` (optionally `name`, `email`,
@@ -94,6 +95,27 @@ use the exact argument shape the catalog gives you.
   (`id, customer_id, customer_name, wa_phone, state, responsible_id, version, summary,
   reply_window, last_message_at, created_at, closed_at`), with `summary` previewed to 2,000
   characters, and neither is part of the MCP catalog: MCP stays read-only with 17 tools.
+- `conversations.reply` sends one real WhatsApp text message to the customer of a `human`
+  conversation inside the open 24h reply window. It takes `conversation_id` and `text` (1–4096
+  characters, not blank). It is `opt_in` and has external I/O: the owner approves the exact text
+  and the exact recipient phone the server captured when issuing the approval, and an uncertain
+  result is never resent automatically. Before sending, the conversation snapshot (state,
+  version, responsible_id, reply window) and the recipient are revalidated under the row lock;
+  a changed conversation or a changed conversation phone is refused without sending. If the
+  conversation phone changed after the message row was persisted, delivery fails closed (`approved
+  recipient no longer matches the conversation phone; message not sent`) and Meta is never called
+  with a different recipient. It returns the explicit message projection `{id, conversation_id,
+  direction, msg_type, text, delivery_status, delivery_error, delivery_attempts, last_attempt_at,
+  delivered_at}` (`text` preview 120 characters, `delivery_error` 200). Not part of the MCP
+  catalog.
+- `conversations.retry_message` resends one failed outbound **text** message; it takes
+  `conversation_id` and `message_id`. The assistant requires a `human` conversation, an open 24h
+  reply window and a failed text message (media messages are not retried here; the panel keeps
+  its own wider policy). It resends the stored text to the approved recipient and audits
+  `message.retry_requested`; an unknown delivery outcome is never resent, and only a message's
+  last attempt is known — never a full attempt history. It is `opt_in` with external I/O and the
+  same approval, precondition and recipient guarantees as `conversations.reply`; not part of the
+  MCP catalog.
 - `settings.update` changes a live DB-backed chatbot setting. Its assistant-writable keys
   include `tone.style`, `messages.*`, `hours.*`, `scope_rules`, `chat.conduct`,
   `capture.questions`, `messages.templates`, `reply.texts`, `persona.texts`,

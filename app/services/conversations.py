@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from fastapi import HTTPException
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
@@ -368,6 +369,12 @@ def get_conversation(session: Session, conversation_id: int) -> Conversation | N
     return session.get(Conversation, conversation_id)
 
 
+def latest_inbound_at(session: Session, conversation_id: int) -> datetime | None:
+    """Timestamp of the customer's latest inbound message, or None when there is none."""
+    inbound = _latest_inbound(session, conversation_id)
+    return inbound.created_at if inbound is not None else None
+
+
 def reply_window(
     session: Session,
     conversation: Conversation,
@@ -445,6 +452,72 @@ def reply_window_open_by_conversation(
     }
 
 
+def reply_eligibility_detail(session: Session, conversation: Conversation, *, now: datetime | None = None) -> str | None:
+    """Why an operator reply is not allowed right now, or None when it is allowed.
+
+    One rule for the panel send path and the assistant `conversations.reply`: the
+    conversation must be HUMAN and the customer's latest inbound must be inside the
+    24h reply window.
+    """
+    if conversation.state != ConversationState.HUMAN:
+        return "operator messages require human conversation"
+    inbound = _latest_inbound(session, conversation.id)
+    if inbound is None or inbound.created_at is None:
+        return "customer reply window expired"
+    current = _as_utc(now) if now is not None else datetime.now(timezone.utc)
+    if current - _as_utc(inbound.created_at) >= ASSISTANT_REPLY_WINDOW:
+        return "customer reply window expired"
+    return None
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """Which eligibility rules a retry caller enforces before resending a failed message.
+
+    `PANEL_RETRY_POLICY` is the explicit record of the panel's current contract: only a
+    FAILED outbound message (any type, regardless of state or reply window) can be
+    retried. Homologating the panel to D5 is a registered independent correction, so it
+    is not applied here. `ASSISTANT_RETRY_POLICY` is D5 for the assistant: HUMAN
+    conversation, open 24h reply window, text messages only.
+    """
+    name: str
+    require_human_state: bool
+    require_open_window: bool
+    text_only: bool
+
+
+PANEL_RETRY_POLICY = RetryPolicy(
+    name="panel", require_human_state=False, require_open_window=False, text_only=False
+)
+ASSISTANT_RETRY_POLICY = RetryPolicy(
+    name="assistant", require_human_state=True, require_open_window=True, text_only=True
+)
+
+
+def retry_policy_rejection(
+    policy: RetryPolicy,
+    *,
+    message: Message,
+    conversation: Conversation,
+    latest_inbound_at: datetime | None,
+    now: datetime | None = None,
+) -> str | None:
+    """First reason `message` may not be retried under `policy`, or None when eligible."""
+    if message.direction != MessageDirection.OUTBOUND or message.delivery_status != DeliveryStatus.FAILED:
+        return "only failed outbound messages can be retried"
+    if policy.require_human_state and conversation.state != ConversationState.HUMAN:
+        return "assistant retries require a human conversation"
+    if policy.require_open_window:
+        if latest_inbound_at is None:
+            return "customer reply window expired"
+        current = _as_utc(now) if now is not None else datetime.now(timezone.utc)
+        if current - _as_utc(latest_inbound_at) >= ASSISTANT_REPLY_WINDOW:
+            return "customer reply window expired"
+    if policy.text_only and message.msg_type != MessageType.TEXT:
+        return "assistant retries only support text messages"
+    return None
+
+
 def assistant_retry_eligible(
     *,
     message: Message,
@@ -453,16 +526,13 @@ def assistant_retry_eligible(
     now: datetime | None = None,
 ) -> bool:
     """D5: only failed text messages in a HUMAN conversation inside the 24h window retry."""
-    if (
-        conversation.state != ConversationState.HUMAN
-        or message.direction != MessageDirection.OUTBOUND
-        or message.delivery_status != DeliveryStatus.FAILED
-        or message.msg_type != MessageType.TEXT
-        or latest_inbound_at is None
-    ):
-        return False
-    current = _as_utc(now) if now is not None else datetime.now(timezone.utc)
-    return current - _as_utc(latest_inbound_at) < ASSISTANT_REPLY_WINDOW
+    return retry_policy_rejection(
+        ASSISTANT_RETRY_POLICY,
+        message=message,
+        conversation=conversation,
+        latest_inbound_at=latest_inbound_at,
+        now=now,
+    ) is None
 
 
 def list_failed_messages(
@@ -499,7 +569,7 @@ def list_failed_messages(
     return [(message, conversation) for message, conversation in session.execute(statement).all()]
 
 
-def send_operator_message(session: Session, conversation_id: int, actor: User, text: str, request_id: str, *, commit: bool = True) -> Message:
+def send_operator_message(session: Session, conversation_id: int, actor: User, text: str, request_id: str, *, commit: bool = True, recipient: str | None = None, precondition_check=None) -> Message:
     """Persist and deliver one operator text message.
 
     With `commit=False` the caller owns the transaction boundary: the pending message row
@@ -507,8 +577,13 @@ def send_operator_message(session: Session, conversation_id: int, actor: User, t
     caller commits (the boundary never performs network I/O inside its savepoint). The
     panel keeps the default `commit=True` behavior: commit the pending row first, then
     deliver, so a Meta wait holds no database transaction.
+
+    `precondition_check(session, conversation)` runs under the row lock before the
+    conversation is read for eligibility: the assistant passes a check that revalidates
+    the approved execution-context snapshot (Slice 4 pattern). `recipient` is the phone
+    approved for this send; when present `deliver_message` uses exactly that value.
     """
-    conversation = session.scalar(select(Conversation).where(Conversation.id == conversation_id).with_for_update())
+    conversation = _lock_conversation(session, conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="conversation not found")
     payload = {"text": text}
@@ -521,16 +596,14 @@ def send_operator_message(session: Session, conversation_id: int, actor: User, t
         if existing.delivery_status in (DeliveryStatus.PENDING, DeliveryStatus.SENDING):
             raise HTTPException(status_code=409, detail="message delivery in progress")
         raise HTTPException(status_code=502, detail="message delivery failed")
-    if conversation.state != ConversationState.HUMAN:
-        _reject(session, conversation, actor, "message.send_rejected", request_id, "operator messages require human conversation", payload, 422, commit=commit)
-    inbound = _latest_inbound(session, conversation_id)
-    if inbound is None or inbound.created_at is None:
-        _reject(session, conversation, actor, "message.send_rejected", request_id, "customer reply window expired", payload, 422, commit=commit)
-    created = inbound.created_at
-    if created.tzinfo is None:
-        created = created.replace(tzinfo=timezone.utc)
-    if datetime.now(timezone.utc) - created >= timedelta(hours=24):
-        _reject(session, conversation, actor, "message.send_rejected", request_id, "customer reply window expired", payload, 422, commit=commit)
+    if precondition_check is not None:
+        try:
+            precondition_check(session, conversation)
+        except ConversationValidationError as exc:
+            _reject(session, conversation, actor, "message.send_rejected", request_id, exc.detail, payload, exc.status, commit=commit)
+    detail = reply_eligibility_detail(session, conversation)
+    if detail is not None:
+        _reject(session, conversation, actor, "message.send_rejected", request_id, detail, payload, 422, commit=commit)
     message = Message(
         conversation_id=conversation_id, author_id=actor.id, request_id=request_id,
         direction=MessageDirection.OUTBOUND, msg_type=MessageType.TEXT, text=text,
@@ -550,7 +623,10 @@ def send_operator_message(session: Session, conversation_id: int, actor: User, t
         session.flush()
         return message
     session.commit()
-    return deliver_message(message.id)
+    if recipient is None:
+        # Panel path: keep the historical call shape exactly (deliver_message reads wa_phone).
+        return deliver_message(message.id)
+    return deliver_message(message.id, recipient=recipient)
 
 
 MEDIA_SIZE_LIMITS = {"image": 5 * 1024 * 1024, "video": 16 * 1024 * 1024, "audio": 16 * 1024 * 1024, "document": 100 * 1024 * 1024}
@@ -642,13 +718,24 @@ def _persist_operator_media(
     return deliver_message(message.id)
 
 
-def retry_operator_message(session: Session, conversation_id: int, message_id: int, actor: User, request_id: str, expected_status: str, *, commit: bool = True) -> Message:
+def retry_operator_message(session: Session, conversation_id: int, message_id: int, actor: User, request_id: str, expected_status: str, *, commit: bool = True, policy: RetryPolicy = PANEL_RETRY_POLICY, recipient: str | None = None, precondition_check=None) -> Message:
     """Retry one failed outbound message; an unknown outcome is never resent.
 
     With `commit=False` the retry audit stays in the caller's transaction and delivery is
     deferred until after the caller commits; the panel keeps the default commit-then-send.
+
+    `policy` is the explicit retry contract: the panel keeps `PANEL_RETRY_POLICY` (only
+    the failed status rule, any message type), the assistant passes
+    `ASSISTANT_RETRY_POLICY` (D5: HUMAN conversation, open 24h window, text only).
+    `precondition_check(session, conversation, message)` runs under the row locks before
+    anything is written; `recipient` is the approved phone passed to `deliver_message`.
     """
-    message = session.scalar(select(Message).where(Message.id == message_id, Message.direction == MessageDirection.OUTBOUND).with_for_update())
+    message = session.scalar(
+        select(Message)
+        .where(Message.id == message_id, Message.direction == MessageDirection.OUTBOUND)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if message is None or message.conversation_id != conversation_id:
         raise HTTPException(status_code=404, detail="message not found")
     audits = session.scalars(select(AuditLog).where(AuditLog.entity_id == str(message.id), AuditLog.action == "message.retry_requested")).all()
@@ -659,9 +746,32 @@ def retry_operator_message(session: Session, conversation_id: int, message_id: i
         raise HTTPException(status_code=409, detail="outcome unknown; manual reconciliation required" if message.delivery_status == DeliveryStatus.UNKNOWN else "only failed messages can be retried")
     if message.delivery_status != DeliveryStatus.FAILED:
         raise HTTPException(status_code=409, detail="only failed messages can be retried")
+    needs_conversation = (
+        policy.require_human_state or policy.require_open_window or precondition_check is not None
+    )
+    if needs_conversation:
+        conversation = _lock_conversation(session, conversation_id)
+        if conversation is None:
+            raise HTTPException(status_code=404, detail="conversation not found")
+        if precondition_check is not None:
+            try:
+                precondition_check(session, conversation, message)
+            except ConversationValidationError as exc:
+                raise HTTPException(status_code=exc.status, detail=exc.detail)
+        inbound = _latest_inbound(session, conversation_id)
+        detail = retry_policy_rejection(
+            policy,
+            message=message,
+            conversation=conversation,
+            latest_inbound_at=inbound.created_at if inbound is not None else None,
+        )
+        if detail is not None:
+            raise HTTPException(status_code=422, detail=detail)
     record_audit(session, actor=actor.username, action="message.retry_requested", entity="message", entity_id=str(message.id), after={"request_id": request_id, "conversation_id": message.conversation_id})
     if not commit:
         session.flush()
         return message
     session.commit()
-    return deliver_message(message.id)
+    if recipient is None:
+        return deliver_message(message.id)
+    return deliver_message(message.id, recipient=recipient)
