@@ -31,6 +31,31 @@ recipe is what makes the catalog the single source of truth for these messages.
 | Names must exist verbatim | The panel settings keys hold the Meta names. A rename is a settings change, not a code change — see the table below. |
 | Same WABA as `META_PHONE_NUMBER_ID` | A template approved on another number or WABA is invisible to this sender. |
 
+## Definitive matrix (verified against Meta on 2026-12-17)
+
+The Graph API (`GET /{waba}/message_templates`) returned the 11 templates below plus
+`hello_world` (`en_US`, a Meta default with no app consumer). All 11 are `APPROVED` and language
+`es`. The panel «Plantillas» tab renders this same matrix from the local snapshot.
+
+| Meta name | Category | Variables (positional order) | Consumer | Registry event | Renderer |
+| --- | --- | --- | --- | --- | --- |
+| `appointment_confirmation` | UTILITY | `{{1}}` fecha, `{{2}}` hora | recipe `appointment_confirmation` | `appointment.confirmation` | `_send_appointment_confirmation` |
+| `appointment_cancellation` | MARKETING | `{{1}}` fecha, `{{2}}` hora | recipe `appointment_cancellation` | `appointment.cancellation` | `_send_appointment_cancellation` |
+| `appointment_no_show` | UTILITY | `{{1}}` nombre, `{{2}}` fecha, `{{3}}` hora | recipe `appointment_no_show` (team) | `appointment.no_show` | `_send_appointment_no_show` |
+| `appointment_review_request` | UTILITY | `{{1}}` nombre, `{{2}}` fecha | recipe `appointment_review_request` | `appointment.review_request` | `_send_appointment_review_request` |
+| `customer_maintenance` | MARKETING | `{{1}}` nombre | recipe `customer_maintenance` | `customer.maintenance` | `_send_customer_maintenance` |
+| `appointment_reminder_24h` | MARKETING | `{{1}}` fecha, `{{2}}` hora | recipe `appointment_reminder` | `appointment.reminder.24h` | `_send_appointment_reminder` |
+| `appointment_followup` | UTILITY | `{{1}}` nombre, `{{2}}` fecha, `{{3}}` hora | recipe `appointment_followup` (team) | `appointment.followup.completed` | `_send_appointment_followup` |
+| `appointment_followup_no_show` | UTILITY | `{{1}}` nombre, `{{2}}` fecha, `{{3}}` hora | recipe `appointment_followup_no_show` (team) | `appointment.followup.no_show` | `_send_appointment_followup` |
+| `en_route` | UTILITY | `{{1}}` nombre, `{{2}}` técnico, `{{3}}` fecha, `{{4}}` hora | `visit_actions` (outside recipes) | — | hardcoded `visit_actions` send |
+| `arrived` | UTILITY | `{{1}}` nombre, `{{2}}` técnico, `{{3}}` fecha, `{{4}}` hora | `visit_actions` (outside recipes) | — | hardcoded `visit_actions` send |
+| `appointment_rescheduled` | MARKETING | `{{1}}` fecha, `{{2}}` hora | retired recipe (template kept in Meta, no consumer) | — | — |
+| `case_new_request` (to create in Meta) | UTILITY | `{{1}}` nombre, `{{2}}` teléfono | recipe `case_new_request` (team) | `case.new_request` | `_send_case_new_request` |
+| `emergency_alert` (to create in Meta) | UTILITY | `{{1}}` teléfono, `{{2}}` ubicación, `{{3}}` contexto | `notify.send_emergency_notification` (outside recipes) | — | hardcoded emergency send |
+
+The binding catalog lives in `app/services/meta_templates.py` (`META_TEMPLATE_CATALOG`) and is the
+code-side source for expected templates, consumers, parameter names and the panel status view.
+
 ## Template 1 — `appointment_reminder_24h` (customer-facing)
 
 | Field | Value |
@@ -251,6 +276,11 @@ Contexto: {{3}}
 
 ## After Meta approves: publish the registry rows
 
+The panel «Plantillas» tab can register an APPROVED Meta template locally in one click
+(`POST /panel/api/meta-templates/{name}/register-local`), deriving `content` (with `{param}` names
+from the binding catalog) and `required_variables`, and publishing it with `approved: true`. The
+raw route below remains valid for manual/automation use.
+
 `POST /panel/api/templates` (operator-authenticated; `app/panel/api/routes/calendar_templates.py:43`).
 The registry row's `content` uses **our** `{name}` syntax and is **not** the WhatsApp text — the real
 text lives only in Meta. The row exists as the policy gate and the panel record.
@@ -299,6 +329,32 @@ clear "not configured yet" into a confusing delivery failure.
 | `notify.review_request_template_name` | `appointment_review_request` |
 | `notify.maintenance_template_name` | `customer_maintenance` |
 | `notify.case_new_request_template_name` | `case_new_request` |
+
+## Template status in the panel (read-only Graph API sync)
+
+Meta metadata is stored locally in the `meta_templates` snapshot table (migration
+`084_meta_templates.sql`): name, language, category, status, Meta id, `rejected_reason`, header,
+body, `variable_count` and `last_synced_at`. It is a re-constructible cache: a sync upserts what the
+Graph API returns and deletes rows absent from Meta; `NotificationTemplateVersion` remains the
+separate local policy registry.
+
+Configuration is env-only (`app/config.py`): `META_WABA_ID` and `META_TEMPLATES_ACCESS_TOKEN`
+(read-only system-user token with `whatsapp_business_management`; never committed, never pasted in
+chat). Without them the panel shows a clear 503 detail instead of failing silently.
+
+Admin endpoints (`require_admin_json`):
+
+- `GET /panel/api/meta-templates` — merged view: every expected binding (missing ones flagged), any
+extra Meta templates (e.g. `hello_world`), variables, consumer, renderer and local registry status.
+- `POST /panel/api/meta-templates/sync` — read-only `GET /{waba}/message_templates`, refreshes the
+snapshot, audits `meta_templates.synced`; 503 with a clear message on missing credentials or Meta
+failure (token never included).
+- `POST /panel/api/meta-templates/{name}/register-local` — publishes the local
+`NotificationTemplateVersion` row only when the snapshot status is `APPROVED`; idempotent when an
+approved row already exists.
+
+The Automatizaciones page has a «Plantillas» tab for this view (no `curl` or SQL needed), with
+«Actualizar estado» and per-row «Registrar local» actions.
 
 ## Verification once everything is in place
 
