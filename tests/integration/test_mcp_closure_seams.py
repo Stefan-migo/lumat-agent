@@ -8,7 +8,7 @@ seam, each naming the specs it covers:
 
 1. **End to end** (S7, S9, S10, S14, S18): PRM and AS metadata → `401` challenge → consent
    `200` → approve `302` with `iss`/`state`/`code` → token `200` with `expires_in` 900 →
-   `tools/list` with 17 `readOnlyHint` tools → a `tools/call` that succeeds → panel revoke →
+   `tools/list` with 21 `readOnlyHint` tools → a `tools/call` that succeeds → panel revoke →
    the next call `401`, the refresh `invalid_grant`, and `revoked_at` set with zero live
    credentials.
 2. **Unconfigured client fails closed** (S9): no pre-registered client means `/oauth/authorize`
@@ -99,7 +99,7 @@ AUTHORIZE_PATH = AUTHORIZATION_ENDPOINT_PATH
 VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 CHALLENGE_CODE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
 
-CATALOG_SIZE = 17
+CATALOG_SIZE = 21
 
 PASSWORD = "secreto-de-prueba"
 

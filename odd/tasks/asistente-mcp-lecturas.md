@@ -94,9 +94,9 @@ operación real contra Meta o producción.
 ## Tasks
 
 T1 | S1 | abrir ficha del Slice 6 con specs verbatim del owner y consentimiento de worktree | pendiente
-T2 | S1 | revisión de privacidad, permisos, aislamiento y minimización de cada candidata; decisión registrada | pendiente
-T3 | S2, S3 | catálogo MCP 17 → N con proyección explícita y TDD RED→GREEN de proyección/presupuesto/aislamiento | pendiente
-T4 | S3, S4 | pruebas pinneadas, aislamiento y límites; documentación del catálogo | pendiente
+T2 | S1 | revisión de privacidad, permisos, aislamiento y minimización de cada candidata; decisión registrada | completada
+T3 | S2, S3 | catálogo MCP 17 → N con proyección explícita y TDD RED→GREEN de proyección/presupuesto/aislamiento | completada
+T4 | S3, S4 | pruebas pinneadas, aislamiento y límites; documentación del catálogo | completada
 T5 | S1-S4 | verify independiente, quick+shape+full, native review RDD y cierre | pendiente
 
 ## Log
@@ -168,3 +168,57 @@ L2: Consentimiento de worktree Slice 6 (17-12-2026): "Sí: crear worktree y ejec
 02bc3e06e06d25d541835033d94dbeb6954d9190 (merge PR #982). Graph Check ejecutado con graphify-out del baseline en el
 worktree: `graphify query "mcp server tools catalog cap_payload"` → app/mcp/{adapter,catalog,limits,server}.py, registry.py
 (`ToolDefinition`, `execute_tool`, `tool_schemas`, `get_tool`), tests/integration/test_mcp_*.py.
+
+L3: Decisión de la revisión S1 (cuatro ejes) — catálogo MCP read-only 17 → 21. Decisión registrada verbatim:
+"Admit ALL FOUR new read tools into the read-only MCP catalog (17 → 21): `users.assignable`, `conversations.get`,
+`conversations.failed_messages`, `cases.get`. All are read-only, tier `default`, allowlist admin+operador (técnico
+excluded from ROLE_TOOL_ALLOWLIST and assistant whitelist), explicit/bounded projections, already covered by assistant
+budget tests (5.400 listing / 10.200 detail) and `cap_payload` 32 KiB. Ampliaciones already in the catalog
+(`customers.operational_history`, `cases.list`, `conversations.list`) pass the four-axis review unchanged (explicit
+projections, previews, has_more, listing budgets) and their contract does not change. The MCP stays exclusively
+read-only: every write (including `conversations.reply`, `conversations.retry_message`) stays out. No schema changes,
+no global permission changes, no panel changes, no Meta/production operations."
+
+Revisión por candidata contra los cuatro ejes:
+- `users.assignable`: privacidad OK (sólo id, username, name opcional y role; excluye email, phone, position,
+  password_hash, mcp_enabled y active); permisos OK (read-only default, admin+operador, técnico excluido de
+  ROLE_TOOL_ALLOWLIST y de la whitelist, sin argumento `role` — lo rechaza el gate de identidad del adaptador — y
+  dominio/actor resueltos por el servidor); aislamiento OK (conversations: sólo operadores activos y un operador sólo
+  se ve a sí mismo, sin actor falla cerrado; cases: sólo admins/operadores/técnicos activos); minimización OK (username
+  a 40 y name a 60, limit máx 20, presupuesto de listado 5.400 cubierto, 20 filas máximas caben en cap_payload 32 KiB
+  sin truncar).
+- `conversations.get`: privacidad OK (12 campos explícitos; excluye captured_data, bundle, turn_count, simulated y
+  columnas futuras); permisos OK (read-only default, admin+operador); aislamiento OK (mismo contrato del asistente por
+  conversation_id); minimización OK (summary 2.000 chars, reply_window acotado, presupuesto de detalle 10.200,
+  cap_payload sin truncar).
+- `conversations.failed_messages`: privacidad OK (10 campos explícitos; excluye request_id, wamid, author_id, media y
+  payloads); permisos OK (read-only default, admin+operador); aislamiento OK (filtros por conversation_id/customer_id,
+  contrato idéntico al asistente); minimización OK (text 48, delivery_error 30, has_more explícito, limit máx 20,
+  presupuesto de listado 5.400, cap_payload sin truncar con 20 filas máximas).
+- `cases.get`: privacidad OK (21 campos explícitos; excluye bundle, simulated y columnas futuras; evaluation_started_by y
+  ack_by crudos); permisos OK (read-only default, admin+operador); aislamiento OK (mismo contrato del asistente por
+  case_id); minimización OK (summary 6.000, amount numérico o null, presupuesto de detalle 10.200, cap_payload sin
+  truncar).
+- Ampliaciones `customers.operational_history`, `cases.list` y `conversations.list`: superan los cuatro ejes sin cambios
+  de contrato (proyecciones explícitas, previews acotados, has_more, presupuestos de listado 5.400) y permanecen en el
+  catálogo.
+- Escrituras: todas fuera del catálogo, incluidas `conversations.reply` y `conversations.retry_message` (opt_in y
+  external_io). Sin cambios de esquema, de permisos globales, del panel ni operaciones reales contra Meta/producción.
+
+L4: Implementación y verificación (T3/T4). Catálogo MCP read-only 17 → 21 en `app/mcp/catalog.py`: se insertan
+`conversations.get` y `conversations.failed_messages` tras `conversations.list`, `cases.get` tras `cases.list` y
+`users.assignable` al final; todas las entradas siguen siendo `read_only` y `tier == "default"`. Documentación
+`agent/skills/assistant/tools.md` actualizada (21 herramientas; las cuatro lecturas nuevas marcadas como parte del
+catálogo read-only; `users.assignable` ya no figura como candidata). Test pinneados actualizados a 21 y nuevos tests
+MCP de proyección, permisos/aislamiento y `cap_payload` en: `tests/integration/test_mcp_catalog.py`,
+`tests/integration/test_mcp_read_projections.py`, `tests/integration/test_mcp_adapter.py`,
+`tests/integration/test_mcp_server.py`, `tests/integration/test_mcp_closure_seams.py`,
+`tests/functional/test_isolation_matrix.py`, `tests/unit/test_assistant_slice2_reads.py`.
+TDD: RED observado antes de editar `app/mcp/catalog.py` con
+`eval "$(../lumat-agent/infra/test-db.sh env)" && .venv/bin/python -m pytest -p no:warnings tests/integration/test_mcp_catalog.py tests/integration/test_mcp_read_projections.py tests/integration/test_mcp_adapter.py tests/integration/test_mcp_server.py tests/unit/test_assistant_slice2_reads.py`
+→ 20 failed, 82 passed in 25.21s (fallos por catálogo aún fijo en 17). GREEN tras el cambio con el mismo comando →
+102 passed in 8.86s. `bash scripts/test.sh quick` (con env de test DB) → exit 0 (gate + unit). Focales adicionales
+sobre superficies editadas/afectadas: `tests/integration/test_mcp_closure_seams.py tests/functional/test_isolation_matrix.py`
+→ 37 passed in 10.44s; `tests/integration/test_mcp_limits.py tests/integration/test_mcp_isolation.py` → 26 passed in 7.55s.
+Sin cambios de esquema, permisos globales, panel ni operaciones Meta/producción; no se debilitó ningún test de
+presupuesto del asistente (5.400/10.200).
