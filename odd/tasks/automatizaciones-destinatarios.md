@@ -104,3 +104,11 @@ Feature 2 de la mejora integral de Automatizaciones: destinatarios configurables
   - Full suite sobre la base aislada `lumat_automatizaciones_destinatarios`: `pytest tests/ -o addopts="" -q` → **5583 passed, 2 warnings, 4 errors** (954.77s). Los 4 errors: `tests/integration/test_emergency.py` (3) y `tests/integration/test_cost_guardrails.py` (1): dependían del placeholder `+56912345678` como default de `notify.owner_whatsapp`; con `DEFAULT_OWNER_WHATSAPP=""` (S16, T4) el WhatsApp de emergencia se omite y el mock RESPX de Meta queda sin llamar (error de teardown).
   - Fix (sólo tests): fixture autouse `owner_whatsapp` en ambos archivos que configura `notify.owner_whatsapp="+56912345678"` explícitamente. Re-run `test_emergency.py + test_cost_guardrails.py + test_emergency_notify.py` → **104 passed**. El resto de la full suite ya había pasado y no cambió (cambio sólo de tests): árbol verde (5587 tests).
   - Estado: F2 cerrada localmente. Rama `odd/automatizaciones-destinatarios` en worktree `../lumat-agent-odd-automatizaciones-destinatarios` (8 commits desde `9447d61a0`), SIN push/PR/merge (pendiente autorización del owner; `origin/main` ya está en `c18ad89e4` por PR #979 ajeno → al publicar, integrar main y correr full sobre el árbol combinado).
+
+- **L5** (publicación de F2 — árbol combinado con `origin/main`, 2026-12-17):
+  - `origin/main` en `c18ad89e4` (PR #979 ajeno) mergeado en `odd/automatizaciones-destinatarios` sin conflictos (`584b6ff01`).
+  - Gate frontend sobre el árbol combinado: `npm ci` OK, `npm run build` (tsc -b) OK, `npm test` → 128 archivos / 1705 tests passed.
+  - Full suite backend sobre base aislada `lumat_automatizaciones_destinatarios` (árbol combinado): `pytest tests/ -o addopts="" -q` → **5732 passed, 2 warnings** (984.77s), exit 0.
+  - RDD assess del candidato F2 (`workspaceRoot` = worktree, `baseRef origin/main`, committedOnly): risk medium, `reviewDue=false` (under budget).
+  - Push de la rama, PR a `main`, CI (`test` + `panel`) y merge autorizados explícitamente por el owner en la sesión del 2026-12-17.
+  - Forma de entrega: PR única de la feature (11 commits, ~3.500 líneas autoradas — mayoría tests y fixtures web sobre el slice de ~400), autorizada por el owner; sin slicing adicional.
