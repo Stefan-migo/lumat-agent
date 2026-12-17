@@ -1,9 +1,10 @@
 """S11 — the MCP catalog is closed, and the closure is proven through both doors.
 
-Door one is the public one: `tools/list` advertises exactly the seventeen tools of S11,
-each with `readOnlyHint: true` and a `title`. Without the annotation ChatGPT reads the
-read-only catalog as a write catalog and asks for confirmation on every call (S3), so the
-annotation is part of the contract, not decoration.
+Door one is the public one: `tools/list` advertises exactly the twenty-one read-only tools
+(the seventeen tools of S11 plus the four Slice 6 reviewed reads), each with
+`readOnlyHint: true` and a `title`. Without the annotation ChatGPT reads the read-only
+catalog as a write catalog and asks for confirmation on every call (S3), so the annotation
+is part of the contract, not decoration.
 
 Door two is the one a listing assertion cannot reach: a tool outside that list must not
 execute even when the client asks for it by name (S11: "el catálogo cerrado se prueba por
@@ -28,7 +29,7 @@ from app.models import Memory, ProjectFile, Settings, User, UserRole
 
 ROLE = "operador"
 
-# S11 verbatim: the closed catalog of v1, seventeen names.
+# S11's closed catalog of v1 (seventeen names) plus the four Slice 6 reviewed reads.
 CATALOG = (
     "assistant.capabilities",
     "customers.search",
@@ -36,9 +37,12 @@ CATALOG = (
     "customers.operational_history",
     "conversations.search",
     "conversations.list",
+    "conversations.get",
+    "conversations.failed_messages",
     "conversations.transcript",
     "appointments.upcoming",
     "cases.list",
+    "cases.get",
     "kb.retrieve",
     "dashboard.summary",
     "analytics.chatbot_metrics",
@@ -47,6 +51,7 @@ CATALOG = (
     "memory.search",
     "project.list",
     "project.find",
+    "users.assignable",
 )
 
 # One excluded tool per write family the catalog leaves out: an autonomous write, an
@@ -94,10 +99,10 @@ def _call_tool(session, name: str, arguments: dict, *, owner_id: int, role: str)
     return call_tool(session, name, arguments, owner_id=owner_id, role=role)
 
 
-def test_tools_list_advertises_exactly_the_seventeen_read_only_tools():
+def test_tools_list_advertises_exactly_the_twenty_one_read_only_tools():
     entries = _list_tools()
 
-    assert len(entries) == 17
+    assert len(entries) == 21
     assert {entry["name"] for entry in entries} == set(CATALOG)
 
     for entry in entries:
@@ -107,12 +112,28 @@ def test_tools_list_advertises_exactly_the_seventeen_read_only_tools():
         assert annotations["title"], name
         assert entry["description"], name
         assert isinstance(entry["inputSchema"], dict), name
-        # S11 also fixes the shared-layer side: the same seventeen definitions are
+        # S11 also fixes the shared-layer side: the same twenty-one definitions are
         # read-only and in tier "default", so the MCP catalog cannot drift from the
         # registry it adapts.
         definition = TOOL_REGISTRY[name]
         assert definition.read_only is True, name
         assert definition.tier == "default", name
+
+
+def test_the_per_role_catalog_excludes_the_slice_6_reads_for_tecnico():
+    from app.mcp.catalog import tool_names_for
+
+    with SessionLocal() as session:
+        names = set(tool_names_for(session, role="tecnico"))
+
+    assert names < set(CATALOG)
+    for excluded in (
+        "users.assignable",
+        "conversations.get",
+        "conversations.failed_messages",
+        "cases.get",
+    ):
+        assert excluded not in names
 
 
 @pytest.mark.parametrize("name", EXCLUDED)

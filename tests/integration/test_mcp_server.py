@@ -9,7 +9,7 @@ authorization that the credential no longer has (S14).
 What these tests pin, in the order the spec states it:
 
 * unauthenticated → the RFC 9728 `401` challenge, not a tool list;
-* a valid connection → the seventeen read-only tools, each with `readOnlyHint: true`;
+* a valid connection → the twenty-one read-only tools, each with `readOnlyHint: true`;
 * `tecnico` never obtains a credential, and a forged one is refused with no catalog;
 * `server/discover` answers the supported revision, and a request that asks for another one
   is refused with `-32022` instead of being served under a silent fallback;
@@ -65,9 +65,12 @@ CATALOG = (
     "customers.operational_history",
     "conversations.search",
     "conversations.list",
+    "conversations.get",
+    "conversations.failed_messages",
     "conversations.transcript",
     "appointments.upcoming",
     "cases.list",
+    "cases.get",
     "kb.retrieve",
     "dashboard.summary",
     "analytics.chatbot_metrics",
@@ -76,6 +79,7 @@ CATALOG = (
     "memory.search",
     "project.list",
     "project.find",
+    "users.assignable",
 )
 
 
@@ -299,12 +303,12 @@ def test_an_unauthenticated_request_gets_the_rfc9728_challenge(monkeypatch):
     assert "Traceback" not in body
 
 
-def test_a_valid_connection_lists_exactly_the_seventeen_read_only_tools(monkeypatch):
+def test_a_valid_connection_lists_exactly_the_twenty_one_read_only_tools(monkeypatch):
     client = _client(monkeypatch)
     token = _access_token(_user())
     tools = _result(_rpc(client, token, "tools/list"))["tools"]
 
-    assert len(tools) == 17
+    assert len(tools) == 21
     assert {tool["name"] for tool in tools} == set(CATALOG)
     for tool in tools:
         assert tool["annotations"]["readOnlyHint"] is True, tool["name"]
@@ -505,8 +509,8 @@ def test_capabilities_over_mcp_lists_exactly_the_tools_this_connection_advertise
     token = _access_token(_user(role="admin"))
     advertised = [tool["name"] for tool in _result(_rpc(client, token, "tools/list"))["tools"]]
 
-    # The catalog stays closed at the seventeen S11 tools; settings.read is not part of it.
-    assert len(advertised) == 17
+    # The catalog stays closed at the twenty-one reviewed read-only tools; settings.read is not part of it.
+    assert len(advertised) == 21
     assert set(advertised) == set(CATALOG)
 
     result = _tools_call(client, token, "assistant.capabilities", {})
@@ -543,7 +547,7 @@ def test_capabilities_over_mcp_follows_a_narrowed_connection_catalog(monkeypatch
 
     assert capabilities["tool_count"] == len(narrowed)
     assert set(names) == set(advertised)
-    assert len(names) < 17
+    assert len(names) < 21
 
     # A catalog tool outside the narrowed connection catalog stays refused.
     refused = _tools_call(client, token, "customers.list", {"limit": 10})

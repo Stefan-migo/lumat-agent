@@ -2,19 +2,21 @@
 
 Two functions, two audiences, one source of truth:
 
-* `list_tools()` is the zero-argument catalog of v1 — exactly the seventeen tools S11 names,
-  with `readOnlyHint: true` and a `title`. It is derived from `TOOL_REGISTRY` instead of a
-  second table of names, and it refuses to publish a definition that stopped being read-only
-  or left the default tier, so the MCP surface cannot drift from the layer it adapts.
+* `list_tools()` is the zero-argument closed catalog — the seventeen tools S11 names plus the
+  four read tools the Slice 6 four-axis review admitted (21 total), with `readOnlyHint: true`
+  and a `title`. It is derived from `TOOL_REGISTRY` instead of a second table of names, and
+  it refuses to publish a definition that stopped being read-only or left the default tier,
+  so the MCP surface cannot drift from the layer it adapts.
 * `list_tools_for()` is the per-connection view the server advertises. It intersects that
   closed catalog with the caller's role and the project's tool ceiling, read through the same
   structural reader the assistant uses (`read_tool_ceiling`). A tool the caller cannot execute
   is never advertised (S12), and a ceiling that cannot be read refuses the request rather than
   widening it.
 
-The ceiling is read even though every v1 tool is `tier="default"` and therefore unaffected by
-an `opt_in` ceiling: reading it here is what keeps a future opt-in tool from depending on
-someone remembering to wire it into the MCP later.
+The ceiling is read even though every catalog tool is `tier="default"` and therefore
+unaffected by an `opt_in` ceiling: reading it here is what keeps a future opt-in tool from
+depending on someone remembering to wire it into the MCP later. The catalog remains
+exclusively read-only: every write stays out.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from app.chat.assistant.tools.registry import (
 from app.services.project_config import read_tool_ceiling
 from app.services.prompts import load_assistant_config
 
-# S11 verbatim: the closed catalog of v1, seventeen names.
+# S11's closed catalog of v1 (seventeen names) plus the four Slice 6 reviewed reads.
 CATALOG_NAMES = (
     "assistant.capabilities",
     "customers.search",
@@ -35,9 +37,12 @@ CATALOG_NAMES = (
     "customers.operational_history",
     "conversations.search",
     "conversations.list",
+    "conversations.get",
+    "conversations.failed_messages",
     "conversations.transcript",
     "appointments.upcoming",
     "cases.list",
+    "cases.get",
     "kb.retrieve",
     "dashboard.summary",
     "analytics.chatbot_metrics",
@@ -46,6 +51,7 @@ CATALOG_NAMES = (
     "memory.search",
     "project.list",
     "project.find",
+    "users.assignable",
 )
 
 
