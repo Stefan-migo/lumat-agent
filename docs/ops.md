@@ -42,6 +42,8 @@ values live in the server environment / `infra/.env` (gitignored).
 |---------|---------------|--------|
 | `META_ACCESS_TOKEN` | Permanent token (item 6) | Meta App Dashboard → System User → Generate Token |
 | `META_PHONE_NUMBER_ID` | Phone Number ID (item 5) | Meta App Dashboard → WhatsApp → API Setup |
+| `META_WABA_ID` | WhatsApp Business Account ID (optional; read-only template status sync) | Meta App Dashboard → WhatsApp → API Setup |
+| `META_TEMPLATES_ACCESS_TOKEN` | Read-only Graph token for template status sync (optional; never in chat or committed) | Meta App Dashboard → System User → Generate Token |
 | `APP_SECRET` | App secret (webhook HMAC) | Meta App Dashboard → App settings → Basic |
 | `VERIFY_TOKEN` | Hub verify token we choose (any string, must match webhook config) | Our choice, set in Meta webhook config |
 

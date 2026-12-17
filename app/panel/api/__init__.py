@@ -26,6 +26,7 @@ def build_api_router() -> APIRouter:
         auth,
         appointments,
         calendar_templates,
+        meta_templates,
         notifications,
         cases,
         clients,
@@ -53,6 +54,7 @@ def build_api_router() -> APIRouter:
     router.include_router(auth.router)
     router.include_router(appointments.router)
     router.include_router(calendar_templates.router)
+    router.include_router(meta_templates.router)
     router.include_router(notifications.router)
     router.include_router(dashboard.router)
     router.include_router(clients.router)
