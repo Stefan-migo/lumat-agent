@@ -1,0 +1,845 @@
+"""Runtime coverage for the Slice 5 assistant messaging tools (T2/T3/T4, S2-S3)."""
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import func, select
+
+from app.chat.assistant import nodes as assistant_nodes
+from app.chat.assistant.approval import (
+    ApprovalStaleError,
+    consume_approval,
+    execution_context_inputs,
+    execution_context_mismatch,
+    issue_approval,
+)
+from app.chat.assistant.tools.registry import ToolValidationError, execute_tool
+from app.db import SessionLocal
+from app.models import (
+    AuditLog,
+    Conversation,
+    ConversationState,
+    Customer,
+    DeliveryStatus,
+    InternalChatMessage,
+    InternalChatThread,
+    Message,
+    MessageDirection,
+    MessageStatus,
+    MessageType,
+    User,
+    UserRole,
+)
+from app.services import conversations
+from app.services.agent_chat import approve_plan
+from app.services.prompts import load_assistant_config
+from app.services.send import APPROVED_RECIPIENT_CHANGED_ERROR, deliver_message
+
+EXPECTED_MESSAGE_WRITE_FIELDS = [
+    "id", "conversation_id", "direction", "msg_type", "text", "delivery_status",
+    "delivery_error", "delivery_attempts", "last_attempt_at", "delivered_at",
+]
+SCOPE = {"thread_id": 1, "proyecto": "default"}
+
+
+def _whitelist() -> set[str]:
+    return set(load_assistant_config().tools_whitelist)
+
+
+def _user(session, *, role="operador", username=None, active=True) -> User:
+    user = User(
+        username=username or f"msg-writer-{uuid4().hex[:10]}",
+        password_hash="unused",
+        role=UserRole(role),
+        active=active,
+    )
+    session.add(user)
+    session.flush()
+    return user
+
+
+def _seed_customer(session) -> Customer:
+    customer = Customer(
+        phone_e164=f"+569{uuid4().hex[:10]}",
+        name="Cliente Mensajería",
+    )
+    session.add(customer)
+    session.flush()
+    return customer
+
+
+def _seed_conversation(
+    session,
+    *,
+    customer=None,
+    state=ConversationState.HUMAN,
+    responsible_id=None,
+    version=0,
+    summary="conversación de mensajería",
+) -> Conversation:
+    if customer is None:
+        customer = _seed_customer(session)
+    conversation = Conversation(
+        customer_id=customer.id,
+        wa_phone=customer.phone_e164,
+        state=state,
+        responsible_id=responsible_id,
+        version=version,
+        summary=summary,
+        last_message_at=datetime.now(timezone.utc),
+    )
+    session.add(conversation)
+    session.flush()
+    return conversation
+
+
+def _seed_inbound(session, conversation, *, created_at=None, text="hola") -> Message:
+    message = Message(
+        conversation_id=conversation.id,
+        direction=MessageDirection.INBOUND,
+        msg_type=MessageType.TEXT,
+        text=text,
+        status=MessageStatus.PROCESSED,
+        created_at=created_at or datetime.now(timezone.utc),
+    )
+    session.add(message)
+    session.flush()
+    return message
+
+
+def _seed_outbound(
+    session,
+    conversation,
+    *,
+    text="mensaje fallido",
+    delivery_status=DeliveryStatus.FAILED,
+    msg_type=MessageType.TEXT,
+    author_id=None,
+) -> Message:
+    message = Message(
+        conversation_id=conversation.id,
+        author_id=author_id,
+        direction=MessageDirection.OUTBOUND,
+        msg_type=msg_type,
+        text=text,
+        status=MessageStatus.PROCESSED,
+        delivery_status=delivery_status,
+        delivery_error="Meta rejected delivery" if delivery_status == DeliveryStatus.FAILED else None,
+    )
+    session.add(message)
+    session.flush()
+    return message
+
+
+def _approve(session, tool, arguments, *, actor=None, role=None, scope=None) -> dict:
+    role = role or (actor.role.value if actor is not None else "admin")
+    context = execution_context_inputs(
+        session,
+        tool,
+        arguments,
+        actor=actor,
+        actor_role=role,
+        scope=scope if scope is not None else SCOPE,
+    )
+    approval = issue_approval({"tool": tool, "arguments": arguments}, context=context)
+    assert consume_approval(approval, approval["token"]) is True
+    return approval
+
+
+def _run(session, tool, arguments, approval, *, actor=None, role=None, scope=None) -> dict:
+    role = role or (actor.role.value if actor is not None else "admin")
+    scope = scope if scope is not None else SCOPE
+    return execute_tool(
+        session,
+        tool,
+        arguments,
+        approval=approval,
+        whitelist=_whitelist(),
+        role=role,
+        owner_id=actor.id if actor is not None else None,
+        trusted_thread_id=scope.get("thread_id"),
+        proyecto=scope.get("proyecto", "default"),
+    )
+
+
+def _audits(session, action: str, entity_id: str | None = None) -> list[AuditLog]:
+    statement = select(AuditLog).where(AuditLog.action == action)
+    if entity_id is not None:
+        statement = statement.where(AuditLog.entity_id == entity_id)
+    return list(session.scalars(statement.order_by(AuditLog.id)).all())
+
+
+def _outbound_count(session) -> int:
+    return session.scalar(
+        select(func.count()).select_from(Message).where(Message.direction == MessageDirection.OUTBOUND)
+    ) or 0
+
+
+@pytest.fixture
+def provider(monkeypatch):
+    calls: list[tuple[str, str]] = []
+
+    def recorder(phone, text):
+        calls.append((phone, text))
+        return "wamid-test"
+
+    monkeypatch.setattr("app.services.send.send_text", recorder)
+    return calls
+
+
+# ---------------------------------------------------------------------------
+# T3/S2 — conversations.reply through the real approval boundary
+# ---------------------------------------------------------------------------
+
+
+def test_conversations_reply_happy_path_sends_to_approved_phone_and_returns_bounded_projection(
+    migrated_db, provider
+):
+    text = "Hola, ya te atendemos"
+    with SessionLocal() as seed:
+        actor = _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        seed.commit()
+        actor_id = actor.id
+        conversation_id = conversation.id
+        approved_phone = conversation.wa_phone
+
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        arguments = {"conversation_id": conversation_id, "text": text}
+        approval = _approve(session, "conversations.reply", arguments, actor=actor)
+        result = _run(session, "conversations.reply", arguments, approval, actor=actor)
+
+    assert result["status"] == "completed"
+    assert result["read_only"] is False
+    payload = result["result"]
+    assert list(payload) == EXPECTED_MESSAGE_WRITE_FIELDS
+    assert set(payload) == set(EXPECTED_MESSAGE_WRITE_FIELDS)
+    assert "wa_phone" not in payload
+    assert payload["id"] > 0
+    assert payload["conversation_id"] == conversation_id
+    assert payload["direction"] == "outbound"
+    assert payload["msg_type"] == "text"
+    assert payload["text"] == text
+    assert payload["delivery_status"] == "sent"
+    assert payload["delivery_error"] is None
+    assert payload["delivery_attempts"] == 1
+    assert payload["last_attempt_at"] is not None
+    assert payload["delivered_at"] is not None
+
+    assert provider == [(approved_phone, text)]
+    with SessionLocal() as reader:
+        row = reader.get(Message, payload["id"])
+        assert row.delivery_status == DeliveryStatus.SENT
+        assert row.delivery_attempts == 1
+        assert row.wamid == "wamid-test"
+        assert row.text == text
+        assert row.direction == MessageDirection.OUTBOUND
+
+
+# ---------------------------------------------------------------------------
+# T2/S2 — approved recipient guarantee at the three phone-change moments
+# ---------------------------------------------------------------------------
+
+
+class _ResponderCompletions:
+    def __init__(self, text="Listo."):
+        self.text = text
+
+    def create(self, **kwargs):
+        if not kwargs.get("stream"):
+            raise AssertionError("a resumed approval must never re-plan")
+        return [
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=self.text))])
+        ]
+
+
+def test_phone_change_after_proposal_is_stale_and_approve_plan_rejects(
+    migrated_db, provider, monkeypatch
+):
+    monkeypatch.setattr(
+        assistant_nodes,
+        "_assistant_client",
+        lambda: SimpleNamespace(
+            chat=SimpleNamespace(completions=_ResponderCompletions())
+        ),
+    )
+    run_id = f"msg-stale-{uuid4().hex[:10]}"
+    with SessionLocal() as session:
+        admin = _user(session, role="admin")
+        customer = _seed_customer(session)
+        conversation = _seed_conversation(session, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            session, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        session.commit()
+        conversation_id = conversation.id
+
+        arguments = {"conversation_id": conversation_id, "text": "Hola desde el asistente"}
+        plan = {
+            "kind": "tool",
+            "tool": "conversations.reply",
+            "arguments": arguments,
+            "summary": "Responder al cliente",
+            "requires_approval": True,
+            "follow_up": False,
+        }
+        thread = InternalChatThread(
+            user_id=admin.id, proyecto="default", active_run_id=run_id, current_plan=plan
+        )
+        session.add(thread)
+        session.flush()
+        scope = {"thread_id": thread.id, "proyecto": "default"}
+        issued = execution_context_inputs(
+            session,
+            "conversations.reply",
+            arguments,
+            actor=admin,
+            actor_role="admin",
+            scope=scope,
+        )
+        approval = issue_approval(plan, context=issued)
+        thread.assistant_state = {
+            "stage": "approval_pending",
+            "execution_status": "pending",
+            "approval": approval,
+            "actor_role": "admin",
+            "tool_results": [],
+            "tool_steps": 0,
+            "live": {"run_id": run_id, "stage": "approval_pending", "status": "approval_pending"},
+        }
+        session.add(
+            InternalChatMessage(
+                thread_id=thread.id,
+                author="admin",
+                content="respondé al cliente",
+                status="approval_pending",
+                assistant_metadata={"run_id": run_id, "approval": approval},
+            )
+        )
+        session.commit()
+
+        with SessionLocal() as concurrent:
+            row = concurrent.get(Conversation, conversation_id)
+            row.wa_phone = "+56990000001"
+            concurrent.commit()
+
+        session.expire_all()
+        current = execution_context_inputs(
+            session,
+            "conversations.reply",
+            arguments,
+            actor=admin,
+            actor_role="admin",
+            scope=scope,
+        )
+        assert execution_context_mismatch(issued, current) == "recipient differs from approved context"
+        assert provider == []
+        with SessionLocal() as reader:
+            assert _outbound_count(reader) == 0
+
+        with pytest.raises(ApprovalStaleError):
+            approve_plan(session, thread, admin, run_id, approval["token"])
+        session.rollback()
+
+        assert provider == []
+        with SessionLocal() as reader:
+            assert _outbound_count(reader) == 0
+
+
+def test_phone_change_after_approval_is_rejected_in_fresh_and_stale_sessions(
+    migrated_db, provider
+):
+    with SessionLocal() as seed:
+        actor = _user(seed, role="admin")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        seed.commit()
+        actor_id = actor.id
+        conversation_id = conversation.id
+        original_phone = conversation.wa_phone
+
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        arguments = {"conversation_id": conversation_id, "text": "Hola"}
+        approval = _approve(session, "conversations.reply", arguments, actor=actor)
+
+    with SessionLocal() as concurrent:
+        row = concurrent.get(Conversation, conversation_id)
+        row.wa_phone = "+56990000002"
+        concurrent.commit()
+
+    # A new request session sees the changed phone and rejects before the handler.
+    with SessionLocal() as fresh:
+        actor = fresh.get(User, actor_id)
+        with pytest.raises(
+            ToolValidationError, match="^approval does not match exact tool arguments$"
+        ):
+            _run(fresh, "conversations.reply", arguments, approval, actor=actor)
+
+    assert provider == []
+    with SessionLocal() as reader:
+        assert _outbound_count(reader) == 0
+
+    # Same-session stale identity map: the handler precondition check must reject it.
+    with SessionLocal() as seed:
+        actor = _user(seed, role="admin")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        seed.commit()
+        actor_id = actor.id
+        stale_conversation_id = conversation.id
+        stale_original_phone = conversation.wa_phone
+        assert stale_conversation_id != conversation_id
+
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        arguments = {"conversation_id": stale_conversation_id, "text": "Hola"}
+        approval = _approve(session, "conversations.reply", arguments, actor=actor)
+        stale_conversation = session.get(Conversation, stale_conversation_id)
+        assert stale_conversation.wa_phone == stale_original_phone
+
+        with SessionLocal() as concurrent:
+            row = concurrent.get(Conversation, stale_conversation_id)
+            row.wa_phone = "+56990000003"
+            concurrent.commit()
+
+        # The original session still holds the old phone in its identity map.
+        assert stale_conversation.wa_phone == stale_original_phone
+        assert session.get(Conversation, stale_conversation_id).wa_phone == stale_original_phone
+        with pytest.raises(
+            ToolValidationError, match="^preconditions are no longer satisfied$"
+        ):
+            _run(session, "conversations.reply", arguments, approval, actor=actor)
+
+    assert provider == []
+    with SessionLocal() as reader:
+        stale_messages = reader.scalars(
+            select(Message).where(
+                Message.conversation_id == stale_conversation_id,
+                Message.direction == MessageDirection.OUTBOUND,
+            )
+        ).all()
+        assert stale_messages == []
+        assert _audits(reader, "message.send_requested") == []
+
+
+def test_phone_change_between_message_persistence_and_provider_call_fails_closed(
+    migrated_db, provider
+):
+    with SessionLocal() as session:
+        actor = _user(session, role="operador")
+        customer = _seed_customer(session)
+        conversation = _seed_conversation(session, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            session, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        session.commit()
+        actor_id = actor.id
+        conversation_id = conversation.id
+        approved_phone = conversation.wa_phone
+
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        message = conversations.send_operator_message(
+            session,
+            conversation_id,
+            actor,
+            "Mensaje persistido antes del envío",
+            "scenario-3-request",
+            commit=False,
+        )
+        session.commit()
+        message_id = message.id
+
+    with SessionLocal() as concurrent:
+        row = concurrent.get(Conversation, conversation_id)
+        row.wa_phone = "+56990000004"
+        concurrent.commit()
+
+    delivered = deliver_message(message_id, recipient=approved_phone)
+
+    assert provider == []
+    assert delivered.id == message_id
+    assert delivered.delivery_status == DeliveryStatus.FAILED
+    assert delivered.delivery_error == APPROVED_RECIPIENT_CHANGED_ERROR
+    assert delivered.delivery_attempts == 0
+    assert delivered.delivered_at is None
+    assert delivered.wamid is None
+
+    with SessionLocal() as reader:
+        row = reader.get(Message, message_id)
+        assert row.delivery_status == DeliveryStatus.FAILED
+        assert row.delivery_error == APPROVED_RECIPIENT_CHANGED_ERROR
+        assert row.delivery_attempts == 0
+        failed = _audits(reader, "message.delivery_failed", str(message_id))
+        assert len(failed) == 1
+        assert failed[0].after["status"] == "failed"
+        assert failed[0].after["error"] == APPROVED_RECIPIENT_CHANGED_ERROR
+        assert failed[0].after["conversation_id"] == conversation_id
+        assert _audits(reader, "message.delivery_sent", str(message_id)) == []
+
+
+# ---------------------------------------------------------------------------
+# T3/T4/S3 — conversations.retry_message eligibility and execution
+# ---------------------------------------------------------------------------
+
+
+def test_conversations_retry_message_happy_path_sends_once_and_replay_is_rejected(
+    migrated_db, provider
+):
+    with SessionLocal() as seed:
+        actor = _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        failed = _seed_outbound(seed, conversation, text="Texto aprobado para reintento")
+        seed.commit()
+        actor_id = actor.id
+        conversation_id = conversation.id
+        failed_id = failed.id
+        approved_phone = conversation.wa_phone
+        approved_text = failed.text
+
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        arguments = {"conversation_id": conversation_id, "message_id": failed_id}
+        approval = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        result = _run(session, "conversations.retry_message", arguments, approval, actor=actor)
+
+    assert result["status"] == "completed"
+    assert result["result"]["id"] == failed_id
+    assert result["result"]["delivery_status"] == "sent"
+    assert provider == [(approved_phone, approved_text)]
+
+    with SessionLocal() as reader:
+        row = reader.get(Message, failed_id)
+        assert row.delivery_status == DeliveryStatus.SENT
+        assert row.delivery_attempts == 1
+        assert row.wamid == "wamid-test"
+        retry_audits = _audits(reader, "message.retry_requested", str(failed_id))
+        assert len(retry_audits) == 1
+        assert retry_audits[0].after == {
+            "request_id": approval["operation_id"],
+            "conversation_id": conversation_id,
+        }
+
+    with SessionLocal() as fresh:
+        actor = fresh.get(User, actor_id)
+        with pytest.raises(
+            ToolValidationError, match="^only failed outbound messages can be retried$"
+        ):
+            _run(fresh, "conversations.retry_message", arguments, approval, actor=actor)
+
+    assert provider == [(approved_phone, approved_text)]
+    with SessionLocal() as reader:
+        assert len(_audits(reader, "message.retry_requested", str(failed_id))) == 1
+
+
+def test_conversations_retry_message_rejects_media_message(migrated_db, provider):
+    with SessionLocal() as session:
+        actor = _user(session, role="admin")
+        customer = _seed_customer(session)
+        conversation = _seed_conversation(session, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            session, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        image = _seed_outbound(
+            session,
+            conversation,
+            text=None,
+            msg_type=MessageType.IMAGE,
+        )
+        session.commit()
+        arguments = {"conversation_id": conversation.id, "message_id": image.id}
+
+        with pytest.raises(
+            ToolValidationError, match="^assistant retries only support text messages$"
+        ):
+            execution_context_inputs(
+                session,
+                "conversations.retry_message",
+                arguments,
+                actor=actor,
+                actor_role="admin",
+                scope=SCOPE,
+            )
+        session.rollback()
+        with pytest.raises(
+            ToolValidationError, match="^assistant retries only support text messages$"
+        ):
+            execute_tool(
+                session,
+                "conversations.retry_message",
+                arguments,
+                whitelist=_whitelist(),
+                role="admin",
+                owner_id=actor.id,
+                trusted_thread_id=1,
+            )
+        image_id = image.id
+
+    assert provider == []
+    with SessionLocal() as reader:
+        assert reader.get(Message, image_id).delivery_status == DeliveryStatus.FAILED
+        assert _audits(reader, "message.retry_requested", str(image_id)) == []
+        assert _audits(reader, "message.delivery_sent") == []
+
+
+def test_conversations_retry_message_requires_human_conversation(migrated_db, provider):
+    with SessionLocal() as session:
+        actor = _user(session, role="admin")
+        customer = _seed_customer(session)
+        conversation = _seed_conversation(session, customer=customer, state=ConversationState.BOT)
+        _seed_inbound(
+            session, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        failed = _seed_outbound(session, conversation)
+        session.commit()
+        arguments = {"conversation_id": conversation.id, "message_id": failed.id}
+
+        with pytest.raises(
+            ToolValidationError, match="^assistant retries require a human conversation$"
+        ):
+            execution_context_inputs(
+                session,
+                "conversations.retry_message",
+                arguments,
+                actor=actor,
+                actor_role="admin",
+                scope=SCOPE,
+            )
+        session.rollback()
+        with pytest.raises(
+            ToolValidationError, match="^assistant retries require a human conversation$"
+        ):
+            execute_tool(
+                session,
+                "conversations.retry_message",
+                arguments,
+                whitelist=_whitelist(),
+                role="admin",
+                owner_id=actor.id,
+                trusted_thread_id=1,
+            )
+        failed_id = failed.id
+
+    assert provider == []
+    with SessionLocal() as reader:
+        assert reader.get(Message, failed_id).delivery_status == DeliveryStatus.FAILED
+        assert _audits(reader, "message.retry_requested", str(failed_id)) == []
+
+
+def test_conversations_retry_message_requires_open_reply_window(migrated_db, provider):
+    with SessionLocal() as session:
+        actor = _user(session, role="admin")
+        customer = _seed_customer(session)
+        conversation = _seed_conversation(session, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            session, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=25),
+        )
+        failed = _seed_outbound(session, conversation)
+        session.commit()
+        arguments = {"conversation_id": conversation.id, "message_id": failed.id}
+
+        with pytest.raises(ToolValidationError, match="^customer reply window expired$"):
+            execution_context_inputs(
+                session,
+                "conversations.retry_message",
+                arguments,
+                actor=actor,
+                actor_role="admin",
+                scope=SCOPE,
+            )
+        session.rollback()
+        with pytest.raises(ToolValidationError, match="^customer reply window expired$"):
+            execute_tool(
+                session,
+                "conversations.retry_message",
+                arguments,
+                whitelist=_whitelist(),
+                role="admin",
+                owner_id=actor.id,
+                trusted_thread_id=1,
+            )
+        failed_id = failed.id
+
+    assert provider == []
+    with SessionLocal() as reader:
+        assert reader.get(Message, failed_id).delivery_status == DeliveryStatus.FAILED
+        assert _audits(reader, "message.retry_requested", str(failed_id)) == []
+
+
+def test_panel_retry_policy_still_retries_failed_media_in_bot_without_inbound(
+    migrated_db, provider
+):
+    with SessionLocal() as session:
+        actor = _user(session, role="admin")
+        customer = _seed_customer(session)
+        conversation = _seed_conversation(session, customer=customer, state=ConversationState.BOT)
+        image = _seed_outbound(session, conversation, text=None, msg_type=MessageType.IMAGE)
+        session.commit()
+        conversation_id = conversation.id
+        image_id = image.id
+        actor_id = actor.id
+
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        retried = conversations.retry_operator_message(
+            session,
+            conversation_id,
+            image_id,
+            actor,
+            "panel-retry-request",
+            "failed",
+            commit=False,
+        )
+        assert retried.id == image_id
+        assert retried.delivery_status == DeliveryStatus.FAILED
+        audits = _audits(session, "message.retry_requested", str(image_id))
+        assert len(audits) == 1
+        assert audits[0].actor == actor.username
+        assert audits[0].after == {
+            "request_id": "panel-retry-request",
+            "conversation_id": conversation_id,
+        }
+        session.commit()
+
+    assert provider == []
+
+
+def test_retry_rejects_stale_message_preconditions_detected_under_lock(
+    migrated_db, provider
+):
+    with SessionLocal() as seed:
+        actor = _user(seed, role="admin")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        failed = _seed_outbound(seed, conversation, text="Texto original aprobado")
+        seed.commit()
+        actor_id = actor.id
+        conversation_id = conversation.id
+        failed_id = failed.id
+
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        arguments = {"conversation_id": conversation_id, "message_id": failed_id}
+        approval = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        stale_conversation = session.get(Conversation, conversation_id)
+        stale_message = session.get(Message, failed_id)
+        assert stale_conversation.wa_phone
+        assert stale_message.text == "Texto original aprobado"
+
+        with SessionLocal() as concurrent:
+            row = concurrent.get(Message, failed_id)
+            row.text = "Texto cambiado después de aprobar"
+            concurrent.commit()
+
+        # Provider still sees the stale identity-mapped row; the handler reloads under lock.
+        assert stale_message.text == "Texto original aprobado"
+        assert session.get(Message, failed_id).text == "Texto original aprobado"
+        with pytest.raises(
+            ToolValidationError, match="^preconditions are no longer satisfied$"
+        ):
+            _run(session, "conversations.retry_message", arguments, approval, actor=actor)
+
+    assert provider == []
+    with SessionLocal() as reader:
+        row = reader.get(Message, failed_id)
+        assert row.text == "Texto cambiado después de aprobar"
+        assert row.delivery_status == DeliveryStatus.FAILED
+        assert _audits(reader, "message.retry_requested", str(failed_id)) == []
+        assert _audits(reader, "message.delivery_sent", str(failed_id)) == []
+
+
+# ---------------------------------------------------------------------------
+# T3/S2 — trusted execution-context provider shape
+# ---------------------------------------------------------------------------
+
+
+def test_messaging_provider_context_shape_for_reply_and_retry(migrated_db):
+    with SessionLocal() as session:
+        actor = _user(session, role="admin")
+        customer = _seed_customer(session)
+        conversation = _seed_conversation(session, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            session, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        failed = _seed_outbound(session, conversation, text="texto exacto del mensaje")
+        session.commit()
+        conversation_id = conversation.id
+        failed_id = failed.id
+        phone = conversation.wa_phone
+        stored_text = failed.text
+
+        reply_inputs = execution_context_inputs(
+            session,
+            "conversations.reply",
+            {"conversation_id": conversation_id, "text": "Hola"},
+            actor=actor,
+            actor_role="admin",
+            scope=SCOPE,
+        )
+        assert set(reply_inputs["preconditions"]) == {"conversation"}
+        assert "recipient" not in reply_inputs["preconditions"]
+        assert reply_inputs["recipient"] == {"phone": phone}
+        assert reply_inputs["effects"]["entity"] == "message"
+        assert reply_inputs["effects"]["operation"] == "reply"
+        assert reply_inputs["effects"]["conversation_id"] == conversation_id
+        assert reply_inputs["effects"]["msg_type"] == "text"
+
+        retry_inputs = execution_context_inputs(
+            session,
+            "conversations.retry_message",
+            {"conversation_id": conversation_id, "message_id": failed_id},
+            actor=actor,
+            actor_role="admin",
+            scope=SCOPE,
+        )
+        assert set(retry_inputs["preconditions"]) == {"conversation", "message"}
+        assert "recipient" not in retry_inputs["preconditions"]
+        assert retry_inputs["recipient"] == {"phone": phone}
+        message_preconditions = retry_inputs["preconditions"]["message"]
+        assert list(message_preconditions) == [
+            "id", "conversation_id", "delivery_status", "msg_type", "text_sha256",
+        ]
+        assert message_preconditions == {
+            "id": failed_id,
+            "conversation_id": conversation_id,
+            "delivery_status": "failed",
+            "msg_type": "text",
+            "text_sha256": hashlib.sha256(stored_text.encode("utf-8")).hexdigest(),
+        }
+        assert retry_inputs["effects"]["entity"] == "message"
+        assert retry_inputs["effects"]["operation"] == "retry_message"
+        assert retry_inputs["effects"]["conversation_id"] == conversation_id
+        assert retry_inputs["effects"]["message_id"] == failed_id

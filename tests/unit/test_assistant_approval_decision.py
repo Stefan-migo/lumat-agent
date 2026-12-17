@@ -551,6 +551,8 @@ _CANONICAL_ARGUMENT_SAMPLES = {
     "cases.start_evaluation": {"case_id": 1},
     "conversations.set_state": {"conversation_id": 1, "state": "human"},
     "conversations.assign": {"conversation_id": 1, "responsible_id": 1},
+    "conversations.reply": {"conversation_id": 1, "text": "Hola, te escribo del taller."},
+    "conversations.retry_message": {"conversation_id": 1, "message_id": 1},
 }
 
 

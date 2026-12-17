@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
 from itertools import zip_longest
+import hashlib
 import inspect
 import json
 import logging
@@ -235,6 +236,25 @@ class ConversationAssignArgs(BaseModel):
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ValueError("responsible_id must be a positive integer or null")
         return value
+
+
+class ConversationReplyArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    conversation_id: int = Field(gt=0)
+    text: str = Field(min_length=1, max_length=4096)
+
+    @field_validator("text")
+    @classmethod
+    def validate_text_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("text cannot be empty")
+        return value
+
+
+class ConversationRetryMessageArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    conversation_id: int = Field(gt=0)
+    message_id: int = Field(gt=0)
 
 
 class FailedMessagesArgs(BaseModel):
@@ -1727,6 +1747,227 @@ def _conversations_assign_context(session, arguments, *, actor=None, scope=None)
     }
 
 
+MESSAGE_WRITE_TEXT_PREVIEW_CHARS = 120
+MESSAGE_WRITE_ERROR_PREVIEW_CHARS = 200
+
+
+def _enum_value(value):
+    return value.value if isinstance(value, Enum) else value
+
+
+def _message_write_projection(message) -> dict:
+    return {
+        "id": message.id,
+        "conversation_id": message.conversation_id,
+        "direction": _enum_value(message.direction),
+        "msg_type": _enum_value(message.msg_type),
+        "text": _preview_text(message.text, MESSAGE_WRITE_TEXT_PREVIEW_CHARS),
+        "delivery_status": _enum_value(message.delivery_status),
+        "delivery_error": _preview_text(message.delivery_error, MESSAGE_WRITE_ERROR_PREVIEW_CHARS),
+        "delivery_attempts": message.delivery_attempts,
+        "last_attempt_at": _iso(message.last_attempt_at),
+        "delivered_at": _iso(message.delivered_at),
+    }
+
+
+def _messaging_conversation_preconditions(session, conversation) -> dict:
+    """Frozen conversation snapshot of an assistant message write.
+
+    The approved recipient phone lives only in the execution context `recipient` so a
+    phone change classifies as `recipient differs from approved context`; the handler still
+    revalidates it under the row lock (see the precondition check closures).
+    """
+    return {"conversation": _conversation_snapshot(session, conversation)}
+
+
+def _retry_message_preconditions(session, conversation, message) -> dict:
+    preconditions = _messaging_conversation_preconditions(session, conversation)
+    preconditions["message"] = {
+        "id": message.id,
+        "conversation_id": message.conversation_id,
+        "delivery_status": _enum_value(message.delivery_status),
+        "msg_type": _enum_value(message.msg_type),
+        "text_sha256": hashlib.sha256((message.text or "").encode("utf-8")).hexdigest(),
+    }
+    return preconditions
+
+
+def _approved_messaging_preconditions(execution_context) -> dict:
+    preconditions = execution_context.get("preconditions") if isinstance(execution_context, dict) else None
+    conversation = preconditions.get("conversation") if isinstance(preconditions, dict) else None
+    if not isinstance(conversation, dict) or type(conversation.get("version")) is not int:
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _approved_recipient_phone(execution_context) -> str:
+    recipient = execution_context.get("recipient") if isinstance(execution_context, dict) else None
+    phone = recipient.get("phone") if isinstance(recipient, dict) else None
+    if not isinstance(phone, str) or not phone:
+        raise ToolValidationError("approval recipient is required")
+    return phone
+
+
+def _reply_precondition_check(approved_preconditions: dict, approved_phone: str):
+    def check(session, conversation):
+        from app.services import conversations
+
+        if (
+            _messaging_conversation_preconditions(session, conversation) != approved_preconditions
+            or conversation.wa_phone != approved_phone
+        ):
+            raise conversations.ConversationValidationError(
+                "preconditions are no longer satisfied", status=409
+            )
+
+    return check
+
+
+def _retry_message_precondition_check(approved_preconditions: dict, approved_phone: str):
+    def check(session, conversation, message):
+        from app.services import conversations
+
+        if (
+            _retry_message_preconditions(session, conversation, message) != approved_preconditions
+            or conversation.wa_phone != approved_phone
+        ):
+            raise conversations.ConversationValidationError(
+                "preconditions are no longer satisfied", status=409
+            )
+
+    return check
+
+
+def _provider_retry_message(session, arguments, conversation):
+    from app.models import Message, MessageDirection
+
+    message_id = arguments.get("message_id")
+    if isinstance(message_id, int) and not isinstance(message_id, bool) and message_id > 0:
+        message = session.get(Message, message_id)
+    else:
+        message = None
+    if (
+        message is None
+        or message.conversation_id != conversation.id
+        or message.direction != MessageDirection.OUTBOUND
+    ):
+        raise ToolValidationError("outbound message not found in conversation")
+    return message
+
+
+def _conversations_reply_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    from app.services import conversations
+
+    conversation = _provider_conversation(session, arguments)
+    detail = conversations.reply_eligibility_detail(session, conversation)
+    if detail is not None:
+        raise ToolValidationError(detail)
+    return {
+        "preconditions": _messaging_conversation_preconditions(session, conversation),
+        "effects": {
+            "entity": "message",
+            "operation": "reply",
+            "conversation_id": conversation.id,
+            "msg_type": "text",
+        },
+        "recipient": {"phone": conversation.wa_phone},
+    }
+
+
+def _conversations_retry_message_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    from app.services import conversations
+
+    conversation = _provider_conversation(session, arguments)
+    message = _provider_retry_message(session, arguments, conversation)
+    detail = conversations.retry_policy_rejection(
+        conversations.ASSISTANT_RETRY_POLICY,
+        message=message,
+        conversation=conversation,
+        latest_inbound_at=conversations.latest_inbound_at(session, conversation.id),
+    )
+    if detail is not None:
+        raise ToolValidationError(detail)
+    return {
+        "preconditions": _retry_message_preconditions(session, conversation, message),
+        "effects": {
+            "entity": "message",
+            "operation": "retry_message",
+            "conversation_id": conversation.id,
+            "message_id": message.id,
+        },
+        "recipient": {"phone": conversation.wa_phone},
+    }
+
+
+def _reply_conversation_tool(
+    session, args, *, actor=None, operation_id=None, request_id=None, execution_context=None
+):
+    from app.services import conversations
+    from app.services.send import deliver_message
+
+    actor_user = _conversation_write_actor(session, actor)
+    command_id = _conversation_command_id(request_id, operation_id)
+    approved_preconditions = _approved_messaging_preconditions(execution_context)
+    approved_phone = _approved_recipient_phone(execution_context)
+    conversation = conversations.get_conversation(session, args.conversation_id)
+    if conversation is None:
+        raise ToolValidationError("conversation not found")
+    try:
+        message = conversations.send_operator_message(
+            session,
+            conversation.id,
+            actor_user,
+            args.text,
+            command_id,
+            commit=False,
+            precondition_check=_reply_precondition_check(approved_preconditions, approved_phone),
+        )
+    except conversations.ConversationValidationError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    except HTTPException as exc:
+        raise ToolValidationError(str(exc.detail)) from exc
+    # Persist the pending message before the Meta wait so no transaction or row lock is
+    # held across the network call; the provider receives the approved recipient only.
+    session.commit()
+    delivered = deliver_message(message.id, recipient=approved_phone)
+    return _message_write_projection(delivered)
+
+
+def _retry_conversation_message_tool(
+    session, args, *, actor=None, operation_id=None, request_id=None, execution_context=None
+):
+    from app.services import conversations
+    from app.services.send import deliver_message
+
+    actor_user = _conversation_write_actor(session, actor)
+    command_id = _conversation_command_id(request_id, operation_id)
+    approved_preconditions = _approved_messaging_preconditions(execution_context)
+    approved_phone = _approved_recipient_phone(execution_context)
+    try:
+        message = conversations.retry_operator_message(
+            session,
+            args.conversation_id,
+            args.message_id,
+            actor_user,
+            command_id,
+            "failed",
+            commit=False,
+            policy=conversations.ASSISTANT_RETRY_POLICY,
+            precondition_check=_retry_message_precondition_check(approved_preconditions, approved_phone),
+        )
+    except conversations.ConversationValidationError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    except HTTPException as exc:
+        raise ToolValidationError(str(exc.detail)) from exc
+    session.commit()
+    delivered = deliver_message(message.id, recipient=approved_phone)
+    return _message_write_projection(delivered)
+
+
 def _assignable_users(session, args: AssignableUsersArgs, *, role=None, actor=None):
     if args.domain == "conversations" and role == UserRole.OPERADOR.value and actor is None:
         raise ToolValidationError("assignable users require the authenticated actor")
@@ -2682,6 +2923,28 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         approval=ApprovalClass.APPROVED_WRITE,
         justification="Assigns a customer conversation every operator can see to an operator.",
     ),
+    "conversations.reply": ToolDefinition(
+        "conversations.reply",
+        ConversationReplyArgs,
+        False,
+        _reply_conversation_tool,
+        "Send a text message from the operator inbox to the customer of a HUMAN conversation inside the open 24h reply window. It creates one outbound text message and delivers it to the phone approved with the proposal. State, version, reply window and recipient preconditions are revalidated at execution; a changed recipient is never used silently and no other message is sent.",
+        tier="opt_in",
+        external_io=True,
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Sends a real WhatsApp text message to a customer from the operator inbox.",
+    ),
+    "conversations.retry_message": ToolDefinition(
+        "conversations.retry_message",
+        ConversationRetryMessageArgs,
+        False,
+        _retry_conversation_message_tool,
+        "Retry delivery of one failed outbound text message in a HUMAN conversation inside the open 24h reply window; only failed text messages are eligible (media messages are not retried here). It resends the stored message to the conversation phone approved with the proposal. State, version, reply window, message state and recipient preconditions are revalidated at execution; an unknown delivery outcome is never resent, and only the message's last attempt is known, not a full attempt history.",
+        tier="opt_in",
+        external_io=True,
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Resends a real WhatsApp message to a customer from the operator inbox.",
+    ),
     "appointments.upcoming": ToolDefinition("appointments.upcoming", AppointmentArgs, True, _upcoming_appointments, "List upcoming appointments.", tier="default"),
     "customers.operational_history": ToolDefinition("customers.operational_history", OperationalHistoryArgs, True, _operational_history, "Read one customer's cases (including closed) and appointments (including past).", tier="default"),
     "customers.create": ToolDefinition(
@@ -3037,6 +3300,8 @@ ROLE_TOOL_ALLOWLIST: dict[str, frozenset[UserRole]] = {
     "conversations.failed_messages": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "conversations.set_state": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "conversations.assign": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "conversations.reply": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "conversations.retry_message": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "appointments.upcoming": frozenset({UserRole.ADMIN, UserRole.OPERADOR, UserRole.TECNICO}),
     "customers.operational_history": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "customers.create": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
@@ -3300,6 +3565,8 @@ def execute_tool(
 EXECUTION_CONTEXT_PROVIDERS.update({
     "conversations.set_state": _conversations_set_state_context,
     "conversations.assign": _conversations_assign_context,
+    "conversations.reply": _conversations_reply_context,
+    "conversations.retry_message": _conversations_retry_message_context,
     "cases.create": _cases_create_context,
     "cases.update": _cases_update_context,
     "cases.archive": _cases_archive_context,

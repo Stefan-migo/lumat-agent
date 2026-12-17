@@ -58,6 +58,8 @@ def test_technician_capabilities_exclude_every_business_read(client, make_user):
             "conversations.failed_messages",
             "conversations.set_state",
             "conversations.assign",
+            "conversations.reply",
+            "conversations.retry_message",
             "customers.operational_history",
             "customers.create",
             "customers.update",

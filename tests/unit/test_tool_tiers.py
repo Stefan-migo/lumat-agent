@@ -65,6 +65,8 @@ OPT_IN_TOOLS = {
     "web.search",
     "web.fetch",
     "automation.create_rule",
+    "conversations.reply",
+    "conversations.retry_message",
     "project.create",
     "project.rename",
     "project.archive",
@@ -105,6 +107,14 @@ EXPECTED_APPROVAL_TABLE = {
     "conversations.assign": {
         "class": "approved_write",
         "justification": "Assigns a customer conversation every operator can see to an operator.",
+    },
+    "conversations.reply": {
+        "class": "approved_write",
+        "justification": "Sends a real WhatsApp text message to a customer from the operator inbox.",
+    },
+    "conversations.retry_message": {
+        "class": "approved_write",
+        "justification": "Resends a real WhatsApp message to a customer from the operator inbox.",
     },
     "appointments.upcoming": {"class": "read_only", "justification": ""},
     "customers.operational_history": {"class": "read_only", "justification": ""},
