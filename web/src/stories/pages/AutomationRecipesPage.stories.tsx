@@ -1,11 +1,11 @@
 import type { Meta, StoryObj } from '@storybook/react';
+import { ApiError } from '../../api';
 import { AutomationRecipesPage } from '../../components/pages/AutomationRecipesPage';
-import type { AutomationInstallation, AutomationRecipe } from '../../types';
+import type { AutomationInstallation, AutomationRecipe, MetaTemplateEntry, MetaTemplatesResponse } from '../../types';
 
 const descriptions = [
   'Envía un mensaje automático al confirmar una reserva.',
   'Notifica automáticamente al cancelar una visita.',
-  'Informa automáticamente al reprogramar una visita.',
   'Envía un aviso automático al registrar una inasistencia.',
   'Notifica automáticamente al equipo al recibir una nueva solicitud.',
   'Solicita una evaluación automáticamente después de una visita.',
@@ -16,7 +16,6 @@ const descriptions = [
 const definitions: Array<Pick<AutomationRecipe, 'recipe_id' | 'name' | 'category' | 'event_type' | 'channel_allowed' | 'recipient_target'>> = [
   { recipe_id: 'appointment_confirmation', name: 'Confirmación de reserva', category: 'reservas', event_type: 'appointment.booked', channel_allowed: ['whatsapp'], recipient_target: 'customer' },
   { recipe_id: 'appointment_cancellation', name: 'Aviso de cancelación', category: 'reservas', event_type: 'appointment.cancelled', channel_allowed: ['whatsapp'], recipient_target: 'customer' },
-  { recipe_id: 'appointment_rescheduled', name: 'Reprogramación de visita', category: 'reservas', event_type: 'appointment.rescheduled', channel_allowed: ['whatsapp'], recipient_target: 'customer' },
   { recipe_id: 'appointment_no_show', name: 'Aviso de no presentación', category: 'reservas', event_type: 'appointment.no_show', channel_allowed: ['whatsapp', 'email'], recipient_target: 'admin' },
   { recipe_id: 'case_new_request', name: 'Nueva solicitud al equipo', category: 'operacion', event_type: 'case.created', channel_allowed: ['whatsapp', 'email'], recipient_target: 'admin' },
   { recipe_id: 'appointment_review_request', name: 'Pedir evaluación', category: 'postventa', event_type: 'appointment.review_due', channel_allowed: ['whatsapp'], recipient_target: 'customer' },
@@ -43,11 +42,81 @@ const installations: AutomationInstallation[] = [
   { id: 2, recipe_id: 'appointment_confirmation', parameters: { channel: 'whatsapp' }, enabled: true, created_by: 'ana', created_at: null, updated_at: null },
   { id: 3, recipe_id: 'case_new_request', parameters: { channel: 'whatsapp' }, enabled: false, created_by: 'ana', created_at: null, updated_at: null },
 ];
+
+const metaTemplate = (overrides: Partial<MetaTemplateEntry> = {}): MetaTemplateEntry => ({
+  id: 1,
+  name: 'appointment_confirmation',
+  language: 'es',
+  category: 'UTILITY',
+  status: 'APPROVED',
+  meta_template_id: '2230318677827794',
+  rejected_reason: null,
+  header: 'Confirmación',
+  body: 'Hola {{1}}, tu visita es el {{2}}.',
+  variable_count: 2,
+  last_synced_at: '2026-12-17T12:00:00Z',
+  created_at: null,
+  updated_at: null,
+  missing: false,
+  extra: false,
+  event: 'appointment.confirmation',
+  setting_key: 'notify.confirmation_template_name',
+  consumer: 'appointment_confirmation',
+  parameters: ['fecha', 'hora'],
+  renderer: true,
+  registry: { present: false, approved: false, version: null, id: null },
+  ...overrides,
+});
+const syncedTemplates: MetaTemplatesResponse = {
+  last_synced_at: '2026-12-17T12:00:00Z',
+  templates: [
+    metaTemplate(),
+    metaTemplate({ id: 2, name: 'appointment_cancellation', category: 'MARKETING', meta_template_id: '1083995451177777', event: 'appointment.cancellation', setting_key: 'notify.cancellation_template_name', consumer: 'appointment_cancellation', registry: { present: true, approved: true, version: 1, id: 5 } }),
+    metaTemplate({ id: 3, name: 'appointment_no_show', status: 'PENDING', event: 'appointment.no_show', consumer: 'appointment_no_show', parameters: ['nombre', 'fecha', 'hora'] }),
+    metaTemplate({ id: null, name: 'case_new_request', language: null, category: null, status: null, meta_template_id: null, variable_count: null, last_synced_at: null, missing: true, event: 'case.new_request', setting_key: 'notify.case_new_request_template_name', consumer: 'case_new_request', parameters: ['nombre', 'telefono'] }),
+    metaTemplate({ id: 4, name: 'emergency_alert', language: null, category: null, status: null, meta_template_id: null, variable_count: null, last_synced_at: null, missing: true, event: null, setting_key: null, consumer: 'emergency', parameters: ['telefono', 'ubicacion', 'contexto'], renderer: false }),
+    metaTemplate({ id: 5, name: 'appointment_rescheduled', category: 'MARKETING', meta_template_id: '1103923309199709', event: null, setting_key: null, consumer: 'retired', parameters: ['fecha', 'hora'], renderer: false }),
+    metaTemplate({ id: 6, name: 'en_route', event: null, setting_key: 'notify.en_route_template_name', consumer: 'visit_actions', parameters: ['nombre', 'tecnico', 'fecha', 'hora'], renderer: false }),
+    metaTemplate({ id: 7, name: 'hello_world', language: 'en_US', category: 'MARKETING', meta_template_id: '999', event: null, setting_key: null, consumer: null, parameters: [], renderer: false, extra: true, variable_count: 0 }),
+  ],
+};
+const emptyTemplates: MetaTemplatesResponse = { templates: [], last_synced_at: null };
+const staleTemplates: MetaTemplatesResponse = { ...syncedTemplates, last_synced_at: '2020-01-01T12:00:00Z' };
 const loadRecipes = async () => ({ recipes });
 const loadInstallations = async () => ({ installations });
+const loadSyncedTemplates = async () => syncedTemplates;
+const loadEmptyTemplates = async () => emptyTemplates;
+const loadStaleTemplates = async () => staleTemplates;
+const loadPendingTemplates = () => new Promise<MetaTemplatesResponse>(() => {});
+const loadForbiddenTemplates = async (): Promise<MetaTemplatesResponse> => { throw new ApiError(403, 'Forbidden'); };
+const loadBrokenTemplates = async (): Promise<MetaTemplatesResponse> => { throw new Error('network'); };
+const syncTemplates = async () => syncedTemplates;
+const registerTemplate = async () => ({
+  ok: true as const,
+  template: { id: 9, event: 'appointment.confirmation', channel: 'whatsapp', locale: 'es', version: 1, content: 'Hola {fecha}, tu visita es el {hora}.', required_variables: ['fecha', 'hora'], approved: true, smtp_allowed: true, created_at: null },
+});
 
 const meta = { title: 'pages/AutomationRecipesPage', component: AutomationRecipesPage, parameters: { layout: 'fullscreen' } } satisfies Meta<typeof AutomationRecipesPage>;
 export default meta;
 type Story = StoryObj<typeof meta>;
-export const Catalog: Story = { args: { loadRecipes, loadInstallations: async () => ({ installations: [] }) } };
-export const WithInstallations: Story = { args: { loadRecipes, loadInstallations } };
+
+export const Catalog: Story = { args: { loadRecipes, loadInstallations: async () => ({ installations: [] }), loadMetaTemplates: loadSyncedTemplates } };
+export const WithInstallations: Story = { args: { loadRecipes, loadInstallations, loadMetaTemplates: loadSyncedTemplates } };
+export const Templates: Story = {
+  args: { initialTab: 'templates', loadRecipes, loadInstallations, loadMetaTemplates: loadSyncedTemplates, syncMetaTemplates: syncTemplates, registerLocalTemplate: registerTemplate },
+};
+export const TemplatesEmpty: Story = {
+  args: { initialTab: 'templates', loadRecipes, loadInstallations, loadMetaTemplates: loadEmptyTemplates, syncMetaTemplates: syncTemplates },
+};
+export const TemplatesLoading: Story = {
+  args: { initialTab: 'templates', loadRecipes, loadInstallations, loadMetaTemplates: loadPendingTemplates },
+};
+export const TemplatesStale: Story = {
+  args: { initialTab: 'templates', loadRecipes, loadInstallations, loadMetaTemplates: loadStaleTemplates, syncMetaTemplates: syncTemplates },
+};
+export const TemplatesForbidden: Story = {
+  args: { initialTab: 'templates', loadRecipes, loadInstallations, loadMetaTemplates: loadForbiddenTemplates },
+};
+export const TemplatesError: Story = {
+  args: { initialTab: 'templates', loadRecipes, loadInstallations, loadMetaTemplates: loadBrokenTemplates },
+};
