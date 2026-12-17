@@ -27,7 +27,7 @@ recipe is what makes the catalog the single source of truth for these messages.
 | --- | --- |
 | Language must be exactly **`es`** | `app/services/notify.py:53` — `TEMPLATE_LANGUAGE = "es"` is hardcoded into every `send_template` call. `es_CL` / `es_MX` / `en_US` all fail with a language mismatch. |
 | Placeholder count and order must match the code | The body parameters are positional. A template with 2 placeholders receiving 3 parameters fails, and swapping the order silently sends the time where the date belongs. |
-| Category matches Meta | Use the real Meta category recorded in each table below (verified 2026-12-17 against the Graph API): `appointment_reminder_24h`, `appointment_cancellation` and `customer_maintenance` are **MARKETING**; the rest are **UTILITY**. Category is Meta's billing/quality classification, not a send gate in our code. |
+| Category matches Meta | Use the real Meta category recorded in each table below (verified 2026-12-17 against the Graph API): `appointment_reminder_24h`, `appointment_cancellation`, `customer_maintenance` and the retired `appointment_rescheduled` are **MARKETING**; the rest are **UTILITY**. Category is Meta's billing/quality classification, not a send gate in our code. |
 | Names must exist verbatim | The panel settings keys hold the Meta names. A rename is a settings change, not a code change — see the table below. |
 | Same WABA as `META_PHONE_NUMBER_ID` | A template approved on another number or WABA is invisible to this sender. |
 
