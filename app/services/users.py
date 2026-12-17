@@ -173,6 +173,37 @@ def list_assignable_users(
     return list(session.scalars(statement).all())
 
 
+def eligible_responsible_user(
+    session: Session,
+    *,
+    domain: str,
+    user_id: int,
+    actor: User | None = None,
+) -> User | None:
+    """Return the active, domain-eligible responsible user, or None when ineligible.
+
+    Reuses the same role and actor rules as `list_assignable_users`: `conversations`
+    requires an actor and a non-admin actor may only reach themself; `cases` accepts
+    any active admin, operator or technician.
+    """
+    roles = ASSIGNABLE_ROLES_BY_DOMAIN.get(domain)
+    if roles is None:
+        raise ValueError(f"unknown assignable domain: {domain}")
+    if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id <= 0:
+        return None
+    if domain == "conversations":
+        if actor is None:
+            return None
+        if actor.role != UserRole.ADMIN and actor.id != user_id:
+            return None
+    user = session.get(User, user_id)
+    if user is None or user.active is not True:
+        return None
+    if user.role not in roles:
+        return None
+    return user
+
+
 def active_admin_count(session: Session) -> int:
     """Count active administrators for last-admin deletion guards."""
     return session.scalar(

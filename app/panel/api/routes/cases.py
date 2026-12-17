@@ -29,7 +29,6 @@ from app.panel.api.deps import require_operator_json
 from app.panel.api.serializers import to_case_dict, to_customer_dict, to_user_dict
 from app.panel.deps import get_db
 from app.services import cases as cases_service
-from app.services.audit import record_audit
 from app.services.notify import acknowledge_case
 
 router = APIRouter(tags=["panel-api-cases"])
@@ -59,28 +58,6 @@ def _case_or_404(session: Session, case_id: int) -> cases_service.Case:
     if case is None:
         raise HTTPException(status_code=404, detail="case not found")
     return case
-
-
-def _set_priority(session: Session, case: cases_service.Case, priority: str | None, *, actor: str) -> None:
-    """Write the case priority under the same audited contract `update_case` uses (SH-5).
-
-    `update_case` owns status/responsible/amount only, and its snapshot would not name a priority
-    change, so the field gets its own `case.updated` entry instead of a silent write.
-    """
-    if case.priority == priority:
-        return
-    before = case.priority
-    case.priority = priority
-    record_audit(
-        session,
-        actor=actor,
-        action="case.updated",
-        entity="case",
-        entity_id=str(case.id),
-        before={"priority": before},
-        after={"priority": priority},
-    )
-    session.flush()
 
 
 @router.get("/cases")
@@ -148,7 +125,7 @@ def case_update(
             actor=current.username,
         )
     if body.priority is not _UNSET:
-        _set_priority(session, case, body.priority, actor=current.username)
+        cases_service.set_case_priority(session, case, body.priority, actor=current.username)
     session.commit()
     return {"ok": True, "case": to_case_dict(case)}
 

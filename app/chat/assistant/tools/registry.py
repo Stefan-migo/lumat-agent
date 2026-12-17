@@ -17,10 +17,11 @@ import logging
 from typing import Annotated, Any, Callable, Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, RootModel, StrictInt, field_validator, model_validator
 from sqlalchemy.exc import SQLAlchemyError
-from app.models import AssistantAttachment, CustomerState, InternalChatThread, KbVisibility, MemoryVisibility, User, UserRole
+from app.models import AssistantAttachment, Customer, CustomerState, InternalChatThread, KbVisibility, MemoryVisibility, User, UserRole
 from app.chat.assistant.approval import (
+    EXECUTION_CONTEXT_PROVIDERS,
     approval_operation_id,
     execution_context_inputs,
     issue_approval,
@@ -31,7 +32,7 @@ from app.db import release_transaction
 from app.chat.assistant.tools import fetch as webfetch
 from app.chat.assistant.tools import search as websearch
 from app.chat.assistant.tools.search import SearchFailure
-from app.services import assistant_artifacts, automation_installations, cases, chat_simulation, chat_regression, customers, kb, project_files, projects, recipes, relations, scheduling, tukulpan as memory, users
+from app.services import assistant_artifacts, automation_installations, cases, chat_simulation, chat_regression, customers, kb, notify, project_files, projects, recipes, relations, scheduling, tukulpan as memory, users
 from app.services.settings import ASSISTANT_WRITABLE_SETTINGS, get_hours_timezone
 
 logger = logging.getLogger(__name__)
@@ -228,6 +229,78 @@ class FailedMessagesArgs(BaseModel):
 class CaseGetArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     case_id: int = Field(gt=0)
+
+
+class CaseCreateArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    customer_id: int = Field(gt=0)
+    service: str = Field(min_length=1, max_length=100)
+    summary: str | None = Field(default=None, max_length=6000)
+    amount: StrictInt | None = None
+
+    @field_validator("service")
+    @classmethod
+    def validate_service_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("service cannot be empty")
+        return value
+
+    @field_validator("amount")
+    @classmethod
+    def validate_amount(cls, value):
+        return cases.validate_case_amount(value)
+
+
+class CaseUpdateArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    case_id: int = Field(gt=0)
+    status: str | None = None
+    priority: str | None = None
+    responsible_id: StrictInt | None = None
+    amount: StrictInt | None = None
+
+    @field_validator("status")
+    @classmethod
+    def validate_status(cls, value):
+        if value is None:
+            return None
+        return cases.validate_case_status(value)
+
+    @field_validator("priority")
+    @classmethod
+    def validate_priority(cls, value):
+        if value is None:
+            return None
+        return cases.validate_case_priority(value)
+
+    @field_validator("responsible_id")
+    @classmethod
+    def validate_responsible_id(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError("responsible_id must be a positive integer")
+        return value
+
+    @field_validator("amount")
+    @classmethod
+    def validate_amount(cls, value):
+        return cases.validate_case_amount(value)
+
+    @model_validator(mode="after")
+    def require_meaningful_field(self):
+        if self.status is not None:
+            return self
+        if self.model_fields_set & {"priority", "responsible_id", "amount"}:
+            return self
+        raise ValueError("at least one case field is required")
+
+    def model_dump(self, **kwargs):
+        # canonical_arguments() hashes parsed.model_dump() and execute_tool re-validates that
+        # dict, so omitted-vs-explicit-null for amount/priority/responsible_id must survive the
+        # approval round-trip; default to exclude_unset=True for that reason.
+        kwargs.setdefault("exclude_unset", True)
+        return super().model_dump(**kwargs)
 
 
 class AssignableUsersArgs(BaseModel):
@@ -1124,10 +1197,7 @@ def _failed_messages(session, args: FailedMessagesArgs):
     }
 
 
-def _get_case(session, args: CaseGetArgs):
-    case = cases.get_case(session, args.case_id)
-    if case is None:
-        raise ToolValidationError("case not found")
+def _case_detail_projection(case):
     return _ExplicitProjection({
         "id": case.id,
         "customer_id": case.customer_id,
@@ -1151,6 +1221,282 @@ def _get_case(session, args: CaseGetArgs):
         "ack_by": case.ack_by,
         "reminder_count": case.reminder_count,
     })
+
+
+def _get_case(session, args: CaseGetArgs):
+    case = cases.get_case(session, args.case_id)
+    if case is None:
+        raise ToolValidationError("case not found")
+    return _case_detail_projection(case)
+
+
+def _require_case_write_actor(actor) -> str:
+    username = actor.get("username") if isinstance(actor, dict) else getattr(actor, "username", None)
+    if not isinstance(username, str) or not username.strip():
+        raise ToolValidationError("authenticated actor required")
+    return username
+
+
+def _case_for_write(session, case_id: int):
+    case = cases.get_case(session, case_id)
+    if case is None:
+        raise ToolValidationError("case not found")
+    return case
+
+
+def _create_case(session, args: CaseCreateArgs, *, actor=None):
+    from app.services.audit import record_audit
+
+    username = _require_case_write_actor(actor)
+    if session.get(Customer, args.customer_id) is None:
+        raise ToolValidationError("customer not found")
+    try:
+        case = cases.create_manual_case(
+            session, args.customer_id, args.service, summary=args.summary, amount=args.amount
+        )
+    except cases.CaseValidationError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    record_audit(
+        session,
+        actor=username,
+        action="case.created",
+        entity="case",
+        entity_id=str(case.id),
+        after={
+            "customer_id": case.customer_id,
+            "service": case.service,
+            "summary": case.summary,
+            "status": case.status,
+            "priority": case.priority,
+            "amount": _amount(case.amount),
+            "responsible_id": case.responsible_id,
+        },
+    )
+    session.flush()
+    return _case_detail_projection(case)
+
+
+def _update_case_tool(session, args: CaseUpdateArgs, *, actor=None):
+    username = _require_case_write_actor(actor)
+    case = _case_for_write(session, args.case_id)
+    provided = args.model_fields_set
+    try:
+        status_value = None
+        if "status" in provided and args.status is not None:
+            status_value = cases.validate_case_status(args.status)
+        responsible = cases._UNSET
+        if "responsible_id" in provided:
+            responsible = cases.validate_case_responsible(session, args.responsible_id, actor=actor)
+        amount = cases._UNSET
+        if "amount" in provided:
+            amount = cases.validate_case_amount(args.amount)
+    except cases.CaseValidationError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    updates: dict = {}
+    if status_value is not None:
+        updates["status"] = status_value
+    if responsible is not cases._UNSET:
+        updates["responsible_id"] = responsible
+    if amount is not cases._UNSET:
+        updates["amount"] = amount
+    if updates:
+        # Only the provided fields reach the service: an omitted status is never sent as None,
+        # so the domain contract cannot read it as a value to write.
+        cases.update_case(session, case, actor=username, **updates)
+    if "priority" in provided:
+        cases.set_case_priority(session, case, args.priority, actor=username)
+    session.flush()
+    return _case_detail_projection(case)
+
+
+def _archive_case_tool(session, args: CaseGetArgs, *, actor=None):
+    username = _require_case_write_actor(actor)
+    case = _case_for_write(session, args.case_id)
+    try:
+        cases.assert_case_archivable(case)
+        cases.archive_case(session, case, actor=username)
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    session.flush()
+    return _case_detail_projection(case)
+
+
+def _unarchive_case_tool(session, args: CaseGetArgs, *, actor=None):
+    username = _require_case_write_actor(actor)
+    case = _case_for_write(session, args.case_id)
+    try:
+        cases.assert_case_unarchivable(case)
+        cases.unarchive_case(session, case, actor=username)
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    session.flush()
+    return _case_detail_projection(case)
+
+
+def _ack_case_tool(session, args: CaseGetArgs, *, actor=None):
+    username = _require_case_write_actor(actor)
+    case = _case_for_write(session, args.case_id)
+    try:
+        cases.assert_case_acknowledgeable(case)
+        acknowledged = notify.acknowledge_case(session, case, actor=username)
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    if not acknowledged:
+        raise ToolValidationError("case cannot be acknowledged")
+    session.flush()
+    return _case_detail_projection(case)
+
+
+def _start_evaluation_tool(session, args: CaseGetArgs, *, actor=None):
+    username = _require_case_write_actor(actor)
+    case = _case_for_write(session, args.case_id)
+    try:
+        cases.assert_case_evaluation_startable(case)
+        cases.start_case_evaluation(session, case, actor=username)
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    session.flush()
+    return _case_detail_projection(case)
+
+
+def _provider_actor_user(session, actor):
+    if isinstance(actor, dict):
+        actor_id = actor.get("id")
+        if isinstance(actor_id, int) and not isinstance(actor_id, bool) and actor_id > 0:
+            return session.get(User, actor_id)
+        return None
+    return actor
+
+
+def _case_snapshot(case) -> dict:
+    return {
+        "id": case.id,
+        "customer_id": case.customer_id,
+        "conversation_id": case.conversation_id,
+        "status": case.status,
+        "priority": case.priority,
+        "emergency": bool(case.emergency),
+        "responsible_id": case.responsible_id,
+        "amount": _amount(case.amount),
+        "closed_at": _iso(case.closed_at),
+        "escalated_at": _iso(case.escalated_at),
+        "evaluation_started_at": _iso(case.evaluation_started_at),
+        "evaluation_started_by": case.evaluation_started_by,
+        "archived_at": _iso(case.archived_at),
+        "acknowledged_at": _iso(case.acknowledged_at),
+        "ack_by": case.ack_by,
+    }
+
+
+def _provider_case(session, arguments: dict):
+    case = cases.get_case(session, arguments.get("case_id"))
+    if case is None:
+        raise ToolValidationError("case not found")
+    return case
+
+
+def _provider_session_available(session) -> bool:
+    return callable(getattr(session, "get", None))
+
+
+def _cases_create_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    customer = session.get(Customer, arguments.get("customer_id"))
+    if customer is None:
+        raise ToolValidationError("customer not found")
+    return {
+        "preconditions": {
+            "customer": {"id": customer.id, "archived": customer.archived_at is not None}
+        },
+        "effects": {"entity": "case", "operation": "create"},
+        "recipient": None,
+    }
+
+
+def _cases_update_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    case = _provider_case(session, arguments)
+    preconditions = {"case": _case_snapshot(case)}
+    fields = sorted(
+        field
+        for field in ("status", "priority", "responsible_id", "amount")
+        if field in arguments
+    )
+    actor_user = _provider_actor_user(session, actor)
+    try:
+        if "status" in arguments and arguments["status"] is not None:
+            cases.validate_case_status(arguments["status"])
+        if "priority" in arguments and arguments["priority"] is not None:
+            cases.validate_case_priority(arguments["priority"])
+        if "amount" in arguments:
+            cases.validate_case_amount(arguments["amount"])
+        if "responsible_id" in arguments:
+            responsible_id = arguments["responsible_id"]
+            cases.validate_case_responsible(session, responsible_id, actor=actor_user)
+            if responsible_id is not None:
+                target = users.eligible_responsible_user(
+                    session, domain="cases", user_id=responsible_id, actor=actor_user
+                )
+                if target is None:
+                    raise cases.CaseValidationError("responsible user is not eligible for cases")
+                role = target.role.value if isinstance(target.role, Enum) else target.role
+                preconditions["responsible_target"] = {
+                    "id": target.id,
+                    "username": target.username,
+                    "role": role,
+                    "active": True,
+                }
+    except cases.CaseValidationError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    return {
+        "preconditions": preconditions,
+        "effects": {"entity": "case", "operation": "update", "fields": fields},
+        "recipient": None,
+    }
+
+
+def _guarded_case_context(session, arguments, *, operation, guard):
+    if not _provider_session_available(session):
+        return {}
+    case = _provider_case(session, arguments)
+    try:
+        guard(case)
+    except cases.CaseValidationError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    return {
+        "preconditions": {"case": _case_snapshot(case)},
+        "effects": {"entity": "case", "operation": operation},
+        "recipient": None,
+    }
+
+
+def _cases_archive_context(session, arguments, *, actor=None, scope=None):
+    return _guarded_case_context(
+        session, arguments, operation="archive", guard=cases.assert_case_archivable
+    )
+
+
+def _cases_unarchive_context(session, arguments, *, actor=None, scope=None):
+    return _guarded_case_context(
+        session, arguments, operation="unarchive", guard=cases.assert_case_unarchivable
+    )
+
+
+def _cases_ack_context(session, arguments, *, actor=None, scope=None):
+    return _guarded_case_context(
+        session, arguments, operation="ack", guard=cases.assert_case_acknowledgeable
+    )
+
+
+def _cases_start_evaluation_context(session, arguments, *, actor=None, scope=None):
+    return _guarded_case_context(
+        session,
+        arguments,
+        operation="start_evaluation",
+        guard=cases.assert_case_evaluation_startable,
+    )
 
 
 def _assignable_users(session, args: AssignableUsersArgs, *, role=None, actor=None):
@@ -2160,6 +2506,66 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
     ),
     "cases.list": ToolDefinition("cases.list", CasesArgs, True, _open_cases, "List open cases.", tier="default"),
     "cases.get": ToolDefinition("cases.get", CaseGetArgs, True, _get_case, "Read one case's full operational detail: extended summary, amount, relevant dates, evaluation, emergency acknowledgement, archive state and responsible. evaluation_started_by and ack_by are raw historical strings or null, never user objects.", tier="default"),
+    "cases.create": ToolDefinition(
+        "cases.create",
+        CaseCreateArgs,
+        False,
+        _create_case,
+        "Create a manual open case for an existing customer_id with a required service (non-empty, max 100) and optional summary (max 6000), with optional CLP amount (integer >= 0; omitted or null leaves it unset, 0 stores zero). The case has no conversation and does not start evaluation; use cases.start_evaluation to formally start evaluation.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Creates a case every operator can see.",
+    ),
+    "cases.update": ToolDefinition(
+        "cases.update",
+        CaseUpdateArgs,
+        False,
+        _update_case_tool,
+        "Update a case's stored fields: status, priority, responsible_id and/or amount; at least one field is required and only provided fields are written. status accepts canonical statuses (abierto, pendiente, en_evaluacion, escalado, cerrado, closed, finalizado, cancelado) and changes stored state only: status 'en_evaluacion' does NOT start an evaluation (use cases.start_evaluation); status 'escalado' does NOT hand off to an operator and no handoff tool exists, so report the limitation instead of simulating a handoff; priority accepts baja, media, alta, urgente and 'urgente' does NOT mark the case as an emergency. amount is a CLP integer >= 0: omitted keeps the stored amount, explicit null clears it, 0 sets zero. responsible_id must be an active admin, operador or tecnico eligible for cases: omitted keeps it, explicit null clears it.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Changes a case every operator can see.",
+    ),
+    "cases.archive": ToolDefinition(
+        "cases.archive",
+        CaseGetArgs,
+        False,
+        _archive_case_tool,
+        "Archive a case; only closed cases can be archived. Returns the updated case projection.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Archives a closed case every operator can see.",
+    ),
+    "cases.unarchive": ToolDefinition(
+        "cases.unarchive",
+        CaseGetArgs,
+        False,
+        _unarchive_case_tool,
+        "Restore an archived case; only archived cases can be unarchived. Returns the updated case projection.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Restores an archived case every operator can see.",
+    ),
+    "cases.ack": ToolDefinition(
+        "cases.ack",
+        CaseGetArgs,
+        False,
+        _ack_case_tool,
+        "Acknowledge an emergency case: records acknowledged_at and the raw ack_by string, audits the actor and does not change status. Only unacknowledged emergency cases can be acknowledged.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Acknowledges an emergency case every operator can see.",
+    ),
+    "cases.start_evaluation": ToolDefinition(
+        "cases.start_evaluation",
+        CaseGetArgs,
+        False,
+        _start_evaluation_tool,
+        "Start a case's evaluation formally: records evaluation_started_at and the raw evaluation_started_by string, audits case.evaluation_started and recalculates the customer state. Only open cases that have not started evaluation can start; unlike cases.update(status='en_evaluacion') this runs the full evaluation operation.",
+        tier="default",
+        approval=ApprovalClass.APPROVED_WRITE,
+        justification="Starts a case evaluation every operator can see and recalculates the customer state.",
+    ),
     "users.assignable": ToolDefinition("users.assignable", AssignableUsersArgs, True, _assignable_users, "List active users assignable as responsible for a domain ('cases' or 'conversations'): id, username, name when present and role. The server decides eligibility from the domain and the authenticated actor; there is no role argument. Returns no emails or private data.", tier="default"),
     # Embedding is local (fastembed/ONNX, CPU-bound), not network I/O; cold model load is unbounded.
     "kb.retrieve": ToolDefinition("kb.retrieve", KbArgs, True, _retrieve_kb, "Retrieve grounded knowledge-base results.", tier="default", external_io=True),
@@ -2392,6 +2798,12 @@ ROLE_TOOL_ALLOWLIST: dict[str, frozenset[UserRole]] = {
     "customers.merge": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "cases.list": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "cases.get": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "cases.create": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "cases.update": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "cases.archive": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "cases.unarchive": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "cases.ack": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
+    "cases.start_evaluation": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "users.assignable": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "kb.retrieve": frozenset({UserRole.ADMIN, UserRole.OPERADOR, UserRole.TECNICO}),
     "kb.propose_document": frozenset({UserRole.ADMIN}),
@@ -2629,3 +3041,13 @@ def execute_tool(
             ),
         }
     return {"tool": name, "status": "completed", "read_only": definition.read_only, "result": result}
+
+
+EXECUTION_CONTEXT_PROVIDERS.update({
+    "cases.create": _cases_create_context,
+    "cases.update": _cases_update_context,
+    "cases.archive": _cases_archive_context,
+    "cases.unarchive": _cases_unarchive_context,
+    "cases.ack": _cases_ack_context,
+    "cases.start_evaluation": _cases_start_evaluation_context,
+})
