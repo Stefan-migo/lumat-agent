@@ -97,7 +97,7 @@ T1 | S1 | abrir ficha del Slice 6 con specs verbatim del owner y consentimiento 
 T2 | S1 | revisión de privacidad, permisos, aislamiento y minimización de cada candidata; decisión registrada | 813f4f7b6
 T3 | S2, S3 | catálogo MCP 17 → N con proyección explícita y TDD RED→GREEN de proyección/presupuesto/aislamiento | 813f4f7b6
 T4 | S3, S4 | pruebas pinneadas, aislamiento y límites; documentación del catálogo | 813f4f7b6
-T5 | S1-S4 | verify independiente, quick+shape+full, native review RDD y cierre | pendiente
+T5 | S1-S4 | verify independiente, quick+shape+full, native review RDD y cierre | 56a5b7828, commit de cierre
 
 ## Log
 
@@ -235,3 +235,25 @@ app/models app/panel` vacío; tests de presupuesto del asistente (5.400/10.200) 
 tests nuevos de proyección/presupuesto viven en `tests/integration/test_mcp_read_projections.py` en vez de
 `test_mcp_limits.py`/`test_mcp_isolation.py` (que siguen verdes sin cambios). Probe durable del verify incorporado como
 `tests/integration/test_mcp_slice6_verifier_probe.py`.
+
+L6: Native review RDD (17-12-2026, lineage review-78d369601d24dcb6, lentes en orden canónico risk/readability/reliability,
+tier high por escalación item 2, baseRef explícito 02bc3e06e, committedOnly, requestContextPath
+odd/tasks/asistente-mcp-lecturas.md): aprobada y `acknowledge-approved` quemó la autoridad (target_identity
+sha256:6e8ec386f92d84f9941ebbde341392262cb1bd2cc402586be152e416b096edcc, consumed_revision
+sha256:2fe98e678fed84621a03651c2d7f10761abb42e3c33ac665c58de7b0c5d5808c, burn_evidence
+gentle-ai.review-acknowledged/v1). Advisory no bloqueante (informacional, no reabre la review): R2-001 — en
+`tests/integration/test_mcp_slice6_verifier_probe.py:28-35` la constante `WRITES` agrupa nombres que sólo prueba ausentes
+del catálogo (incluye `customers.merge_preview`, que no es escritura) y no verifica que cada literal sea una escritura
+registrada; conviene renombrarla a `EXCLUDED_NAMES` o separar/afirmar la clasificación de escritura, como trabajo
+posterior.
+
+L7: Suite full y cierre (17-12-2026). Corrida 1 (/tmp/slice6_full.log, job-1): abortada por pytest-timeout en
+`tests/functional/test_seed_dev.py` (stall conocido; en solitario 1 passed in 10.50s). Corrida 2 (/tmp/slice6_full2.log,
+job-2, árbol final): **5873 passed in 913.62s (0:15:13), EXIT=0**. Slice 6 completo en la rama
+odd/asistente-mcp-lecturas (base origin/main 02bc3e06e), commits: af4fbd14f (ficha), 813f4f7b6 (catálogo MCP 17 → 21,
+tests pinneados, pruebas MCP de proyección/permisos/aislamiento/`cap_payload`, docs), 56a5b7828 (probe del verify + L5) y
+este commit de cierre. Verify independiente PASS S1–S4 sin bloqueantes; native review RDD aprobada y quemada; suite
+full 5873 passed exit 0; sin cambios de esquema, sin permisos globales nuevos, sin panel tocado, sin operaciones Meta ni
+producción; MCP continúa exclusivamente de lectura (21 herramientas). Sin push, PR ni merge: requieren autorización
+explícita del owner; antes del PR hay que integrar origin/main si avanzó, correr `bash scripts/test.sh shape origin/main`
+y la suite full sobre el árbol combinado, con cuerpo Summary / Risk / Verification / Notes y sin labels.
