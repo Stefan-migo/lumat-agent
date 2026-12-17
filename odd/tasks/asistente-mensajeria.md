@@ -1,0 +1,268 @@
+# Asistente — Slice 5: Mensajería externa
+
+Dos herramientas `opt_in` con `external_io=True` sobre Conversaciones (`conversations.reply`,
+`conversations.retry_message`), con aprobación exacta del owner (APPROVED_WRITE), dentro del plan
+maestro aprobado en `odd/tasks/asistente-lecturas.md` (Log L1: D5, puntos 2.1 y 2.4, §3, §4, §5),
+reutilizando los fundamentos del Slice 1 (`odd/tasks/asistente-fundamentos.md`), los servicios del
+Slice 2 (`odd/tasks/asistente-lecturas-operativas.md`) y los patrones de los Slices 3 y 4
+(`odd/tasks/asistente-escrituras-casos.md`, `odd/tasks/asistente-conversaciones-escrituras.md`).
+Base: `origin/main` 66569ec55 (merge PR #981; `8c88fbd37d1cf146fa7ce6120a96b97df3aa3381` es ancestro
+y el merge no tocó `app/services/conversations.py`, `registry.py`, el asistente ni migraciones).
+
+## Specs
+
+### S1 — Dos herramientas de mensajería con APPROVED_WRITE, `opt_in` y `external_io=True`
+
+> "## Mensajería externa
+>
+> - conversations.reply
+> - conversations.retry_message
+>
+> ...
+>
+> Todas las escrituras requieren APPROVED_WRITE.
+>
+> Las dos herramientas de mensajería son opt_in y external_io=True.
+>
+> Ninguna escritura se incorpora al MCP."
+
+`conversations.reply` y `conversations.retry_message` se registran como escrituras del asistente
+clasificadas APPROVED_WRITE con la infraestructura del Slice 1: toda ejecución exige una aprobación
+exacta del owner cuyo contexto de ejecución confiable (`preconditions`, `effects`, `recipient`) se
+calcula server-side al preparar la propuesta, con el actor resuelto por el servidor y el
+`operation_id` provisto por la plataforma — nunca por el modelo. Los `args_model` no aceptan
+identidad, `role`, `owner_id`, `request_id`, `operation_id`, destinatario técnico, teléfono,
+precondiciones ni contexto: el servidor los inyecta. Ambas tools se clasifican `opt_in` (fuera del
+tier por defecto) y `external_io=True` (el boundary transaccional del Slice 1 libera la transacción
+antes de la espera de red, `_tool_failure_retryable` es `False` para write+external_io, sin
+auto-reintento). Al ejecutar se revalidan las precondiciones server-side; un contexto cambiado se
+rechaza como obsoleto (409 / `ApprovalStaleError` del Slice 1) sin efectos. La aprobación se consume
+exactamente una vez: el replay de una aprobación consumida devuelve el resultado registrado sin
+re-enviar ni auditar dos veces. Ninguna de las dos entra al catálogo MCP (sigue exclusivamente de
+lectura, 17 herramientas). Este slice implementa únicamente esas dos tools; no agrega ninguna otra.
+
+### S2 — Garantía de destinatario exacto aprobado (2.1), para reply y retry_message
+
+> "## 2.1 Garantizar el destinatario exacto aprobado
+>
+> Se identificó que deliver_message vuelve a consultar Conversation.wa_phone después del commit previo al envío.
+>
+> Por lo tanto, validar el teléfono únicamente antes de ese commit no garantiza que el destinatario utilizado por el proveedor sea el mismo que aprobó el usuario.
+>
+> La implementación debe garantizar que:
+>
+> - El destinatario se capture durante la preparación de la propuesta.
+> - El teléfono aprobado forme parte del contexto confiable e inmutable.
+> - El destinatario realmente utilizado para enviar sea exactamente el aprobado.
+> - Un cambio de teléfono no redirija silenciosamente el mensaje.
+> - El proveedor nunca reciba un destinatario diferente del aprobado.
+> - La misma garantía aplique tanto a reply como a retry_message.
+> - El contenido enviado coincida exactamente con el aprobado.
+> - El modelo nunca controle directamente el destinatario técnico.
+>
+> Resolver esta garantía considerando los límites transaccionales existentes y sin mantener bloqueos de base de datos durante llamadas de red innecesariamente.
+>
+> Incluir pruebas con proveedor simulado donde el teléfono cambia:
+>
+> 1. Después de preparar la propuesta.
+> 2. Después de aprobar.
+> 3. Entre la persistencia del mensaje y la llamada al proveedor.
+>
+> Ningún escenario puede enviar contenido a un destinatario distinto del aprobado.
+>
+> Si garantizar esta propiedad requiere modificar el esquema o introducir un nuevo mecanismo de persistencia, presentar primero la justificación y el impacto. No asumir anticipadamente que no será necesario."
+
+El destinatario aprobado (`Conversation.wa_phone` congelado al preparar la propuesta) forma parte del
+contexto confiable inmutable y es el que recibe el proveedor; `deliver_message` deja de re-derivar el
+teléfono desde la fila para las rutas del asistente. Un cambio de teléfono entre la preparación, la
+aprobación o la persistencia del mensaje y la llamada al proveedor no redirige en silencio: se
+rechaza sin efectos del lado del assistente o se envía exactamente al aprobado, nunca a un tercero.
+El contenido enviado es exactamente el aprobado (mismo cuerpo que el `canonical_arguments` aprobado).
+La garantía no mantiene bloqueos de BD durante la llamada de red. Si la propiedad exigiera esquema
+nuevo o persistencia nueva, el slice se detiene y se presenta justificación e impacto antes de
+tocarlos.
+
+### S3 — Elegibilidad de retry del asistente y política explícita del panel (D5, 2.4)
+
+> "## D5 — Retry del panel
+>
+> La regla de producto deseada es que los reintentos respeten el estado HUMAN y la ventana de atención de 24 horas.
+>
+> En esta iniciativa:
+>
+> - Exigir ambas condiciones para el asistente.
+> - Reutilizar la lógica compartida de validación.
+> - Mantener el comportamiento existente del panel mediante una política explícita, sin modificar silenciosamente su contrato.
+> - Registrar la homologación del retry del panel como una corrección independiente.
+> - No retirar la capacidad multimedia existente del panel.
+>
+> El asistente solamente podrá reintentar mensajes de texto elegibles."
+
+> "No prometer un historial completo de intentos si no existe evidencia persistida para reconstruirlo.
+>
+> Distinguir mensajes fallidos de mensajes efectivamente reintentables."
+
+`conversations.retry_message` exige conversación en estado HUMAN y ventana de atención de 24 horas
+abierta, reutilizando la lógica compartida ya existente (`assistant_retry_eligible`, `reply_window`,
+`retry_operator_message` del servicio) sin duplicar la regla en el handler, y sólo acepta mensajes de
+texto elegibles: un mensaje multimedia o fuera de ventana se rechaza sin efectos. El panel conserva su
+comportamiento actual (incluida la re-subida de multimedia) mediante una política explícita en el
+dominio; su contrato HTTP no cambia y se verifica con prueba diferencial contra el código base. La
+homologación del retry del panel queda registrada como corrección independiente, no se implementa acá,
+y no se retira la capacidad multimedia del panel. La propuesta de aprobación describe el mensaje y el
+destinatario exactos y no promete historial de intentos inexistente.
+
+### S4 — Control de alcance (§4) y exclusiones
+
+> "# 4. Control de alcance
+>
+> Mantener los siete slices definidos anteriormente.
+>
+> Evitar refactorizaciones laterales que no sean necesarias para garantizar las invariantes de esta iniciativa.
+>
+> En particular:
+>
+> - No migrar automáticamente todas las herramientas customers.* a un nuevo contrato de auditoría dentro del Slice 1.
+> - No modificar permisos globales.
+> - No introducir cambios de esquema sin necesidad verificada.
+> - No modificar silenciosamente contratos existentes del panel.
+> - No implementar las mejoras independientes del panel dentro de estos slices.
+> - No incorporar nuevas herramientas fuera del alcance aprobado.
+> - No realizar operaciones reales contra Meta ni producción.
+>
+> Registrar las mejoras independientes identificadas para retomarlas posteriormente, sin bloquear el desarrollo autorizado."
+
+Este slice entrega sólo `conversations.reply` y `conversations.retry_message`; quedan fuera la
+homologación de validaciones del panel (D1), la homologación del retry del panel (D5), el catálogo MCP
+de Slice 6 y cualquier `customers.*`. Sin cambios de esquema sin justificación previa, sin permisos
+globales nuevos, sin cambios de contrato del panel, sin operaciones reales contra Meta ni producción.
+
+### S5 — Registro, permisos, pruebas pinneadas y documentación
+
+Al sumar las dos tools se actualizan, en la misma unidad de trabajo: `TOOL_REGISTRY`,
+`ROLE_TOOL_ALLOWLIST` y las tablas de tiers (`DEFAULT_TOOLS`/`OPT_IN_TOOLS`/`EXPECTED_APPROVAL_TABLE`:
+ambas van a `OPT_IN` con `external_io=True`; admin y operador como ejecutores, nunca técnico, sin
+cambiar permisos globales de otras tools), `agent/registry.yaml` (whitelist del asistente; técnico
+intacto), `ARGUMENT_FIXTURES` de `scripts/probe_assistant_tools.py`, `_CANONICAL_ARGUMENT_SAMPLES` de
+`tests/unit/test_assistant_approval_decision.py`, `ALL_TOOLS` de `tests/unit/test_effective_config.py`,
+`tests/unit/test_assistant_tool_roles.py`, `tests/functional/test_api_assistant_capabilities.py`
+(disjunto técnico), `tests/unit/test_assistant_tool_loop.py`,
+`tests/unit/test_probe_tool_fixtures.py`, `tests/integration/test_mcp_catalog.py` (catálogo fijo en
+17), `tests/integration/test_assistant_slice1_verifier_probes.py` (args_model sin identidad/contexto;
+handlers sin `expected_version`/preconditions en firma) y la documentación
+`agent/skills/assistant/tools.md` y `agent/prompts/assistant_plan.md` (que hoy dice que no hay
+herramienta de envío). Los handlers usan el contexto aprobado (versión/preconditions/recipient
+congelados) y revalidan bajo lock con `populate_existing`, no el identity map.
+
+## Tasks
+
+T1 | S1-S5 | abrir ficha del Slice 5 con specs verbatim del owner y consentimiento de worktree | commit de ficha
+T2 | S2 | garantía de destinatario exacto aprobado: captura del teléfono en la preparación, envío exacto al aprobado, pruebas con proveedor simulado en los tres momentos de cambio | commit propio
+T3 | S1, S2 | providers de contexto confiable, aprobación APPROVED_WRITE y handlers de `conversations.reply` y `conversations.retry_message` (opt_in, external_io, replay) | commit propio
+T4 | S3 | elegibilidad de retry del asistente (texto, HUMAN, ventana 24 h) y política explícita del panel; diferencial del panel | commit propio
+T5 | S5 | registro, allowlist, tiers, tablas pinneadas, probes y docs (tools.md, assistant_plan.md) | commit propio
+T6 | S4, S5 | verify independiente, suite full, native review RDD y cierre | commit de cierre
+
+## Log
+
+L1: "Handoff — Slice 5 (asistente Lumat: Mensajería externa)
+
+ Estado del repo (17-12-2026): origin/main = 8c88fbd37d1cf146fa7ce6120a96b97df3aa3381 (merge PR #980, Slice 4 mergeado; checks
+ test/panel/GitGuardian verdes; migraciones hasta 083). Sin rama ni worktree del Slice 4 (limpiados). main local sigue en 81e1c9af6
+ con cambios preexistentes sin resolver (.agents/skills/component-adapter/SKILL.md, design-agent-lead/SKILL.md modificadas;
+ odd/tasks/lumat-mcp.md sin trackear) — no tocar. Worktrees remanentes ajenos: ../lumat-agent-odd-baseline-antes,
+ ../lumat-agent-odd-lumat-mcp, ../lumat-agent-odd-automatizaciones-destinatarios. RDD (review mode) encendido (global). No crear
+ worktrees sin consentimiento.
+
+ Documentos fuente: plan maestro completo (decisiones D1/D3/D4/D5/D7, puntos 2.1–2.5, alcance, orden de slices) en Log L1 de
+ odd/tasks/asistente-lecturas.md (en origin/main; mensaje del owner citado verbatim). Fichas cerradas:
+ odd/tasks/asistente-fundamentos.md (Slice 1, L1–L8), odd/tasks/asistente-lecturas-operativas.md (Slice 2, L1–L11),
+ odd/tasks/asistente-escrituras-casos.md (Slice 3, L1–L8), odd/tasks/asistente-conversaciones-escrituras.md (Slice 4, L1–L8; incluye
+ corrección R3-001 y advisories R1-001, R2-001, R2-002, R2-003, R3-002, R4-001). Leé L1 de asistente-lecturas.md (secciones 2.1,
+ 2.4, D5, §3 Mensajería externa, §4) y L4–L8 de la ficha del Slice 4 antes de redactar la ficha del Slice 5.
+
+ Qué sigue — Slice 5: Mensajería externa. Según el owner (§3): conversations.reply y conversations.retry_message. "Las dos
+ herramientas de mensajería son opt_in y external_io=True." Todas las escrituras requieren APPROVED_WRITE (aprobación exacta del
+ owner, contexto de ejecución confiable de Slice 1 con preconditions/effects/recipient, operation_id=request id, precondiciones
+ server-side, replay sin re-ejecutar; nunca MCP).
+
+ Relevante para la ficha:
+ - 2.1 (garantía de destinatario exacto aprobado): deliver_message vuelve a consultar Conversation.wa_phone después del commit
+   previo al envío → capturar el destinatario durante la preparación de la propuesta, teléfono aprobado inmutable dentro del
+   contexto confiable, el destinatario usado al enviar debe ser exactamente el aprobado, un cambio de teléfono no redirige en
+   silencio, el proveedor nunca recibe un destinatario distinto, aplica a reply y retry_message, el contenido enviado coincide
+   exactamente con el aprobado, el modelo nunca controla el destinatario técnico. Resolver con los límites transaccionales
+   existentes sin mantener bloqueos de BD durante llamadas de red innecesariamente. Pruebas con proveedor simulado cambiando el
+   teléfono en tres momentos: después de preparar la propuesta, después de aprobar, y entre la persistencia del mensaje y la llamada
+   al proveedor; ningún escenario envía a otro destinatario. Si hace falta modificar el esquema o introducir persistencia nueva,
+   presentar primero justificación e impacto (no asumir que no).
+ - D5 (retry): para el asistente exigir estado HUMAN y ventana de atención de 24 horas, reutilizando la lógica compartida
+   (assistant_retry_eligible, reply_window, retry_operator_message); el asistente sólo puede reintentar mensajes de texto elegibles;
+   el panel mantiene su comportamiento actual mediante política explícita sin modificar su contrato en silencio; la homologación del
+   retry del panel queda como corrección independiente; no se retira la multimedia existente del panel.
+ - 2.4: failed_messages ya distingue últimos intentos y días calendario (Slice 2); retry_message debe respetar elegibilidad y no
+   prometer historial inexistente.
+ - Control de alcance §4: sin cambios de esquema no justificados, sin permisos globales nuevos, sin panel, sin customers.*, sin MCP.
+
+ Fundamentos disponibles en main:
+ - Slice 1: execute_tool resuelve actor: User y lo entrega por firma del handler (actor/operation_id/request_id/execution_context);
+   approval.py con EXECUTION_CONTEXT_PROVIDERS, execution_context_inputs (merge de effects), issue_approval(context=...),
+   approve_plan con UPDATE condicional + ApprovalStaleError (409), validate_execution(current_context=...), replay de consumidas,
+   execution_context_mismatch ya compara recipient; rama external_io en execute_tool (libera transacción antes de la espera, expunge
+   actor); _tool_failure_retryable devuelve False para write+external_io; servicios de conversaciones con commit=False.
+ - Slice 2/3/4: conversations.get con proyección de 12 campos (incluye version, responsible_id, reply_window);
+   conversations.failed_messages (retryable = texto fallido en conversación HUMAN con última entrante <24h);
+   users.eligible_responsible_user; conversations.py con _lock_conversation (with_for_update + populate_existing),
+   precondition_check opcional en change_state/assign, reply_window, latest_inbound_times, assistant_retry_eligible,
+   send_operator_message y retry_operator_message (ambos con commit=False; revisar cómo llaman a deliver_message y dónde se hace la
+   consulta de wa_phone); registry con _ExplicitProjection, helpers _iso/_preview_text, patrón de providers (snapshot de
+   precondiciones, _provider_session_available, _provider_actor_user, recipient) y EXECUTION_CONTEXT_PROVIDERS.update al final de
+   registry.py; dispatch de execution_context aprobado a handlers que lo declaren (Slice 4).
+ - Tests pinneados al sumar tools: TOOL_REGISTRY, ROLE_TOOL_ALLOWLIST (admin/operador; nunca técnico), agent/registry.yaml
+   (whitelist assistant; nunca tecnico), ARGUMENT_FIXTURES de scripts/probe_assistant_tools.py, _CANONICAL_ARGUMENT_SAMPLES de
+   tests/unit/test_assistant_approval_decision.py (toda no-read-only), tests/unit/test_tool_tiers.py
+   (DEFAULT_TOOLS/OPT_IN_TOOLS/EXPECTED_APPROVAL_TABLE — las dos mensajería van a OPT_IN con external_io=True),
+   tests/unit/test_effective_config.py (ALL_TOOLS), tests/unit/test_assistant_tool_roles.py (TECNICO explícito),
+   tests/functional/test_api_assistant_capabilities.py (disjunto técnico), tests/unit/test_assistant_tool_loop.py,
+   tests/unit/test_probe_tool_fixtures.py, tests/integration/test_mcp_catalog.py (catálogo fijo en 17),
+   tests/integration/test_assistant_slice1_verifier_probes.py (prohíbe identidad/contexto en args_model y
+   expected_version/preconditions en handlers), agent/skills/assistant/tools.md y agent/prompts/assistant_plan.md (hoy dice que no
+   hay herramienta de envío — actualizar).
+
+ Lecciones de los Slices 2–4: no cambiar la forma de respuestas existentes; TDD RED→GREEN; docs y tests junto al comportamiento; en
+ handlers usar el contexto aprobado (versión/preconditions/recipient congelados) y revalidar bajo lock con populate_existing, no el
+ identity map; los providers no deben lanzar errores genéricos antes del manejo de mismatch si se puede evitar (advisory
+ R3-002/R4-001 del Slice 4, el botón de aprobación del panel sólo mapea ApprovalStaleError → 500 en vez de 409, sin efecto).
+
+ Cómo trabajar acá (reglas y gotchas):
+ AGENTS.md: ficha ODD odd/tasks/<feature>.md + worktree sibling con consentimiento explícito por feature antes de rapso worktree
+ create <slug> --yes (ramifica desde origin/main; sugerencia slug asistente-mensajeria → ../lumat-agent-odd-asistente-mensajeria,
+ rama odd/asistente-mensajeria). Commits convencionales por unidad con tests/docs, sin Co-Authored-By.
+ Entorno: worktree nuevo → ln -sfn /home/stefan/repos/lumat-agent/.venv <worktree>/.venv. DB de test: eval
+ \"$(../lumat-agent/infra/test-db.sh env)\" — la DB de test es COMPARTIDA entre worktrees del mismo clone: UNA sola suite por vez
+ globalmente; si otra rama aplicó migraciones extra, resetear schema public y re-aplicar db/migrate.sh de la rama. Correr
+ .venv/bin/python -m pytest -p no:warnings <paths> (pyproject ya trae -q; juzgar por exit code). Full: .venv/bin/python -m pytest
+ tests/ -p no:warnings en background redirigido a archivo (~14–17 min; stalls conocidos: test_seed_dev — en solitario pasa en ~9s —
+ y test lento tests/functional/test_golden_threads.py ~80s que puede rozar el timeout de 120s bajo carga).
+ Verify independiente con gentle-ai-verify (declarar Risk: item 3 si se tocan servicios compartidos). Native review RDD al final:
+ gentle_review assess con escalate → gentle_review_run con workspaceRoot del worktree y baseRef EXPLÍCITO del commit base real (no
+ origin/main si avanzó), committedOnly: true, lentes según lo tocado; si la captura manual queda bloqueada, re-STATUS y usar el
+ collectBinding completo (el del validador dirigido incluye validationRequest dentro del JSON interno; copiar el string exacto y
+ verificar sha256 si se duda), relay del forecast y reenviar con reviewerRunAcknowledged true; si hay correction_required, capturar
+ plan con gentle_review_capture (correctionLines = líneas diff reales, una línea reemplazada son 2), corregir, re-STATUS, validador
+ dirigido y acknowledge-approved (quema autoridad; no emitir STATUS después). Push/PR/merge requieren autorización del owner (PR
+ rama odd/<slug>, sin labels, cuerpo Summary / Risk / Verification / Notes; antes del PR integrar origin/main si avanzó, correr bash
+ scripts/test.sh shape origin/main y full sobre el árbol combinado; merge commit, luego borrar rama, rama remota y worktree). CI
+ puede fallar por Docker Hub toomanyrequests en Initialize containers → gh run rerun --failed con reintentos.
+ Memoria Engram: 7483 (assistant/slice-5-handoff), 7479 (odd/asistente-conversaciones-escrituras/tasks, Slice 4 actualizado), 7476
+ (assistant/slice-4-handoff), 7474 (odd/asistente-escrituras-casos/tasks), 7470 (odd/asistente-lecturas-operativas/tasks), 7459
+ (odd/asistente-fundamentos/tasks), 7458 (odd/asistente-lecturas/tasks), 7455 (assistant/conversaciones-casos-spec-refinement), 7453
+ (odd/clientes-ciclo/tasks).
+
+ Primer paso del nuevo chat: git fetch y verificar origin/main = 8c88fbd37; leer L1 de odd/tasks/asistente-lecturas.md (2.1, D5, §3,
+ §4) y L1–L8 de odd/tasks/asistente-conversaciones-escrituras.md; pedir consentimiento para crear el worktree del Slice 5; redactar
+ la ficha citando verbatim 2.1, D5, §3 (mensajería externa: opt_in, external_io=True) y §4; arrancar TDD por la garantía de
+ destinatario exacto aprobado (teléfono congelado en el contexto confiable y usado por el proveedor), la elegibilidad de retry
+ (texto, HUMAN, ventana 24h) y el contexto de aprobación de conversations.reply y conversations.retry_message."
+
+L2: Consentimiento de worktree Slice 5 (17-12-2026): "Sí: crear worktree y ejecutar Slice 5 completo" — worktree ../lumat-agent-odd-asistente-mensajeria, rama odd/asistente-mensajeria. Base efectiva del worktree: origin/main 66569ec55034a0f99b4c673f4fbe9c148cdc5774 (PR #981 mergeado tras el handoff; 8c88fbd37 es ancestro). `git diff --stat 8c88fbd37..66569ec55` no toca app/services/conversations.py, el asistente, registry ni db/migrations. Plan maestro releído en L1 de odd/tasks/asistente-lecturas.md y ficha completa del Slice 4 (L1–L8). Graph Check ejecutado en el worktree con graphify-out del baseline: `graphify query "conversations deliver_message wa_phone retry_operator_message reply_window"` → `deliver_message()` en app/services/send.py L106, `send_operator_message()` app/services/conversations.py L253, `_persist_operator_media()` L330, `retry_operator_message()` L381, `_finalize_delivery()` app/services/send.py L193, `retry_message()` panel app/panel/api/routes/conversations.py L359, `registry.py` app/chat/assistant/tools/registry.py.
