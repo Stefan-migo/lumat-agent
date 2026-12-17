@@ -231,7 +231,8 @@ def test_weekly_summary_does_not_fire_retroactively_after_friday_activation(migr
         set_setting(session, "hours.timezone", "America/Santiago")
         installation = install(
             session, "admin_weekly_summary",
-            {"channel": "email", "weekday": 1, "time": "07:00"}, actor="test",
+            {"channel": "email", "weekday": 1, "time": "07:00", "recipient_emails": ["ops@example.com"]},
+            actor="test",
         )
         installation.created_at = friday - timedelta(days=20)
         set_enabled(session, installation, True, actor="test")
@@ -246,7 +247,7 @@ def test_weekly_summary_does_not_fire_retroactively_after_friday_activation(migr
         events = session.scalars(select(DomainEvent)).all()
         assert len(events) == 1
         iso = date(2026, 12, 7).isocalendar()
-        assert events[0].dedupe_key == f"schedule:admin_weekly_summary:W{iso.year}-{iso.week:02d}"
+        assert events[0].dedupe_key == f"schedule:admin_weekly_summary:W{iso.year}-{iso.week:02d}:ops@example.com"
 
         assert evaluate_time_triggers(session, monday) == 1
         assert session.scalar(select(func.count()).select_from(DomainEvent)) == 1
@@ -258,7 +259,8 @@ def test_daily_summary_does_not_fire_retroactively_after_due_time(migrated_db):
         set_setting(session, "hours.timezone", "UTC")
         installation = install(
             session, "admin_daily_summary",
-            {"channel": "email", "time": "11:00"}, actor="test",
+            {"channel": "email", "time": "11:00", "recipient_emails": ["ops@example.com"]},
+            actor="test",
         )
         installation.created_at = datetime(2026, 10, 9, tzinfo=timezone.utc)
         set_enabled(session, installation, True, actor="test")

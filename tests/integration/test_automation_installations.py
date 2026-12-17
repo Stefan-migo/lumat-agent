@@ -62,7 +62,13 @@ def test_catalog_has_compilable_recipes_with_unique_ids():
     for recipe in recipes.RECIPES.values():
         assert recipe.trigger_kind in {"event", "offset", "schedule"}
         assert any(parameter.key == "channel" for parameter in recipe.parameters)
-        fields = recipe.compile_rule_fields({"channel": next(iter(recipe.channel_allowed))})
+        channel = next(iter(recipe.channel_allowed))
+        parameters = {"channel": channel}
+        if recipe.recipient_target == "admin":
+            parameters[
+                "recipient_whatsapps" if channel == "whatsapp" else "recipient_emails"
+            ] = ["+56912345678"] if channel == "whatsapp" else ["ops@example.com"]
+        fields = recipe.compile_rule_fields(parameters)
         assert fields["event_type"] == recipe.event_type
 
 
@@ -79,21 +85,21 @@ def test_schedule_recipe_catalog_validates_and_compiles_calendar_parameters():
         assert recipe.trigger_kind == "schedule"
         assert recipe.recipient_target == "admin"
         assert recipe.event_type == event_type and event_type in ALLOWED_EVENTS
-        fields = recipe.compile_rule_fields({"channel": "email"})
+        fields = recipe.compile_rule_fields({"channel": "email", "recipient_emails": ["ops@example.com"]})
         assert fields["event_type"] == event_type
         assert fields["recipient_target"] == "admin"
 
-    assert daily.validate_parameters({"channel": "email"})["time"] == "07:00"
+    assert daily.validate_parameters({"channel": "email", "recipient_emails": ["ops@example.com"]})["time"] == "07:00"
     for value in ("7:00", "25:00", "07:60"):
         with pytest.raises(ValueError, match="parameter time must be a HH:MM time"):
-            daily.validate_parameters({"channel": "email", "time": value})
+            daily.validate_parameters({"channel": "email", "recipient_emails": ["ops@example.com"], "time": value})
 
-    assert weekly.validate_parameters({"channel": "email"})["weekday"] == 1
+    assert weekly.validate_parameters({"channel": "email", "recipient_emails": ["ops@example.com"]})["weekday"] == 1
     for weekday in range(1, 8):
-        assert weekly.validate_parameters({"channel": "email", "weekday": weekday})["weekday"] == weekday
+        assert weekly.validate_parameters({"channel": "email", "recipient_emails": ["ops@example.com"], "weekday": weekday})["weekday"] == weekday
     for weekday in (0, 8, True):
         with pytest.raises(ValueError, match="parameter weekday must be a weekday 1-7"):
-            weekly.validate_parameters({"channel": "email", "weekday": weekday})
+            weekly.validate_parameters({"channel": "email", "recipient_emails": ["ops@example.com"], "weekday": weekday})
 
 
 @pytest.mark.parametrize(

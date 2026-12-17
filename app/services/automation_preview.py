@@ -33,7 +33,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import AutomationInstallation, AutomationRule, DomainEvent
-from app.services.automation import cooldown_blocks, resolve_recipient
+from app.services.automation import cooldown_blocks, resolve_recipients
 from app.services.recipes import get_recipe
 from app.services.time_triggers import due_occurrences, last_activation
 
@@ -96,32 +96,40 @@ def preview_pending(
     if recipe is not None:
         for occurrence in due_occurrences(session, installation, recipe, moment, floor=floor):
             payload = occurrence.payload or {}
-            recipient = resolve_recipient(
+            recipients = resolve_recipients(
                 session,
                 recipient_target=recipe.recipient_target,
                 channel=rule.channel if rule is not None else None,
                 payload=payload,
+                parameters=installation.parameters,
             )
-            outcome, reason = _outcome(
-                session,
-                rule=rule,
-                recipe=recipe,
-                occurrence=occurrence,
-                recipient=recipient,
-                now=moment,
-            )
-            items.append({
-                "event_type": recipe.event_type,
-                "entity_type": occurrence.entity_type,
-                "entity_id": occurrence.entity_id,
-                "dedupe_key": occurrence.dedupe_key,
-                "recipient": recipient,
-                "customer_id": payload.get("customer_id"),
-                "appointment_id": payload.get("appointment_id"),
-                "due_at": occurrence.due_at.isoformat() if occurrence.due_at else None,
-                "outcome": outcome,
-                "reason": reason,
-            })
+            if recipe.trigger_kind == "schedule" and payload.get("recipient"):
+                # Scheduled summaries already yield one recipient-scoped
+                # occurrence per destination (S22); only keep it while the
+                # recipient is still configured.
+                pinned = payload["recipient"]
+                recipients = [pinned] if pinned in recipients else []
+            for recipient in (recipients or [None]):
+                outcome, reason = _outcome(
+                    session,
+                    rule=rule,
+                    recipe=recipe,
+                    occurrence=occurrence,
+                    recipient=recipient,
+                    now=moment,
+                )
+                items.append({
+                    "event_type": recipe.event_type,
+                    "entity_type": occurrence.entity_type,
+                    "entity_id": occurrence.entity_id,
+                    "dedupe_key": occurrence.dedupe_key,
+                    "recipient": recipient,
+                    "customer_id": payload.get("customer_id"),
+                    "appointment_id": payload.get("appointment_id"),
+                    "due_at": occurrence.due_at.isoformat() if occurrence.due_at else None,
+                    "outcome": outcome,
+                    "reason": reason,
+                })
     enqueue = sum(1 for item in items if item["outcome"] == "enqueue")
     return {
         "installation_id": installation.id,

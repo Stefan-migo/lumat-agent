@@ -1,9 +1,9 @@
 import { useCallback, useMemo, useState } from 'react';
-import { CalendarCheck, CalendarClock, CalendarDays, CalendarX, FileText, Info, Mail, MessageCircle, RefreshCw, Star, Timer, Trash2, UserX, Wrench } from 'lucide-react';
+import { CalendarCheck, CalendarClock, CalendarDays, CalendarX, FileText, Info, Mail, MessageCircle, Plus, RefreshCw, Star, Timer, Trash2, UserX, Wrench } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { ApiError, createAutomationInstallation, deleteAutomationInstallation, disableAutomationInstallation, enableAutomationInstallation, getAutomationInstallationImpact, listAutomationInstallations, listAutomationRecipes, updateAutomationInstallation } from '../../api';
 import { useAsyncData } from '../../hooks/useAsyncData';
-import type { AutomationInstallation, AutomationRecipe, AutomationInstallationsResponse, AutomationRecipesResponse } from '../../types';
+import type { AutomationInstallation, AutomationRecipe, AutomationRecipeParameter, AutomationInstallationsResponse, AutomationRecipesResponse } from '../../types';
 import { Badge } from '../primitives/Badge';
 import { Button } from '../primitives/Button';
 import { useToast } from '../primitives/Toast';
@@ -46,9 +46,28 @@ const recipeIcons: Record<string, LucideIcon> = {
 const weekdayOptions = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo'].map((label, index) => ({ value: String(index + 1), label }));
 const channelLabel: Record<string, string> = { whatsapp: 'WhatsApp', email: 'Email' };
 const channelIcon: Record<string, LucideIcon> = { whatsapp: MessageCircle, email: Mail };
+const recipientTypes = new Set(['whatsapp_recipients', 'email_recipients']);
+const recipientTypeByChannel: Record<string, string> = { whatsapp: 'whatsapp_recipients', email: 'email_recipients' };
+const recipientKeyByChannel: Record<string, string> = { whatsapp: 'recipient_whatsapps', email: 'recipient_emails' };
+const activationBlockedReason = 'Agrega al menos un destinatario para poder activar esta automatización.';
+
+function isAdminRecipe(recipe?: AutomationRecipe): boolean {
+  return recipe?.recipient_target === 'admin';
+}
+
+function recipientParameterKeyForChannel(recipe: AutomationRecipe | undefined, channel: string): string | null {
+  const type = recipientTypeByChannel[channel];
+  return recipe?.parameters.find((parameter) => parameter.type === type)?.key ?? recipientKeyByChannel[channel] ?? null;
+}
 
 function initialParameters(recipe: AutomationRecipe, installation?: AutomationInstallation) {
   return Object.fromEntries(recipe.parameters.map((parameter) => {
+    if (recipientTypes.has(parameter.type)) {
+      const saved = installation?.parameters[parameter.key];
+      const values = Array.isArray(saved) ? saved.map((entry) => String(entry)) : [];
+      if (!isAdminRecipe(recipe)) return [parameter.key, []];
+      return [parameter.key, values.length > 0 ? values : ['']];
+    }
     if (installation && parameter.key in installation.parameters) return [parameter.key, installation.parameters[parameter.key]];
     return [parameter.key, parameter.key === 'channel'
       ? recipe.channel_allowed.includes(String(parameter.default)) ? parameter.default : recipe.channel_allowed[0] ?? ''
@@ -56,14 +75,86 @@ function initialParameters(recipe: AutomationRecipe, installation?: AutomationIn
   }));
 }
 
+function configurationPayload(recipe: AutomationRecipe, parameters: Record<string, unknown>) {
+  const channel = String(parameters.channel ?? '');
+  const activeRecipientKey = isAdminRecipe(recipe) ? recipientParameterKeyForChannel(recipe, channel) : null;
+  const payload: Record<string, unknown> = {};
+  for (const parameter of recipe.parameters) {
+    if (recipientTypes.has(parameter.type)) {
+      if (!isAdminRecipe(recipe) || parameter.key !== activeRecipientKey) continue;
+      const raw = parameters[parameter.key];
+      payload[parameter.key] = Array.isArray(raw) ? raw.map((entry) => String(entry).trim()).filter(Boolean) : [];
+      continue;
+    }
+    if (parameter.key in parameters) payload[parameter.key] = parameters[parameter.key];
+  }
+  return payload;
+}
+
+function configuredRecipients(installation: AutomationInstallation, recipe?: AutomationRecipe): string[] {
+  const channel = String(installation.parameters.channel ?? '');
+  const key = recipientParameterKeyForChannel(recipe, channel);
+  const raw = key ? installation.parameters[key] : undefined;
+  return Array.isArray(raw) ? raw.map((entry) => String(entry).trim()).filter(Boolean) : [];
+}
+
+function hasCompleteRecipientConfiguration(installation: AutomationInstallation, recipe?: AutomationRecipe): boolean {
+  if (!isAdminRecipe(recipe)) return true;
+  const channel = String(installation.parameters.channel ?? '');
+  const key = recipientParameterKeyForChannel(recipe, channel);
+  if (!key) return false;
+  const raw = installation.parameters[key];
+  return Array.isArray(raw) && raw.length > 0 && raw.every((entry) => typeof entry === 'string' && entry.trim().length > 0);
+}
+
+function actionErrorDetail(error: unknown, fallback: string): string {
+  if (!(error instanceof ApiError)) return fallback;
+  if (error.status === 409 && /recipient|destinatario/i.test(error.detail)) {
+    return 'La configuración de destinatarios está incompleta. Edita la automatización, agrega al menos un destinatario para el canal y vuelve a activarla.';
+  }
+  return error.detail;
+}
+
 function parameterSummary(parameters: Record<string, unknown>, recipe?: AutomationRecipe) {
-  return Object.entries(parameters).map(([key, value]) => {
-    const label = recipe?.parameters.find((parameter) => parameter.key === key)?.label ?? key;
+  return Object.entries(parameters).flatMap(([key, value]) => {
+    const parameter = recipe?.parameters.find((candidate) => candidate.key === key);
+    if (parameter && recipientTypes.has(parameter.type)) return [];
+    const label = parameter?.label ?? key;
     const display = key === 'channel' ? channelLabel[String(value)] ?? String(value)
       : key === 'weekday' ? weekdayOptions.find((option) => option.value === String(value))?.label ?? String(value)
         : String(value);
-    return `${label}: ${display}`;
+    return [`${label}: ${display}`];
   }).join(' · ');
+}
+
+function RecipientTarget({ installation, recipe }: { installation: AutomationInstallation; recipe?: AutomationRecipe }) {
+  if (!isAdminRecipe(recipe)) {
+    return <div className="automation-recipes__va-a"><span className="automation-recipes__va-a-label">Va a</span><span className="automation-recipes__va-a-customer">el cliente</span></div>;
+  }
+  const recipients = configuredRecipients(installation, recipe);
+  return <div className="automation-recipes__va-a">
+    <span className="automation-recipes__va-a-label">Va a</span>
+    {recipients.length > 0
+      ? <ul className="automation-recipes__va-a-list">{recipients.map((recipient, index) => <li className="automation-recipes__recipient-chip" key={`${recipient}-${index}`}>{recipient}</li>)}</ul>
+      : <Badge tone="warning">Sin destinatarios configurados</Badge>}
+  </div>;
+}
+
+function RecipientsEditor({ parameter, channel, values, disabled, onChange }: { parameter: AutomationRecipeParameter; channel: 'whatsapp' | 'email'; values: string[]; disabled: boolean; onChange: (values: string[]) => void }) {
+  const isWhatsapp = channel === 'whatsapp';
+  const singular = isWhatsapp ? 'teléfono' : 'correo';
+  const singularCapitalized = isWhatsapp ? 'Teléfono' : 'Correo';
+  return <fieldset className="automation-recipes__recipients">
+    <legend className="automation-recipes__recipients-legend">{parameter.label}</legend>
+    <p className="automation-recipes__recipients-help">{isWhatsapp ? 'Estos números recibirán la automatización por WhatsApp.' : 'Estos correos recibirán la automatización por email.'}</p>
+    {values.length === 0
+      ? <p className="automation-recipes__recipients-empty">Aún no agregas destinatarios.</p>
+      : <div className="automation-recipes__recipient-rows">{values.map((value, index) => <div className="automation-recipes__recipient-row" key={index}>
+        <Input label={`${singularCapitalized} ${index + 1}`} type={isWhatsapp ? 'tel' : 'email'} value={value} placeholder={isWhatsapp ? '+56 9 1234 5678' : 'nombre@dominio.cl'} disabled={disabled} onChange={(event) => onChange(values.map((entry, entryIndex) => entryIndex === index ? event.target.value : entry))} />
+        <Button variant="secondary" aria-label={`Quitar ${singular} ${index + 1}`} disabled={disabled} onClick={() => onChange(values.filter((_, entryIndex) => entryIndex !== index))}>Quitar</Button>
+      </div>)}</div>}
+    <Button variant="secondary" disabled={disabled} onClick={() => onChange([...values, ''])}><Icon icon={Plus} size="sm" />{isWhatsapp ? 'Agregar teléfono' : 'Agregar correo'}</Button>
+  </fieldset>;
 }
 
 /** Spanish counts read wrong at one: "1 operaciones" is a defect, not a style choice. */
@@ -108,7 +199,7 @@ export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomati
   const run = async (key: string | number, action: () => Promise<unknown>, successMessage: string) => {
     setPending(key); setActionError('');
     try { await action(); setSelected(null); setRefresh((value) => value + 1); toast.show(successMessage); }
-    catch (error) { setActionError(error instanceof ApiError ? error.detail : 'No pudimos guardar los cambios.'); }
+    catch (error) { setActionError(actionErrorDetail(error, 'No pudimos guardar los cambios.')); }
     finally { setPending(null); }
   };
   const stateBlock = (state: string, retry: () => void, label: string) => state === 'loading'
@@ -124,9 +215,10 @@ export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomati
     event.preventDefault();
     if (!selected) return;
     const { recipe, installation } = selected;
+    const payload = configurationPayload(recipe, parameters);
     void run(installation?.id ?? recipe.recipe_id, () => installation
-      ? updateAutomationInstallation(installation.id, parameters)
-      : createAutomationInstallation(recipe.recipe_id, parameters), installation ? 'Automatización actualizada.' : 'Automatización configurada.');
+      ? updateAutomationInstallation(installation.id, payload)
+      : createAutomationInstallation(recipe.recipe_id, payload), installation ? 'Automatización actualizada.' : 'Automatización configurada.');
   };
   const recipeName = (installation: AutomationInstallation) => recipeList.find((recipe) => recipe.recipe_id === installation.recipe_id)?.name ?? installation.recipe_id;
   const openImpactDialog = async (installation: AutomationInstallation, action: 'remove' | 'disable') => {
@@ -189,7 +281,7 @@ export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomati
               const category = categories[recipe.category] ?? { label: recipe.category, icon: Info };
               return <article className="automation-recipes__row" key={recipe.recipe_id}>
                 <span className="automation-recipes__recipe-icon"><Icon icon={recipeIcons[recipe.recipe_id] ?? Timer} /></span>
-                <div className="automation-recipes__recipe-copy"><h3>{recipe.name}</h3><p>{recipe.description}</p></div>
+                <div className="automation-recipes__recipe-copy"><h3>{recipe.name}</h3><p>{recipe.description}</p>{installation ? <RecipientTarget installation={installation} recipe={recipe} /> : null}</div>
                 <div className="automation-recipes__chips">
                   <span className="automation-recipes__chip"><Icon icon={category.icon} size="sm" />{category.label}</span>
                   {recipe.channel_allowed.map((channel) => <span className="automation-recipes__chip" key={channel}><Icon icon={channelIcon[channel] ?? MessageCircle} size="sm" />{channelLabel[channel] ?? channel}</span>)}
@@ -207,12 +299,14 @@ export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomati
         {installations.state === 'ready' && installationList.length > 0 ? <section className="automation-recipes__panel" aria-label="Automatizaciones instaladas">
           <div className="automation-recipes__rows">{installationList.map((installation) => {
             const recipe = recipeList.find((candidate) => candidate.recipe_id === installation.recipe_id);
+            const activationBlocked = !installation.enabled && !hasCompleteRecipientConfiguration(installation, recipe);
             return <article className="automation-recipes__row automation-recipes__installed-row" key={installation.id}>
-              <div className="automation-recipes__recipe-copy"><h3>{recipe?.name ?? installation.recipe_id}</h3><p>{parameterSummary(installation.parameters, recipe) || 'Sin parámetros configurados'}</p></div>
+              <div className="automation-recipes__recipe-copy"><h3>{recipe?.name ?? installation.recipe_id}</h3><p>{parameterSummary(installation.parameters, recipe) || 'Sin parámetros configurados'}</p><RecipientTarget installation={installation} recipe={recipe} /></div>
               <Badge tone={installation.enabled ? 'success' : 'neutral'}>{installation.enabled ? 'Activa' : 'Inactiva'}</Badge>
-              <Button variant="secondary" disabled={pending !== null} onClick={() => installation.enabled ? void openImpactDialog(installation, 'disable') : void run(installation.id, () => enableAutomationInstallation(installation.id), 'Automatización activada.')}>{pending === installation.id ? 'Guardando…' : installation.enabled ? 'Desactivar' : 'Activar'}</Button>
+              <Button variant="secondary" disabled={pending !== null || activationBlocked} title={activationBlocked ? activationBlockedReason : undefined} onClick={() => installation.enabled ? void openImpactDialog(installation, 'disable') : void run(installation.id, () => enableAutomationInstallation(installation.id), 'Automatización activada.')}>{pending === installation.id ? 'Guardando…' : installation.enabled ? 'Desactivar' : 'Activar'}</Button>
               {recipe ? <Button variant="secondary" disabled={pending !== null} onClick={() => openConfiguration(recipe, installation)}>Editar</Button> : null}
               <Button variant="secondary" disabled={pending !== null} onClick={() => void openImpactDialog(installation, 'remove')}>Quitar</Button>
+              {activationBlocked ? <p className="automation-recipes__activation-reason" role="status">{activationBlockedReason}</p> : null}
             </article>;
           })}</div>
         </section> : null}
@@ -221,7 +315,18 @@ export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomati
     <Dialog open={selected !== null} onClose={() => setSelected(null)} title={selected ? `${selected.installation ? 'Editar' : 'Configurar'} ${selected.recipe.name}` : 'Configurar automatización'} description="Revisa los parámetros antes de activar la automatización." icon={selected ? recipeIcons[selected.recipe.recipe_id] ?? Timer : undefined} variant="sheet">
       {selected ? <form className="automation-recipes__form" onSubmit={submitConfiguration}>
         {actionError ? <StateMessage tone="danger" role="alert" title="No se guardaron los cambios" detail={actionError} /> : null}
-        {selected.recipe.parameters.map((parameter) => parameter.key === 'channel' ? <Select key={parameter.key} label={parameter.label} required={parameter.required} value={String(parameters[parameter.key] ?? '')} disabled={pending !== null} onChange={(event) => setParameters((current) => ({ ...current, [parameter.key]: event.target.value }))} options={selected.recipe.channel_allowed.map((value) => ({ value, label: channelLabel[value] ?? value }))} /> : parameter.type === 'weekday' ? <Select key={parameter.key} label={parameter.label} required={parameter.required} value={String(parameters[parameter.key] ?? '')} disabled={pending !== null} onChange={(event) => setParameters((current) => ({ ...current, [parameter.key]: Number(event.target.value) }))} options={weekdayOptions} /> : <Input key={parameter.key} label={parameter.label} type={parameter.type === 'time' ? 'time' : parameter.type === 'number' ? 'number' : 'text'} required={parameter.required} value={String(parameters[parameter.key] ?? '')} disabled={pending !== null} onChange={(event) => setParameters((current) => ({ ...current, [parameter.key]: parameter.type === 'number' ? Number(event.target.value) : event.target.value }))} />)}
+        {selected.recipe.parameters.map((parameter) => {
+          if (parameter.key === 'channel') return <Select key={parameter.key} label={parameter.label} required={parameter.required} value={String(parameters[parameter.key] ?? '')} disabled={pending !== null} onChange={(event) => setParameters((current) => ({ ...current, [parameter.key]: event.target.value }))} options={selected.recipe.channel_allowed.map((value) => ({ value, label: channelLabel[value] ?? value }))} />;
+          if (isAdminRecipe(selected.recipe) && recipientTypes.has(parameter.type)) {
+            const parameterChannel = parameter.type === 'whatsapp_recipients' ? 'whatsapp' : 'email';
+            if (String(parameters.channel ?? '') !== parameterChannel) return null;
+            const raw = parameters[parameter.key];
+            const values = Array.isArray(raw) ? raw.map((entry) => String(entry)) : [];
+            return <RecipientsEditor key={parameter.key} parameter={parameter} channel={parameterChannel} values={values} disabled={pending !== null} onChange={(next) => setParameters((current) => ({ ...current, [parameter.key]: next }))} />;
+          }
+          if (parameter.type === 'weekday') return <Select key={parameter.key} label={parameter.label} required={parameter.required} value={String(parameters[parameter.key] ?? '')} disabled={pending !== null} onChange={(event) => setParameters((current) => ({ ...current, [parameter.key]: Number(event.target.value) }))} options={weekdayOptions} />;
+          return <Input key={parameter.key} label={parameter.label} type={parameter.type === 'time' ? 'time' : parameter.type === 'number' ? 'number' : 'text'} required={parameter.required} value={String(parameters[parameter.key] ?? '')} disabled={pending !== null} onChange={(event) => setParameters((current) => ({ ...current, [parameter.key]: parameter.type === 'number' ? Number(event.target.value) : event.target.value }))} />;
+        })}
         <div className="automation-recipes__dialog-actions"><Button type="submit" disabled={pending !== null}>{pending ? selected.installation ? 'Guardando…' : 'Configurando…' : selected.installation ? 'Guardar cambios' : 'Configurar'}</Button><Button type="button" variant="secondary" disabled={pending !== null} onClick={() => setSelected(null)}>Cancelar</Button></div>
       </form> : null}
     </Dialog>

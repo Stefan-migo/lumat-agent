@@ -371,6 +371,9 @@ Breakpoints respond to content, not device names. Never hide emergency, handoff,
 - Before either disable or removal, show the server impact preview: operations still waiting to send and sends already in flight. The confirmation and post-commit feedback show actual cancellation and in-flight counts; explain that in-flight sends may complete.
 - `Quitar` logically removes the installation and preserves execution history and attribution. Say this explicitly and note that the recipe can be installed again.
 - Configuration editing remains separate from enable/disable and removal.
+- For team-targeted recipes (`recipient_target="admin"`), the configuration dialog renders a recipients editor for the selected channel: add/edit/remove phone inputs for WhatsApp or email inputs for email. Switching channel swaps the editor, and only the active channel's recipient list (`recipient_whatsapps` or `recipient_emails`) is submitted. Customer-targeted recipes keep the dialog without a recipients editor.
+- Each installed row, and the catalog row while it is installed, states `Va a`: configured recipients as chips for team-targeted installations, or `el cliente` for the dynamic customer recipient.
+- Activation stays disabled with the inline reason `Agrega al menos un destinatario para poder activar esta automatización.` when a team-targeted installation has no valid recipients for its channel. A backend 409 on activation is surfaced with the same guidance. An incomplete legacy installation remains editable to add recipients and then activate.
 
 ### Usuarios
 

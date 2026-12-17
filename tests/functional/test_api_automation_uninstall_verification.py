@@ -12,7 +12,10 @@ def _login(client, make_user, username, password, role):
 
 
 def _create(client, recipe_id):
-    resp = client.post(URL, json={"recipe_id": recipe_id, "parameters": {"channel": "whatsapp"}})
+    parameters = {"channel": "whatsapp"}
+    if recipe_id == B:
+        parameters["recipient_whatsapps"] = ["+56912345678"]
+    resp = client.post(URL, json={"recipe_id": recipe_id, "parameters": parameters})
     assert resp.status_code == 201, resp.text
     return resp.json()["installation"]
 

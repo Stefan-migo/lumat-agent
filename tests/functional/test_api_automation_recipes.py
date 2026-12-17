@@ -59,10 +59,19 @@ def test_installation_api_lifecycle_and_validation(client, make_user):
     assert client.post(f"{url}/999999/enable").status_code == 404
     assert client.post(f"{url}/999999/disable").status_code == 404
 
-    second = client.post(url, json={"recipe_id": "appointment_no_show", "parameters": {"channel": "whatsapp"}})
+    second = client.post(
+        url,
+        json={
+            "recipe_id": "appointment_no_show",
+            "parameters": {"channel": "whatsapp", "recipient_whatsapps": ["+56912345678"]},
+        },
+    )
     assert second.status_code == 201
     second_path = f"{url}/{second.json()['installation']['id']}"
-    changed = client.patch(f"{second_path}", json={"parameters": {"channel": "email"}})
+    changed = client.patch(
+        f"{second_path}",
+        json={"parameters": {"channel": "email", "recipient_emails": ["ops@example.com"]}},
+    )
     assert changed.status_code == 200
     with SessionLocal() as session:
         compiled = session.query(AutomationRule).filter_by(installation_id=second.json()["installation"]["id"]).one()

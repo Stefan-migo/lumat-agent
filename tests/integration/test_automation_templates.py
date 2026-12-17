@@ -262,7 +262,11 @@ def test_time_trigger_skips_reminder_for_short_notice_and_cancelled_visits(migra
 
 def test_evaluate_event_delays_the_followup_by_the_recipe_delay(migrated_db):
     with SessionLocal() as session:
-        installation = install(session, "appointment_followup", {"channel": "whatsapp"}, actor="admin")
+        installation = install(
+            session, "appointment_followup",
+            {"channel": "whatsapp", "recipient_whatsapps": ["+56900000999"]},
+            actor="admin",
+        )
         set_enabled(session, installation, True, actor="admin")
         before = datetime.now(timezone.utc)
         event = publish_event(

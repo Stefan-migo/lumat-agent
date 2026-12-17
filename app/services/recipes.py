@@ -7,6 +7,74 @@ from typing import Any
 from app.services.automation import ALLOWED_CHANNELS, ALLOWED_EVENTS, MAX_AUTHORING_COOLDOWN_SECONDS
 
 _TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_PHONE_ALLOWED_RE = re.compile(r"^\+?[0-9\s-]+$")
+
+WHATSAPP_RECIPIENTS_KEY = "recipient_whatsapps"
+EMAIL_RECIPIENTS_KEY = "recipient_emails"
+RECIPIENT_PARAMETER_TYPES = {"whatsapp_recipients", "email_recipients"}
+
+
+def recipient_parameter_key(channel: str | None) -> str | None:
+    if channel == "whatsapp":
+        return WHATSAPP_RECIPIENTS_KEY
+    if channel == "email":
+        return EMAIL_RECIPIENTS_KEY
+    return None
+
+
+def _normalize_phone(value: object, *, key: str, index: int) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"parameter {key} must contain phone number strings")
+    raw = value.strip()
+    if not raw or not _PHONE_ALLOWED_RE.fullmatch(raw):
+        raise ValueError(f"parameter {key}[{index}] is not a valid phone number")
+    compact = re.sub(r"[\s-]", "", raw)
+    if compact.startswith("+"):
+        digits = compact[1:]
+        if not digits.isdigit() or not 8 <= len(digits) <= 15:
+            raise ValueError(f"parameter {key}[{index}] is not a valid phone number")
+        if digits.startswith("569") and len(digits) != 11:
+            # Chilean mobiles are +56 9 XXXXXXXX; a +569 prefix with any other
+            # length is a malformed Chilean number, not another country.
+            raise ValueError(f"parameter {key}[{index}] is not a valid phone number")
+        return "+" + digits
+    if not compact.isdigit():
+        raise ValueError(f"parameter {key}[{index}] is not a valid phone number")
+    if len(compact) == 9 and compact.startswith("9"):
+        return "+56" + compact
+    if len(compact) == 11 and compact.startswith("569"):
+        return "+" + compact
+    raise ValueError(f"parameter {key}[{index}] is not a valid phone number")
+
+
+def _normalize_email(value: object, *, key: str, index: int) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"parameter {key} must contain email address strings")
+    normalized = value.strip().lower()
+    if not normalized or not _EMAIL_RE.fullmatch(normalized):
+        raise ValueError(f"parameter {key}[{index}] is not a valid email address")
+    return normalized
+
+
+def normalize_recipient_list(channel: str | None, values: object) -> list[str]:
+    """Validate, normalize and dedupe the recipient list for a channel."""
+    key = recipient_parameter_key(channel)
+    if key is None:
+        raise ValueError("unsupported channel")
+    if not isinstance(values, list):
+        raise ValueError(f"parameter {key} must be a list")
+    if not values:
+        raise ValueError(f"parameter {key} requires at least one recipient")
+    normalize = _normalize_phone if channel == "whatsapp" else _normalize_email
+    result: list[str] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(values):
+        normalized = normalize(entry, key=key, index=index)
+        if normalized not in seen:
+            seen.add(normalized)
+            result.append(normalized)
+    return result
 
 
 @dataclass(frozen=True)
@@ -36,7 +104,7 @@ class RecipeDefinition:
     template_event: str | None = None
     delay_seconds: int = 0
 
-    def validate_parameters(self, values: dict) -> dict:
+    def validate_parameters(self, values: dict, *, require_recipients: bool = True) -> dict:
         if not isinstance(values, dict):
             raise ValueError("parameters must be an object")
         specs = {parameter.key: parameter for parameter in self.parameters}
@@ -44,6 +112,10 @@ class RecipeDefinition:
         if unknown:
             raise ValueError(f"unknown parameter: {sorted(unknown)[0]}")
         result = {}
+        recipient_keys = {
+            parameter.key for parameter in self.parameters
+            if parameter.type in RECIPIENT_PARAMETER_TYPES
+        }
         for key, parameter in specs.items():
             if key in values:
                 value = values[key]
@@ -51,6 +123,12 @@ class RecipeDefinition:
                 raise ValueError(f"parameter {key} is required")
             else:
                 value = parameter.default
+            if parameter.type in RECIPIENT_PARAMETER_TYPES:
+                if key not in values:
+                    continue
+                expected_channel = "whatsapp" if parameter.type == "whatsapp_recipients" else "email"
+                result[key] = normalize_recipient_list(expected_channel, value)
+                continue
             if parameter.type == "channel":
                 if not isinstance(value, str) or value not in self.channel_allowed or value not in ALLOWED_CHANNELS:
                     raise ValueError(f"unsupported channel for parameter {key}")
@@ -65,6 +143,14 @@ class RecipeDefinition:
                 if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 7:
                     raise ValueError(f"parameter {key} must be a weekday 1-7")
             result[key] = value
+        if recipient_keys or self.recipient_target == "admin":
+            channel = result.get("channel")
+            active_key = recipient_parameter_key(channel)
+            for key in sorted(recipient_keys - ({active_key} if active_key else set())):
+                if key in values:
+                    raise ValueError(f"parameter {key} is not allowed for channel {channel}")
+            if active_key is not None and active_key not in result and require_recipients:
+                raise ValueError(f"parameter {active_key} is required for channel {channel}")
         return result
 
     def compile_rule_fields(self, parameters: dict) -> dict:
@@ -95,6 +181,15 @@ class RecipeDefinition:
 
 
 _EVENT_CHANNEL = (RecipeParameter("channel", "Canal", "channel", True),)
+_RECIPIENT_PARAMETERS = (
+    RecipeParameter(WHATSAPP_RECIPIENTS_KEY, "Teléfonos de WhatsApp", "whatsapp_recipients", False),
+    RecipeParameter(EMAIL_RECIPIENTS_KEY, "Correos electrónicos", "email_recipients", False),
+)
+
+
+def _parameters_for(recipient_target: str, *extra: RecipeParameter) -> tuple[RecipeParameter, ...]:
+    recipient_parameters = _RECIPIENT_PARAMETERS if recipient_target == "admin" else ()
+    return (*_EVENT_CHANNEL, *extra, *recipient_parameters)
 
 
 def _event_recipe(
@@ -119,7 +214,7 @@ def _event_recipe(
         trigger_kind="event",
         event_type=event_type,
         channel_allowed=channel_allowed,
-        parameters=_EVENT_CHANNEL,
+        parameters=_parameters_for(recipient_target),
         cooldown_seconds=cooldown_seconds,
         cooldown_scope=cooldown_scope,
         recipient_target=recipient_target,
@@ -150,7 +245,7 @@ def _offset_recipe(
         trigger_kind="offset",
         event_type=trigger_event,
         channel_allowed=channel_allowed,
-        parameters=(RecipeParameter("channel", "Canal", "channel", True), offset_parameter),
+        parameters=_parameters_for(recipient_target, offset_parameter),
         cooldown_seconds=cooldown_seconds,
         cooldown_scope=cooldown_scope,
         recipient_target=recipient_target,
@@ -178,7 +273,7 @@ def _schedule_recipe(
         trigger_kind="schedule",
         event_type=trigger_event,
         channel_allowed=frozenset({"whatsapp", "email"}),
-        parameters=(RecipeParameter("channel", "Canal", "channel", True), *schedule_parameters),
+        parameters=_parameters_for("admin", *schedule_parameters),
         cooldown_seconds=cooldown_seconds,
         cooldown_scope=cooldown_scope,
         recipient_target="admin",
@@ -245,7 +340,7 @@ RECIPES: dict[str, RecipeDefinition] = {
             trigger_kind="event",
             event_type="appointment.completed",
             channel_allowed=frozenset({"whatsapp", "email"}),
-            parameters=_EVENT_CHANNEL,
+            parameters=_parameters_for("admin"),
             cooldown_seconds=0,
             cooldown_scope="source_entity",
             recipient_target="admin",
@@ -261,7 +356,7 @@ RECIPES: dict[str, RecipeDefinition] = {
             trigger_kind="event",
             event_type="appointment.no_show",
             channel_allowed=frozenset({"whatsapp", "email"}),
-            parameters=_EVENT_CHANNEL,
+            parameters=_parameters_for("admin"),
             cooldown_seconds=0,
             cooldown_scope="source_entity",
             recipient_target="admin",

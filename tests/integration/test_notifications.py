@@ -21,11 +21,11 @@ from app.models import (
     User,
     UserRole,
 )
-from app.services import notifications, notify, scheduling
+from app.services import notifications, notify, recipes, scheduling
 from app.services.automation import evaluate_event
 from app.services.automation_installations import install, set_enabled
 from app.services.customers import get_or_create_customer
-from app.services.settings import get_setting, set_setting
+from app.services.settings import set_setting
 from app.services.time_triggers import evaluate_time_triggers
 from _testdb import admin_database_url
 
@@ -61,8 +61,19 @@ def _operation(**overrides):
         return operation.id
 
 
+ADMIN_WHATSAPP = "+56900000999"
+ADMIN_EMAIL = "ops@example.com"
+
+
 def _install_recipe(session, recipe_id, channel="whatsapp"):
-    installation = install(session, recipe_id, {"channel": channel}, actor="admin")
+    parameters = {"channel": channel}
+    recipe = recipes.get_recipe(recipe_id)
+    if recipe is not None and recipe.recipient_target == "admin":
+        if channel == "whatsapp":
+            parameters["recipient_whatsapps"] = [ADMIN_WHATSAPP]
+        else:
+            parameters["recipient_emails"] = [ADMIN_EMAIL]
+    installation = install(session, recipe_id, parameters, actor="admin")
     set_enabled(session, installation, True, actor="admin")
     return installation
 
@@ -387,7 +398,7 @@ def test_close_publishes_outcome_event_and_followup_recipe_delays_delivery(migra
         assert evaluate_event(session, event) != []
         operation = _appointment_operation(session, appointment)
         assert operation is not None
-        assert operation.recipient == get_setting(session, "notify.owner_whatsapp")
+        assert operation.recipient == ADMIN_WHATSAPP
         assert operation.status == "pending"
         assert abs(operation.next_attempt_at - (before + FOLLOWUP_DELAY)) < timedelta(seconds=60)
         assert session.scalar(select(func.count()).select_from(NotificationOperation).where(
@@ -461,11 +472,12 @@ def test_followup_dispatch_uses_outcome_specific_template_and_parameters(
     "outcome,recipe_id",
     [("completed", "appointment_followup"), ("no_show", "appointment_followup_no_show")],
 )
-def test_followup_whatsapp_failure_falls_back_to_team_email_and_audits(migrated_db, monkeypatch, outcome, recipe_id):
+def test_followup_whatsapp_failure_exhausts_without_owner_email_redirect(migrated_db, monkeypatch, outcome, recipe_id):
     emails = []
     monkeypatch.setattr(notify, "send_template", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("Meta down")))
     monkeypatch.setattr(notify, "send_email", lambda session, to, subject, body: emails.append((to, subject, body)))
     with SessionLocal() as session:
+        set_setting(session, "notify.owner_email", "owner@global.example")
         _install_recipe(session, recipe_id)
         appointment, _ = _booked_appointment(
             session, starts_at=datetime(2030, 1, 3, 14, 35, tzinfo=timezone.utc),
@@ -483,21 +495,23 @@ def test_followup_whatsapp_failure_falls_back_to_team_email_and_audits(migrated_
         ))
         assert evaluate_event(session, event) != []
         operation = _appointment_operation(session, appointment)
-        assert notifications.process_operation(session, operation.id, now=operation.next_attempt_at) is True
-        address = get_setting(session, "notify.owner_email")
-        assert emails and emails[0][0] == address
-        assert emails[0][1] == "Seguimiento de visita Lumat"
-        if outcome == "completed":
-            assert emails[0][2] == (
-                "La visita de Ana del 03/01/2030 a las 14:35 quedó cerrada como completada. "
-                "Contacta al cliente para hacer el seguimiento."
-            )
-        else:
-            assert emails[0][2] == (
-                "La visita de Ana del 03/01/2030 a las 14:35 quedó marcada como no asistida. "
-                "Contacta al cliente para reagendar."
-            )
+        operation.max_attempts = 1
         session.flush()
+        assert notifications.process_operation(session, operation.id, now=operation.next_attempt_at) is False
+        session.refresh(operation)
+        assert (operation.status, operation.attempts) == ("permanently_failed", 1)
+        assert emails == []
+        session.flush()
+        assert session.scalar(select(NotificationOperation).where(
+            NotificationOperation.recipient == "owner@global.example"
+        )) is None
         assert session.scalar(select(AuditLog).where(
             AuditLog.action == "notification.followup_email_fallback"
+        )) is None
+        assert session.scalar(select(AuditLog).where(
+            AuditLog.action == "notification.exhausted"
         )) is not None
+        assert session.scalar(select(NotificationOperation).where(
+            NotificationOperation.idempotency_key == f"notification-failure:{operation.id}"
+        )) is not None
+        session.commit()

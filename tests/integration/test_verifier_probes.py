@@ -20,7 +20,6 @@ from app.services import notifications, notify, recipes, scheduling
 from app.services.automation import evaluate_event, create_rule, set_rule_enabled
 from app.services.automation_installations import install, set_enabled
 from app.services.events import publish_event
-from app.services.settings import get_setting
 from app.services.time_triggers import evaluate_time_triggers
 from _testdb import admin_database_url
 
@@ -62,7 +61,14 @@ def _appt(session, *, starts_at, created_at=None, status=AppointmentStatus.BOOKE
 
 
 def _install(session, rid, channel="whatsapp", enabled=True):
-    installation = install(session, rid, {"channel": channel}, actor="admin")
+    parameters = {"channel": channel}
+    recipe = recipes.get_recipe(rid)
+    if recipe is not None and recipe.recipient_target == "admin":
+        if channel == "whatsapp":
+            parameters["recipient_whatsapps"] = ["+56900000999"]
+        else:
+            parameters["recipient_emails"] = ["ops@example.com"]
+    installation = install(session, rid, parameters, actor="admin")
     if enabled:
         set_enabled(session, installation, True, actor="admin")
     return installation
@@ -358,7 +364,7 @@ def test_s5_reminder_without_email_permanently_fails(migrated_db, monkeypatch):
         session.commit()
 
 
-def test_s5_followup_failure_falls_back_to_owner_email(migrated_db, monkeypatch):
+def test_s5_followup_failure_retries_without_owner_email_redirect(migrated_db, monkeypatch):
     emails = []
     with SessionLocal() as session:
         _install(session, "appointment_followup")
@@ -373,12 +379,18 @@ def test_s5_followup_failure_falls_back_to_owner_email(migrated_db, monkeypatch)
         ev = session.scalar(select(DomainEvent).where(DomainEvent.event_type == "appointment.completed"))
         evaluate_event(session, ev)
         op = _appt_op(session, a)
-        assert notifications.process_operation(session, op.id, now=op.next_attempt_at) is True
-        assert emails and emails[0][0] == get_setting(session, "notify.owner_email")
-        assert emails[0][1] == "Seguimiento de visita Lumat"
+        op.max_attempts = 1
+        session.flush()
+        assert notifications.process_operation(session, op.id, now=op.next_attempt_at) is False
+        session.refresh(op)
+        assert (op.status, op.attempts) == ("permanently_failed", 1)
+        assert emails == []
         session.flush()
         assert session.scalar(select(AuditLog).where(
-            AuditLog.action == "notification.followup_email_fallback")) is not None
+            AuditLog.action == "notification.followup_email_fallback")) is None
+        assert session.scalar(select(NotificationOperation).where(
+            NotificationOperation.idempotency_key == f"notification-failure:{op.id}"
+        )) is not None
         session.commit()
 
 

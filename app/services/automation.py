@@ -10,7 +10,6 @@ from sqlalchemy.orm import Session
 from app.models import AutomationExecution, AutomationInstallation, AutomationRule, DomainEvent
 from app.services.audit import record_audit
 from app.services.notifications import create_operation
-from app.services.settings import get_setting
 
 ALLOWED_CHANNELS = {"whatsapp", "email"}
 ALLOWED_EVENTS = {"message.received", "case.created", "case.updated", "appointment.booked", "appointment.rescheduled", "appointment.cancelled", "appointment.completed", "appointment.no_show", "appointment.reminder_due", "appointment.review_due", "customer.maintenance_due", "admin.daily_summary_due", "admin.weekly_summary_due"}
@@ -114,21 +113,78 @@ def _matches(conditions: dict, payload: dict) -> bool:
     return all(payload.get(key) == value for key, value in conditions.items())
 
 
-def resolve_recipient(
-    session: Session, *, recipient_target: str | None, channel: str | None, payload: dict | None
-) -> str | None:
-    """Read-only recipient resolution shared by evaluation and the preview."""
+def resolve_recipients(
+    session: Session,
+    *,
+    recipient_target: str | None,
+    channel: str | None,
+    payload: dict | None,
+    parameters: dict | None = None,
+) -> list[str]:
+    """Read-only recipient resolution shared by evaluation and the preview.
+
+    Admin-targeted recipes resolve exclusively from the installation's own
+    configuration; global owner settings are never a silent fallback (S16).
+    """
     if recipient_target == "admin":
-        key = "notify.owner_whatsapp" if channel == "whatsapp" else "notify.owner_email"
-        return get_setting(session, key)
+        from app.services.recipes import normalize_recipient_list, recipient_parameter_key
+
+        key = recipient_parameter_key(channel)
+        if key is None:
+            return []
+        values = (parameters or {}).get(key)
+        if not isinstance(values, list):
+            return []
+        try:
+            return normalize_recipient_list(channel, values)
+        except ValueError:
+            return []
     payload = payload or {}
-    return payload.get("recipient") or payload.get("phone") or payload.get("email")
+    recipient = payload.get("recipient") or payload.get("phone") or payload.get("email")
+    return [recipient] if recipient else []
 
 
-def _resolve_recipient(session: Session, rule: AutomationRule, event: DomainEvent):
-    return resolve_recipient(
-        session, recipient_target=rule.recipient_target, channel=rule.channel, payload=event.payload
+def resolve_recipient(
+    session: Session,
+    *,
+    recipient_target: str | None,
+    channel: str | None,
+    payload: dict | None,
+    parameters: dict | None = None,
+) -> str | None:
+    """Backward-compatible single-recipient view used by preview callers."""
+    recipients = resolve_recipients(
+        session,
+        recipient_target=recipient_target,
+        channel=channel,
+        payload=payload,
+        parameters=parameters,
     )
+    return recipients[0] if recipients else None
+
+
+def _resolve_recipients(
+    session: Session,
+    rule: AutomationRule,
+    event: DomainEvent,
+    installation: AutomationInstallation | None,
+    recipe=None,
+) -> list[str]:
+    resolved = resolve_recipients(
+        session,
+        recipient_target=rule.recipient_target,
+        channel=rule.channel,
+        payload=event.payload,
+        parameters=installation.parameters if installation is not None else None,
+    )
+    if recipe is not None and recipe.trigger_kind == "schedule":
+        # Scheduled summaries publish one occurrence per recipient (S22). If the
+        # occurrence pins a recipient, keep it only while still configured so a
+        # removed recipient is never contacted.
+        pinned = (event.payload or {}).get("recipient")
+        if pinned:
+            return [pinned] if pinned in resolved else []
+    return resolved
 
 
 def cooldown_blocks(
@@ -140,12 +196,15 @@ def cooldown_blocks(
     entity_id: str,
     payload: dict | None,
     now: datetime,
+    exclude_event_id: int | None = None,
 ) -> bool:
     """Read-only check: would the recipe/rule cooldown skip this occurrence?
 
     Cooldown only counts `enqueued` executions and is scoped either to the same
     source entity (default) or to the customer across visits. Shared by
     `evaluate_event` and the panel preview so both resolve it identically.
+    `exclude_event_id` lets a partial fan-out resume its own missing recipients
+    without the already-created sibling executions consuming the cooldown.
     """
     cooldown_scope = recipe.cooldown_scope if recipe is not None else "source_entity"
     cooldown_seconds = (
@@ -172,6 +231,8 @@ def cooldown_blocks(
             DomainEvent.entity_id == entity_id,
             AutomationExecution.created_at >= window_start,
         )
+    if exclude_event_id is not None:
+        query = query.where(AutomationExecution.event_id != exclude_event_id)
     return session.scalar(query.limit(1)) is not None
 
 
@@ -202,6 +263,36 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
             if existing.operation_id is not None:
                 operation_rule_ids.append(rule.id)
             continue
+
+        recipients = _resolve_recipients(session, rule, event, installation, recipe=recipe)
+        recipient_execution_keys = [
+            f"{execution_key}:{recipient}" for recipient in recipients
+        ]
+        existing_recipient_executions = {}
+        if recipient_execution_keys:
+            for row in session.scalars(
+                select(AutomationExecution).where(
+                    AutomationExecution.execution_key.in_(recipient_execution_keys)
+                )
+            ).all():
+                existing_recipient_executions[row.execution_key] = row
+        # Recipient execution keys are the source of truth: a partially
+        # evaluated event resumes only the recipients that still have no row,
+        # and a fully evaluated one creates nothing new.
+        pending_recipients = [
+            recipient
+            for recipient in recipients
+            if f"{execution_key}:{recipient}" not in existing_recipient_executions
+        ]
+        has_existing_operations = any(
+            row.operation_id is not None
+            for row in existing_recipient_executions.values()
+        )
+        if recipients and not pending_recipients:
+            if has_existing_operations:
+                operation_rule_ids.append(rule.id)
+            continue
+
         installation_skip_reason = None
         if rule.installation_id is not None:
             if installation is None or installation.removed_at is not None:
@@ -211,7 +302,7 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
             elif event.occurred_at < last_activation(installation):
                 installation_skip_reason = "before_activation"
         reason = None
-        operation = None
+        operation_created = False
         if installation_skip_reason is not None:
             outcome, reason = "skipped", installation_skip_reason
             record_audit(session, actor="system", action="automation.skipped", entity="automation_rule", entity_id=str(rule.id), after={"reason": reason, "event_id": event.id})
@@ -222,25 +313,65 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
             outcome, reason = "skipped", "policy_not_allowed"
         elif not _matches(rule.conditions or {}, event.payload or {}):
             outcome, reason = "skipped", "conditions_not_matched"
+        elif cooldown_blocks(
+            session, rule=rule, recipe=recipe, entity_type=event.entity_type,
+            entity_id=event.entity_id, payload=event.payload, now=now,
+            exclude_event_id=event.id,
+        ):
+            outcome, reason = "skipped", "cooldown"
+        elif not recipients:
+            outcome, reason = "skipped", "missing_recipient"
         else:
-            if cooldown_blocks(
-                session, rule=rule, recipe=recipe, entity_type=event.entity_type,
-                entity_id=event.entity_id, payload=event.payload, now=now,
-            ):
-                outcome, reason = "skipped", "cooldown"
-            else:
-                payload = event.payload or {}
-                recipient = _resolve_recipient(session, rule, event)
-                content = payload.get("content") or payload.get("text") or rule.content
-                if not recipient:
-                    outcome, reason = "skipped", "missing_recipient"
-                else:
-                    delay = recipe.delay_seconds if recipe else 0
-                    extra = {"next_attempt_at": now + timedelta(seconds=delay)} if delay else {}
-                    operation = create_operation(session, recipient=recipient, channel=rule.channel, content=content, source_entity=event.entity_type, source_id=event.entity_id, idempotency_key=execution_key, event_id=event.id, **extra)
-                    outcome, reason = "enqueued", "matched"
-                    operation_rule_ids.append(rule.id)
-        session.add(AutomationExecution(rule_id=rule.id, event_id=event.id, execution_key=execution_key, outcome=outcome, reason=reason, operation_id=operation.id if operation else None))
-        record_audit(session, actor="system", action="automation.evaluated", entity="automation_rule", entity_id=str(rule.id), after={"event_id": event.id, "outcome": outcome, "reason": reason})
+            payload = event.payload or {}
+            content = payload.get("content") or payload.get("text") or rule.content
+            delay = recipe.delay_seconds if recipe else 0
+            extra = {"next_attempt_at": now + timedelta(seconds=delay)} if delay else {}
+            for recipient in pending_recipients:
+                recipient_key = f"{execution_key}:{recipient}"
+                operation = create_operation(
+                    session,
+                    recipient=recipient,
+                    channel=rule.channel,
+                    content=content,
+                    source_entity=event.entity_type,
+                    source_id=event.entity_id,
+                    idempotency_key=recipient_key,
+                    event_id=event.id,
+                    **extra,
+                )
+                session.add(AutomationExecution(
+                    rule_id=rule.id,
+                    event_id=event.id,
+                    execution_key=recipient_key,
+                    outcome="enqueued",
+                    reason="matched",
+                    operation_id=operation.id,
+                ))
+                record_audit(
+                    session, actor="system", action="automation.evaluated",
+                    entity="automation_rule", entity_id=str(rule.id),
+                    after={
+                        "event_id": event.id,
+                        "outcome": "enqueued",
+                        "reason": "matched",
+                        "recipient": recipient,
+                    },
+                )
+            outcome, reason = "enqueued", "matched"
+            operation_created = True
+        if operation_created:
+            operation_rule_ids.append(rule.id)
+        else:
+            session.add(AutomationExecution(
+                rule_id=rule.id,
+                event_id=event.id,
+                execution_key=execution_key,
+                outcome=outcome,
+                reason=reason,
+                operation_id=None,
+            ))
+            record_audit(session, actor="system", action="automation.evaluated", entity="automation_rule", entity_id=str(rule.id), after={"event_id": event.id, "outcome": outcome, "reason": reason})
+            if has_existing_operations:
+                operation_rule_ids.append(rule.id)
     session.flush()
     return operation_rule_ids

@@ -20,7 +20,7 @@ from app.models import (
     Appointment, AppointmentStatus, AutomationInstallation, Customer,
 )
 from app.services.events import publish_event
-from app.services.recipes import RecipeDefinition, get_recipe
+from app.services.recipes import RecipeDefinition, get_recipe, recipient_parameter_key
 from app.services.schedule_time import resolve_local_instant
 from app.services.settings import get_hours_timezone
 
@@ -74,7 +74,7 @@ def last_activation(installation: AutomationInstallation) -> datetime:
 
 
 def _review_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime, floor: datetime):
-    parameters = recipe.validate_parameters(installation.parameters or {})
+    parameters = recipe.validate_parameters(installation.parameters or {}, require_recipients=False)
     offset = parameters["days_after"]
     lower = _shift(floor, days=-offset)
     upper = _shift(now, days=-offset)
@@ -98,7 +98,7 @@ def _review_due(session: Session, installation: AutomationInstallation, recipe: 
 
 
 def _maintenance_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime, floor: datetime):
-    parameters = recipe.validate_parameters(installation.parameters or {})
+    parameters = recipe.validate_parameters(installation.parameters or {}, require_recipients=False)
     offset = parameters["months"]
     latest = (
         select(Appointment.customer_id.label("customer_id"), func.max(Appointment.ends_at).label("ends_at"))
@@ -124,7 +124,7 @@ def _maintenance_due(session: Session, installation: AutomationInstallation, rec
 
 
 def _reminder_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime, floor: datetime):
-    parameters = recipe.validate_parameters(installation.parameters or {})
+    parameters = recipe.validate_parameters(installation.parameters or {}, require_recipients=False)
     horizon = now + timedelta(hours=24)
     rows = session.execute(
         select(Appointment, Customer)
@@ -148,26 +148,42 @@ def _reminder_due(session: Session, installation: AutomationInstallation, recipe
 
 
 def _summary_due(session: Session, installation: AutomationInstallation, recipe: RecipeDefinition, now: datetime, floor: datetime):
-    parameters = recipe.validate_parameters(installation.parameters or {})
+    parameters = recipe.validate_parameters(installation.parameters or {}, require_recipients=False)
     period = "daily" if recipe.recipe_id == "admin_daily_summary" else "weekly"
     tz = ZoneInfo(get_hours_timezone(session))
     local_now = now.astimezone(tz)
     hour, minute = map(int, parameters["time"].split(":"))
     if period == "daily":
         due_date = local_now.date()
-        dedupe_key = f"schedule:{recipe.recipe_id}:{due_date.isoformat()}"
+        base_key = f"schedule:{recipe.recipe_id}:{due_date.isoformat()}"
     else:
         iso = local_now.isocalendar()
         due_date = local_now.date() - timedelta(days=iso.weekday - parameters["weekday"])
-        dedupe_key = f"schedule:{recipe.recipe_id}:W{iso.year}-{iso.week:02d}"
+        base_key = f"schedule:{recipe.recipe_id}:W{iso.year}-{iso.week:02d}"
     due = resolve_local_instant(due_date, time(hour, minute), tz)
     if now.astimezone(timezone.utc) < due or due < floor:
         return
     from app.ops.daily_summary import build_digest
 
-    yield DueOccurrence(
-        "summary", recipe.recipe_id, {"content": build_digest(session, period=period, now=now)}, dedupe_key, due,
-    )
+    content = build_digest(session, period=period, now=now)
+    recipient_key = recipient_parameter_key(parameters.get("channel"))
+    recipients = list(parameters.get(recipient_key) or []) if recipient_key else []
+    if not recipients:
+        # Legacy incomplete admin configuration: emit one occurrence so the
+        # evaluation records `missing_recipient` without inventing a recipient.
+        yield DueOccurrence("summary", recipe.recipe_id, {"content": content}, base_key, due)
+        return
+    # S22: one summary per period AND recipient, so the period dedupe key
+    # includes the destination and a fan-out recipient is never collapsed into
+    # another recipient's occurrence.
+    for recipient in recipients:
+        yield DueOccurrence(
+            "summary",
+            recipe.recipe_id,
+            {"content": content, "recipient": recipient},
+            f"{base_key}:{recipient}",
+            due,
+        )
 
 
 _EVALUATORS = {
