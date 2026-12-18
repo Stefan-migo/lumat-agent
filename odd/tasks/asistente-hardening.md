@@ -210,7 +210,7 @@ T2 | S2, S3, S4 | unidad B: replay/resume de mensajería, generación de entrega
 T3 | S5 | unidad C: cap_payload preventivo para dicts anidados y validación de date_to | ca5b3f625
 T4 | S6 | unidad D: advisories funcionales; cosméticos en commit independiente final | c0a8c8b6f, 2c4742a13
 T5 | S7 | verify independiente, quick+shape+full, native review RDD y cierre | 730dea114, b16e9544d
-T6 | S1 | corrección final: lock del User responsable en cases.update + reproducción dos sesiones | pendiente
+T6 | S1 | corrección final: lock del User responsable en cases.update + reproducción dos sesiones | 5fb034cfc
 T7 | S2 | corrección final: replay de conversations.retry_message tras SENT devuelve resultado registrado | pendiente
 
 ## Log
@@ -392,3 +392,20 @@ aprobación exacta. Para ambos: confirmar/descartar con evidencia reproducible, 
 ficha, verificación independiente y native review aplicable; integrar `origin/main` antes de la
 verificación final cuando esté autorizado y correr `full` sobre el árbol combinado; no ampliar
 alcance ni incorporar herramientas; no hacer push, PR ni merge todavía.
+
+L11: Hallazgo 1 (concurrencia del responsable en `cases.update`) **confirmado** y corregido en
+`5fb034cfc`. `app/services/cases.py` `current_case_responsible` agrega `.with_for_update()` al
+refresco del `User` aprobado (junto con `populate_existing`), sosteniendo el lock hasta el commit de
+la escritura del caso; solo lo usa el handler de escritura del asistente (la captura de contexto de
+propuesta/aprobación sigue read-only vía `validate_case_responsible`/`eligible_responsible_user`).
+Orden global de locks verificado y documentado: Customer → Case → User (consistente con
+`merge_customers` Customer→Case, `delete_user` que actualiza filas Case/Conversation y luego borra
+User al flush, y los endpoints de usuario que solo tocan User; ningún camino bloquea User antes de
+Case). RED observado con dos sesiones PostgreSQL deterministas (pausa `before_flush` en A +
+observación `pg_stat_activity`/`wait_event_type='Lock'` en B): antes del fix las carreras de
+desactivación/cambio de username/cambio de rol completaban la transacción B antes del commit del
+caso (`completed` en vez de `blocked`) y el test de orden de locks veía solo `['cases']`; GREEN tras
+el fix: 149 passed en concurrency + cases writes DB + unit cases; re-verificado por el padre: 149
+passed; `bash scripts/test.sh quick` exit 0. Tests nuevos: carreras de desactivación/username/rol
+serializadas por el lock del User, rechazo previo de cambio de rol sin efectos, y captura filtrada
+de SQL con orden `['cases','users']` y `['customers','cases','users']`.
