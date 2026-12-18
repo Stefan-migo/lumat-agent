@@ -1757,3 +1757,82 @@ def test_media_stale_callback_failure_propagates_once(migrated_db, monkeypatch):
     with SessionLocal() as reader:
         row = reader.get(Message, message_id)
         assert (row.delivery_status, row.delivery_attempts) == (DeliveryStatus.FAILED, 3)
+
+
+def test_media_stale_callback_failure_keeps_state_without_false_unknown_log(
+    migrated_db, monkeypatch, caplog,
+):
+    message_id, phone = _seed_media_attempt(
+        msg_type=MessageType.IMAGE, delivery_status=DeliveryStatus.FAILED,
+    )
+
+    def upload(path, content_type):
+        with SessionLocal() as other:
+            row = other.get(Message, message_id)
+            row.delivery_attempts = 3
+            row.delivery_status = DeliveryStatus.FAILED
+            row.delivery_error = "newer concurrent failure"
+            row.meta_media_id = "media-concurrent"
+            other.commit()
+        return "media-uploaded"
+
+    monkeypatch.setattr("app.services.send.upload_media", upload)
+    monkeypatch.setattr("app.services.send.send_media", lambda *a: pytest.fail("send_media called"))
+    seen = []
+
+    def bad_cb(session, row):
+        seen.append((row.delivery_status, row.delivery_attempts, row.delivery_error))
+        raise RuntimeError("injected media-stale callback failure")
+
+    caplog.clear()
+    with pytest.raises(RuntimeError, match="^injected media-stale callback failure$"):
+        deliver_message(message_id, recipient=phone, on_finalized=bad_cb)
+    assert seen == [(DeliveryStatus.FAILED, 3, "newer concurrent failure")]
+    assert not [
+        r.getMessage() for r in caplog.records
+        if "Meta response outcome is unknown" in r.getMessage()
+        or "Meta transport outcome is unknown" in r.getMessage()
+    ]
+    with SessionLocal() as reader:
+        row = reader.get(Message, message_id)
+        assert (
+            row.delivery_status, row.delivery_attempts, row.delivery_error,
+            row.meta_media_id, row.wamid,
+        ) == (
+            DeliveryStatus.FAILED, 3, "newer concurrent failure",
+            "media-concurrent", None,
+        )
+        for action in (
+            "message.delivery_sent", "message.delivery_failed", "message.delivery_unknown",
+        ):
+            assert _audits(reader, action, str(message_id)) == []
+
+
+@pytest.mark.parametrize("outcome", ["sent", "failed", "unknown"])
+def test_finalization_callback_success_invoked_once(migrated_db, monkeypatch, outcome):
+    def provider(phone, text):
+        if outcome == "sent":
+            return "wamid-ok"
+        if outcome == "failed":
+            raise _provider_http_error()
+        raise httpx.ReadTimeout(
+            "timeout", request=httpx.Request("POST", "https://graph.facebook.com/test")
+        )
+
+    monkeypatch.setattr("app.services.send.send_text", provider)
+    message_id, phone = _seed_media_attempt(delivery_status=DeliveryStatus.PENDING)
+    seen = []
+    result = deliver_message(
+        message_id, recipient=phone,
+        on_finalized=lambda s, r: seen.append((r.delivery_status, r.delivery_attempts)),
+    )
+    expected_status = {
+        "sent": DeliveryStatus.SENT,
+        "failed": DeliveryStatus.FAILED,
+        "unknown": DeliveryStatus.UNKNOWN,
+    }[outcome]
+    assert seen == [(expected_status, 1)]
+    assert (result.delivery_status, result.delivery_attempts) == (expected_status, 1)
+    with SessionLocal() as reader:
+        row = reader.get(Message, message_id)
+        assert (row.delivery_status, row.delivery_attempts) == (expected_status, 1)
