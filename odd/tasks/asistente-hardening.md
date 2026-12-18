@@ -569,3 +569,27 @@ manejador de errores del proveedor, con callback único y propagación de la exc
 en `tests/integration/test_assistant_messaging_hardening.py`: early no-op SENT/SENDING/UNKNOWN,
 retorno final tras fence, media stale exitoso y falla de callback media stale (RED confirmado: 2
 invocaciones; GREEN 35 passed en el archivo).
+
+L19: Cierre provisional de la iniciativa (18-12-2026), rama `odd/asistente-hardening` (base
+`165c056d3`). Re-verificación independiente del fix media-stale (`f11f3feef`, task
+mxt1t0ls-g-k25d): **PASS** — 17 probes independientes (baseline falla con callback duplicado y log
+falso; candidato 17 passed), 107 passed focales, quick exit 0 (3005 unit). Probes durables agregados
+en `ae9196878` (39 passed en el archivo; también probes de finalización sent/failed/unknown).
+Native review RDD del delta post-merge (`review-d6519e0baf3b5e87`, baseRef `b08629e2b`, 3 archivos,
+213 líneas, lentes risk/readability/reliability/resilience, escalación item 2): **aprobada y
+`acknowledge-approved`** (authority burned; target_identity
+`sha256:b9867a371047f5187e67b3e60ff57e2c7265683ce98fca39ce293c6cff7d3a8d`, consumed_revision
+`sha256:1bcd7091676871ab2a03bafd2ead7e53916c5a37b0ceb2c5f5138c8281502a8e`, burn_evidence
+`gentle-ai.review-acknowledged/v1`; forecast `pi_host_relay`, model_runs 4, lentes
+[review-risk, review-resilience, review-readability, review-reliability]). Advisories informacionales
+(no bloquean ni reabren): R2-001 (el `except` de `_DeliveryAttemptSuperseded` no explica en código la
+invariante de mantener la finalización fuera del try; vive en la ficha); R2-002 (nombre/contrato
+amplio del fixture `_seed_media_attempt`); R2-003 (test de falla media-stale con log/audit duplica
+en parte el test anterior). `origin/main` se integró dos veces durante el cierre: primero `1bf957a9a`
+(PR #985) en merge `b08629e2b`, y luego `38b745577` (PR #986) en merge limpio `f2523f26d` (HEAD de
+código final; `origin/main` actual `38b745577`). Gates sobre el árbol combinado definitivo:
+`bash scripts/test.sh shape origin/main` exit 3 (superficie `agent/prompts/assistant_plan.md`) →
+`full` obligatoria; primera corrida combinada (con `1bf957a9a`): 6033 passed in 961.58s exit 0; `full`
+final sobre el árbol combinado con `38b745577`: **6042 passed in 891.96s (0:14:51), EXIT=0** (log
+`/tmp/hardening_full_combined_final2.log`). Sin push, PR ni merge a main: pendiente autorización
+explícita del owner para publicar.
