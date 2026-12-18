@@ -669,6 +669,67 @@ def test_retry_message_replay_requires_exact_consumed_approval_and_identity(
         assert _audits(reader, "message.delivery_sent", str(other_failed_id)) == []
 
 
+def test_retry_replay_returns_operation_recorded_outcome_after_later_retry_succeeds(
+    migrated_db, monkeypatch
+):
+    calls = []
+    fail = {"now": True}
+
+    def provider(phone, text):
+        calls.append((phone, text))
+        if fail["now"]:
+            raise _provider_http_error()
+        return "wamid-later"
+
+    monkeypatch.setattr("app.services.send.send_text", provider)
+    with SessionLocal() as seed:
+        actor = _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        failed = _seed_outbound(seed, conversation, text="Reintento A")
+        seed.commit()
+        actor_id, conversation_id, failed_id = actor.id, conversation.id, failed.id
+    arguments = {"conversation_id": conversation_id, "message_id": failed_id}
+
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        approval_a = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        first_a = _run(session, "conversations.retry_message", arguments, approval_a, actor=actor)
+    assert first_a["result"]["delivery_status"] == "failed"
+    assert first_a["result"]["delivery_attempts"] == 1
+    assert len(calls) == 1
+
+    fail["now"] = False
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        approval_b = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        assert approval_b["operation_id"] != approval_a["operation_id"]
+        first_b = _run(session, "conversations.retry_message", arguments, approval_b, actor=actor)
+    assert first_b["result"]["delivery_status"] == "sent"
+    assert first_b["result"]["delivery_attempts"] == 2
+    assert len(calls) == 2
+
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        replay_a = _run(session, "conversations.retry_message", arguments, approval_a, actor=actor)
+    assert replay_a["result"] == first_a["result"]
+    assert replay_a["result"]["delivery_status"] == "failed"
+    assert replay_a["result"]["delivery_attempts"] == 1
+    assert len(calls) == 2
+    with SessionLocal() as reader:
+        row = reader.get(Message, failed_id)
+        assert row.delivery_status == DeliveryStatus.SENT
+        assert row.delivery_attempts == 2
+        assert len(_audits(reader, "message.retry_requested", str(failed_id))) == 2
+        assert len(_audits(reader, "message.retry_outcome", str(failed_id))) == 2
+        assert len(_audits(reader, "message.delivery_failed", str(failed_id))) == 1
+        assert len(_audits(reader, "message.delivery_sent", str(failed_id))) == 1
+
+
 def test_external_io_messaging_writes_never_auto_retry_failed_tool_steps():
     from app.chat.assistant.nodes import _tool_failure_retryable
 

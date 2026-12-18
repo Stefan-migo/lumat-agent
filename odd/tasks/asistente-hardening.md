@@ -432,3 +432,20 @@ proyección igual a la registrada (misma sesión y sesión nueva), 1 llamada al 
 audit de retry, 1 de delivery_sent, attempts=1; replay UNKNOWN devuelve proyección registrada;
 nueva aprobación sobre SENT rechazada; y rechazos de replay con aprobación pendiente/vencida, otro
 actor/scope/argumentos, otro mensaje/conversación sin efectos.
+
+L13: Native review RDD de la ronda de correcciones (lineage `review-e0a4bf4ac878375c`, lentes
+risk/readability/reliability/resilience, baseRef `730dea1148de4e746262455a5d5e7d5d66840fb0`, tier
+high por escalación item 4): `correction_required` con hallazgo CRITICAL confirmado **R4-001**:
+`_recorded_retry_message_replay` devolvía la proyección de la fila `Message` viva en vez del
+resultado registrado de la operación; si una aprobación posterior B reintentaba el mismo mensaje y
+lo dejaba SENT/attempts=2, el replay de la aprobación A devolvía SENT/attempts=2 en lugar de su
+FAILED/attempts=1 registrado. Plan de corrección capturado con `correction_lines=170`. Corrección:
+el handler `_retry_conversation_message_tool` registra durablemente el resultado de la operación en
+un audit `message.retry_outcome` (mismo `request_id`, `conversation_id` y `result` acotado; sin
+cambio de esquema) en su propia transacción corta tras finalizar `deliver_message`;
+`_recorded_retry_message_replay` exige el `retry_requested` y el `retry_outcome` de ese mismo
+`operation_id` y devuelve el `result` almacenado reconstruido en el orden de contrato
+`MESSAGE_WRITE_FIELDS` (sin leer campos mutables de la fila viva). Test de regresión nuevo: retry A
+falla (FAILED/attempts=1), aprobación B posterior envía (SENT/attempts=2), replay de A devuelve
+exactamente el resultado grabado de A (FAILED/attempts=1) sin llamadas extra al proveedor ni
+audits/intentos nuevos, con 2 `retry_outcome` y la fila viva en SENT/attempts=2.

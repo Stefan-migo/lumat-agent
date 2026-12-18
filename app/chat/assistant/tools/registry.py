@@ -31,7 +31,7 @@ from app.chat.assistant.approval import (
     validate_execution,
 )
 from app.chat.assistant.budgets import PROJECT_READ_FILE_PAGE_LIMIT
-from app.db import release_transaction
+from app.db import release_transaction, session_scope
 from app.chat.assistant.tools import fetch as webfetch
 from app.chat.assistant.tools import search as websearch
 from app.chat.assistant.tools.search import SearchFailure
@@ -1852,6 +1852,18 @@ def _conversations_assign_context(session, arguments, *, actor=None, scope=None)
 
 MESSAGE_WRITE_TEXT_PREVIEW_CHARS = 120
 MESSAGE_WRITE_ERROR_PREVIEW_CHARS = 200
+MESSAGE_WRITE_FIELDS = (
+    "id",
+    "conversation_id",
+    "direction",
+    "msg_type",
+    "text",
+    "delivery_status",
+    "delivery_error",
+    "delivery_attempts",
+    "last_attempt_at",
+    "delivered_at",
+)
 
 
 def _enum_value(value):
@@ -2072,7 +2084,27 @@ def _retry_conversation_message_tool(
         return _message_write_projection(message)
     session.commit()
     delivered = deliver_message(message.id, recipient=approved_phone)
-    return _message_write_projection(delivered)
+    projection = _plain(_message_write_projection(delivered))
+    from app.services.audit import record_audit
+
+    # Persist this operation's recorded outcome (not a live-row recomputation) so replaying
+    # the same consumed approval later returns exactly what this retry produced, even after
+    # a later approval changes the message state or attempts. The handler's request session
+    # is committed and inside execute_tool's savepoint, so the outcome uses a short own txn.
+    with session_scope() as outcome_session:
+        record_audit(
+            outcome_session,
+            actor=actor_user.username,
+            action="message.retry_outcome",
+            entity="message",
+            entity_id=str(delivered.id),
+            after={
+                "request_id": command_id,
+                "conversation_id": delivered.conversation_id,
+                "result": projection,
+            },
+        )
+    return projection
 
 
 def _assignable_users(session, args: AssignableUsersArgs, *, role=None, actor=None):
@@ -3511,12 +3543,13 @@ def _tool_error_result(name: str, definition: ToolDefinition, reason: str) -> di
 def _recorded_retry_message_replay(
     session, name, arguments, approval, *, actor, role, trusted_thread_id, proyecto
 ):
-    """Return the recorded result of an exact consumed retry operation, if any.
+    """Return the outcome recorded for an exact consumed retry operation, if any.
 
-    Replaying an already-recorded `conversations.retry_message` must return the stored
-    projection without a provider call, audit or attempt increment, even when the message
-    is no longer FAILED. Approval exactness, identity/scope and the recorded audit must all
-    match; otherwise the caller falls through to the normal validation path.
+    Replaying an already-recorded `conversations.retry_message` returns the projection that
+    operation recorded (`message.retry_outcome`), not a live-row recomputation, with no provider
+    call, audit or attempt increment, even when a later retry changed the message. Approval
+    exactness, identity/scope and the recorded audits must match; otherwise the caller falls
+    through to the normal validation path.
     """
     if name != "conversations.retry_message" or not isinstance(approval, dict):
         return None
@@ -3554,6 +3587,23 @@ def _recorded_retry_message_replay(
         for entry in audits
     ):
         return None
+    outcomes = session.scalars(
+        select(AuditLog).where(
+            AuditLog.entity_id == str(message_id),
+            AuditLog.action == "message.retry_outcome",
+        )
+    ).all()
+    recorded = next(
+        (
+            (entry.after or {}).get("result")
+            for entry in outcomes
+            if (entry.after or {}).get("request_id") == operation_id
+            and (entry.after or {}).get("conversation_id") == conversation_id
+        ),
+        None,
+    )
+    if not isinstance(recorded, dict) or set(recorded) != set(MESSAGE_WRITE_FIELDS):
+        return None
     message = session.scalar(
         select(Message)
         .where(Message.id == message_id)
@@ -3569,7 +3619,7 @@ def _recorded_retry_message_replay(
         "tool": name,
         "status": "completed",
         "read_only": False,
-        "result": _plain(_message_write_projection(message)),
+        "result": _plain({field: recorded[field] for field in MESSAGE_WRITE_FIELDS}),
     }
 
 
