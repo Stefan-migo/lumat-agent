@@ -12,7 +12,11 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from app.chat.assistant import nodes as assistant_nodes
-from app.chat.assistant.approval import consume_approval, issue_approval
+from app.chat.assistant.approval import (
+    consume_approval,
+    execution_context_inputs,
+    issue_approval,
+)
 from app.chat.assistant.recovery import claim_execution
 from app.db import SessionLocal
 from app.models import InternalChatMessage, InternalChatThread, User
@@ -111,7 +115,7 @@ def test_exactly_once_across_repeated_reclaims_and_direct_claims(migrated_db, mo
         session.commit()
         value = f"once-{uuid4().hex[:6]}"
         plan = _write_plan(value)
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         assert consume_approval(approval, approval["token"]) is True
         step_one = {"tool": "customers.search", "status": "completed", "result": {"count": 1}}
         user, thread = _seed(
@@ -142,7 +146,7 @@ def test_concurrent_claims_only_one_winner(migrated_db):
     """S6 atomic claim: two racing claim_execution calls -> exactly one True."""
     with SessionLocal() as session:
         plan = _write_plan("race")
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         assert consume_approval(approval, approval["token"]) is True
         user, thread = _seed(
             session, plan=plan, approval=approval, stage="executing",
@@ -184,7 +188,7 @@ def test_pending_approval_chain_is_not_resumable_even_with_consumed_approval(mig
     with SessionLocal() as session:
         before = get_setting(session, "messages.farewell")
         plan = _write_plan("nunca")
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         assert consume_approval(approval, approval["token"]) is True
         user, thread = _seed(
             session, plan=plan, approval=approval, stage="approval_pending",
@@ -225,7 +229,7 @@ def test_crash_mid_execution_rolls_the_claim_back_to_pending_and_resume_reclaims
         session.commit()
         value = f"crash-{uuid4().hex[:6]}"
         plan = _write_plan(value)
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         assert consume_approval(approval, approval["token"]) is True
         user, thread = _seed(
             session, plan=plan, approval=approval, stage="executing",
@@ -282,7 +286,7 @@ def test_approve_plan_crash_rolls_back_consumption_and_claim(migrated_db, monkey
         session.commit()
         value = f"approve-crash-{uuid4().hex[:6]}"
         plan = _write_plan(value)
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         user, thread = _seed(
             session, plan=plan, approval=approval, stage="approval_pending",
             execution_status="pending", message_status="approval_pending",
@@ -321,7 +325,7 @@ def test_boot_reaper_leaves_a_resumable_execution_for_recovery(migrated_db):
     can still reclaim, so recovery -- not fail-closed -- owns that thread."""
     with SessionLocal() as session:
         plan = _write_plan("resumable")
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         assert consume_approval(approval, approval["token"]) is True
         user, thread = _seed(
             session, plan=plan, approval=approval, stage="executing",
@@ -360,7 +364,7 @@ def test_resume_path_never_commits_or_publishes_mid_execution(migrated_db, monke
         set_setting(session, "messages.farewell", DEFAULT_FAREWELL)
         session.commit()
         plan = _write_plan(f"nocommit-{uuid4().hex[:6]}")
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         assert consume_approval(approval, approval["token"]) is True
         user, thread = _seed(
             session, plan=plan, approval=approval, stage="executing",
@@ -373,3 +377,17 @@ def test_resume_path_never_commits_or_publishes_mid_execution(migrated_db, monke
         assert len(commits) == before, commits
         assert published == [], published
         session.commit()
+
+SCOPE = {"thread_id": None, "proyecto": "default"}
+
+
+def _issue(session, plan):
+    context = execution_context_inputs(
+        session,
+        plan.get("tool"),
+        plan.get("arguments") or {},
+        actor=None,
+        actor_role="admin",
+        scope=SCOPE,
+    )
+    return issue_approval(plan, context=context)

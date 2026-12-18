@@ -2,22 +2,30 @@
 
 import pytest
 
-from app.chat.assistant.approval import consume_approval, issue_approval
+from app.chat.assistant.approval import (
+    consume_approval,
+    execution_context_inputs,
+    issue_approval,
+)
 from app.chat.assistant.tools.registry import ToolValidationError, execute_tool
 from app.db import SessionLocal
 from app.services import settings as settings_service
 from app.services.prompts import load_assistant_config
 
 TOOL = "settings.revert"
+SCOPE = {"thread_id": None, "proyecto": "default"}
 
 
 def _whitelist() -> set[str]:
     return set(load_assistant_config().tools_whitelist)
 
 
-def _approval(arguments: dict) -> dict:
+def _approval(session, arguments: dict) -> dict:
+    context = execution_context_inputs(
+        session, TOOL, arguments, actor=None, actor_role="admin", scope=SCOPE,
+    )
     plan = {"tool": TOOL, "arguments": arguments}
-    approval = issue_approval(plan)
+    approval = issue_approval(plan, context=context)
     assert consume_approval(approval, approval["token"]) is True
     return approval
 
@@ -27,7 +35,7 @@ def _revert(session, arguments: dict):
         session,
         TOOL,
         arguments,
-        approval=_approval(arguments),
+        approval=_approval(session, arguments),
         whitelist=_whitelist(),
         role="admin",
     )

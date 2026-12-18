@@ -6,7 +6,11 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select
 
-from app.chat.assistant.approval import consume_approval, issue_approval
+from app.chat.assistant.approval import (
+    consume_approval,
+    execution_context_inputs,
+    issue_approval,
+)
 from app.chat.assistant.tools.registry import ToolValidationError, execute_tool
 from app.db import SessionLocal
 from app.models import AuditLog, InternalChatMessage, InternalChatThread, User
@@ -16,13 +20,19 @@ from app.services.settings import get_setting
 from app.services.users import hash_password
 
 
+SCOPE = {"thread_id": None, "proyecto": "default"}
+
+
 def _whitelist() -> set[str]:
     return set(load_assistant_config().tools_whitelist)
 
 
-def _approval(arguments: dict) -> dict:
+def _approval(session, arguments: dict) -> dict:
+    context = execution_context_inputs(
+        session, "settings.update", arguments, actor=None, actor_role="admin", scope=SCOPE,
+    )
     plan = {"tool": "settings.update", "arguments": arguments}
-    approval = issue_approval(plan)
+    approval = issue_approval(plan, context=context)
     assert consume_approval(approval, approval["token"]) is True
     return approval
 
@@ -34,7 +44,7 @@ def test_settings_update_applies_an_approved_change_and_audits(migrated_db):
             session,
             "settings.update",
             arguments,
-            approval=_approval(arguments),
+            approval=_approval(session, arguments),
             whitelist=_whitelist(),
             role="admin",
         )
@@ -75,7 +85,7 @@ def test_settings_update_refuses_a_key_outside_the_allowlist(migrated_db):
                 session,
                 "settings.update",
                 arguments,
-                approval=_approval(arguments),
+                approval=_approval(session, arguments),
                 whitelist=_whitelist(),
                 role="admin",
             )
@@ -90,7 +100,7 @@ def test_settings_update_refuses_an_invalid_value(migrated_db):
                 session,
                 "settings.update",
                 arguments,
-                approval=_approval(arguments),
+                approval=_approval(session, arguments),
                 whitelist=_whitelist(),
                 role="admin",
             )
@@ -100,7 +110,7 @@ def test_settings_update_refuses_an_invalid_value(migrated_db):
 def test_settings_update_is_denied_to_non_admin_roles(migrated_db):
     with SessionLocal() as session:
         arguments = {"key": "tone.style", "value": "formal"}
-        approval = _approval(arguments)
+        approval = _approval(session, arguments)
         with pytest.raises(ToolValidationError):
             execute_tool(
                 session,
@@ -128,15 +138,25 @@ def test_settings_update_applies_through_the_approval_loop(migrated_db):
             "arguments": {"key": "messages.farewell", "value": "Nos vemos."},
             "requires_approval": True,
         }
-        approval = issue_approval(plan)
         thread = InternalChatThread(
             user_id=user.id,
             active_run_id=run_id,
             current_plan=plan,
-            assistant_state={"stage": "approval_pending", "approval": approval, "actor_role": "admin"},
         )
         session.add(thread)
         session.flush()
+        context = execution_context_inputs(
+            session,
+            "settings.update",
+            plan["arguments"],
+            actor=user,
+            actor_role="admin",
+            scope={"thread_id": thread.id, "proyecto": "default"},
+        )
+        approval = issue_approval(plan, context=context)
+        thread.assistant_state = {
+            "stage": "approval_pending", "approval": approval, "actor_role": "admin",
+        }
         session.add(
             InternalChatMessage(
                 thread_id=thread.id,
@@ -157,7 +177,7 @@ def test_settings_update_applies_through_the_approval_loop(migrated_db):
 
 def test_settings_update_refuses_an_approval_bound_to_other_arguments(migrated_db):
     with SessionLocal() as session:
-        approval = _approval({"key": "tone.style", "value": "formal"})
+        approval = _approval(session, {"key": "tone.style", "value": "formal"})
         with pytest.raises(ToolValidationError):
             execute_tool(
                 session,
@@ -210,15 +230,25 @@ def test_approved_write_reenters_the_graph_and_responds(migrated_db, monkeypatch
             "arguments": {"key": "messages.farewell", "value": "Nos vemos."},
             "requires_approval": True,
         }
-        approval = issue_approval(plan)
         thread = InternalChatThread(
             user_id=user.id,
             active_run_id=run_id,
             current_plan=plan,
-            assistant_state={"stage": "approval_pending", "approval": approval, "actor_role": "admin"},
         )
         session.add(thread)
         session.flush()
+        context = execution_context_inputs(
+            session,
+            "settings.update",
+            plan["arguments"],
+            actor=user,
+            actor_role="admin",
+            scope={"thread_id": thread.id, "proyecto": "default"},
+        )
+        approval = issue_approval(plan, context=context)
+        thread.assistant_state = {
+            "stage": "approval_pending", "approval": approval, "actor_role": "admin",
+        }
         session.add(InternalChatMessage(
             thread_id=thread.id, author="admin", content="change the farewell",
             status="approval_pending", assistant_metadata={"run_id": run_id, "approval": approval},

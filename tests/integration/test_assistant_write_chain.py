@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
-from app.chat.assistant.approval import issue_approval
+from app.chat.assistant.approval import execution_context_inputs, issue_approval
 from app.db import SessionLocal
 from app.models import AuditLog, InternalChatMessage, InternalChatThread, User
 from app.services.agent_chat import approve_plan, reap_stale_run
@@ -87,7 +87,7 @@ def test_chain_pauses_the_second_write_with_its_own_approval(migrated_db, monkey
     monkeypatch.setattr(assistant_nodes, "_assistant_client", lambda: SimpleNamespace(chat=SimpleNamespace(completions=client)))
 
     with SessionLocal() as session:
-        approval = issue_approval(first)
+        approval = _issue(session, first)
         user, thread = _pending_write_thread(session, plan=first, approval=approval, run_id=run_id)
 
         message = approve_plan(session, thread, user, run_id, approval["token"])
@@ -151,7 +151,7 @@ def test_chain_rejecting_the_second_write_leaves_step_two_unexecuted(migrated_db
     monkeypatch.setattr(assistant_nodes, "_assistant_client", lambda: SimpleNamespace(chat=SimpleNamespace(completions=client)))
 
     with SessionLocal() as session:
-        approval = issue_approval(first)
+        approval = _issue(session, first)
         user, thread = _pending_write_thread(session, plan=first, approval=approval, run_id=run_id)
 
         approve_plan(session, thread, user, run_id, approval["token"])
@@ -199,7 +199,7 @@ def test_rejecting_a_single_write_settles_the_thread(migrated_db, monkeypatch):
     }
     with SessionLocal() as session:
         before = get_setting(session, "messages.farewell")
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         user, thread = _pending_write_thread(session, plan=plan, approval=approval, run_id=run_id)
 
         rejected = approve_plan(session, thread, user, run_id, approval["token"], reject=True)
@@ -219,3 +219,17 @@ def test_rejecting_a_single_write_settles_the_thread(migrated_db, monkeypatch):
             select(AuditLog).where(AuditLog.entity_id == str(thread.id))
         )}
         assert "internal_chat.approval_rejected" in actions
+
+SCOPE = {"thread_id": None, "proyecto": "default"}
+
+
+def _issue(session, plan):
+    context = execution_context_inputs(
+        session,
+        plan.get("tool"),
+        plan.get("arguments") or {},
+        actor=None,
+        actor_role="admin",
+        scope=SCOPE,
+    )
+    return issue_approval(plan, context=context)
