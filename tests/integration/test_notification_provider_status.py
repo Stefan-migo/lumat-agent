@@ -333,3 +333,98 @@ def test_message_and_operation_with_the_same_wamid_both_update(client, monkeypat
         assert message.delivered_at == datetime.fromtimestamp(1723000060, timezone.utc)
         assert attempt.provider_status == "delivered"
         assert operation.provider_status == "delivered"
+
+
+def test_missing_timestamp_uses_arrival_time(client, monkeypatch):
+    from app.webhook import router as router_module
+
+    monkeypatch.setattr(router_module, "sweep_received", lambda limit=50: 0)
+    operation_id, attempt_id = _operation_with_attempt("wamid.op-no-ts")
+    before = datetime.now(timezone.utc)
+    assert _post(
+        client,
+        _statuses_payload([{"id": "wamid.op-no-ts", "status": "delivered"}]),
+    ).status_code == 200
+    after = datetime.now(timezone.utc)
+
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        attempt = session.get(NotificationAttempt, attempt_id)
+        assert attempt.provider_status == "delivered"
+        assert operation.provider_status == "delivered"
+        assert attempt.provider_status_at is not None
+        assert before <= attempt.provider_status_at <= after
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "notification.provider_status")
+        ).all()
+        assert len(audits) == 1
+
+
+def test_failed_without_errors_uses_fallback_reason(client, monkeypatch):
+    from app.webhook import router as router_module
+
+    monkeypatch.setattr(router_module, "sweep_received", lambda limit=50: 0)
+    operation_id, attempt_id = _operation_with_attempt("wamid.op-failed-no-errors")
+    assert _post(
+        client,
+        _statuses_payload([{"id": "wamid.op-failed-no-errors", "status": "failed"}]),
+    ).status_code == 200
+
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        attempt = session.get(NotificationAttempt, attempt_id)
+        assert attempt.provider_error == "Meta no informó el motivo"
+        assert operation.provider_error == "Meta no informó el motivo"
+
+
+def test_multiple_attempts_with_same_wamid_pick_latest_attempt(client, monkeypatch):
+    from app.webhook import router as router_module
+
+    monkeypatch.setattr(router_module, "sweep_received", lambda limit=50: 0)
+    now = datetime.now(timezone.utc)
+    wamid = "wamid.op-two-attempts"
+    with SessionLocal() as session:
+        operation = NotificationOperation(
+            recipient="+56911111111",
+            channel="whatsapp",
+            content="Visit reminder",
+            source_entity="appointment",
+            source_id="42",
+            idempotency_key=f"provider-status:{wamid}",
+            status="sent",
+            attempts=2,
+            next_attempt_at=now,
+            delivered_at=now,
+        )
+        session.add(operation)
+        session.flush()
+        first = NotificationAttempt(
+            operation_id=operation.id,
+            attempt_number=1,
+            status="sent",
+            external_id=wamid,
+        )
+        second = NotificationAttempt(
+            operation_id=operation.id,
+            attempt_number=2,
+            status="sent",
+            external_id=wamid,
+        )
+        session.add_all([first, second])
+        session.commit()
+        operation_id, first_id, second_id = operation.id, first.id, second.id
+
+    assert _post(
+        client,
+        _statuses_payload([{"id": wamid, "status": "delivered", "timestamp": "1723000060"}]),
+    ).status_code == 200
+
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        latest = session.get(NotificationAttempt, second_id)
+        earlier = session.get(NotificationAttempt, first_id)
+        assert latest.provider_status == "delivered"
+        assert latest.provider_status_at is not None
+        assert earlier.provider_status is None
+        assert earlier.provider_status_at is None
+        assert operation.provider_status == "delivered"
