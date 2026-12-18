@@ -80,8 +80,9 @@ use the exact argument shape the catalog gives you.
   and `closed`. Legal transitions are `bot -> human`, `human -> bot or closed`, and `closed -> bot`;
   an illegal transition (including a same-state change) is refused with `illegal conversation state
   transition`. Setting `human` takes the conversation over for the operator inbox and auto-assigns
-  the acting operator when it is unassigned; setting `bot` returns control to the assistant and
-  clears only the acting operator's own assignment. It only changes state — it never sends any
+  the acting operator when it is unassigned, setting `responsible_id` to the acting operator;
+  setting `bot` returns control to the assistant and clears `responsible_id` only when it equals the
+  acting operator's own assignment. It only changes state and `responsible_id` — it never sends any
   message to the customer.
 - `conversations.assign` takes `conversation_id` and `responsible_id` (required, nullable). For
   conversations the responsible must be an active operator: an admin may assign any active

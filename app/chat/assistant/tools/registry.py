@@ -3021,7 +3021,7 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         ConversationSetStateArgs,
         False,
         _set_conversation_state_tool,
-        "Change a customer conversation's state among the canonical states bot, human and closed. Legal transitions: bot -> human; human -> bot or closed; closed -> bot. Setting human takes over the conversation for the operator inbox and auto-assigns the acting operator when it is unassigned; setting bot returns control to the assistant and clears the acting operator's own assignment. State and version preconditions are revalidated at execution. It only changes the conversation state and never sends any message to the customer; messaging is separate and not available here.",
+        "Change a customer conversation's state among the canonical states bot, human and closed. Legal transitions: bot -> human; human -> bot or closed; closed -> bot. Setting human takes over the conversation for the operator inbox and auto-assigns the acting operator when it is unassigned, setting `responsible_id` to the acting operator; setting bot returns control to the assistant and clears `responsible_id` only when it equals the acting operator's own assignment. State and version preconditions are revalidated at execution. It only changes the conversation state (and `responsible_id` as described) and never sends any message to the customer; messaging is separate and not available here.",
         tier="default",
         approval=ApprovalClass.APPROVED_WRITE,
         justification="Changes the state of a customer conversation every operator can see.",

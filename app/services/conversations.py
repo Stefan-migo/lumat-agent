@@ -452,6 +452,16 @@ def reply_window_open_by_conversation(
     }
 
 
+def reply_window_rejection(latest_inbound_at: datetime | None, *, now: datetime | None = None) -> str | None:
+    """Shared 24h reply-window rule: expired message, or None when still open."""
+    if latest_inbound_at is None:
+        return "customer reply window expired"
+    current = _as_utc(now) if now is not None else datetime.now(timezone.utc)
+    if current - _as_utc(latest_inbound_at) >= ASSISTANT_REPLY_WINDOW:
+        return "customer reply window expired"
+    return None
+
+
 def reply_eligibility_detail(session: Session, conversation: Conversation, *, now: datetime | None = None) -> str | None:
     """Why an operator reply is not allowed right now, or None when it is allowed.
 
@@ -463,11 +473,8 @@ def reply_eligibility_detail(session: Session, conversation: Conversation, *, no
         return "operator messages require human conversation"
     inbound = _latest_inbound(session, conversation.id)
     if inbound is None or inbound.created_at is None:
-        return "customer reply window expired"
-    current = _as_utc(now) if now is not None else datetime.now(timezone.utc)
-    if current - _as_utc(inbound.created_at) >= ASSISTANT_REPLY_WINDOW:
-        return "customer reply window expired"
-    return None
+        return reply_window_rejection(None, now=now)
+    return reply_window_rejection(inbound.created_at, now=now)
 
 
 @dataclass(frozen=True)
@@ -508,11 +515,9 @@ def retry_policy_rejection(
     if policy.require_human_state and conversation.state != ConversationState.HUMAN:
         return "assistant retries require a human conversation"
     if policy.require_open_window:
-        if latest_inbound_at is None:
-            return "customer reply window expired"
-        current = _as_utc(now) if now is not None else datetime.now(timezone.utc)
-        if current - _as_utc(latest_inbound_at) >= ASSISTANT_REPLY_WINDOW:
-            return "customer reply window expired"
+        detail = reply_window_rejection(latest_inbound_at, now=now)
+        if detail is not None:
+            return detail
     if policy.text_only and message.msg_type != MessageType.TEXT:
         return "assistant retries only support text messages"
     return None
@@ -753,7 +758,10 @@ def _retry_operator_message(
     if message.delivery_status != DeliveryStatus.FAILED:
         raise HTTPException(status_code=409, detail="only failed messages can be retried")
     needs_conversation = (
-        policy.require_human_state or policy.require_open_window or precondition_check is not None
+        policy.require_human_state
+        or policy.require_open_window
+        or policy.text_only
+        or precondition_check is not None
     )
     if needs_conversation:
         conversation = _lock_conversation(session, conversation_id)

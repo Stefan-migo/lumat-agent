@@ -8,6 +8,7 @@ from uuid import uuid4
 import httpx
 import psycopg
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import func, select
 
 from app.chat.assistant import graph as assistant_graph
@@ -907,3 +908,49 @@ def test_changed_conversation_phone_fails_closed_without_attempt_or_provider_cal
     assert delivered.delivery_error == APPROVED_RECIPIENT_CHANGED_ERROR
     assert delivered.delivery_attempts == 0
     assert delivered.wamid is None
+
+
+def test_retry_policy_text_only_loads_conversation_and_rejects_media_without_effects(
+    migrated_db,
+):
+    with SessionLocal() as seed:
+        actor = _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.BOT)
+        failed = _seed_outbound(
+            seed, conversation, text="Imagen fallida", msg_type=MessageType.IMAGE
+        )
+        seed.commit()
+        actor_id, conversation_id, message_id = actor.id, conversation.id, failed.id
+
+    policy = conversations.RetryPolicy(
+        name="text-only",
+        require_human_state=False,
+        require_open_window=False,
+        text_only=True,
+    )
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        with pytest.raises(HTTPException) as exc:
+            conversations.retry_operator_message(
+                session,
+                conversation_id,
+                message_id,
+                actor,
+                "text-only-policy",
+                "failed",
+                commit=False,
+                policy=policy,
+            )
+        assert exc.value.status_code == 422
+        assert exc.value.detail == "assistant retries only support text messages"
+
+    with SessionLocal() as reader:
+        row = reader.get(Message, message_id)
+        assert row.delivery_status == DeliveryStatus.FAILED
+        assert row.delivery_error == "Meta rejected delivery"
+        assert row.delivery_attempts == 0
+        assert row.last_attempt_at is None
+        assert row.delivered_at is None
+        assert row.wamid is None
+        assert _audits(reader, "message.retry_requested", str(message_id)) == []
