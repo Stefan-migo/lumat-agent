@@ -165,7 +165,7 @@ sin usar; clasificación imprecisa de `WRITES` en los tests del Slice 6.
 T0 | S1-S7 | abrir ficha con diagnóstico aprobado, specs verbatim y consentimiento de worktree | pendiente
 T1 | S1 | unidad A: hardening de concurrencia en las seis escrituras de Casos + tests de dos sesiones | 3665aa970
 T2 | S2, S3, S4 | unidad B: replay/resume de mensajería, generación de entrega del destinatario y clasificación stale 409 | d9e3053fd
-T3 | S5 | unidad C: cap_payload preventivo para dicts anidados y validación de date_to | pendiente
+T3 | S5 | unidad C: cap_payload preventivo para dicts anidados y validación de date_to | ca5b3f625
 T4 | S6 | unidad D: advisories funcionales; cosméticos en commit independiente final | pendiente
 T5 | S7 | verify independiente, quick+shape+full, native review RDD y cierre | pendiente
 
@@ -242,3 +242,21 @@ honesta: la interrupción real deja `execution_status=running` (el claim se comm
 del handler), el GET inmediato no reanuda, y el replay se alcanza cuando un mensaje nuevo real
 (`create_run_message`, mismo camino que el POST público de mensajes) vuelve a dejar
 `execution_status=pending` con `stage=executing`; el fix impide el segundo envío igualmente.
+
+L5: Unidad C (H4/H5) implementada en `ca5b3f625`. `app/mcp/limits.py`: `cap_payload` mantiene
+intacto el camino de result lista y suma manejo explícito por forma para los dicts conocidos con
+colecciones de filas: `{fields, rows, ...}` (conversations.list/search, cases.list,
+conversations.failed_messages) poda filas completas desde el final conservando `timezone`/`fields`/
+`has_more` (marcándolo `True` si se dropearon filas) y agrega el mismo marcador top-level que el
+camino lista (`truncated`, `byte_limit`, `original_bytes`, `returned`, `available`), devolviendo la
+forma con `rows: []` + marcador si ninguna fila cabe (distinguible de respuesta vacía sin truncar);
+`customers.operational_history` poda determinísticamente appointments y luego cases manteniendo
+`has_more` por sección veraz y contadores totales. Otras formas dict conservan `_truncation_only`
+(`result=None`, `returned=0`, note) como fallback seguro; sin truncador recursivo genérico y sin
+campos extra en respuestas no truncadas. `FailedMessagesArgs` rechaza `date_to >= date.max` con
+mensaje de validación controlado (`invalid arguments for conversations.failed_messages` vía
+`execute_tool`/MCP), manteniendo válido `date_to=9999-12-30` y `date_from=9999-12-31` solo. RED
+observado (6 failed: truncación dict devolvía `result=None`, faltaba marcador `available` en
+zero-row/history, `date_to=9999-12-31` no fallaba validación en modelo/asistente/MCP); GREEN 12
+focalizados; re-verificado por el padre en los 4 archivos: 99 passed. `bash scripts/test.sh quick`
+exit 0 (unit 2990).
