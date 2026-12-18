@@ -102,6 +102,33 @@ incrementar `delivery_attempts`, aun cuando el mensaje ya no esté en `FAILED`. 
 (otra aprobación u `operation_id`) sobre un mensaje no elegible sigue rechazándose por la
 validación de elegibilidad, y la identidad, permisos y validez exacta de la aprobación se mantienen.
 
+Corrección posterior (18-12-2026, L15), interrupción entre la finalización de `deliver_message` y el
+registro de `message.retry_outcome`:
+
+> "Interrupción después de que deliver_message haya persistido el
+> resultado, pero antes del commit de message.retry_outcome.
+>
+> Reproducir con inyección determinista de fallo y comprobar que:
+>
+> - No se genera un segundo envío.
+> - No se atribuye a la operación original el resultado de un intento
+>   posterior.
+> - Si falta el resultado histórico, el sistema falla de forma
+>   explícita y segura, sin reconstruirlo desde la fila mutable.
+> - Evaluar si corresponde persistir el outcome atómicamente con
+>   la finalización de la entrega.
+>
+> No introducir infraestructura adicional si no es necesaria."
+
+El resultado registrado de cada operación de `retry_message` (`message.retry_outcome`) se persiste
+en la **misma transacción** que finaliza la entrega del intento (`deliver_message` recibe
+`on_finalized` y lo ejecuta dentro de la transacción que fija el resultado del intento: rechazo por
+destinatario, SENT, FAILED o UNKNOWN); si la persistencia del outcome falla, la finalización se
+revierte completa (la entrega no se persiste sin su resultado). Si una operación registrada no
+tiene outcome válido (estado histórico o interrupción previa), el replay falla explícitamente con
+`recorded retry outcome is missing; manual reconciliation required`, sin reconstruir desde la fila
+mutable ni atribuirle un intento posterior, y sin proveedor ni audits/intentos nuevos.
+
 ### S3 — Consistencia transaccional del destinatario (H3)
 
 > "3. H3: garantizar que una finalización corresponda al intento de
@@ -212,6 +239,7 @@ T4 | S6 | unidad D: advisories funcionales; cosméticos en commit independiente 
 T5 | S7 | verify independiente, quick+shape+full, native review RDD y cierre | 730dea114, b16e9544d
 T6 | S1 | corrección final: lock del User responsable en cases.update + reproducción dos sesiones | 5fb034cfc
 T7 | S2 | corrección final: replay de conversations.retry_message tras SENT devuelve resultado registrado | 16dfac860
+T8 | S2 | escenario de interrupción outcome atómico + falta de resultado histórico explícita | c3c518719
 
 ## Log
 
@@ -479,3 +507,18 @@ operación; atendido por `retry_outcome`). Commits de la ronda final en `odd/asi
 sigue en `1c5efe228` (PR #984 ajeno) sin integrar: no hay merge autorizado todavía. Sin push, PR ni
 merge; antes de publicar, el owner debe autorizar la integración de `origin/main` en la rama y
 correr `shape` + `full` sobre el árbol combinado.
+
+L15: Pedido del owner (18-12-2026): verificar escenario de interrupción después de que
+`deliver_message` haya persistido el resultado pero antes del commit de `message.retry_outcome`;
+reproducir con inyección determinista y comprobar: no segundo envío; no atribuir a la operación
+original el resultado de un intento posterior; si falta el resultado histórico fallar de forma
+explícita y segura sin reconstruir desde la fila mutable; evaluar persistir el outcome atómicamente
+con la finalización de la entrega; sin infraestructura adicional innecesaria. Luego integrar la
+versión actual de `origin/main` en la rama, ejecutar gates sobre el árbol combinado y presentar el
+resultado final antes de publicar; no push, PR ni merge a main todavía. Confirmado en RED (tests
+nuevos en `tests/integration/test_assistant_messaging_hardening.py`): con outcome ausente y un
+intento posterior fallido, el replay devolvía la proyección viva del intento B (atribución); y al
+inyectar fallo del `message.retry_outcome` tras `deliver_message`, la finalización SENT quedaba
+persistida sin outcome (no atómica). Decisión: persistir el outcome atómicamente con la
+finalización (callback `on_finalized` dentro de la misma transacción de `deliver_message`; sin
+esquema ni infraestructura nueva) y fallar explícitamente si falta el resultado histórico.
