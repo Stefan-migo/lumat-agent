@@ -279,10 +279,8 @@ def _apply_message_delivery_status(
     elif state in {"delivered", "read"}:
         if row.delivery_status != DeliveryStatus.SENT:
             return
-        timestamp = status.get("timestamp")
-        try:
-            delivered_at = datetime.fromtimestamp(int(timestamp), timezone.utc)
-        except (TypeError, ValueError, OverflowError):
+        delivered_at = _parse_status_timestamp(status)
+        if delivered_at is None:
             logger.warning("Meta delivery status ignored: invalid timestamp for wamid=%s", wamid)
             return
         if row.delivered_at is None or delivered_at > row.delivered_at:
@@ -293,6 +291,18 @@ def _apply_message_delivery_status(
     # `sent` walk a `failed` row back.
 
 
+def _error_code_from_message(error: str | None) -> str | None:
+    """Recover Meta's error codes from a stored `provider_error` (see `_delivery_error`)."""
+    if not error:
+        return None
+    codes: list[str] = []
+    for part in error.split("; "):
+        head = part.split(" — ", 1)[0].split(": ", 1)[0]
+        if head.isdigit():
+            codes.append(head)
+    return ",".join(codes) or None
+
+
 def _apply_operation_delivery_status(
     session, attempt: NotificationAttempt, status: dict, wamid: str, state: str
 ) -> None:
@@ -300,6 +310,17 @@ def _apply_operation_delivery_status(
 
     The operation's own state machine (`status`) is never rewritten here and no
     retry is triggered: this is the provider's axis stored alongside it (F4 S2/S3).
+
+    The attempt row is already locked by the caller; the operation row is locked
+    here too so callbacks from different attempts of the same operation serialize
+    before deciding whether a transition is accepted. The attempt's axis is
+    authoritative for its own delivery: a callback the attempt rejects (a late
+    `failed` after `delivered`/`read`, or a lower state) never moves the operation,
+    even when the operation mirror lags behind the attempt. The audit is written
+    only when the operation's own provider state transitions: a lower state
+    accepted on a different attempt records on that attempt without touching the
+    operation, and replaying the attempt's current state still repairs a lagging
+    operation mirror.
     """
     if state not in _PROVIDER_STATUS_RANK:
         logger.warning(
@@ -308,48 +329,68 @@ def _apply_operation_delivery_status(
             wamid,
         )
         return
-    if attempt.provider_status == state:
-        return
-    if not _accepts_provider_status(attempt.provider_status, state):
-        return
-    if "timestamp" in status and status.get("timestamp") is not None:
+    if status.get("timestamp") is not None:
         provider_at = _parse_status_timestamp(status)
         if provider_at is None:
             logger.warning("Meta delivery status ignored: invalid timestamp for wamid=%s", wamid)
             return
     else:
         provider_at = datetime.now(timezone.utc)
+    attempt_transition = _accepts_provider_status(attempt.provider_status, state)
+    operation = session.scalar(
+        select(NotificationOperation)
+        .where(NotificationOperation.id == attempt.operation_id)
+        .with_for_update()
+    )
+    # The operation mirrors the state the attempt holds after this callback. A
+    # callback the attempt rejects must not move the operation either: a late
+    # `failed` cannot override a confirmed delivery just because the mirror lags.
+    effective_state = state if attempt_transition else attempt.provider_status
+    operation_transition = operation is not None and effective_state is not None and (
+        _accepts_provider_status(operation.provider_status, effective_state)
+    )
+    if not attempt_transition and not operation_transition:
+        return
     error: str | None = None
     code: str | None = None
     if state == "failed":
         error, code = _delivery_error(status)
-        attempt.provider_error = error
-    attempt.provider_status = state
-    if attempt.provider_status_at is None or provider_at > attempt.provider_status_at:
-        attempt.provider_status_at = provider_at
-
-    operation = session.get(NotificationOperation, attempt.operation_id)
-    if operation is not None and _accepts_provider_status(operation.provider_status, state):
-        operation.provider_status = state
+    if attempt_transition:
         if state == "failed":
-            operation.provider_error = error
-        if operation.provider_status_at is None or provider_at > operation.provider_status_at:
-            operation.provider_status_at = provider_at
-
-    record_audit(
-        session,
-        actor="system",
-        action="notification.provider_status",
-        entity="notification_operation",
-        entity_id=str(attempt.operation_id),
-        after={
-            "operation_id": attempt.operation_id,
-            "attempt_id": attempt.id,
-            "wamid": wamid,
-            "status": state,
-            "error_code": code,
-        },
-    )
+            attempt.provider_error = error
+        attempt.provider_status = state
+        if attempt.provider_status_at is None or provider_at > attempt.provider_status_at:
+            attempt.provider_status_at = provider_at
+    if operation is not None and operation_transition:
+        operation.provider_status = effective_state
+        mirrored_at = provider_at
+        audit_code = code
+        if not attempt_transition:
+            # The operation mirrors the state the attempt already held, so its
+            # timestamp, error and audit code come from the attempt instead of
+            # this callback.
+            mirrored_at = attempt.provider_status_at or provider_at
+            audit_code = None
+            if effective_state == "failed":
+                audit_code = _error_code_from_message(attempt.provider_error)
+        if effective_state == "failed":
+            operation.provider_error = attempt.provider_error
+        if operation.provider_status_at is None or mirrored_at > operation.provider_status_at:
+            operation.provider_status_at = mirrored_at
+        record_audit(
+            session,
+            actor="system",
+            action="notification.provider_status",
+            entity="notification_operation",
+            entity_id=str(attempt.operation_id),
+            after={
+                "operation_id": attempt.operation_id,
+                "attempt_id": attempt.id,
+                "wamid": wamid,
+                "status": effective_state,
+                "error_code": audit_code,
+            },
+        )
 
 
 def apply_delivery_statuses(statuses: list[dict]) -> None:
