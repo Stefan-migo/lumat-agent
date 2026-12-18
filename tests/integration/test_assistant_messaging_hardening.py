@@ -1836,3 +1836,98 @@ def test_finalization_callback_success_invoked_once(migrated_db, monkeypatch, ou
     with SessionLocal() as reader:
         row = reader.get(Message, message_id)
         assert (row.delivery_status, row.delivery_attempts) == (expected_status, 1)
+
+
+def test_retry_response_matches_recorded_outcome_when_later_attempt_changes_message(
+    migrated_db, monkeypatch
+):
+    import threading
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session as OrmSession
+
+    calls = []
+    provider_started = Event()
+
+    def provider(phone, text):
+        calls.append((threading.current_thread().name, phone, text))
+        if threading.current_thread().name == "retry-a":
+            provider_started.set()
+            raise _provider_http_error()
+        return "wamid-b"
+
+    monkeypatch.setattr("app.services.send.send_text", provider)
+    with SessionLocal() as seed:
+        actor = _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        failed = _seed_outbound(seed, conversation, text="Carrera de reread")
+        seed.commit()
+        actor_id, conversation_id, message_id = actor.id, conversation.id, failed.id
+    arguments = {"conversation_id": conversation_id, "message_id": message_id}
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        approval_a = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        approval_b = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        assert approval_a["operation_id"] != approval_b["operation_id"]
+
+    blocker_waiting = Event()
+    blocker_release = Event()
+
+    def block_after_a_finalization_commit(session):
+        if threading.current_thread().name != "retry-a":
+            return
+        if not provider_started.is_set() or blocker_waiting.is_set():
+            return
+        blocker_waiting.set()
+        assert blocker_release.wait(timeout=15)
+
+    event.listen(OrmSession, "after_commit", block_after_a_finalization_commit)
+    results = {}
+
+    def run_a():
+        try:
+            with SessionLocal() as session:
+                results["a"] = _run(
+                    session, "conversations.retry_message", arguments, approval_a,
+                    actor=session.get(User, actor_id),
+                )
+        except BaseException as exc:
+            results["a_error"] = exc
+
+    thread_a = Thread(target=run_a, name="retry-a", daemon=True)
+    thread_a.start()
+    try:
+        assert blocker_waiting.wait(timeout=10), "retry A did not pause after finalization"
+        with SessionLocal() as session:
+            results["b"] = _run(
+                session, "conversations.retry_message", arguments, approval_b,
+                actor=session.get(User, actor_id),
+            )
+        assert results["b"]["result"]["delivery_status"] == "sent"
+        assert results["b"]["result"]["delivery_attempts"] == 2
+    finally:
+        blocker_release.set()
+        thread_a.join(timeout=15)
+        event.remove(OrmSession, "after_commit", block_after_a_finalization_commit)
+    assert not thread_a.is_alive()
+    assert "a_error" not in results, results.get("a_error")
+    assert len(calls) == 2
+
+    assert results["a"]["result"]["delivery_status"] == "failed"
+    assert results["a"]["result"]["delivery_attempts"] == 1
+    with SessionLocal() as reader:
+        row = reader.get(Message, message_id)
+        assert (row.delivery_status, row.delivery_attempts) == (DeliveryStatus.SENT, 2)
+        assert len(_audits(reader, "message.retry_outcome", str(message_id))) == 2
+
+    with SessionLocal() as session:
+        replay_a = _run(
+            session, "conversations.retry_message", arguments, approval_a,
+            actor=session.get(User, actor_id),
+        )
+    assert replay_a["result"] == results["a"]["result"]
+    assert len(calls) == 2

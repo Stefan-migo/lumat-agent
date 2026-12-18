@@ -167,6 +167,7 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
     """
     customer_id = None
     accepted_reply = False
+    finalized_message = None
     finalized_callback_done = False
 
     def notify_finalized(session, row):
@@ -247,23 +248,23 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
                 notify_finalized(session, row)
             return row
     except httpx.HTTPStatusError as exc:
-        _finalize_delivery(
+        finalized_message = _finalize_delivery(
             message_id, DeliveryStatus.FAILED, str(exc), attempt=attempt,
             on_finalized=notify_finalized,
         )
     except ValueError as exc:
-        _finalize_delivery(
+        finalized_message = _finalize_delivery(
             message_id, DeliveryStatus.FAILED, str(exc), attempt=attempt,
             on_finalized=notify_finalized,
         )
     except httpx.HTTPError as exc:
-        _finalize_delivery(
+        finalized_message = _finalize_delivery(
             message_id, DeliveryStatus.UNKNOWN, "Meta transport outcome is unknown", attempt=attempt,
             on_finalized=notify_finalized,
         )
         logger.warning("Meta transport outcome is unknown for outbound message %s", message_id)
     except Exception:
-        _finalize_delivery(
+        finalized_message = _finalize_delivery(
             message_id, DeliveryStatus.UNKNOWN, "Meta response outcome is unknown", attempt=attempt,
             on_finalized=notify_finalized,
         )
@@ -292,6 +293,7 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
                     cause="Meta delivery succeeded",
                 )
                 notify_finalized(session, row)
+                finalized_message = row
     # Recalculate only after Meta acceptance and durable delivery recording. This is
     # a separate short transaction after the network call; ingest never sends here.
     if accepted_reply and customer_id is not None:
@@ -301,6 +303,8 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
             customer = session.get(Customer, customer_id)
             if customer is not None:
                 recalculate_customer_state(session, customer, actor="system")
+    if finalized_message is not None:
+        return finalized_message
     with session_scope() as session:
         row = _locked_message(session, message_id)
         if row is not None:
@@ -310,7 +314,7 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
 
 def _finalize_delivery(
     message_id: int, status: DeliveryStatus, error: str, *, attempt: int, on_finalized=None
-) -> bool:
+) -> Message | None:
     """Finalize the claimed delivery only if `attempt` is still the current generation."""
     with session_scope() as session:
         row = _locked_message(session, message_id)
@@ -319,7 +323,7 @@ def _finalize_delivery(
             or row.delivery_status != DeliveryStatus.SENDING
             or row.delivery_attempts != attempt
         ):
-            return False
+            return None
         row.delivery_status = status
         row.delivery_error = error[:2000]
         if status == DeliveryStatus.FAILED:
@@ -335,7 +339,7 @@ def _finalize_delivery(
         )
         if on_finalized is not None:
             on_finalized(session, row)
-        return True
+        return row
 
 
 def meta_message_cost(session) -> float:
