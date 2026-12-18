@@ -847,7 +847,31 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("082_ops_heartbeats",),
         ("083_automation_activation",),
         ("084_meta_templates",),
+        ("085_notification_provider_status",),
     ]
+
+
+def test_migration_085_adds_provider_status_columns_and_attempt_index(migrated_db, admin_conn):
+    columns = admin_conn.execute(
+        "SELECT table_name, column_name, data_type, is_nullable FROM information_schema.columns "
+        "WHERE table_name IN ('notification_operations', 'notification_attempts') "
+        "AND column_name IN ('provider_status', 'provider_error', 'provider_status_at') "
+        "ORDER BY table_name, column_name"
+    ).fetchall()
+    assert columns == [
+        ("notification_attempts", "provider_error", "text", "YES"),
+        ("notification_attempts", "provider_status", "text", "YES"),
+        ("notification_attempts", "provider_status_at", "timestamp with time zone", "YES"),
+        ("notification_operations", "provider_error", "text", "YES"),
+        ("notification_operations", "provider_status", "text", "YES"),
+        ("notification_operations", "provider_status_at", "timestamp with time zone", "YES"),
+    ]
+    index = admin_conn.execute(
+        "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_notification_attempts_external_id'"
+    ).fetchone()
+    assert index is not None
+    assert "notification_attempts" in index[0]
+    assert "external_id" in index[0]
 
 
 def test_migration_083_backfills_activation_only_for_live_enabled_installations(tmp_path):

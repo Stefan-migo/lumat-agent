@@ -1185,6 +1185,11 @@ class NotificationOperation(Base):
     last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error: Mapped[str | None] = mapped_column(Text)
+    # 085: provider delivery axis mirrored from the attempt (F4 S2); it never
+    # rewrites `status`, the operation's own state machine.
+    provider_status: Mapped[str | None] = mapped_column(Text)
+    provider_error: Mapped[str | None] = mapped_column(Text)
+    provider_status_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     attempts_log: Mapped[list["NotificationAttempt"]] = relationship(
@@ -1338,14 +1343,27 @@ class ProjectFile(Base):
 
 class NotificationAttempt(Base):
     __tablename__ = "notification_attempts"
-    __table_args__ = (UniqueConstraint("operation_id", "attempt_number"),)
+    __table_args__ = (
+        UniqueConstraint("operation_id", "attempt_number"),
+        Index(
+            "idx_notification_attempts_external_id",
+            "external_id",
+            postgresql_where="external_id IS NOT NULL",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     operation_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("notification_operations.id"), nullable=False)
     attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(30), nullable=False)
     error: Mapped[str | None] = mapped_column(Text)
+    # Provider wamid returned when the attempt was accepted (`send_template`,
+    # `deliver_message`); status callbacks correlate on it (F4 S1).
     external_id: Mapped[str | None] = mapped_column(String(255))
+    # 085: provider delivery axis for this attempt (F4 S2).
+    provider_status: Mapped[str | None] = mapped_column(Text)
+    provider_error: Mapped[str | None] = mapped_column(Text)
+    provider_status_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _ts()
     operation: Mapped[NotificationOperation] = relationship(back_populates="attempts_log")
 
