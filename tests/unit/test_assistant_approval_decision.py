@@ -9,6 +9,7 @@ from app.chat.assistant.approval import (
     ApprovalDecisionError,
     approved_project_binding,
     consume_approval,
+    execution_context_inputs,
     issue_approval,
     validate_execution,
     validate_project_decision,
@@ -400,14 +401,18 @@ def test_approval_digest_accepts_an_argument_the_model_coerces(monkeypatch):
     monkeypatch.setattr("app.services.settings.validate_assistant_setting", lambda *args, **kwargs: "formal")
     monkeypatch.setattr("app.services.settings.set_setting", lambda *args, **kwargs: None)
     plan = {"tool": "settings.revert", "arguments": {"key": "tone.style", "version": "0"}}
+    session = SimpleNamespace(get=lambda *_args, **_kwargs: None)
+    context = execution_context_inputs(
+        session, "settings.revert", plan["arguments"], actor_role="admin",
+    )
 
-    approval = issue_approval(plan)
+    approval = issue_approval(plan, context=context)
 
     assert approval["arguments"] == {"key": "tone.style", "version": 0}
     assert consume_approval(approval, approval["token"]) is True
     assert validate_execution(plan, approval) is True
     result = execute_tool(
-        SimpleNamespace(), "settings.revert", plan["arguments"], approval=approval, role="admin"
+        session, "settings.revert", plan["arguments"], approval=approval, role="admin"
     )
     assert result["status"] == "completed"
     assert result["result"]["version"] == 0

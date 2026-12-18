@@ -2392,6 +2392,88 @@ def _customers_merge_context(session, arguments, *, actor=None, scope=None):
     }
 
 
+def _kb_propose_document_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    title = arguments.get("title")
+    if not isinstance(title, str):
+        raise ToolValidationError("invalid arguments for kb.propose_document")
+    key = _kb_title_key(title)
+    existing_id = kb.active_document_id_by_title_key(session, key)
+    if existing_id is not None:
+        raise ToolValidationError(
+            f"a knowledge document with this title already exists: id {existing_id}"
+        )
+    return {
+        "preconditions": {"title_key": key, "existing_document_id": None},
+        "effects": {
+            "entity": "kb_document",
+            "operation": "propose_document",
+            "visibility": arguments.get("visibility"),
+        },
+        "recipient": None,
+    }
+
+
+def _settings_update_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    from app.services import settings as settings_service
+
+    key = arguments.get("key")
+    if not isinstance(key, str) or key not in ASSISTANT_WRITABLE_SETTINGS:
+        raise ToolValidationError(f"setting key is not assistant-writable: {key!r}")
+    try:
+        settings_service.validate_assistant_setting(key, arguments.get("value"), session=session)
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    return {
+        "preconditions": {
+            "key": key,
+            "before": settings_service.setting_before_snapshot(session, key),
+        },
+        "effects": {"entity": "settings", "operation": "update", "key": key},
+        "recipient": None,
+    }
+
+
+def _settings_revert_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    from app.services import settings as settings_service
+
+    key = arguments.get("key")
+    version = arguments.get("version")
+    if not isinstance(key, str) or key not in ASSISTANT_WRITABLE_SETTINGS:
+        raise ToolValidationError(f"setting key is not assistant-writable: {key!r}")
+    try:
+        target = settings_service.setting_version_content(session, key, version)
+    except KeyError as exc:
+        raise ToolValidationError(
+            f"setting version {version} was not recorded for key {key!r}"
+        ) from exc
+    if target is not None:
+        try:
+            settings_service.validate_assistant_setting(key, target, session=session)
+        except ValueError as exc:
+            raise ToolValidationError(str(exc)) from exc
+    return {
+        "preconditions": {
+            "key": key,
+            "version": version,
+            "target": target,
+            "before": settings_service.setting_before_snapshot(session, key),
+        },
+        "effects": {
+            "entity": "settings",
+            "operation": "revert",
+            "key": key,
+            "version": version,
+        },
+        "recipient": None,
+    }
+
+
 def _reply_conversation_tool(
     session, args, *, actor=None, operation_id=None, request_id=None, execution_context=None
 ):
@@ -2519,37 +2601,118 @@ def _kb_title_key(title: str) -> str:
     return " ".join(title.split()).casefold()
 
 
-def _propose_kb_document(session, args: KbProposeDocumentArgs):
+_SETTING_BEFORE_FIELDS = ("present", "value", "stored")
+
+
+def _is_json_value(value) -> bool:
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return True
+    if isinstance(value, list):
+        return all(_is_json_value(item) for item in value)
+    if isinstance(value, dict):
+        return all(isinstance(key, str) and _is_json_value(item) for key, item in value.items())
+    return False
+
+
+def _valid_setting_before_snapshot(snapshot) -> bool:
+    if not isinstance(snapshot, dict) or set(snapshot) != set(_SETTING_BEFORE_FIELDS):
+        return False
+    if type(snapshot.get("present")) is not bool:
+        return False
+    if not _is_json_value(snapshot.get("value")) or not _is_json_value(snapshot.get("stored")):
+        return False
+    return snapshot["present"] or snapshot["stored"] is None
+
+
+def _approved_kb_preconditions(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not isinstance(preconditions, dict) or set(preconditions) != {
+        "title_key", "existing_document_id"
+    }:
+        raise ToolValidationError("approval preconditions are required")
+    key = preconditions.get("title_key")
+    if (
+        not isinstance(key, str)
+        or not key.strip()
+        or preconditions.get("existing_document_id") is not None
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _approved_settings_update_preconditions(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not isinstance(preconditions, dict) or set(preconditions) != {"key", "before"}:
+        raise ToolValidationError("approval preconditions are required")
+    key = preconditions.get("key")
+    if (
+        not isinstance(key, str)
+        or not key.strip()
+        or not _valid_setting_before_snapshot(preconditions.get("before"))
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _approved_settings_revert_preconditions(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not isinstance(preconditions, dict) or set(preconditions) != {
+        "key", "version", "target", "before"
+    }:
+        raise ToolValidationError("approval preconditions are required")
+    key = preconditions.get("key")
+    version = preconditions.get("version")
+    if (
+        not isinstance(key, str)
+        or not key.strip()
+        or type(version) is not int
+        or version < 0
+        or not _is_json_value(preconditions.get("target"))
+        or not _valid_setting_before_snapshot(preconditions.get("before"))
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _lock_setting_before_for_write(session, key: str) -> dict:
+    from app.services import settings as settings_service
+
+    if callable(getattr(session, "scalar", None)):
+        return settings_service.lock_setting_snapshot(session, key)
+    return settings_service.setting_before_snapshot(session, key)
+
+
+def _propose_kb_document(session, args: KbProposeDocumentArgs, *, actor=None, execution_context=None):
     """Ingest one approved knowledge document into the customer corpus (S1).
 
     A duplicate title is refused instead of created: two documents answering the
     same question compete for the same retrieval slot, and the assistant would
     have no way to know which one the bot cited. The check is Python-side because
-    the key folds case and runs of whitespace, which SQL does not.
+    the key folds case and runs of whitespace, which SQL does not, so the write
+    table-locks the document table and revalidates absence under that lock.
     """
     from sqlalchemy import func, select
-    from app.models import DocumentFormat, KbChunk, KbDocument
+    from app.models import DocumentFormat, KbChunk
 
+    approved = _approved_kb_preconditions(execution_context)
     key = _kb_title_key(args.title)
-    existing = {
-        _kb_title_key(title): doc_id
-        for doc_id, title in session.execute(select(KbDocument.id, KbDocument.title).where(KbDocument.active.is_(True)))
-    }
-    if key in existing:
-        raise ToolValidationError(
-            f"a knowledge document with this title already exists: id {existing[key]}"
+    if key != approved["title_key"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    kb.lock_document_titles_for_write(session)
+    if kb.active_document_id_by_title_key(session, key) is not None:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    with _handler_savepoint(session):
+        doc = kb.ingest_document(
+            session,
+            title=" ".join(args.title.split()),
+            fmt=DocumentFormat.MD,
+            content=b"",
+            content_text=args.content,
+            actor="assistant",
+            visibility=KbVisibility(args.visibility),
+            project_id=None,
         )
-    doc = kb.ingest_document(
-        session,
-        title=" ".join(args.title.split()),
-        fmt=DocumentFormat.MD,
-        content=b"",
-        content_text=args.content,
-        actor="assistant",
-        visibility=KbVisibility(args.visibility),
-        project_id=None,
-    )
-    session.flush()
+        session.flush()
     chunks = session.scalar(
         select(func.count())
         .select_from(KbChunk)
@@ -2609,16 +2772,32 @@ def _conversation_transcript(session, args: ConversationTranscriptArgs):
     return conversations.conversation_transcript(session, args.conversation_id, args.limit)
 
 
-def _update_setting(session, args: SettingsUpdateArgs):
+def _update_setting(session, args: SettingsUpdateArgs, *, actor=None, execution_context=None):
     from app.services import settings as settings_service
 
+    approved = _approved_settings_update_preconditions(execution_context)
+    if approved["key"] != args.key:
+        raise ToolValidationError("preconditions are no longer satisfied")
     try:
         value = settings_service.validate_assistant_setting(
             args.key, args.value, session=session
         )
     except ValueError as exc:
         raise ToolValidationError(str(exc)) from exc
-    settings_service.set_setting(session, args.key, value, actor="assistant")
+    current = _lock_setting_before_for_write(session, args.key)
+    if current != approved["before"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    try:
+        with _handler_savepoint(session):
+            settings_service.set_setting(
+                session,
+                args.key,
+                value,
+                actor="assistant",
+                expected_before=approved["before"],
+            )
+    except settings_service.SettingPreconditionError as exc:
+        raise ToolValidationError("preconditions are no longer satisfied") from exc
     return {"key": args.key, "value": value, "updated": True}
 
 
@@ -2657,28 +2836,59 @@ def _read_setting(session, args: SettingsReadArgs):
     return {"count": len(keys), "settings": "\n".join(lines)}
 
 
-def _revert_setting(session, args: SettingsRevertArgs):
+def _revert_setting(session, args: SettingsRevertArgs, *, actor=None, execution_context=None):
     from app.services import settings as settings_service
 
+    approved = _approved_settings_revert_preconditions(execution_context)
+    if approved["key"] != args.key or approved["version"] != args.version:
+        raise ToolValidationError("preconditions are no longer satisfied")
     if args.key not in ASSISTANT_WRITABLE_SETTINGS:
         raise ToolValidationError(f"setting key is not assistant-writable: {args.key!r}")
     try:
-        value = settings_service.setting_version_content(session, args.key, args.version)
+        target = settings_service.setting_version_content(session, args.key, args.version)
     except KeyError as exc:
         raise ToolValidationError(
             f"setting version {args.version} was not recorded for key {args.key!r}"
         ) from exc
+    if target != approved["target"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
 
-    if value is None:
-        settings_service.delete_setting(session, args.key, actor="assistant")
+    value = target
+    if target is None:
+        current = _lock_setting_before_for_write(session, args.key)
+        if current != approved["before"]:
+            raise ToolValidationError("preconditions are no longer satisfied")
+        try:
+            with _handler_savepoint(session):
+                settings_service.delete_setting(
+                    session,
+                    args.key,
+                    actor="assistant",
+                    expected_before=approved["before"],
+                )
+        except settings_service.SettingPreconditionError as exc:
+            raise ToolValidationError("preconditions are no longer satisfied") from exc
     else:
         try:
             value = settings_service.validate_assistant_setting(
-                args.key, value, session=session
+                args.key, target, session=session
             )
         except ValueError as exc:
             raise ToolValidationError(str(exc)) from exc
-        settings_service.set_setting(session, args.key, value, actor="assistant")
+        current = _lock_setting_before_for_write(session, args.key)
+        if current != approved["before"]:
+            raise ToolValidationError("preconditions are no longer satisfied")
+        try:
+            with _handler_savepoint(session):
+                settings_service.set_setting(
+                    session,
+                    args.key,
+                    value,
+                    actor="assistant",
+                    expected_before=approved["before"],
+                )
+        except settings_service.SettingPreconditionError as exc:
+            raise ToolValidationError("preconditions are no longer satisfied") from exc
     return {"key": args.key, "version": args.version, "value": value, "reverted": True}
 
 
@@ -4187,4 +4397,7 @@ EXECUTION_CONTEXT_PROVIDERS.update({
     "customers.archive": _customers_archive_context,
     "customers.unarchive": _customers_unarchive_context,
     "customers.merge": _customers_merge_context,
+    "kb.propose_document": _kb_propose_document_context,
+    "settings.update": _settings_update_context,
+    "settings.revert": _settings_revert_context,
 })

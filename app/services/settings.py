@@ -34,6 +34,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import AuditLog, Settings
@@ -662,6 +663,58 @@ def get_setting(session: Session, key: str, default: Any = None) -> Any:
     return default
 
 
+def effective_assistant_setting(session: Session, key: str) -> Any:
+    """Effective value the assistant read/owner saw: runtime getter, else stored/default."""
+    effective_readers = {
+        CAPTURE_QUESTIONS_KEY: get_capture_questions,
+        REPLY_TEXTS_KEY: get_reply_texts,
+        CHAT_CONDUCT_KEY: get_conduct,
+        PERSONA_TEXTS_KEY: get_persona_texts,
+    }
+    reader = effective_readers.get(key)
+    if reader is not None:
+        return reader(session)
+    return get_setting(session, key)
+
+
+_UNSET = object()
+
+
+class SettingPreconditionError(ValueError):
+    """The current setting no longer matches the approved precondition snapshot."""
+
+
+def _setting_snapshot_from_row(session: Session, key: str, row: Settings | None) -> dict:
+    return {
+        "present": row is not None,
+        "value": effective_assistant_setting(session, key),
+        "stored": row.value if row is not None else None,
+    }
+
+
+def setting_before_snapshot(session: Session, key: str) -> dict:
+    """Current setting snapshot; absent row and stored default stay distinguishable."""
+    row = session.get(Settings, key)
+    return _setting_snapshot_from_row(session, key, row)
+
+
+def _setting_row_for_write(session: Session, key: str) -> Settings | None:
+    if callable(getattr(session, "scalar", None)):
+        return session.scalar(
+            select(Settings)
+            .where(Settings.key == key)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    return session.get(Settings, key)
+
+
+def lock_setting_snapshot(session: Session, key: str) -> dict:
+    """Lock the setting row (when present) and return its current snapshot."""
+    row = _setting_row_for_write(session, key)
+    return _setting_snapshot_from_row(session, key, row)
+
+
 def _collapse_whitespace(value: str) -> str:
     """Collapse runs of whitespace so a stray space cannot create a second name.
 
@@ -964,17 +1017,35 @@ def set_setting(
     *,
     updated_by: int | None = None,
     actor: str = "system",
+    expected_before: Any = _UNSET,
 ) -> Settings:
-    """Upsert one setting and audit the change (SH-5). The caller commits."""
+    """Upsert one setting and audit the change (SH-5). The caller commits.
+
+    When `expected_before` is supplied, the row is locked and revalidated inside
+    this write before any mutation; an absent-row insert race raises
+    `SettingPreconditionError` so the caller can classify it as stale.
+    """
     # SessionLocal runs autoflush=False, so a row inserted by an earlier call in
     # this session would be invisible to session.get -> flush so the upsert
     # reads its own writes (two set_setting calls per session stay one row).
     session.flush()
-    row = session.get(Settings, key)
+    if expected_before is _UNSET:
+        row = session.get(Settings, key)
+    else:
+        row = _setting_row_for_write(session, key)
+        if _setting_snapshot_from_row(session, key, row) != expected_before:
+            raise SettingPreconditionError("preconditions are no longer satisfied")
     before = row.value if row is not None else None
     if row is None:
         row = Settings(key=key, value=value, updated_by=updated_by)
         session.add(row)
+        if expected_before is not _UNSET:
+            try:
+                session.flush()
+            except IntegrityError as exc:
+                raise SettingPreconditionError(
+                    "preconditions are no longer satisfied"
+                ) from exc
     else:
         row.value = value
         row.updated_by = updated_by
@@ -1825,13 +1896,24 @@ def get_emergency_protocol(session: Session) -> dict[str, Any]:
     }
 
 
-def delete_setting(session: Session, key: str, *, actor: str = "system") -> bool:
+def delete_setting(
+    session: Session,
+    key: str,
+    *,
+    actor: str = "system",
+    expected_before: Any = _UNSET,
+) -> bool:
     """Delete one KV row so the built-in default applies again, audited.
 
     Deleting (instead of writing a copy of the shipped text) is what makes
     "restore default" track future releases. The caller commits.
     """
-    row = session.get(Settings, key)
+    if expected_before is _UNSET:
+        row = session.get(Settings, key)
+    else:
+        row = _setting_row_for_write(session, key)
+        if _setting_snapshot_from_row(session, key, row) != expected_before:
+            raise SettingPreconditionError("preconditions are no longer satisfied")
     if row is None:
         return False
     before = row.value

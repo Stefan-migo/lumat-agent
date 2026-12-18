@@ -152,6 +152,13 @@ use the exact argument shape the catalog gives you.
 - `kb.propose_document` adds one knowledge document after approval. Only
   `visibility: "customer"` changes answers the WhatsApp bot can give; `visibility:
   "internal"` is for assistant-side retrieval only.
+- Approved `settings.update`, `settings.revert` and `kb.propose_document` writes freeze
+  server-side preconditions at issuance and revalidate them under lock before any mutation
+  or audit. A missing/malformed snapshot is refused with `approval preconditions are
+  required`; if the current setting value (the absent-row state included), the audited
+  version content or the active KB title availability changed in the meantime, the write
+  is refused as stale (`preconditions are no longer satisfied`) with no effects and no
+  audit.
 - `chatbot.simulate` runs supplied turns through the real chatbot brain without sending
   messages. It costs model calls.
 - `chatbot.eval_regression` measures selected corpus scenarios against an existing
