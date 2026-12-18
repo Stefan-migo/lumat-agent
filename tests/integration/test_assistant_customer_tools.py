@@ -6,7 +6,11 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import func, select
 
-from app.chat.assistant.approval import consume_approval, issue_approval
+from app.chat.assistant.approval import (
+    consume_approval,
+    execution_context_inputs,
+    issue_approval,
+)
 from app.chat.assistant.tools.registry import ToolValidationError, execute_tool, get_tool
 from app.db import SessionLocal
 from app.models import (
@@ -27,16 +31,20 @@ from app.services.prompts import load_assistant_config
 
 CREATE = "customers.create"
 UPDATE = "customers.update"
+SCOPE = {"thread_id": None, "proyecto": "default"}
 
 
 def _whitelist() -> set[str]:
     return set(load_assistant_config().tools_whitelist)
 
 
-def _approval(tool: str, arguments: dict) -> dict:
+def _approval(session, tool: str, arguments: dict, *, role="admin") -> dict:
     normalized = get_tool(tool).args_model.model_validate(arguments).model_dump()
+    context = execution_context_inputs(
+        session, tool, normalized, actor=None, actor_role=role, scope=SCOPE,
+    )
     plan = {"tool": tool, "arguments": normalized}
-    approval = issue_approval(plan)
+    approval = issue_approval(plan, context=context)
     assert consume_approval(approval, approval["token"]) is True
     return approval
 
@@ -46,7 +54,7 @@ def _execute(session, tool, arguments, *, role="admin"):
         session,
         tool,
         arguments,
-        approval=_approval(tool, arguments),
+        approval=_approval(session, tool, arguments, role=role),
         whitelist=_whitelist(),
         role=role,
     )
@@ -624,6 +632,8 @@ def test_customer_lifecycle_tools_reject_missing_customer_without_audit(
     ],
 )
 def test_customer_lifecycle_tools_require_consumed_approval(migrated_db, tool, arguments):
+    customer_id = _seed_customer(phone="+56911112222")
+    arguments = {**arguments, "customer_id": customer_id}
     before = _counts()
 
     with SessionLocal() as session:
