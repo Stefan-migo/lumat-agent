@@ -166,7 +166,7 @@ T0 | S1-S7 | abrir ficha con diagnóstico aprobado, specs verbatim y consentimie
 T1 | S1 | unidad A: hardening de concurrencia en las seis escrituras de Casos + tests de dos sesiones | 3665aa970
 T2 | S2, S3, S4 | unidad B: replay/resume de mensajería, generación de entrega del destinatario y clasificación stale 409 | d9e3053fd
 T3 | S5 | unidad C: cap_payload preventivo para dicts anidados y validación de date_to | ca5b3f625
-T4 | S6 | unidad D: advisories funcionales; cosméticos en commit independiente final | pendiente
+T4 | S6 | unidad D: advisories funcionales; cosméticos en commit independiente final | c0a8c8b6f
 T5 | S7 | verify independiente, quick+shape+full, native review RDD y cierre | pendiente
 
 ## Log
@@ -260,3 +260,19 @@ observado (6 failed: truncación dict devolvía `result=None`, faltaba marcador 
 zero-row/history, `date_to=9999-12-31` no fallaba validación en modelo/asistente/MCP); GREEN 12
 focalizados; re-verificado por el padre en los 4 archivos: 99 passed. `bash scripts/test.sh quick`
 exit 0 (unit 2990).
+
+L6: Unidad D (advisories funcionales de S6) implementada en `c0a8c8b6f`. `agent/prompts/assistant_plan.md`
+acota la regla de "no implicar envío" a escrituras de estado/asignación (`conversations.set_state`,
+`conversations.assign`) y mantiene la regla de mensajería real para reply/retry; descripción de
+`conversations.set_state` en `registry.py` y bullet en `agent/skills/assistant/tools.md` nombran
+`responsible_id` (asignación al operador actuante en `human` si estaba sin asignar; limpieza en
+`bot` sólo si era su propia asignación). `app/services/conversations.py`: `needs_conversation`
+incluye `policy.text_only`; se extrajo `reply_window_rejection` compartido entre
+`reply_eligibility_detail` y `retry_policy_rejection` conservando mensajes, normalización de zona y
+límite exacto de 24 h. Tests nuevos/actualizados: `test_assistant_messaging_policy.py` (límites y
+equivalencia del helper), `test_assistant_prompt_contract.py` (prompt no contradictorio),
+`test_assistant_tool_descriptions.py` (registry y tools.md nombran `responsible_id`),
+`test_assistant_messaging_hardening.py` (política sólo-texto rechaza IMAGE con 422 sin audit ni
+efectos). RED 10 failed/28 passed; GREEN 38 new/changed y 77 en la suite focal; re-verificado por el
+padre: 66 passed; unit 2999 passed; `bash scripts/test.sh quick` exit 0. Cosméticos siguen sin
+tocarse en este commit.
