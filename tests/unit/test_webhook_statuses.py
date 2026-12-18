@@ -1,6 +1,6 @@
 """Unit tests for Meta delivery callback handling (statuses)."""
 
-from app.webhook.ingest import _delivery_error
+from app.webhook.ingest import _delivery_error, _error_code_from_message
 
 
 def test_delivery_error_formats_meta_nested_error_details():
@@ -56,3 +56,10 @@ def test_delivery_error_prefers_error_data_details_over_the_repeated_message():
         "audio/ogg, however on processing it is of type application/octet-stream."
     )
     assert code == "131053"
+
+
+def test_error_code_from_message_recovers_all_stored_codes():
+    assert _error_code_from_message("131053: A — x; 132000: B — y") == "131053,132000"
+    assert _error_code_from_message("131053 — Audio rejected") == "131053"
+    assert _error_code_from_message("Meta no informó el motivo") is None
+    assert _error_code_from_message(None) is None

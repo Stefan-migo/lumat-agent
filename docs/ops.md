@@ -773,12 +773,24 @@ The provider axis is stored next to the operation's own state machine
 
 - Order is `sent` < `delivered` < `read`; `failed` is terminal and never
   overrides a `delivered`/`read` already confirmed.
-- Duplicate and late/out-of-order statuses are total no-ops: no row change, no
-  timestamp regression, no duplicated audit (`notification.provider_status`).
+- Duplicate and late/out-of-order statuses are total no-ops when neither the
+  attempt nor the operation transitions: no row change, no timestamp
+  regression, no duplicated audit (`notification.provider_status`).
 - An invalid or unparseable `timestamp` skips the transition (same as the
   `Message` path); a missing `timestamp` uses arrival time.
 - A status callback never rewrites `notification_operations.status` and never
   triggers a retry or a sweep.
+- The operation mirror is serialized with a row lock on `notification_operations`
+  (the attempt row is locked first), so concurrent callbacks from different
+  attempts of one operation cannot walk a confirmed `delivered`/`read` back to
+  `sent` or let a late `failed` override it. The operation mirrors the state the
+  attempt holds after the callback: a callback the attempt rejects (a late
+  `failed` after `delivered`/`read`, or a lower state) never moves the operation,
+  even when the mirror lags — it only repairs the mirror to the attempt's state.
+  The `notification.provider_status` audit is written only when the operation's
+  own provider state transitions: a lower state accepted on another attempt
+  records on that attempt without auditing, and replaying the attempt's current
+  state still repairs a lagging operation mirror.
 
 ### 2.9 Release record
 
