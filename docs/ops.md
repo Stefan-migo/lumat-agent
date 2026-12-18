@@ -813,6 +813,36 @@ response reflects the honest `retryable` / `permanently_failed` state and error,
 and a `retryable` operation can be retried through the existing retry route. It
 touches neither the sweep/worker pipeline nor any migration.
 
+### 2.8.8 Panel operator template messages (F6a)
+
+`GET /panel/api/conversations/{conversation_id}/templates` is operator-only
+(`401` without a session, `403` for non-operators, `404` for a missing
+conversation). It lists the approved local WhatsApp/es templates whose
+`META_TEMPLATE_CATALOG` binding has `renderer=true` and a local event, in catalog
+order: `{event, name, language: "es", parameters, content}`. `name` is the
+effective Meta name resolved from the binding's `setting_key` setting (default
+`meta_name`), and `content` is the latest local `NotificationTemplateVersion`
+when that latest row is `approved=true`; missing or unapproved latest rows are
+excluded.
+
+`POST /panel/api/conversations/{conversation_id}/messages/template` is the same
+operator surface, body `{event, variables, request_id}` (all required, non-empty
+`request_id`). It requires a `human` conversation (`422` otherwise, audited) and
+an approved local template for a sendable catalog event (`422` with the
+notification policy error or `unknown template`); unknown, missing or blank
+variables return `422`. **It does not check the 24 h reply window**: templates
+are the business-initiated path to reach a customer after the window closes.
+The message is persisted as an outbound text row with the rendered content and
+`payload.template = {event, name, language, variables}`, `message.send_requested`
+is audited, the pending row commits first, then `notify.send_template` runs with
+positional parameters and the effective template name. Success stores the wamid
+and audits `message.delivery_sent` with `cause=template`; a provider failure is
+recorded as `failed` with `delivery_error`, audited `message.delivery_failed`,
+and the route answers `502 message delivery failed`. Idempotency mirrors the
+text route (`request_id` replay returns the sent message, conflicts `409`,
+in-progress `409`, failed `502`). The template send leaves `reply_window_open`
+unchanged; only a fresh customer inbound reopens the 24 h window.
+
 ### 2.9 Release record
 
 One row per deploy; it is the evidence that the tagged release is in production.
