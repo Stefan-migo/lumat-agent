@@ -144,16 +144,10 @@ def test_s1_confirmation_only_panel_origin(migrated_db):
 
 
 def test_s1_recipe_without_conditions_is_not_origin_filtered(migrated_db):
-    with SessionLocal() as session:
-        assert recipes.get_recipe("appointment_cancellation").compile_rule_fields(
-            {"channel": "whatsapp"})["conditions"] == {}
-        _install(session, "appointment_cancellation")
-        ev = publish_event(
-            session, event_type="appointment.cancelled", entity_type="appointment", entity_id="c1",
-            payload={"recipient": "+56900001", "origin": "assistant"}, dedupe_key="dc1")
-        session.flush()
-        assert evaluate_event(session, ev) != []
-        session.commit()
+    assert recipes.get_recipe("appointment_reminder").compile_rule_fields(
+        {"channel": "whatsapp"})["conditions"] == {}
+    assert recipes.get_recipe("appointment_no_show").compile_rule_fields(
+        {"channel": "whatsapp", "recipient_whatsapps": ["+56912345678"]})["conditions"] == {}
 
 
 # ---------------- S2 ----------------
@@ -210,15 +204,16 @@ def test_s2_missing_and_unapproved_template_raise_policy_error_no_freeform(migra
 def test_s2_recipe_without_template_event_uses_generic_path(migrated_db, monkeypatch):
     calls = []
     with SessionLocal() as session:
-        _install(session, "appointment_cancellation")
-        ev = publish_event(session, event_type="appointment.cancelled", entity_type="appointment",
-                           entity_id="g1", payload={"recipient": "+56900001"}, dedupe_key="dg1")
+        _install(session, "admin_daily_summary")
+        ev = publish_event(session, event_type="admin.daily_summary_due", entity_type="summary",
+                           entity_id="g1", payload={"content": "manual"}, dedupe_key="dg1")
         session.flush()
         assert evaluate_event(session, ev) != []
         op = session.scalar(select(NotificationOperation))
+        assert op.recipient == "+56900000999"
         monkeypatch.setattr(notifications, "send_whatsapp", lambda r, c: calls.append(r) or "WAMID")
         assert notifications.process_operation(session, op.id) is True
-        assert calls == ["+56900001"]
+        assert calls == ["+56900000999"]
         session.commit()
 
 

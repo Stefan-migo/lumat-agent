@@ -217,8 +217,9 @@ def test_template_goes_to_owner_with_phone_and_context(mock_meta_send):
     assert body["template"]["name"] == "emergency_alert"
     assert body["template"]["language"]["code"] == "es"
     params = [p["text"] for p in body["template"]["components"][0]["parameters"]]
-    assert params[0] == "+56912345678"  # customer phone
-    assert params[2] == "hay una fuga de gas en el calefont"  # context
+    assert params[0] == "sin nombre"  # customer name fallback
+    assert params[1] == "+56912345678"  # customer phone
+    assert params[3] == "hay una fuga de gas en el calefont"  # context
 
     # EM-4: case notified + SH-5 audit with channel/recipient/cost
     with SessionLocal() as session:
@@ -240,7 +241,7 @@ def test_template_includes_location_from_captured_data(mock_meta_send):
 
     body = _template_body(mock_meta_send.calls.last.request)
     params = [p["text"] for p in body["template"]["components"][0]["parameters"]]
-    assert params[1] == "Av. Siempre Viva 123, Providencia"
+    assert params[2] == "Av. Siempre Viva 123, Providencia"
 
 
 # ---------------------------------------------------------------------------

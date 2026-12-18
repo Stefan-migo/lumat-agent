@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { apiFetch, ApiError, postJson, deleteKbDocument, deleteUser, archiveCase, unarchiveCase, getClientFicha, listConversations, sendMessage, sendMedia, acknowledgeCase, takeConversation, listChatThreads, fetchClients, createCustomer, updateCustomerProfile, updateCustomerConsent, archiveCustomer, unarchiveCustomer, createChatThread, createProject, fetchMe, updateMe, changePassword, getAdminUser, updateAdminUser, unlockUser, listProjectFiles, uploadProjectFile, downloadProjectFile, downloadAssistantArtifact, deleteProjectFile, moveProjectFile, listProjectFolders, createProjectFolder, renameProjectFolder, deleteProjectFolder, listGlobalSkills, listAutomationRecipes, listAutomationInstallations, createAutomationInstallation, updateAutomationInstallation, enableAutomationInstallation, disableAutomationInstallation, listProjectAgents, setChatThreadProject, attachProjectFileToThread, deleteThreadAttachment, threadAttachmentContentUrl, getTechnicianSchedule, saveTechnicianSchedule, getModelApiKeyStatus, saveModelApiKey, deleteModelApiKey } from './api';
+import { apiFetch, ApiError, postJson, deleteKbDocument, deleteUser, archiveCase, unarchiveCase, getClientFicha, listConversations, sendMessage, sendMedia, acknowledgeCase, takeConversation, listChatThreads, fetchClients, createCustomer, updateCustomerProfile, updateCustomerConsent, archiveCustomer, unarchiveCustomer, createChatThread, createProject, fetchMe, updateMe, changePassword, getAdminUser, updateAdminUser, unlockUser, listProjectFiles, uploadProjectFile, downloadProjectFile, downloadAssistantArtifact, deleteProjectFile, moveProjectFile, listProjectFolders, createProjectFolder, renameProjectFolder, deleteProjectFolder, listGlobalSkills, listAutomationRecipes, listAutomationInstallations, createAutomationInstallation, updateAutomationInstallation, enableAutomationInstallation, disableAutomationInstallation, listMetaTemplates, syncMetaTemplates, registerLocalMetaTemplate, listProjectAgents, setChatThreadProject, attachProjectFileToThread, deleteThreadAttachment, threadAttachmentContentUrl, getTechnicianSchedule, saveTechnicianSchedule, getModelApiKeyStatus, saveModelApiKey, deleteModelApiKey } from './api';
 import * as apiModule from './api';
 import type { User } from './types';
 
@@ -537,5 +537,24 @@ describe('internal chat thread API contracts', () => {
     vi.mocked(globalThis.fetch).mockResolvedValue(new Response(JSON.stringify({ project }), { status: 201 }));
     await expect(createProject({ slug: 'ops', name: 'Operations', purpose: 'Run operations' })).resolves.toEqual({ project });
     expect(globalThis.fetch).toHaveBeenCalledWith('/panel/api/projects', expect.objectContaining({ method: 'POST', body: JSON.stringify({ slug: 'ops', name: 'Operations', purpose: 'Run operations' }) }));
+  });
+});
+
+describe('meta templates API contracts', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('uses state, sync and register-local admin endpoints with expected verbs', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ templates: [], last_synced_at: null, ok: true, template: {} }), { status: 200 }));
+    await listMetaTemplates();
+    await syncMetaTemplates();
+    await registerLocalMetaTemplate('case_new_request');
+    expect(globalThis.fetch).toHaveBeenNthCalledWith(1, '/panel/api/meta-templates', expect.objectContaining({ credentials: 'include' }));
+    expect(globalThis.fetch).toHaveBeenNthCalledWith(2, '/panel/api/meta-templates/sync', expect.objectContaining({ method: 'POST' }));
+    expect(globalThis.fetch).toHaveBeenNthCalledWith(3, '/panel/api/meta-templates/case_new_request/register-local', expect.objectContaining({ method: 'POST' }));
+  });
+
+  it('surfaces the sync 503 detail verbatim', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ detail: 'META_WABA_ID and META_TEMPLATES_ACCESS_TOKEN are required to read Meta templates' }), { status: 503 }));
+    await expect(syncMetaTemplates()).rejects.toMatchObject({ status: 503, detail: 'META_WABA_ID and META_TEMPLATES_ACCESS_TOKEN are required to read Meta templates' });
   });
 });

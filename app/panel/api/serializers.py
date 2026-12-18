@@ -25,6 +25,7 @@ from app.models import (
     Memory,
     Message,
     MessageType,
+    MetaTemplate,
     User,
     Appointment,
     AppointmentCalendarSync,
@@ -494,6 +495,24 @@ def to_calendar_dict(sync: AppointmentCalendarSync) -> dict:
     }
 
 
+def to_meta_template_dict(template: MetaTemplate) -> dict:
+    return {
+        "id": template.id,
+        "name": template.name,
+        "language": template.language,
+        "category": template.category,
+        "status": template.status,
+        "meta_template_id": template.meta_template_id,
+        "rejected_reason": template.rejected_reason,
+        "header": template.header,
+        "body": template.body,
+        "variable_count": template.variable_count,
+        "last_synced_at": _iso(template.last_synced_at),
+        "created_at": _iso(template.created_at),
+        "updated_at": _iso(template.updated_at),
+    }
+
+
 def to_template_dict(template: NotificationTemplateVersion) -> dict:
     return {
         "id": template.id, "event": template.event, "channel": template.channel,
@@ -516,6 +535,8 @@ def to_notification_dict(operation: NotificationOperation) -> dict:
         "next_attempt_at": _iso(operation.next_attempt_at),
         "last_attempt_at": _iso(operation.last_attempt_at),
         "delivered_at": _iso(operation.delivered_at),
+        "provider_status": operation.provider_status,
+        "provider_error": operation.provider_error,
         "action": "retry" if operation.status in {"retryable", "failed", "permanently_failed"} else None,
     }
 

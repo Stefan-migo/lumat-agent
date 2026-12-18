@@ -285,7 +285,7 @@ def test_event_while_disabled_records_skipped_disabled_and_never_fires_after_ena
         event = publish_event(
             session, event_type="appointment.cancelled", entity_type="appointment",
             entity_id="paused-1",
-            payload={"recipient": "+56900000011", "reason": "paused"},
+            payload={"recipient": "+56900000011", "reason": "paused", "origin": "panel"},
             dedupe_key="test:paused:1",
         )
         session.commit()
@@ -333,12 +333,12 @@ def test_event_occurred_before_last_activation_records_before_activation(migrate
         session.flush()
         old_event = publish_event(
             session, event_type="appointment.cancelled", entity_type="appointment",
-            entity_id="old-1", payload={"recipient": "+56900000012"},
+            entity_id="old-1", payload={"recipient": "+56900000012", "origin": "panel"},
             dedupe_key="test:before:1", occurred_at=now - timedelta(hours=1),
         )
         fresh_event = publish_event(
             session, event_type="appointment.cancelled", entity_type="appointment",
-            entity_id="new-1", payload={"recipient": "+56900000013"},
+            entity_id="new-1", payload={"recipient": "+56900000013", "origin": "panel"},
             dedupe_key="test:before:2", occurred_at=now - timedelta(minutes=10),
         )
 
@@ -374,7 +374,7 @@ def test_removed_installation_event_records_skipped_removed(migrated_db):
         uninstall(session, installation, actor="test")
         event = publish_event(
             session, event_type="appointment.cancelled", entity_type="appointment",
-            entity_id="removed-1", payload={"recipient": "+56900000014"},
+            entity_id="removed-1", payload={"recipient": "+56900000014", "origin": "panel"},
             dedupe_key="test:removed:1", occurred_at=now,
         )
 

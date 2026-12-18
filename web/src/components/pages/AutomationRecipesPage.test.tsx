@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { ApiError } from '../../api';
 import { AutomationRecipesPage } from './AutomationRecipesPage';
 import { ToastProvider } from '../primitives/Toast';
-import type { AutomationInstallation, AutomationRecipe } from '../../types';
+import type { AutomationInstallation, AutomationRecipe, MetaTemplateEntry, MetaTemplatesResponse } from '../../types';
 
 const recipes: AutomationRecipe[] = [
   { recipe_id: 'appointment_confirmation', name: 'Confirmación de reserva', description: 'Envía un mensaje automático al confirmar una reserva.', category: 'reservas', trigger_kind: 'event', event_type: 'appointment.booked', channel_allowed: ['whatsapp'], recipient_target: 'customer', content: 'Tu visita quedó registrada.', cooldown_seconds: 0, parameters: [{ key: 'channel', label: 'Canal', type: 'channel', required: true, default: 'whatsapp' }] },
@@ -20,7 +21,21 @@ const adminRecipe: AutomationRecipe = {
 const installation: AutomationInstallation = { id: 8, recipe_id: recipes[0].recipe_id, parameters: { channel: 'whatsapp' }, enabled: false, created_by: 'ana', created_at: null, updated_at: null };
 const adminInstallation: AutomationInstallation = { id: 10, recipe_id: adminRecipe.recipe_id, parameters: { channel: 'whatsapp', recipient_whatsapps: ['+56912345678', '+56987654321'] }, enabled: true, created_by: 'ana', created_at: null, updated_at: null };
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
-const page = (loadInstallations = async () => ({ installations: [] as AutomationInstallation[] }), recipeList: AutomationRecipe[] = recipes) => render(<ToastProvider><AutomationRecipesPage loadRecipes={async () => ({ recipes: recipeList })} loadInstallations={loadInstallations} /></ToastProvider>);
+const emptyMetaTemplates: MetaTemplatesResponse = { templates: [], last_synced_at: null };
+const loadNoTemplates = async (): Promise<MetaTemplatesResponse> => emptyMetaTemplates;
+const page = (
+  loadInstallations = async () => ({ installations: [] as AutomationInstallation[] }),
+  recipeList: AutomationRecipe[] = recipes,
+  metaTemplates: MetaTemplatesResponse = emptyMetaTemplates,
+  syncTemplates: () => Promise<MetaTemplatesResponse> = async () => metaTemplates,
+  registerTemplate: (name: string) => Promise<{ ok: true; template: { id: number; event: string; channel: string; locale: string; version: number; content: string; required_variables: string[]; approved: boolean; smtp_allowed: boolean; created_at: string | null } }> = async () => { throw new ApiError(500, 'unexpected register call'); },
+) => render(<ToastProvider><AutomationRecipesPage
+  loadRecipes={async () => ({ recipes: recipeList })}
+  loadInstallations={loadInstallations}
+  loadMetaTemplates={async () => metaTemplates}
+  syncMetaTemplates={syncTemplates}
+  registerLocalTemplate={registerTemplate}
+/></ToastProvider>);
 const rowFor = (name: string) => {
   const article = screen.getByRole('heading', { name }).closest('article');
   if (!article) throw new Error(`No encontramos la fila de ${name}`);
@@ -94,19 +109,19 @@ describe('AutomationRecipesPage', () => {
 
   it('shows loading, denied, retryable error, and honest empty installed states', async () => {
     let resolveRecipes!: (value: { recipes: typeof recipes }) => void;
-    const loading = render(<AutomationRecipesPage loadRecipes={() => new Promise((resolve) => { resolveRecipes = resolve; })} loadInstallations={async () => ({ installations: [] })} />);
+    const loading = render(<AutomationRecipesPage loadRecipes={() => new Promise((resolve) => { resolveRecipes = resolve; })} loadInstallations={async () => ({ installations: [] })} loadMetaTemplates={loadNoTemplates} />);
     expect(screen.getByRole('status', { name: 'Cargando el catálogo' })).toBeInTheDocument();
     resolveRecipes({ recipes });
     fireEvent.click(screen.getByRole('button', { name: /Ver instaladas/ }));
     expect(await screen.findByText('Aún no hay automatizaciones instaladas')).toBeInTheDocument();
     loading.unmount();
 
-    const denied = render(<AutomationRecipesPage loadRecipes={async () => { throw new ApiError(403, 'Forbidden'); }} loadInstallations={async () => ({ installations: [] })} />);
+    const denied = render(<AutomationRecipesPage loadRecipes={async () => { throw new ApiError(403, 'Forbidden'); }} loadInstallations={async () => ({ installations: [] })} loadMetaTemplates={loadNoTemplates} />);
     expect(await screen.findByText('No tienes permiso para ver estas automatizaciones')).toBeInTheDocument();
     denied.unmount();
 
     let attempts = 0;
-    render(<AutomationRecipesPage loadRecipes={async () => { attempts += 1; throw new Error('network'); }} loadInstallations={async () => ({ installations: [] })} />);
+    render(<AutomationRecipesPage loadRecipes={async () => { attempts += 1; throw new Error('network'); }} loadInstallations={async () => ({ installations: [] })} loadMetaTemplates={loadNoTemplates} />);
     expect(await screen.findByText('No pudimos cargar el catálogo')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Reintentar' }));
     await waitFor(() => expect(attempts).toBe(2));
@@ -143,7 +158,7 @@ describe('AutomationRecipesPage', () => {
       if (init?.method === 'DELETE') { deleted = true; calls.push(`${path}:${init.method}`); return json({ ok: true, cancelled: 2, in_flight: 1 }); }
       return json({ installations: deleted ? [] : [installation] });
     });
-    render(<ToastProvider><AutomationRecipesPage loadRecipes={async () => ({ recipes })} loadInstallations={async () => ({ installations: deleted ? [] : [installation] })} /></ToastProvider>);
+    render(<ToastProvider><AutomationRecipesPage loadRecipes={async () => ({ recipes })} loadInstallations={async () => ({ installations: deleted ? [] : [installation] })} loadMetaTemplates={loadNoTemplates} /></ToastProvider>);
     fireEvent.click(screen.getByRole('button', { name: /Ver instaladas/ }));
     await waitFor(() => expect(screen.getByRole('tab', { name: 'Instaladas (1)' })).toHaveAttribute('aria-selected', 'true'));
     fireEvent.click(screen.getByRole('button', { name: 'Quitar' }));
@@ -332,5 +347,240 @@ describe('AutomationRecipesPage', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Quitar' }));
     expect(await within(dialog).findByText('No se pudo quitar.')).toBeInTheDocument();
     expect(screen.getByRole('dialog', { name: /Quitar Confirmación de reserva/ })).toBeInTheDocument();
+  });
+});
+
+const metaEntry = (overrides: Partial<MetaTemplateEntry> = {}): MetaTemplateEntry => ({
+  id: 1,
+  name: 'appointment_confirmation',
+  language: 'es',
+  category: 'UTILITY',
+  status: 'APPROVED',
+  meta_template_id: '2230318677827794',
+  rejected_reason: null,
+  header: 'Confirmación',
+  body: 'Hola {{1}} {{2}}',
+  variable_count: 2,
+  last_synced_at: '2026-12-17T12:00:00Z',
+  created_at: null,
+  updated_at: null,
+  missing: false,
+  extra: false,
+  event: 'appointment.confirmation',
+  setting_key: 'notify.confirmation_template_name',
+  consumer: 'appointment_confirmation',
+  parameters: ['fecha', 'hora'],
+  renderer: true,
+  registry: { present: false, approved: false, version: null, id: null },
+  ...overrides,
+});
+
+const syncedMetaTemplates: MetaTemplatesResponse = {
+  last_synced_at: '2026-12-17T12:00:00Z',
+  templates: [
+    metaEntry(),
+    metaEntry({ id: 2, name: 'appointment_cancellation', category: 'MARKETING', meta_template_id: '1083995451177777', event: 'appointment.cancellation', setting_key: 'notify.cancellation_template_name', consumer: 'appointment_cancellation', registry: { present: true, approved: true, version: 1, id: 5 } }),
+    metaEntry({ id: 3, name: 'appointment_no_show', status: 'PENDING', event: 'appointment.no_show', consumer: 'appointment_no_show', parameters: ['nombre', 'fecha', 'hora'] }),
+    metaEntry({ id: null, name: 'case_new_request', language: null, category: null, status: null, meta_template_id: null, variable_count: null, last_synced_at: null, missing: true, event: 'case.new_request', setting_key: 'notify.case_new_request_template_name', consumer: 'case_new_request', parameters: ['nombre', 'telefono'] }),
+    metaEntry({ id: 4, name: 'emergency_alert', language: null, category: null, status: null, meta_template_id: null, variable_count: null, last_synced_at: null, missing: true, event: null, setting_key: null, consumer: 'emergency', parameters: ['telefono', 'ubicacion', 'contexto'], renderer: false }),
+    metaEntry({ id: 5, name: 'appointment_rescheduled', category: 'MARKETING', meta_template_id: '1103923309199709', event: null, setting_key: null, consumer: 'retired', parameters: ['fecha', 'hora'], renderer: false }),
+    metaEntry({ id: 6, name: 'en_route', event: null, setting_key: 'notify.en_route_template_name', consumer: 'visit_actions', parameters: ['nombre', 'tecnico', 'fecha', 'hora'], renderer: false }),
+    metaEntry({ id: 7, name: 'hello_world', language: 'en_US', category: 'MARKETING', meta_template_id: '999', event: null, setting_key: null, consumer: null, parameters: [], renderer: false, extra: true, variable_count: 0 }),
+  ],
+};
+
+const templateRecipes: AutomationRecipe[] = [
+  ...recipes,
+  { ...recipes[0], recipe_id: 'appointment_cancellation', name: 'Aviso de cancelación' },
+];
+
+const templateTable = (): HTMLElement => {
+  const table = document.querySelector('.table-card__desktop');
+  if (!table) throw new Error('No encontramos la tabla de plantillas');
+  return table as HTMLElement;
+};
+
+const templateRow = (name: string, scope: ParentNode = templateTable()): HTMLElement => {
+  const row = Array.from(scope.querySelectorAll('tbody tr')).find((candidate) => candidate.textContent?.includes(name));
+  if (!row) throw new Error(`No encontramos la fila de ${name}`);
+  return row as HTMLElement;
+};
+
+const openTemplates = async () => {
+  const user = userEvent.setup();
+  await user.click(screen.getByRole('tab', { name: 'Plantillas' }));
+  await waitFor(() => expect(screen.getByRole('tab', { name: 'Plantillas' })).toHaveAttribute('aria-selected', 'true'));
+};
+
+describe('AutomationRecipesPage — Plantillas de Meta', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('renders the Meta template table with categories, ordered variables, consumers, local registry status, missing rows and extras', async () => {
+    page(undefined, templateRecipes, syncedMetaTemplates);
+    await screen.findByRole('heading', { name: recipes[0].name });
+    await openTemplates();
+
+    const table = templateTable();
+    const confirmation = templateRow('appointment_confirmation', table);
+    expect(within(confirmation).getByText('Utility')).toBeInTheDocument();
+    expect(within(confirmation).getByText('es')).toBeInTheDocument();
+    expect(within(confirmation).getByText('APPROVED')).toBeInTheDocument();
+    expect(within(confirmation).getByText('Confirmación de reserva')).toBeInTheDocument();
+    expect(within(confirmation).getByText('Sin registro local')).toBeInTheDocument();
+    const variables = Array.from(confirmation.querySelectorAll('.automation-recipes__template-var')).map((chip) => chip.textContent);
+    expect(variables).toEqual(['{{1}} fecha', '{{2}} hora']);
+    expect(confirmation.querySelector('time')).toHaveAttribute('datetime', '2026-12-17T12:00:00Z');
+    expect(within(confirmation).getByRole('button', { name: 'Registrar local' })).toBeEnabled();
+
+    const cancellation = templateRow('appointment_cancellation');
+    expect(within(cancellation).getByText('Marketing')).toBeInTheDocument();
+    expect(within(cancellation).getByText('Registrada')).toBeInTheDocument();
+    expect(within(cancellation).queryByRole('button', { name: 'Registrar local' })).not.toBeInTheDocument();
+
+    const noShow = templateRow('appointment_no_show');
+    expect(within(noShow).getByText('PENDING')).toBeInTheDocument();
+    expect(Array.from(noShow.querySelectorAll('.automation-recipes__template-var')).map((chip) => chip.textContent)).toEqual(['{{1}} nombre', '{{2}} fecha', '{{3}} hora']);
+    expect(within(noShow).queryByRole('button', { name: 'Registrar local' })).not.toBeInTheDocument();
+
+    const missing = templateRow('case_new_request');
+    expect(within(missing).getByText('No existe en Meta')).toBeInTheDocument();
+    expect(within(missing).getByText('Sin sincronizar')).toBeInTheDocument();
+    expect(within(missing).queryByRole('button', { name: 'Registrar local' })).not.toBeInTheDocument();
+    expect(screen.getByText(/Faltan: case_new_request, emergency_alert\./)).toBeInTheDocument();
+
+    const retired = templateRow('appointment_rescheduled');
+    expect(within(retired).getByText('retired')).toBeInTheDocument();
+    expect(within(retired).queryByRole('button', { name: 'Registrar local' })).not.toBeInTheDocument();
+    expect(within(templateRow('en_route')).getByText('visit_actions')).toBeInTheDocument();
+    expect(within(templateRow('emergency_alert')).getByText('emergency')).toBeInTheDocument();
+    expect(within(templateRow('en_route')).queryByRole('button', { name: 'Registrar local' })).not.toBeInTheDocument();
+
+    const extra = templateRow('hello_world');
+    expect(within(extra).getByText('Adicional en Meta')).toBeInTheDocument();
+    expect(within(extra).getByText('Marketing')).toBeInTheDocument();
+    const mobileCards = document.querySelector('.automation-recipes__template-cards');
+    expect(mobileCards?.querySelectorAll('.automation-recipes__template-card')).toHaveLength(syncedMetaTemplates.templates.length);
+  });
+
+  it('shows an empty call-to-action before the first sync and updates the table after a successful sync', async () => {
+    let finishSync!: (value: MetaTemplatesResponse) => void;
+    const sync = vi.fn(() => new Promise<MetaTemplatesResponse>((resolve) => { finishSync = resolve; }));
+    page(undefined, templateRecipes, emptyMetaTemplates, sync);
+    await screen.findByRole('heading', { name: recipes[0].name });
+    await openTemplates();
+
+    expect(screen.getByText('Aún no sincronizaste las plantillas de Meta')).toBeInTheDocument();
+    const action = screen.getByRole('button', { name: 'Actualizar estado' });
+    fireEvent.click(action);
+    expect(sync).toHaveBeenCalledTimes(1);
+    const busy = screen.getByRole('button', { name: 'Actualizando…' });
+    expect(busy).toBeDisabled();
+
+    finishSync(syncedMetaTemplates);
+    expect(await screen.findByText('Estado de plantillas actualizado.', { selector: '.toast__message' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /Plantillas de Meta/ })).toBeInTheDocument();
+    expect(within(templateRow('appointment_confirmation', templateTable())).getByText('APPROVED')).toBeInTheDocument();
+    expect(screen.queryByText('Aún no sincronizaste las plantillas de Meta')).not.toBeInTheDocument();
+  });
+
+  it('surfaces the backend detail when sync fails and keeps the current state', async () => {
+    const sync = vi.fn(async (): Promise<MetaTemplatesResponse> => {
+      throw new ApiError(503, 'META_WABA_ID and META_TEMPLATES_ACCESS_TOKEN are required to read Meta templates');
+    });
+    page(undefined, templateRecipes, emptyMetaTemplates, sync);
+    await screen.findByRole('heading', { name: recipes[0].name });
+    await openTemplates();
+    fireEvent.click(screen.getByRole('button', { name: 'Actualizar estado' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('No pudimos actualizar el estado de las plantillas');
+    expect(alert).toHaveTextContent('META_WABA_ID and META_TEMPLATES_ACCESS_TOKEN are required to read Meta templates');
+    expect(screen.getByText('Aún no sincronizaste las plantillas de Meta')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Actualizar estado' })).toBeEnabled();
+  });
+
+  it('registers an APPROVED template locally, refreshes its local status and hides the action', async () => {
+    const register = vi.fn(async () => ({
+      ok: true as const,
+      template: { id: 9, event: 'appointment.confirmation', channel: 'whatsapp', locale: 'es', version: 1, content: 'Hola {fecha} {hora}', required_variables: ['fecha', 'hora'], approved: true, smtp_allowed: true, created_at: null },
+    }));
+    page(undefined, templateRecipes, syncedMetaTemplates, undefined, register);
+    await screen.findByRole('heading', { name: recipes[0].name });
+    await openTemplates();
+
+    const row = templateRow('appointment_confirmation');
+    fireEvent.click(within(row).getByRole('button', { name: 'Registrar local' }));
+    expect(await screen.findByText('Plantilla registrada localmente.', { selector: '.toast__message' })).toBeInTheDocument();
+    expect(register).toHaveBeenCalledWith('appointment_confirmation');
+    await waitFor(() => expect(within(templateRow('appointment_confirmation')).getByText('Registrada')).toBeInTheDocument());
+    expect(within(templateRow('appointment_confirmation')).queryByRole('button', { name: 'Registrar local' })).not.toBeInTheDocument();
+  });
+
+  it('shows the register-local error beside the row and keeps the action available', async () => {
+    const register = vi.fn(async () => {
+      throw new ApiError(422, 'meta template appointment_confirmation is not APPROVED in Meta (status: PENDING)');
+    });
+    page(undefined, templateRecipes, syncedMetaTemplates, undefined, register);
+    await screen.findByRole('heading', { name: recipes[0].name });
+    await openTemplates();
+
+    const row = templateRow('appointment_confirmation');
+    fireEvent.click(within(row).getByRole('button', { name: 'Registrar local' }));
+    expect(await within(templateRow('appointment_confirmation')).findByRole('alert')).toHaveTextContent('meta template appointment_confirmation is not APPROVED in Meta (status: PENDING)');
+    expect(within(templateRow('appointment_confirmation')).getByRole('button', { name: 'Registrar local' })).toBeEnabled();
+    expect(within(templateRow('appointment_confirmation')).queryByText('Registrada')).not.toBeInTheDocument();
+  });
+
+  it('renders loading, retryable error and forbidden states for the Plantillas tab', async () => {
+    let resolveTemplates!: (value: MetaTemplatesResponse) => void;
+    const loading = render(<AutomationRecipesPage
+      loadRecipes={async () => ({ recipes })}
+      loadInstallations={async () => ({ installations: [] })}
+      loadMetaTemplates={() => new Promise((resolve) => { resolveTemplates = resolve; })}
+    />);
+    await screen.findByRole('heading', { name: recipes[0].name });
+    await openTemplates();
+    expect(screen.getByRole('status', { name: 'Cargando las plantillas de Meta' })).toBeInTheDocument();
+    resolveTemplates(syncedMetaTemplates);
+    await waitFor(() => expect(templateTable()).toBeInTheDocument());
+    expect(await within(templateTable()).findByText('appointment_confirmation')).toBeInTheDocument();
+    loading.unmount();
+
+    const denied = render(<ToastProvider><AutomationRecipesPage
+      loadRecipes={async () => ({ recipes })}
+      loadInstallations={async () => ({ installations: [] })}
+      loadMetaTemplates={async () => { throw new ApiError(403, 'Forbidden'); }}
+    /></ToastProvider>);
+    await screen.findByRole('heading', { name: recipes[0].name });
+    await openTemplates();
+    expect(await screen.findByText('No tienes permiso para ver las plantillas de Meta')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Actualizar estado' })).not.toBeInTheDocument();
+    denied.unmount();
+
+    let attempts = 0;
+    render(<ToastProvider><AutomationRecipesPage
+      loadRecipes={async () => ({ recipes })}
+      loadInstallations={async () => ({ installations: [] })}
+      loadMetaTemplates={async () => { attempts += 1; throw new Error('network'); }}
+    /></ToastProvider>);
+    await screen.findByRole('heading', { name: recipes[0].name });
+    await openTemplates();
+    expect(await screen.findByText('No pudimos cargar las plantillas de Meta')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Reintentar' }));
+    await waitFor(() => expect(attempts).toBe(2));
+  });
+
+  it('highlights a stale snapshot when the last sync is older than a day', async () => {
+    page(undefined, templateRecipes, { ...syncedMetaTemplates, last_synced_at: '2020-01-01T12:00:00Z' });
+    await screen.findByRole('heading', { name: recipes[0].name });
+    await openTemplates();
+    expect(await screen.findByText('Estado de plantillas desactualizado')).toBeInTheDocument();
+  });
+
+  it('does not render the retired appointment_rescheduled recipe in the catalog', async () => {
+    page();
+    await screen.findByRole('heading', { name: recipes[0].name });
+    expect(screen.queryByText('Reprogramación de visita')).not.toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Catálogo (2)' })).toBeInTheDocument();
   });
 });

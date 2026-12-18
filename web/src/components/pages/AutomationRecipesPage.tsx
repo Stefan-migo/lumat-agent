@@ -1,9 +1,9 @@
 import { useCallback, useMemo, useState } from 'react';
 import { CalendarCheck, CalendarClock, CalendarDays, CalendarX, FileText, Info, Mail, MessageCircle, Plus, RefreshCw, Star, Timer, Trash2, UserX, Wrench } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import { ApiError, createAutomationInstallation, deleteAutomationInstallation, disableAutomationInstallation, enableAutomationInstallation, getAutomationInstallationImpact, listAutomationInstallations, listAutomationRecipes, updateAutomationInstallation } from '../../api';
+import { ApiError, createAutomationInstallation, deleteAutomationInstallation, disableAutomationInstallation, enableAutomationInstallation, getAutomationInstallationImpact, listAutomationInstallations, listAutomationRecipes, listMetaTemplates, registerLocalMetaTemplate, syncMetaTemplates, updateAutomationInstallation } from '../../api';
 import { useAsyncData } from '../../hooks/useAsyncData';
-import type { AutomationInstallation, AutomationRecipe, AutomationRecipeParameter, AutomationInstallationsResponse, AutomationRecipesResponse } from '../../types';
+import type { AutomationInstallation, AutomationRecipe, AutomationRecipeParameter, AutomationInstallationsResponse, AutomationRecipesResponse, MetaTemplateEntry, MetaTemplatesResponse, RegisterLocalMetaTemplateResponse } from '../../types';
 import { Badge } from '../primitives/Badge';
 import { Button } from '../primitives/Button';
 import { useToast } from '../primitives/Toast';
@@ -14,6 +14,7 @@ import { SearchInput } from '../primitives/SearchInput';
 import { Select } from '../primitives/Select';
 import { Skeleton } from '../primitives/Skeleton';
 import { Tabs } from '../primitives/Tabs';
+import { DataTable, type Column } from '../shared/DataTable';
 import { EmptyState } from '../shared/EmptyState';
 import { PageFrame } from '../shared/PageFrame';
 import { StateMessage } from '../shared/StateMessage';
@@ -22,6 +23,10 @@ import './AutomationRecipesPage.css';
 export interface AutomationRecipesPageProps {
   loadRecipes?: () => Promise<AutomationRecipesResponse>;
   loadInstallations?: () => Promise<AutomationInstallationsResponse>;
+  loadMetaTemplates?: () => Promise<MetaTemplatesResponse>;
+  syncMetaTemplates?: () => Promise<MetaTemplatesResponse>;
+  registerLocalTemplate?: (name: string) => Promise<RegisterLocalMetaTemplateResponse>;
+  initialTab?: string;
 }
 
 const categories: Record<string, { label: string; icon: LucideIcon }> = {
@@ -34,7 +39,6 @@ const categories: Record<string, { label: string; icon: LucideIcon }> = {
 const recipeIcons: Record<string, LucideIcon> = {
   appointment_confirmation: CalendarCheck,
   appointment_cancellation: CalendarX,
-  appointment_rescheduled: RefreshCw,
   appointment_no_show: UserX,
   case_new_request: FileText,
   appointment_review_request: Star,
@@ -42,6 +46,71 @@ const recipeIcons: Record<string, LucideIcon> = {
   admin_daily_summary: CalendarClock,
   admin_weekly_summary: CalendarDays,
 };
+
+const TIMESTAMP_FORMAT = new Intl.DateTimeFormat('es-CL', { dateStyle: 'medium', timeStyle: 'short' });
+const STALE_SNAPSHOT_MS = 24 * 60 * 60 * 1000;
+
+function formatTimestamp(value: string | null): string {
+  if (!value) return 'Sin sincronizar';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : TIMESTAMP_FORMAT.format(date);
+}
+
+function metaCategoryLabel(category: string | null): string {
+  if (!category) return '—';
+  if (category === 'UTILITY') return 'Utility';
+  if (category === 'MARKETING') return 'Marketing';
+  return category;
+}
+
+function metaStatusBadge(entry: MetaTemplateEntry): { label: string; tone: 'neutral' | 'success' | 'warning' | 'danger' } {
+  if (entry.missing) return { label: 'No existe en Meta', tone: 'warning' };
+  switch (entry.status) {
+    case 'APPROVED': return { label: 'APPROVED', tone: 'success' };
+    case 'PENDING': return { label: 'PENDING', tone: 'warning' };
+    case 'REJECTED': return { label: 'REJECTED', tone: 'danger' };
+    default: return { label: entry.status ?? 'Sin estado', tone: 'neutral' };
+  }
+}
+
+function consumerLabel(consumer: string | null, recipes: AutomationRecipe[]): string {
+  if (!consumer) return 'Sin consumo local';
+  if (consumer === 'visit_actions' || consumer === 'emergency' || consumer === 'retired') return consumer;
+  return recipes.find((recipe) => recipe.recipe_id === consumer)?.name ?? consumer;
+}
+
+function canRegisterLocally(entry: MetaTemplateEntry): boolean {
+  return !entry.missing && !entry.extra && entry.status === 'APPROVED' && entry.event !== null && !entry.registry.approved;
+}
+
+function TemplateNameCell({ entry }: { entry: MetaTemplateEntry }) {
+  return <div className="automation-recipes__template-name-cell">
+    <code className="automation-recipes__template-name">{entry.name}</code>
+    {entry.extra ? <Badge tone="neutral">Adicional en Meta</Badge> : null}
+  </div>;
+}
+
+function MetaStatusCell({ entry }: { entry: MetaTemplateEntry }) {
+  const status = metaStatusBadge(entry);
+  return <div className="automation-recipes__template-status">
+    <Badge tone={status.tone}>{status.label}</Badge>
+    {entry.rejected_reason ? <span className="automation-recipes__template-muted">{entry.rejected_reason}</span> : null}
+  </div>;
+}
+
+function RegistryStatusCell({ entry }: { entry: MetaTemplateEntry }) {
+  return entry.registry.approved
+    ? <Badge tone="success">Registrada</Badge>
+    : <Badge tone="neutral">Sin registro local</Badge>;
+}
+
+function TemplateVariables({ entry }: { entry: MetaTemplateEntry }) {
+  const parameters = entry.parameters ?? [];
+  if (parameters.length === 0) return <span className="automation-recipes__template-muted">Sin variables</span>;
+  return <ul className="automation-recipes__template-vars" aria-label={`Variables de ${entry.name}`}>
+    {parameters.map((parameter, index) => <li className="automation-recipes__template-var" key={`${entry.name}-${parameter}-${index}`}>{`{{${index + 1}}} ${parameter}`}</li>)}
+  </ul>;
+}
 
 const weekdayOptions = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo'].map((label, index) => ({ value: String(index + 1), label }));
 const channelLabel: Record<string, string> = { whatsapp: 'WhatsApp', email: 'Email' };
@@ -170,10 +239,17 @@ function cancelledToast(cancelled: number, inFlight: number): string {
   return `Se cancelaron ${countLabel(cancelled, 'operación', 'operaciones')}; ${countLabel(inFlight, 'envío en curso podría completarse', 'envíos en curso podrían completarse')}.`;
 }
 
-export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomationRecipes, loadInstallations: fetchInstallations = listAutomationInstallations }: AutomationRecipesPageProps) {
+export function AutomationRecipesPage({
+  loadRecipes: fetchRecipes = listAutomationRecipes,
+  loadInstallations: fetchInstallations = listAutomationInstallations,
+  loadMetaTemplates: fetchMetaTemplates = listMetaTemplates,
+  syncMetaTemplates: requestMetaTemplatesSync = syncMetaTemplates,
+  registerLocalTemplate: requestRegisterLocalTemplate = registerLocalMetaTemplate,
+  initialTab = 'catalog',
+}: AutomationRecipesPageProps) {
   const toast = useToast();
   const [refresh, setRefresh] = useState(0);
-  const [activeTab, setActiveTab] = useState('catalog');
+  const [activeTab, setActiveTab] = useState(initialTab);
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<{ recipe: AutomationRecipe; installation?: AutomationInstallation } | null>(null);
@@ -183,12 +259,25 @@ export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomati
   const [parameters, setParameters] = useState<Record<string, unknown>>({});
   const [pending, setPending] = useState<string | number | null>(null);
   const [actionError, setActionError] = useState('');
+  const [metaOverride, setMetaOverride] = useState<MetaTemplatesResponse | null>(null);
+  const [syncingTemplates, setSyncingTemplates] = useState(false);
+  const [syncTemplatesError, setSyncTemplatesError] = useState('');
+  const [registeringTemplate, setRegisteringTemplate] = useState<string | null>(null);
+  const [registerTemplateErrors, setRegisterTemplateErrors] = useState<Record<string, string>>({});
   const loadRecipes = useCallback(() => fetchRecipes(), [fetchRecipes]);
   const loadInstallations = useCallback(() => fetchInstallations(), [fetchInstallations]);
+  const loadMetaTemplates = useCallback(() => fetchMetaTemplates(), [fetchMetaTemplates]);
   const recipes = useAsyncData(loadRecipes);
   const installations = useAsyncData(loadInstallations, true, refresh);
+  const metaTemplates = useAsyncData(loadMetaTemplates);
   const recipeList = recipes.data?.recipes ?? [];
   const installationList = installations.data?.installations ?? [];
+  const metaTemplatesData = metaOverride ?? metaTemplates.data;
+  const templateList = metaTemplatesData?.templates ?? [];
+  const templatesLastSyncedAt = metaTemplatesData?.last_synced_at ?? null;
+  const templatesFirstSyncPending = metaTemplates.state === 'ready' && templatesLastSyncedAt === null;
+  const templatesSnapshotStale = templatesLastSyncedAt !== null && Date.now() - new Date(templatesLastSyncedAt).getTime() > STALE_SNAPSHOT_MS;
+  const missingTemplateNames = templatesFirstSyncPending ? [] : templateList.filter((entry) => entry.missing).map((entry) => entry.name);
   const installedByRecipe = new Map(installationList.map((item) => [item.recipe_id, item]));
   const categoryOptions = useMemo(() => [...new Set(recipeList.map((recipe) => recipe.category))].map((slug) => ({ value: slug, label: categories[slug]?.label ?? slug })), [recipeList]);
   const filteredRecipes = recipeList.filter((recipe) => {
@@ -246,6 +335,69 @@ export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomati
     finally { setPending(null); }
   };
   const showEmptyInstallBanner = installations.state === 'ready' && installationList.length === 0;
+  const syncTemplatesState = async () => {
+    if (syncingTemplates) return;
+    setSyncingTemplates(true); setSyncTemplatesError('');
+    try {
+      const next = await requestMetaTemplatesSync();
+      setMetaOverride(next);
+      toast.show('Estado de plantillas actualizado.');
+    } catch (error) {
+      setSyncTemplatesError(error instanceof ApiError ? error.detail : 'No pudimos actualizar el estado de las plantillas.');
+    } finally { setSyncingTemplates(false); }
+  };
+  const registerTemplateLocally = async (entry: MetaTemplateEntry) => {
+    if (registeringTemplate !== null) return;
+    setRegisteringTemplate(entry.name);
+    setRegisterTemplateErrors((current) => { const next = { ...current }; delete next[entry.name]; return next; });
+    try {
+      const result = await requestRegisterLocalTemplate(entry.name);
+      const current = metaTemplatesData;
+      if (current) {
+        setMetaOverride({
+          ...current,
+          templates: current.templates.map((template) => template.name === entry.name
+            ? { ...template, registry: { present: true, approved: result.template.approved, version: result.template.version, id: result.template.id } }
+            : template),
+        });
+      }
+      toast.show('Plantilla registrada localmente.');
+    } catch (error) {
+      setRegisterTemplateErrors((current) => ({ ...current, [entry.name]: error instanceof ApiError ? error.detail : 'No pudimos registrar la plantilla localmente.' }));
+    } finally { setRegisteringTemplate(null); }
+  };
+  const templateAction = (entry: MetaTemplateEntry) => <div className="automation-recipes__template-actions">
+    {canRegisterLocally(entry) ? <Button variant="secondary" disabled={registeringTemplate !== null} onClick={() => void registerTemplateLocally(entry)}>{registeringTemplate === entry.name ? 'Registrando…' : 'Registrar local'}</Button> : null}
+    {registerTemplateErrors[entry.name] ? <p role="alert" className="automation-recipes__template-action-error">{registerTemplateErrors[entry.name]}</p> : null}
+  </div>;
+  const templateColumns: Column<MetaTemplateEntry>[] = [
+    { key: 'name', header: 'Nombre en Meta', render: (entry) => <TemplateNameCell entry={entry} /> },
+    { key: 'category', header: 'Categoría', render: (entry) => entry.category ? <Badge tone="neutral">{metaCategoryLabel(entry.category)}</Badge> : <span className="automation-recipes__template-muted">—</span> },
+    { key: 'language', header: 'Idioma', render: (entry) => <span className="automation-recipes__template-mono">{entry.language ?? '—'}</span> },
+    { key: 'status', header: 'Estado en Meta', render: (entry) => <MetaStatusCell entry={entry} /> },
+    { key: 'variables', header: 'Variables', render: (entry) => <TemplateVariables entry={entry} /> },
+    { key: 'consumer', header: 'Receta / consumidor', render: (entry) => consumerLabel(entry.consumer, recipeList) },
+    { key: 'registry', header: 'Registro local', render: (entry) => <RegistryStatusCell entry={entry} /> },
+    { key: 'synced', header: 'Última sincronización', render: (entry) => entry.last_synced_at ? <time dateTime={entry.last_synced_at}>{formatTimestamp(entry.last_synced_at)}</time> : <span className="automation-recipes__template-muted">Sin sincronizar</span> },
+  ];
+  const renderTemplateCard = (entry: MetaTemplateEntry) => {
+    const status = metaStatusBadge(entry);
+    return <li className={`table-card__item automation-recipes__template-card${entry.missing ? ' automation-recipes__template-card--missing' : ''}${entry.extra ? ' automation-recipes__template-card--extra' : ''}`} key={entry.name}>
+      <div className="automation-recipes__template-card-head">
+        <TemplateNameCell entry={entry} />
+        <Badge tone={status.tone}>{status.label}</Badge>
+      </div>
+      <dl className="automation-recipes__template-facts">
+        <div><dt>Categoría</dt><dd>{metaCategoryLabel(entry.category)}</dd></div>
+        <div><dt>Idioma</dt><dd>{entry.language ?? '—'}</dd></div>
+        <div><dt>Variables</dt><dd><TemplateVariables entry={entry} /></dd></div>
+        <div><dt>Receta / consumidor</dt><dd>{consumerLabel(entry.consumer, recipeList)}</dd></div>
+        <div><dt>Registro local</dt><dd><RegistryStatusCell entry={entry} /></dd></div>
+        <div><dt>Última sincronización</dt><dd>{entry.last_synced_at ? <time dateTime={entry.last_synced_at}>{formatTimestamp(entry.last_synced_at)}</time> : 'Sin sincronizar'}</dd></div>
+      </dl>
+      {templateAction(entry)}
+    </li>;
+  };
 
   return <PageFrame
     title="Automatizaciones"
@@ -264,7 +416,7 @@ export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomati
       ariaLabel="Secciones de automatizaciones"
       activeTab={activeTab}
       onTabChange={setActiveTab}
-      tabs={[{ id: 'catalog', label: `Catálogo (${recipeList.length})` }, { id: 'installed', label: `Instaladas (${installationList.length})` }]}
+      tabs={[{ id: 'catalog', label: `Catálogo (${recipeList.length})` }, { id: 'installed', label: `Instaladas (${installationList.length})` }, { id: 'templates', label: 'Plantillas' }]}
     >
       {(tab) => tab === 'catalog' ? <>
         {recipes.state === 'loading' ? stateBlock(recipes.state, recipes.retry, 'el catálogo') : null}
@@ -293,7 +445,7 @@ export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomati
             <p className="automation-recipes__footer"><Icon icon={Info} size="sm" />Configura el mensaje antes de activar la automatización.</p>
           </section>
         </> : null}
-      </> : <>
+      </> : tab === 'installed' ? <>
         {installations.state === 'loading' ? stateBlock(installations.state, installations.retry, 'las automatizaciones instaladas') : null}
         {installations.state === 'ready' && installationList.length === 0 ? <EmptyState title="Aún no hay automatizaciones instaladas" description="Elige una plantilla del catálogo para comenzar." /> : null}
         {installations.state === 'ready' && installationList.length > 0 ? <section className="automation-recipes__panel" aria-label="Automatizaciones instaladas">
@@ -309,6 +461,45 @@ export function AutomationRecipesPage({ loadRecipes: fetchRecipes = listAutomati
               {activationBlocked ? <p className="automation-recipes__activation-reason" role="status">{activationBlockedReason}</p> : null}
             </article>;
           })}</div>
+        </section> : null}
+      </> : <>
+        {metaTemplates.state === 'loading' ? <div className="automation-recipes__loading" role="status" aria-label="Cargando las plantillas de Meta"><Skeleton height="3rem" /><Skeleton height="3rem" /></div> : null}
+        {metaTemplates.state === 'denied' ? <StateMessage tone="warning" role="alert" title="No tienes permiso para ver las plantillas de Meta" detail="Esta sección es solo para administradores." /> : null}
+        {metaTemplates.state === 'error' ? <div className="automation-recipes__load-error">
+          <StateMessage tone="danger" role="alert" title="No pudimos cargar las plantillas de Meta" detail={metaTemplates.error instanceof ApiError ? metaTemplates.error.detail : undefined} />
+          <Button variant="secondary" onClick={metaTemplates.retry}>Reintentar</Button>
+        </div> : null}
+        {metaTemplates.state === 'ready' ? <section className="automation-recipes__panel automation-recipes__templates" aria-labelledby="automation-recipes-templates-title">
+          <div className="automation-recipes__templates-header">
+            <div>
+              <h2 id="automation-recipes-templates-title" className="automation-recipes__panel-title">Plantillas de Meta</h2>
+              <p className="automation-recipes__templates-sync">Última sincronización: {templatesLastSyncedAt ? <time dateTime={templatesLastSyncedAt}>{formatTimestamp(templatesLastSyncedAt)}</time> : 'Sin sincronizar'}</p>
+            </div>
+            {!templatesFirstSyncPending ? <Button variant="secondary" disabled={syncingTemplates} onClick={() => void syncTemplatesState()}><Icon icon={RefreshCw} size="sm" />{syncingTemplates ? 'Actualizando…' : 'Actualizar estado'}</Button> : null}
+          </div>
+          {syncTemplatesError ? <div className="automation-recipes__templates-alert"><StateMessage tone="danger" role="alert" title="No pudimos actualizar el estado de las plantillas" detail={syncTemplatesError} /></div> : null}
+          {templatesSnapshotStale ? <div className="automation-recipes__templates-alert"><StateMessage tone="warning" role="status" title="Estado de plantillas desactualizado" detail="La última sincronización tiene más de 24 horas. Usa «Actualizar estado» para refrescar el snapshot." /></div> : null}
+          {missingTemplateNames.length > 0 ? <div className="automation-recipes__templates-alert"><StateMessage tone="warning" role="status" title="Plantillas esperadas sin crear en Meta" detail={`Faltan: ${missingTemplateNames.join(', ')}.`} /></div> : null}
+          {templatesFirstSyncPending ? <EmptyState
+            title="Aún no sincronizaste las plantillas de Meta"
+            description="Consulta el estado actual de tus plantillas en Meta. La sincronización es de solo lectura: no modifica nada en Meta."
+            action={<Button variant="secondary" disabled={syncingTemplates} onClick={() => void syncTemplatesState()}><Icon icon={RefreshCw} size="sm" />{syncingTemplates ? 'Actualizando…' : 'Actualizar estado'}</Button>}
+          /> : <>
+            <div className="data-region automation-recipes__templates-table table-card__desktop">
+              <DataTable
+                columns={templateColumns}
+                rows={templateList}
+                rowKey={(entry) => entry.name}
+                actions={templateAction}
+                actionsHeader="Acciones"
+                rowStyle={(entry) => entry.missing ? { background: 'var(--warning-tint)' } : entry.extra ? { background: 'var(--surface-subtle)' } : undefined}
+              />
+            </div>
+            <ul className="table-cards table-cards--mobile automation-recipes__template-cards" aria-label="Lista de plantillas de Meta">
+              {templateList.map(renderTemplateCard)}
+            </ul>
+          </>}
+          <p className="automation-recipes__footer"><Icon icon={Info} size="sm" />La sincronización lee Meta en modo solo lectura. Registrar local habilita la plantilla aprobada en el registro local.</p>
         </section> : null}
       </>}
     </Tabs>

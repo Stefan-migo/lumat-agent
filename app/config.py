@@ -101,6 +101,10 @@ class Settings(BaseSettings):
 
     meta_access_token: str  # Meta Cloud API permanent token
     meta_phone_number_id: str  # WhatsApp Business Phone Number ID
+    # Read-only template status sync (S7). Optional so environments without the
+    # credentials still boot; the sync endpoint answers 503 until both are set.
+    meta_waba_id: str | None = None
+    meta_templates_access_token: str | None = None
 
     app_version: str = Field(default_factory=_read_app_version)
     git_sha: str = "unknown"

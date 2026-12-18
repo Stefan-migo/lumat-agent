@@ -452,7 +452,10 @@ def cancel(session: Session, appointment: Appointment, *, actor: str, reason: st
     _sync_existing_calendar(session, appointment, actor=actor)
     customer = session.get(Customer, appointment.customer_id)
     dedupe_key = f"appointment:{appointment.id}:cancelled"
-    publish_event(session, event_type="appointment.cancelled", entity_type="appointment", entity_id=appointment.id, payload={"customer_id": appointment.customer_id, "case_id": appointment.case_id, "recipient": customer.phone_e164 if customer else None, "reason": reason}, dedupe_key=dedupe_key)
+    # Same origin rule as book(): only the chat node cancels as "assistant" (it
+    # confirms the cancellation in-channel); every other caller is the panel.
+    origin = "assistant" if actor == "assistant" else "panel"
+    publish_event(session, event_type="appointment.cancelled", entity_type="appointment", entity_id=appointment.id, payload={"customer_id": appointment.customer_id, "case_id": appointment.case_id, "recipient": customer.phone_e164 if customer else None, "reason": reason, "origin": origin}, dedupe_key=dedupe_key)
     cancel_stale_reminder_operations(
         session, appointment.id, reason="Appointment cancelled before reminder was sent"
     )

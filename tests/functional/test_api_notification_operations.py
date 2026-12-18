@@ -41,6 +41,40 @@ def test_notification_operations_and_retry_are_admin_only(client, make_user):
     assert retried.json()["operation"]["status"] == "pending"
 
 
+def test_notification_operations_expose_provider_status_and_error(client, make_user):
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        delivered = NotificationOperation(
+            recipient="+56911111111", channel="whatsapp", content="Visit reminder",
+            source_entity="appointment", source_id="1", idempotency_key="provider-api:1",
+            status="sent", attempts=1, next_attempt_at=now, delivered_at=now,
+            provider_status="delivered", provider_status_at=now,
+        )
+        failed = NotificationOperation(
+            recipient="+56911111111", channel="whatsapp", content="Visit reminder",
+            source_entity="appointment", source_id="2", idempotency_key="provider-api:2",
+            status="sent", attempts=1, next_attempt_at=now, delivered_at=now,
+            provider_status="failed", provider_error="131053: Media upload error",
+            provider_status_at=now,
+        )
+        session.add_all([delivered, failed])
+        session.commit()
+        delivered_id, failed_id = delivered.id, failed.id
+
+    make_user("provider-status-admin", "provider-status-pass", role="admin")
+    assert client.post(
+        "/panel/api/login",
+        json={"username": "provider-status-admin", "password": "provider-status-pass"},
+    ).status_code == 200
+    response = client.get("/panel/api/notification-operations")
+    assert response.status_code == 200
+    rows = {row["id"]: row for row in response.json()["operations"]}
+    assert rows[delivered_id]["provider_status"] == "delivered"
+    assert rows[delivered_id]["provider_error"] is None
+    assert rows[failed_id]["provider_status"] == "failed"
+    assert rows[failed_id]["provider_error"] == "131053: Media upload error"
+
+
 def test_notification_operations_pagination_and_stable_order(client, make_user):
     with SessionLocal() as session:
         for index in range(51):
