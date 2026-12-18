@@ -804,6 +804,8 @@ def test_customer_update_args_require_customer_id_and_a_profile_field():
 
 
 def test_customer_update_handler_writes_only_provided_fields_and_audits_changes(monkeypatch):
+    from app.chat.assistant.tools import registry
+
     customer = SimpleNamespace(
         id=7,
         name="Ana",
@@ -814,6 +816,7 @@ def test_customer_update_handler_writes_only_provided_fields_and_audits_changes(
         state="nuevo",
         consent_status=False,
         archived_at=None,
+        merged_into_customer_id=None,
     )
 
     class Session:
@@ -847,7 +850,13 @@ def test_customer_update_handler_writes_only_provided_fields_and_audits_changes(
     parsed = tool.args_model.model_validate(
         {"customer_id": 7, "name": "Ana Nueva", "comuna": None}
     )
-    result = tool.handler(Session(), parsed)
+    result = tool.handler(
+        Session(),
+        parsed,
+        execution_context={
+            "preconditions": {"customer": registry._customer_write_snapshot(customer)}
+        },
+    )
 
     assert updates == [{"name": "Ana Nueva", "comuna": None}]
     assert audits == [{
@@ -880,9 +889,18 @@ def test_customer_create_handler_maps_duplicate_phone_to_a_readable_error(monkey
     monkeypatch.setattr("app.chat.assistant.tools.registry.customers.create_customer", duplicate)
 
     with pytest.raises(ToolValidationError) as refused:
-        tool.handler(SimpleNamespace(), tool.args_model.model_validate({"phone": "+56911112222"}))
+        tool.handler(
+            SimpleNamespace(),
+            tool.args_model.model_validate({"phone": "+56911112222"}),
+            execution_context={
+                "preconditions": {
+                    "phone_e164": "+56911112222",
+                    "existing_customer_id": None,
+                }
+            },
+        )
 
-    assert "42" in str(refused.value)
+    assert str(refused.value) == "preconditions are no longer satisfied"
 
 
 @pytest.mark.parametrize(
@@ -923,9 +941,12 @@ def test_customer_lifecycle_args_are_strict_and_bounded():
 
 
 def test_customer_set_state_handler_delegates_and_returns_resulting_state(monkeypatch):
+    from app.chat.assistant.tools import registry
     from app.models import CustomerState
 
-    customer = SimpleNamespace(id=7, state="nuevo")
+    customer = SimpleNamespace(
+        id=7, state="nuevo", archived_at=None, merged_into_customer_id=None,
+    )
     calls = []
 
     class Session:
@@ -949,7 +970,16 @@ def test_customer_set_state_handler_delegates_and_returns_resulting_state(monkey
     parsed = tool.args_model.model_validate(
         {"customer_id": 7, "state": "contactado", "reason": "llamada"}
     )
-    result = tool.handler(Session(), parsed)
+    result = tool.handler(
+        Session(),
+        parsed,
+        execution_context={
+            "preconditions": {
+                "customer": registry._customer_state_snapshot(customer),
+                "unresolved_work": {"open_cases": False, "booked_visits": False},
+            }
+        },
+    )
 
     assert calls == [(7, CustomerState.CONTACTADO, "assistant", "llamada")]
     assert result == {"customer_id": 7, "state": "contactado"}
@@ -963,7 +993,11 @@ def test_customer_set_state_handler_delegates_and_returns_resulting_state(monkey
     ],
 )
 def test_customer_set_state_handler_preserves_service_error_message(monkeypatch, error):
-    customer = SimpleNamespace(id=7, state="nuevo")
+    from app.chat.assistant.tools import registry
+
+    customer = SimpleNamespace(
+        id=7, state="nuevo", archived_at=None, merged_into_customer_id=None,
+    )
     session = SimpleNamespace(get=lambda _model, _key: customer)
     service_customers = __import__("app.services.customers", fromlist=["InvalidStateTransition"])
     raised = (
@@ -983,7 +1017,16 @@ def test_customer_set_state_handler_preserves_service_error_message(monkeypatch,
         refuse,
     )
     with pytest.raises(ToolValidationError) as refused:
-        tool.handler(session, tool.args_model.model_validate({"customer_id": 7, "state": "finalizado"}))
+        tool.handler(
+            session,
+            tool.args_model.model_validate({"customer_id": 7, "state": "finalizado"}),
+            execution_context={
+                "preconditions": {
+                    "customer": registry._customer_state_snapshot(customer),
+                    "unresolved_work": {"open_cases": False, "booked_visits": False},
+                }
+            },
+        )
 
     assert str(refused.value) == str(raised)
 
@@ -1025,27 +1068,86 @@ def test_customer_archive_and_unarchive_handlers_delegate_and_return_archived_at
     monkeypatch.setattr("app.chat.assistant.tools.registry.customers.unarchive_customer", fake_unarchive)
 
     archive = get_tool("customers.archive")
-    archived = archive.handler(Session(), archive.args_model.model_validate({"customer_id": 7}))
+    archived = archive.handler(
+        Session(),
+        archive.args_model.model_validate({"customer_id": 7}),
+        execution_context={"preconditions": {"customer": {"id": 7, "archived_at": None}}},
+    )
     assert archived == {"customer_id": 7, "archived_at": archived_at.isoformat()}
 
     unarchive = get_tool("customers.unarchive")
-    restored = unarchive.handler(Session(), unarchive.args_model.model_validate({"customer_id": 7}))
+    restored = unarchive.handler(
+        Session(),
+        unarchive.args_model.model_validate({"customer_id": 7}),
+        execution_context={
+            "preconditions": {
+                "customer": {"id": 7, "archived_at": archived_at.isoformat()}
+            }
+        },
+    )
     assert restored == {"customer_id": 7, "archived_at": None}
     assert calls == [("archive", "assistant"), ("unarchive", "assistant")]
 
 
 def test_customer_lifecycle_handlers_report_missing_customer(monkeypatch):
     session = SimpleNamespace(get=lambda _model, _key: None)
-    for tool_name, payload in (
-        ("customers.set_state", {"customer_id": 999, "state": "contactado"}),
-        ("customers.archive", {"customer_id": 999}),
-        ("customers.unarchive", {"customer_id": 999}),
-        ("customers.merge_preview", {"customer_id": 999, "other_customer_id": 1000}),
-        ("customers.merge", {"customer_id": 999, "other_customer_id": 1000}),
+    preview_tool = get_tool("customers.merge_preview")
+    with pytest.raises(ToolValidationError, match="^customer not found$"):
+        preview_tool.handler(
+            session,
+            preview_tool.args_model.model_validate(
+                {"customer_id": 999, "other_customer_id": 1000}
+            ),
+        )
+
+    def write_snapshot(customer_id):
+        return {
+            "id": customer_id,
+            "phone_e164": f"+5690000000{customer_id}",
+            "name": "Nadie",
+            "email": None,
+            "comuna": None,
+            "address": None,
+            "state": "nuevo",
+            "archived_at": None,
+            "merged_into_customer_id": None,
+        }
+
+    for tool_name, payload, context in (
+        (
+            "customers.set_state",
+            {"customer_id": 999, "state": "contactado"},
+            {"preconditions": {
+                "customer": {
+                    "id": 999, "state": "nuevo", "archived_at": None,
+                    "merged_into_customer_id": None,
+                },
+                "unresolved_work": {"open_cases": False, "booked_visits": False},
+            }},
+        ),
+        (
+            "customers.archive",
+            {"customer_id": 999},
+            {"preconditions": {"customer": {"id": 999, "archived_at": None}}},
+        ),
+        (
+            "customers.unarchive",
+            {"customer_id": 999},
+            {"preconditions": {"customer": {"id": 999, "archived_at": None}}},
+        ),
+        (
+            "customers.merge",
+            {"customer_id": 999, "other_customer_id": 1000},
+            {"preconditions": {
+                "first": write_snapshot(999),
+                "second": write_snapshot(1000),
+                "resolution": {"survivor_id": 999, "loser_id": 1000},
+            }},
+        ),
     ):
         tool = get_tool(tool_name)
-        with pytest.raises(ToolValidationError, match="^customer not found$"):
-            tool.handler(session, tool.args_model.model_validate(payload))
+        with pytest.raises(ToolValidationError, match="^preconditions are no longer satisfied$"):
+            tool.handler(session, tool.args_model.model_validate(payload), execution_context=context)
 
 
 def test_customer_archive_handlers_preserve_service_errors(monkeypatch):
@@ -1062,7 +1164,13 @@ def test_customer_archive_handlers_preserve_service_errors(monkeypatch):
 
         monkeypatch.setattr(f"app.chat.assistant.tools.registry.customers.{attr}", refuse)
         with pytest.raises(ToolValidationError, match="^service refused$"):
-            tool.handler(session, tool.args_model.model_validate({"customer_id": 7}))
+            tool.handler(
+                session,
+                tool.args_model.model_validate({"customer_id": 7}),
+                execution_context={
+                    "preconditions": {"customer": {"id": 7, "archived_at": None}}
+                },
+            )
 
 
 def test_customer_merge_preview_is_typed_read_only_default_tool():
@@ -1142,8 +1250,16 @@ def test_customer_merge_preview_handler_delegates_and_returns_service_dict(monke
 
 
 def test_customer_merge_handler_previews_then_merges_and_returns_projection_and_moved(monkeypatch):
-    first = SimpleNamespace(id=7)
-    second = SimpleNamespace(id=8)
+    from app.chat.assistant.tools import registry
+
+    first = SimpleNamespace(
+        id=7, phone_e164="+56911111111", name="Ana", email=None, comuna=None,
+        address=None, state="nuevo", archived_at=None, merged_into_customer_id=None,
+    )
+    second = SimpleNamespace(
+        id=8, phone_e164="+56922222222", name="Otra", email=None, comuna=None,
+        address=None, state="nuevo", archived_at=None, merged_into_customer_id=None,
+    )
     survivor = SimpleNamespace(
         id=7,
         name="Ana",
@@ -1178,8 +1294,8 @@ def test_customer_merge_handler_previews_then_merges_and_returns_projection_and_
             "scalar_conflicts": [],
         }
 
-    def fake_merge(_session, a, b, *, actor):
-        calls.append(("merge", a, b, actor))
+    def fake_merge(_session, a, b, *, actor, expected_survivor_id=None):
+        calls.append(("merge", a, b, actor, expected_survivor_id))
         return survivor
 
     monkeypatch.setattr(
@@ -1190,10 +1306,21 @@ def test_customer_merge_handler_previews_then_merges_and_returns_projection_and_
     )
     tool = get_tool("customers.merge")
     result = tool.handler(
-        session, tool.args_model.model_validate({"customer_id": 7, "other_customer_id": 8})
+        session,
+        tool.args_model.model_validate({"customer_id": 7, "other_customer_id": 8}),
+        execution_context={
+            "preconditions": {
+                "first": registry._customer_write_snapshot(first),
+                "second": registry._customer_write_snapshot(second),
+                "resolution": {"survivor_id": 7, "loser_id": 8},
+            }
+        },
     )
 
-    assert calls == [("preview", first, second), ("merge", first, second, "assistant")]
+    assert calls == [
+        ("preview", first, second),
+        ("merge", first, second, "assistant", 7),
+    ]
     assert result == {
         "survivor": {
             "id": 7,
@@ -1211,8 +1338,16 @@ def test_customer_merge_handler_previews_then_merges_and_returns_projection_and_
 
 
 def test_customer_merge_handlers_preserve_service_error_message(monkeypatch):
-    first = SimpleNamespace(id=7)
-    second = SimpleNamespace(id=8)
+    from app.chat.assistant.tools import registry
+
+    first = SimpleNamespace(
+        id=7, phone_e164="+56911111111", name="Ana", email=None, comuna=None,
+        address=None, state="nuevo", archived_at=None, merged_into_customer_id=None,
+    )
+    second = SimpleNamespace(
+        id=8, phone_e164="+56922222222", name="Otra", email=None, comuna=None,
+        address=None, state="nuevo", archived_at=None, merged_into_customer_id=None,
+    )
     session = SimpleNamespace(get=lambda _model, key: first if key == 7 else second)
 
     preview_tool = get_tool("customers.merge_preview")
@@ -1252,6 +1387,13 @@ def test_customer_merge_handlers_preserve_service_error_message(monkeypatch):
         merge_tool.handler(
             session,
             merge_tool.args_model.model_validate({"customer_id": 7, "other_customer_id": 8}),
+            execution_context={
+                "preconditions": {
+                    "first": registry._customer_write_snapshot(first),
+                    "second": registry._customer_write_snapshot(second),
+                    "resolution": {"survivor_id": 7, "loser_id": 8},
+                }
+            },
         )
 
 

@@ -43,6 +43,11 @@ use the exact argument shape the catalog gives you.
   `{"survivor": <customer projection>, "moved": <moved dict>}` and audits `customer.merged`.
   Refuse the tool if either customer is missing, the pair is the same customer, or one is
   already a tombstone.
+- Approved customer writes capture server-side preconditions at issuance and revalidate them
+  under row locks before any mutation or audit. A missing/malformed snapshot is refused with
+  `approval preconditions are required`; if the customer, phone availability, state or open
+  work, archive state, or approved merge resolution changed in the meantime, the write is
+  refused as stale (`preconditions are no longer satisfied`) with no effects and no audit.
 - `cases.create` creates a manual open case for an existing `customer_id` with a required
   non-empty `service` (max 100) and optional `summary` (max 6000). It has no conversation, records
   the customer's latest prior case as `origin_case_id`, recalculates the customer state and

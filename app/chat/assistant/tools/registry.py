@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, RootModel, StrictInt, field_validator, model_validator
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from app.models import AssistantAttachment, Customer, CustomerState, InternalChatThread, KbVisibility, MemoryVisibility, User, UserRole
 from app.chat.assistant.approval import (
     EXECUTION_CONTEXT_PROVIDERS,
@@ -968,32 +968,237 @@ def _customer_projection(customer) -> dict:
 
 
 _CUSTOMER_PROFILE_FIELDS = ("name", "email", "comuna", "address")
+_CUSTOMER_WRITE_SNAPSHOT_FIELDS = (
+    "id", "phone_e164", "name", "email", "comuna", "address",
+    "state", "archived_at", "merged_into_customer_id",
+)
+_CUSTOMER_STATE_SNAPSHOT_FIELDS = (
+    "id", "state", "archived_at", "merged_into_customer_id",
+)
+_CUSTOMER_ARCHIVE_SNAPSHOT_FIELDS = ("id", "archived_at")
+_CUSTOMER_RESOLUTION_FIELDS = ("survivor_id", "loser_id")
 
 
-def _create_customer(session, args: CustomerCreateArgs):
+def _customer_state_value(customer):
+    state = getattr(customer, "state", None)
+    return state.value if isinstance(state, Enum) else state
+
+
+def _customer_write_snapshot(customer) -> dict:
+    return {
+        "id": customer.id,
+        "phone_e164": customer.phone_e164,
+        "name": customer.name,
+        "email": customer.email,
+        "comuna": customer.comuna,
+        "address": customer.address,
+        "state": _customer_state_value(customer),
+        "archived_at": _iso(customer.archived_at),
+        "merged_into_customer_id": customer.merged_into_customer_id,
+    }
+
+
+def _customer_state_snapshot(customer) -> dict:
+    return {
+        "id": customer.id,
+        "state": _customer_state_value(customer),
+        "archived_at": _iso(customer.archived_at),
+        "merged_into_customer_id": customer.merged_into_customer_id,
+    }
+
+
+def _customer_archive_snapshot(customer) -> dict:
+    return {"id": customer.id, "archived_at": _iso(customer.archived_at)}
+
+
+def _valid_customer_write_snapshot(snapshot) -> bool:
+    if not isinstance(snapshot, dict) or set(snapshot) != set(_CUSTOMER_WRITE_SNAPSHOT_FIELDS):
+        return False
+    if type(snapshot["id"]) is not int or not isinstance(snapshot["phone_e164"], str):
+        return False
+    if not isinstance(snapshot["state"], str):
+        return False
+    for field in _CUSTOMER_PROFILE_FIELDS:
+        if snapshot[field] is not None and not isinstance(snapshot[field], str):
+            return False
+    if snapshot["archived_at"] is not None and not isinstance(snapshot["archived_at"], str):
+        return False
+    merged = snapshot["merged_into_customer_id"]
+    return merged is None or type(merged) is int
+
+
+def _valid_customer_state_snapshot(snapshot) -> bool:
+    if not isinstance(snapshot, dict) or set(snapshot) != set(_CUSTOMER_STATE_SNAPSHOT_FIELDS):
+        return False
+    if type(snapshot["id"]) is not int or not isinstance(snapshot["state"], str):
+        return False
+    if snapshot["archived_at"] is not None and not isinstance(snapshot["archived_at"], str):
+        return False
+    merged = snapshot["merged_into_customer_id"]
+    return merged is None or type(merged) is int
+
+
+def _valid_customer_archive_snapshot(snapshot) -> bool:
+    if not isinstance(snapshot, dict) or set(snapshot) != set(_CUSTOMER_ARCHIVE_SNAPSHOT_FIELDS):
+        return False
+    return type(snapshot["id"]) is int and (
+        snapshot["archived_at"] is None or isinstance(snapshot["archived_at"], str)
+    )
+
+
+def _execution_preconditions(execution_context):
+    if not isinstance(execution_context, dict):
+        return None
+    preconditions = execution_context.get("preconditions")
+    return preconditions if isinstance(preconditions, dict) else None
+
+
+def _approved_customers_create_snapshot(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not isinstance(preconditions, dict) or set(preconditions) != {
+        "phone_e164", "existing_customer_id"
+    }:
+        raise ToolValidationError("approval preconditions are required")
+    phone = preconditions.get("phone_e164")
+    if (
+        not isinstance(phone, str)
+        or not phone.strip()
+        or preconditions.get("existing_customer_id") is not None
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _approved_customers_update_snapshot(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    snapshot = preconditions.get("customer") if isinstance(preconditions, dict) else None
+    if (
+        not isinstance(preconditions, dict)
+        or set(preconditions) != {"customer"}
+        or not _valid_customer_write_snapshot(snapshot)
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return snapshot
+
+
+def _approved_customers_set_state_snapshot(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not isinstance(preconditions, dict) or set(preconditions) != {
+        "customer", "unresolved_work"
+    }:
+        raise ToolValidationError("approval preconditions are required")
+    customer = preconditions.get("customer")
+    work = preconditions.get("unresolved_work")
+    if (
+        not _valid_customer_state_snapshot(customer)
+        or not isinstance(work, dict)
+        or set(work) != {"open_cases", "booked_visits"}
+        or type(work.get("open_cases")) is not bool
+        or type(work.get("booked_visits")) is not bool
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _approved_customers_archive_snapshot(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    snapshot = preconditions.get("customer") if isinstance(preconditions, dict) else None
+    if (
+        not isinstance(preconditions, dict)
+        or set(preconditions) != {"customer"}
+        or not _valid_customer_archive_snapshot(snapshot)
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return snapshot
+
+
+def _approved_customers_merge_snapshot(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not isinstance(preconditions, dict) or set(preconditions) != {
+        "first", "second", "resolution"
+    }:
+        raise ToolValidationError("approval preconditions are required")
+    first = preconditions.get("first")
+    second = preconditions.get("second")
+    resolution = preconditions.get("resolution")
+    if (
+        not _valid_customer_write_snapshot(first)
+        or not _valid_customer_write_snapshot(second)
+        or not isinstance(resolution, dict)
+        or set(resolution) != set(_CUSTOMER_RESOLUTION_FIELDS)
+        or type(resolution.get("survivor_id")) is not int
+        or type(resolution.get("loser_id")) is not int
+        or resolution["survivor_id"] == resolution["loser_id"]
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _lock_customer_for_write(session, customer_id: int):
+    if callable(getattr(session, "scalar", None)):
+        return customers.lock_customer(session, customer_id)
+    return session.get(Customer, customer_id)
+
+
+def _lock_customers_for_write(session, first_id: int, second_id: int):
+    if callable(getattr(session, "scalar", None)):
+        locked = customers.lock_customers(session, (first_id, second_id))
+        return locked.get(first_id), locked.get(second_id)
+    return session.get(Customer, first_id), session.get(Customer, second_id)
+
+
+def _customer_id_by_phone_for_write(session, phone_e164: str):
+    if not callable(getattr(session, "scalar", None)):
+        return None
+    from sqlalchemy import select
+
+    return session.scalar(
+        select(Customer.id)
+        .where(Customer.phone_e164 == phone_e164)
+        .with_for_update()
+    )
+
+
+def _customer_unresolved_work_for_write(session, customer_id: int) -> dict:
+    if not callable(getattr(session, "scalar", None)):
+        return {"open_cases": False, "booked_visits": False}
+    return customers.customer_unresolved_work(session, customer_id)
+
+
+def _create_customer(session, args: CustomerCreateArgs, *, actor=None, execution_context=None):
+    approved = _approved_customers_create_snapshot(execution_context)
+    phone_e164 = customers.normalize_phone_e164(args.phone)
+    if not phone_e164:
+        raise ToolValidationError("phone cannot be normalized to E.164")
+    if phone_e164 != approved["phone_e164"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    if _customer_id_by_phone_for_write(session, phone_e164) is not None:
+        raise ToolValidationError("preconditions are no longer satisfied")
     try:
-        customer = customers.create_customer(
-            session,
-            args.phone,
-            name=args.name,
-            email=args.email,
-            comuna=args.comuna,
-            address=args.address,
-            actor="assistant",
-        )
-    except customers.PhoneAlreadyExists as exc:
-        raise ToolValidationError(f"phone already belongs to customer {exc.customer_id}") from exc
+        with _handler_savepoint(session):
+            customer = customers.create_customer(
+                session,
+                args.phone,
+                name=args.name,
+                email=args.email,
+                comuna=args.comuna,
+                address=args.address,
+                actor="assistant",
+            )
+    except (customers.PhoneAlreadyExists, IntegrityError) as exc:
+        raise ToolValidationError("preconditions are no longer satisfied") from exc
     except ValueError as exc:
         raise ToolValidationError(str(exc)) from exc
     return _customer_projection(customer)
 
 
-def _update_customer(session, args: CustomerUpdateArgs):
+def _update_customer(session, args: CustomerUpdateArgs, *, actor=None, execution_context=None):
     from app.services.audit import record_audit
 
-    customer = session.get(customers.Customer, args.customer_id)
-    if customer is None:
-        raise ToolValidationError("customer not found")
+    approved = _approved_customers_update_snapshot(execution_context)
+    customer = _lock_customer_for_write(session, args.customer_id)
+    if customer is None or _customer_write_snapshot(customer) != approved:
+        raise ToolValidationError("preconditions are no longer satisfied")
     provided = args.model_fields_set
     changes = {
         field: getattr(args, field)
@@ -1032,8 +1237,13 @@ def _customer_or_validation_error(session, customer_id: int):
     return customer
 
 
-def _set_customer_state(session, args: CustomerSetStateArgs):
-    customer = _customer_or_validation_error(session, args.customer_id)
+def _set_customer_state(session, args: CustomerSetStateArgs, *, actor=None, execution_context=None):
+    approved = _approved_customers_set_state_snapshot(execution_context)
+    customer = _lock_customer_for_write(session, args.customer_id)
+    if customer is None or _customer_state_snapshot(customer) != approved["customer"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    if _customer_unresolved_work_for_write(session, customer.id) != approved["unresolved_work"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
     try:
         customers.set_customer_state(
             session,
@@ -1053,8 +1263,11 @@ def _set_customer_state(session, args: CustomerSetStateArgs):
     }
 
 
-def _archive_customer(session, args: CustomerIdArgs):
-    customer = _customer_or_validation_error(session, args.customer_id)
+def _archive_customer(session, args: CustomerIdArgs, *, actor=None, execution_context=None):
+    approved = _approved_customers_archive_snapshot(execution_context)
+    customer = _lock_customer_for_write(session, args.customer_id)
+    if customer is None or _customer_archive_snapshot(customer) != approved:
+        raise ToolValidationError("preconditions are no longer satisfied")
     try:
         customers.archive_customer(session, customer, actor="assistant")
     except ValueError as exc:
@@ -1064,8 +1277,11 @@ def _archive_customer(session, args: CustomerIdArgs):
     return {"customer_id": customer.id, "archived_at": _customer_projection(customer)["archived_at"]}
 
 
-def _unarchive_customer(session, args: CustomerIdArgs):
-    customer = _customer_or_validation_error(session, args.customer_id)
+def _unarchive_customer(session, args: CustomerIdArgs, *, actor=None, execution_context=None):
+    approved = _approved_customers_archive_snapshot(execution_context)
+    customer = _lock_customer_for_write(session, args.customer_id)
+    if customer is None or _customer_archive_snapshot(customer) != approved:
+        raise ToolValidationError("preconditions are no longer satisfied")
     try:
         customers.unarchive_customer(session, customer, actor="assistant")
     except ValueError as exc:
@@ -1084,12 +1300,40 @@ def _merge_preview_customer(session, args: CustomerMergeArgs):
         raise ToolValidationError(str(exc)) from exc
 
 
-def _merge_customer(session, args: CustomerMergeArgs):
-    first = _customer_or_validation_error(session, args.customer_id)
-    second = _customer_or_validation_error(session, args.other_customer_id)
+def _merge_customer(session, args: CustomerMergeArgs, *, actor=None, execution_context=None):
+    approved = _approved_customers_merge_snapshot(execution_context)
+    resolution = approved["resolution"]
+    if (
+        approved["first"]["id"] != args.customer_id
+        or approved["second"]["id"] != args.other_customer_id
+        or {resolution["survivor_id"], resolution["loser_id"]}
+        != {args.customer_id, args.other_customer_id}
+    ):
+        raise ToolValidationError("preconditions are no longer satisfied")
+    first, second = _lock_customers_for_write(session, args.customer_id, args.other_customer_id)
+    if first is None or second is None:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    if (
+        _customer_write_snapshot(first) != approved["first"]
+        or _customer_write_snapshot(second) != approved["second"]
+    ):
+        raise ToolValidationError("preconditions are no longer satisfied")
     try:
         preview = customers.preview_customer_merge(session, first, second)
-        survivor = customers.merge_customers(session, first, second, actor="assistant")
+        if (
+            preview["survivor_id"] != resolution["survivor_id"]
+            or preview["loser_id"] != resolution["loser_id"]
+        ):
+            raise ToolValidationError("preconditions are no longer satisfied")
+        survivor = customers.merge_customers(
+            session,
+            first,
+            second,
+            actor="assistant",
+            expected_survivor_id=resolution["survivor_id"],
+        )
+    except ToolValidationError:
+        raise
     except ValueError as exc:
         raise ToolValidationError(str(exc)) from exc
     if hasattr(session, "flush"):
@@ -2016,6 +2260,135 @@ def _conversations_retry_message_context(session, arguments, *, actor=None, scop
             "message_id": message.id,
         },
         "recipient": {"phone": conversation.wa_phone},
+    }
+
+
+def _provider_customer(session, customer_id):
+    if type(customer_id) is not int or customer_id <= 0:
+        raise ToolValidationError("customer not found")
+    customer = session.get(Customer, customer_id)
+    if customer is None:
+        raise ToolValidationError("customer not found")
+    return customer
+
+
+def _customers_create_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    from sqlalchemy import select
+
+    phone_e164 = customers.normalize_phone_e164(arguments.get("phone") or "")
+    if not phone_e164:
+        raise ToolValidationError("phone cannot be normalized to E.164")
+    existing_id = session.scalar(
+        select(Customer.id).where(Customer.phone_e164 == phone_e164)
+    )
+    if existing_id is not None:
+        raise ToolValidationError(f"phone already belongs to customer {existing_id}")
+    return {
+        "preconditions": {"phone_e164": phone_e164, "existing_customer_id": None},
+        "effects": {"entity": "customer", "operation": "create"},
+        "recipient": None,
+    }
+
+
+def _customers_update_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    customer = _provider_customer(session, arguments.get("customer_id"))
+    fields = []
+    for field in _CUSTOMER_PROFILE_FIELDS:
+        value = arguments.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ToolValidationError("profile fields cannot be empty")
+        fields.append(field)
+    return {
+        "preconditions": {"customer": _customer_write_snapshot(customer)},
+        "effects": {
+            "entity": "customer",
+            "operation": "update",
+            "fields": sorted(fields),
+        },
+        "recipient": None,
+    }
+
+
+def _customers_set_state_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    customer = _provider_customer(session, arguments.get("customer_id"))
+    try:
+        target = CustomerState(arguments.get("state"))
+        customers.validate_customer_transition(
+            session, customer, target, reason=arguments.get("reason")
+        )
+    except (customers.InvalidStateTransition, ValueError) as exc:
+        raise ToolValidationError(str(exc)) from exc
+    work = customers.customer_unresolved_work(session, customer.id)
+    return {
+        "preconditions": {
+            "customer": _customer_state_snapshot(customer),
+            "unresolved_work": work,
+        },
+        "effects": {
+            "entity": "customer",
+            "operation": "set_state",
+            "from_state": _customer_state_value(customer),
+            "to_state": target.value,
+        },
+        "recipient": None,
+    }
+
+
+def _customers_archive_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    customer = _provider_customer(session, arguments.get("customer_id"))
+    return {
+        "preconditions": {"customer": _customer_archive_snapshot(customer)},
+        "effects": {"entity": "customer", "operation": "archive"},
+        "recipient": None,
+    }
+
+
+def _customers_unarchive_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    customer = _provider_customer(session, arguments.get("customer_id"))
+    return {
+        "preconditions": {"customer": _customer_archive_snapshot(customer)},
+        "effects": {"entity": "customer", "operation": "unarchive"},
+        "recipient": None,
+    }
+
+
+def _customers_merge_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    first = _provider_customer(session, arguments.get("customer_id"))
+    second = _provider_customer(session, arguments.get("other_customer_id"))
+    try:
+        preview = customers.preview_customer_merge(session, first, second)
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    resolution = {
+        "survivor_id": preview["survivor_id"],
+        "loser_id": preview["loser_id"],
+    }
+    return {
+        "preconditions": {
+            "first": _customer_write_snapshot(first),
+            "second": _customer_write_snapshot(second),
+            "resolution": resolution,
+        },
+        "effects": {
+            "entity": "customer",
+            "operation": "merge",
+            **resolution,
+        },
+        "recipient": None,
     }
 
 
@@ -3808,4 +4181,10 @@ EXECUTION_CONTEXT_PROVIDERS.update({
     "cases.unarchive": _cases_unarchive_context,
     "cases.ack": _cases_ack_context,
     "cases.start_evaluation": _cases_start_evaluation_context,
+    "customers.create": _customers_create_context,
+    "customers.update": _customers_update_context,
+    "customers.set_state": _customers_set_state_context,
+    "customers.archive": _customers_archive_context,
+    "customers.unarchive": _customers_unarchive_context,
+    "customers.merge": _customers_merge_context,
 })
