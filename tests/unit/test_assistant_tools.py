@@ -31,12 +31,103 @@ from app.chat.assistant.tools.registry import (
     tool_schemas,
 )
 from app.services.prompts import load_assistant_config
-from app.chat.assistant.approval import consume_approval, issue_approval, validate_execution
+from app.chat.assistant.approval import (
+    EXECUTION_CONTEXT_PROVIDERS,
+    consume_approval,
+    execution_context_inputs,
+    issue_approval,
+    validate_execution,
+)
+from app.chat.assistant.tools import registry as registry_module
 from app.services.projects import ProjectCandidate, ProjectResult
 from app.services import tukulpan as memory
 from app.chat.assistant.tools.search import BraveSearch, DuckDuckGoSearch, SearchFailure
 import httpx
 import respx
+
+
+def _unit_t3_preconditions(tool, arguments):
+    if tool == "project.create":
+        return {
+            "slug": registry_module.projects.normalize_slug(arguments["slug"]),
+            "name": arguments["name"].strip(),
+            "purpose": registry_module.projects.normalize(arguments["purpose"]),
+            "slug_conflict": None,
+            "purpose_conflict": None,
+            "semantic_candidates": [],
+        }
+    if tool == "project.rename":
+        return {
+            "project": {
+                "id": 1,
+                "slug": registry_module.projects.normalize_slug(arguments["project"]),
+                "name": "Gas",
+                "status": "active",
+            },
+            "target_alias": registry_module.projects.normalize(arguments["name"].strip()),
+            "project_conflict": None,
+            "alias_conflict": None,
+        }
+    if tool == "project.archive":
+        return {
+            "project": {
+                "id": 1,
+                "slug": registry_module.projects.normalize_slug(arguments["project"]),
+                "name": "Gas",
+                "status": "active",
+            }
+        }
+    if tool == "project.merge":
+        source = registry_module.projects.normalize_slug(arguments["source"])
+        target = registry_module.projects.normalize_slug(arguments["target"])
+        return {
+            "source": {"id": 1, "slug": source, "name": "Source", "status": "active"},
+            "target": {"id": 2, "slug": target, "name": "Target", "status": "active"},
+            "aliases": {"source": [], "target": []},
+            "alias_conflict": None,
+            "memory_conflicts": [],
+            "memory_collisions": [],
+            "resolution": {
+                "source_slug": source,
+                "target_slug": target,
+                "source_status": "archived",
+                "target_alias": source,
+            },
+        }
+    if tool == "automation.create_rule":
+        recipe = registry_module.recipes.get_recipe(arguments["recipe_id"])
+        if recipe is None:
+            raise ToolValidationError("unknown recipe")
+        return {
+            "recipe_id": arguments["recipe_id"],
+            "parameters": recipe.validate_parameters(arguments.get("parameters") or {}),
+            "active_installation_id": None,
+            "latest_installation_id": None,
+        }
+    raise AssertionError(tool)
+
+
+def _install_unit_t3_provider(monkeypatch, tool):
+    def provider(_session, arguments, *, actor=None, scope=None):
+        return {
+            "preconditions": _unit_t3_preconditions(tool, arguments),
+            "effects": {"entity": "unit"},
+            "recipient": None,
+        }
+
+    monkeypatch.setitem(EXECUTION_CONTEXT_PROVIDERS, tool, provider)
+
+
+def _unit_context(monkeypatch, tool, arguments):
+    _install_unit_t3_provider(monkeypatch, tool)
+    return execution_context_inputs(
+        SimpleNamespace(), tool, arguments, actor_role="admin", scope={}
+    )
+
+
+def _issue_unit_approval(monkeypatch, plan):
+    context = _unit_context(monkeypatch, plan["tool"], plan["arguments"])
+    return issue_approval(plan, context=context)
 
 
 def test_registry_exposes_typed_bounded_tools():
@@ -1776,7 +1867,7 @@ def test_approved_project_create_reuses_candidate(monkeypatch):
         {"slug": "gas-new", "name": "Gas", "purpose": "gas service"},
         {"selected_slug": "gas"},
     )
-    approval = issue_approval(plan)
+    approval = _issue_unit_approval(monkeypatch, plan)
     assert consume_approval(approval, approval["token"]) is True
 
     result = execute_tool(SimpleNamespace(), "project.create", plan["arguments"], approval=approval, owner_id=1, role="admin")
@@ -1798,7 +1889,7 @@ def test_approved_project_create_creates_distinct_project(monkeypatch):
         {"slug": "gas-new", "name": "Gas New", "purpose": "gas service"},
         {"create_distinct": True},
     )
-    approval = issue_approval(plan)
+    approval = _issue_unit_approval(monkeypatch, plan)
     assert consume_approval(approval, approval["token"]) is True
 
     result = execute_tool(SimpleNamespace(), "project.create", plan["arguments"], approval=approval, owner_id=1, role="admin")
@@ -1846,7 +1937,7 @@ def test_project_mutation_requires_consumed_exact_non_expired_approval(monkeypat
     )
     arguments = {"project": "gas", "name": "Gas Service"}
     plan = {"tool": "project.rename", "arguments": arguments}
-    approval = issue_approval(plan)
+    approval = _issue_unit_approval(monkeypatch, plan)
 
     with pytest.raises(ToolValidationError):
         execute_tool(SimpleNamespace(), "project.rename", arguments, approval=approval, owner_id=1, role="admin")
@@ -1889,13 +1980,13 @@ def test_write_requires_consumed_exact_approval(monkeypatch):
     assert called == []
 
 
-def _approved_project(tool, arguments, decision=None):
+def _approved_project(monkeypatch, tool, arguments, decision=None):
     plan = {"tool": tool, "arguments": arguments}
     if tool == "project.create":
         plan["project_payload"] = {
             "operation": "create", "arguments": arguments, "decision": decision,
         }
-    approval = issue_approval(plan)
+    approval = _issue_unit_approval(monkeypatch, plan)
     assert consume_approval(approval, approval["token"]) is True
     assert validate_execution(plan, approval) is True
     return approval
@@ -1909,7 +2000,7 @@ def test_project_create_uses_approved_decision_and_real_execute_path(monkeypatch
         lambda *args, **kwargs: called.append(kwargs.get("_approval")) or created,
     )
     arguments = {"slug": "gas-new", "name": "Gas New", "purpose": "gas service"}
-    approval = _approved_project("project.create", arguments, {"create_distinct": True})
+    approval = _approved_project(monkeypatch, "project.create", arguments, {"create_distinct": True})
 
     result = execute_tool(
         SimpleNamespace(), "project.create", arguments, approval=approval, owner_id=1, role="admin"
@@ -1929,7 +2020,7 @@ def test_project_create_rejects_missing_or_invalid_approved_decision_without_mut
         lambda *args, **kwargs: called.append(True),
     )
     arguments = {"slug": "gas-new", "name": "Gas New", "purpose": "gas service"}
-    approval = _approved_project("project.create", arguments, decision)
+    approval = _approved_project(monkeypatch, "project.create", arguments, decision)
 
     with pytest.raises(ToolValidationError, match="decision"):
         execute_tool(SimpleNamespace(), "project.create", arguments, approval=approval, owner_id=1, role="admin")
@@ -1950,7 +2041,7 @@ def test_approved_project_mutations_use_real_execute_path(monkeypatch, tool, arg
         f"app.chat.assistant.tools.registry.projects.{tool.removeprefix('project.')}",
         lambda *args, **kwargs: called.append(True) or SimpleNamespace(slug="gas"),
     )
-    approval = _approved_project(tool, arguments)
+    approval = _approved_project(monkeypatch, tool, arguments)
 
     result = execute_tool(SimpleNamespace(), tool, arguments, approval=approval, owner_id=1, role="admin")
 
@@ -1966,7 +2057,7 @@ def test_project_approval_tampering_is_rejected_before_mutation(monkeypatch, fie
         lambda *args, **kwargs: called.append(True),
     )
     arguments = {"project": "gas", "name": "Gas Service"}
-    approval = _approved_project("project.rename", arguments)
+    approval = _approved_project(monkeypatch, "project.rename", arguments)
     approval[field] = value
 
     with pytest.raises(ToolValidationError):
@@ -1996,7 +2087,7 @@ def test_project_create_requires_exact_decision_payload(monkeypatch):
         lambda *args, **kwargs: called.append(True),
     )
     args = {"slug": "s", "name": "N", "purpose": "P"}
-    approval = issue_approval({
+    approval = _issue_unit_approval(monkeypatch, {
         "tool": "project.create",
         "arguments": args,
         "project_payload": {"operation": "create", "arguments": args, "decision": {"create_distinct": True}},
@@ -2005,7 +2096,11 @@ def test_project_create_requires_exact_decision_payload(monkeypatch):
     execute_tool(SimpleNamespace(), "project.create", args, approval=approval, owner_id=1, role="admin")
     assert called == [True]
 
-    bad = issue_approval({"tool": "project.create", "arguments": args, "project_payload": {"operation": "create", "arguments": args, "decision": {"unexpected": True}}})
+    bad = _issue_unit_approval(monkeypatch, {
+        "tool": "project.create",
+        "arguments": args,
+        "project_payload": {"operation": "create", "arguments": args, "decision": {"unexpected": True}},
+    })
     assert consume_approval(bad, bad["token"])
     with pytest.raises(ToolValidationError, match="decision"):
         execute_tool(SimpleNamespace(), "project.create", args, approval=bad, owner_id=1, role="admin")
@@ -2018,7 +2113,7 @@ def test_write_handler_failure_is_preserved_as_error_evidence(monkeypatch):
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("database unavailable")),
     )
     args = {"recipe_id": "appointment_confirmation", "parameters": {"channel": "whatsapp"}}
-    approval = issue_approval({"tool": "automation.create_rule", "arguments": args})
+    approval = _issue_unit_approval(monkeypatch, {"tool": "automation.create_rule", "arguments": args})
     assert consume_approval(approval, approval["token"])
     result = execute_tool(SimpleNamespace(), "automation.create_rule", args, approval=approval, role="admin")
     assert result["status"] == "error"
@@ -2026,7 +2121,7 @@ def test_write_handler_failure_is_preserved_as_error_evidence(monkeypatch):
 
 
 def test_handler_database_error_rolls_back_savepoint_and_hides_driver_text(monkeypatch):
-    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.exc import SQLAlchemyError
 
     class Savepoint:
         def __init__(self):
@@ -2045,16 +2140,16 @@ def test_handler_database_error_rolls_back_savepoint_and_hides_driver_text(monke
     monkeypatch.setattr(
         "app.chat.assistant.tools.registry.automation_installations.install",
         lambda *args, **kwargs: (_ for _ in ()).throw(
-            IntegrityError("INSERT INTO projects ...", {}, Exception(driver_text))
+            SQLAlchemyError("INSERT INTO projects ... " + driver_text)
         ),
     )
     args = {"recipe_id": "appointment_confirmation", "parameters": {"channel": "whatsapp"}}
-    approval = issue_approval({"tool": "automation.create_rule", "arguments": args})
+    approval = _issue_unit_approval(monkeypatch, {"tool": "automation.create_rule", "arguments": args})
     assert consume_approval(approval, approval["token"])
 
     result = execute_tool(session, "automation.create_rule", args, approval=approval, role="admin")
 
-    assert savepoint.exited_with is IntegrityError
+    assert savepoint.exited_with is SQLAlchemyError
     assert result["status"] == "error"
     assert result["error"] == "database operation failed; no changes were applied"
     assert result["evidence"]["reason"] == result["error"]
@@ -2075,7 +2170,7 @@ def test_approved_recipe_install_configures_inactive_through_installer(monkeypat
         lambda row: {"id": row.id, "enabled": False, "activated_at": None},
     )
     arguments = {"recipe_id": "appointment_confirmation", "parameters": {"channel": "whatsapp"}}
-    approval = issue_approval({"tool": "automation.create_rule", "arguments": arguments})
+    approval = _issue_unit_approval(monkeypatch, {"tool": "automation.create_rule", "arguments": arguments})
     assert consume_approval(approval, approval["token"])
 
     result = execute_tool(session, "automation.create_rule", arguments, approval=approval, role="admin")
@@ -2086,18 +2181,32 @@ def test_approved_recipe_install_configures_inactive_through_installer(monkeypat
 
 
 def test_unknown_recipe_install_returns_error_evidence(monkeypatch):
+    called = []
     monkeypatch.setattr(
         "app.chat.assistant.tools.registry.automation_installations.install",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("unknown recipe")),
+        lambda *_args, **_kwargs: called.append(True),
     )
     arguments = {"recipe_id": "not-a-recipe", "parameters": {}}
-    approval = issue_approval({"tool": "automation.create_rule", "arguments": arguments})
+    approval = issue_approval(
+        {"tool": "automation.create_rule", "arguments": arguments},
+        context={
+            "preconditions": {
+                "recipe_id": "not-a-recipe",
+                "parameters": {},
+                "active_installation_id": None,
+                "latest_installation_id": None,
+            },
+        },
+    )
     assert consume_approval(approval, approval["token"])
 
-    result = execute_tool(SimpleNamespace(), "automation.create_rule", arguments, approval=approval, role="admin")
-
-    assert result["status"] == "error"
-    assert result["evidence"]["status"] == "error"
+    with pytest.raises(ToolValidationError, match="unknown recipe"):
+        execute_tool(
+            SimpleNamespace(get=lambda *_args: None),
+            "automation.create_rule", arguments,
+            approval=approval, role="admin",
+        )
+    assert called == []
 
 
 @respx.mock

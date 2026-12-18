@@ -159,6 +159,16 @@ use the exact argument shape the catalog gives you.
   version content or the active KB title availability changed in the meantime, the write
   is refused as stale (`preconditions are no longer satisfied`) with no effects and no
   audit.
+- Approved `project.create`, `project.rename`, `project.archive` and `project.merge` writes
+  freeze server-side preconditions at issuance (normalized identity, conflict snapshot,
+  project/status snapshot, target alias availability, and merge aliases, memory collisions
+  and approved resolution) and revalidate them under lock before any mutation or audit.
+  `project.create` keeps its explicit owner decision binding when a purpose or semantic
+  conflict exists. `automation.create_rule` freezes recipe existence, validated parameters
+  and the recipe's uninstalled state, and revalidates under lock before installing. A
+  missing or malformed snapshot is refused with `approval preconditions are required`; a
+  changed snapshot or a race is refused as stale (`preconditions are no longer satisfied`)
+  with no effects and no audit.
 - `chatbot.simulate` runs supplied turns through the real chatbot brain without sending
   messages. It costs model calls.
 - `chatbot.eval_regression` measures selected corpus scenarios against an existing

@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
 from app.models import AutomationExecution, AutomationInstallation, AutomationRule, NotificationOperation
@@ -16,6 +16,42 @@ class RecipeAlreadyInstalled(ValueError):
 
 class IncompleteRecipientConfiguration(ValueError):
     """Raised when an admin-targeted installation has no valid recipient list."""
+
+
+def lock_recipe_installations_for_write(session: Session) -> None:
+    """Serialize approved recipe installs so the live-recipe check cannot race an insert."""
+    if callable(getattr(session, "execute", None)):
+        session.execute(text("LOCK TABLE automation_installations IN SHARE ROW EXCLUSIVE MODE"))
+
+
+def active_installation_id(session: Session, recipe_id: str) -> int | None:
+    return session.scalar(
+        select(AutomationInstallation.id)
+        .where(
+            AutomationInstallation.recipe_id == recipe_id,
+            AutomationInstallation.removed_at.is_(None),
+        )
+        .order_by(AutomationInstallation.id)
+    )
+
+
+def latest_installation_id(session: Session, recipe_id: str) -> int | None:
+    return session.scalar(
+        select(func.max(AutomationInstallation.id)).where(
+            AutomationInstallation.recipe_id == recipe_id
+        )
+    )
+
+
+def install_preconditions_snapshot(
+    session: Session, recipe_id: str, parameters: dict
+) -> dict:
+    return {
+        "recipe_id": recipe_id,
+        "parameters": parameters,
+        "active_installation_id": active_installation_id(session, recipe_id),
+        "latest_installation_id": latest_installation_id(session, recipe_id),
+    }
 
 
 def installation_snapshot(installation: AutomationInstallation) -> dict:
