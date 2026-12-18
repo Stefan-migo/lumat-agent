@@ -900,19 +900,6 @@ def _appointment_projection(appointment):
     }
 
 
-CASE_LIST_FIELDS = (
-    "id",
-    "customer_id",
-    "conversation_id",
-    "service",
-    "summary",
-    "status",
-    "priority",
-    "emergency",
-    "responsible_id",
-    "created_at",
-    "closed_at",
-)
 # Caps chosen by measurement: twenty worst-case rows stay inside the listing share of the evidence
 # budget. The detail (amount, evaluation, ack, archive) belongs to cases.get, not to a listing.
 CASE_LIST_SERVICE_PREVIEW_CHARS = 30
@@ -930,21 +917,27 @@ def _preview_text(value, limit: int):
     return text[: limit - 1] + "…"
 
 
+# One declaration owns the public field order and every row extractor, so the fields list and
+# the positional row cannot drift apart silently.
+CASE_LIST_COLUMN_SPECS = (
+    ("id", lambda case: case.id),
+    ("customer_id", lambda case: case.customer_id),
+    ("conversation_id", lambda case: case.conversation_id),
+    ("service", lambda case: _preview_text(case.service, CASE_LIST_SERVICE_PREVIEW_CHARS)),
+    ("summary", lambda case: _preview_text(case.summary, CASE_LIST_SUMMARY_PREVIEW_CHARS)),
+    ("status", lambda case: _preview_text(case.status, CASE_LIST_STATUS_PREVIEW_CHARS)),
+    ("priority", lambda case: _preview_text(case.priority, CASE_LIST_PRIORITY_PREVIEW_CHARS)),
+    ("emergency", lambda case: bool(case.emergency)),
+    ("responsible_id", lambda case: case.responsible_id),
+    ("created_at", lambda case: _conversation_stamp(case.created_at)),
+    ("closed_at", lambda case: _conversation_stamp(case.closed_at)),
+)
+CASE_LIST_FIELDS = tuple(name for name, _extract in CASE_LIST_COLUMN_SPECS)
+
+
 def _case_list_row(case) -> list:
     """Explicit listing projection: only these fields can ever leave the tool."""
-    return [
-        case.id,
-        case.customer_id,
-        case.conversation_id,
-        _preview_text(case.service, CASE_LIST_SERVICE_PREVIEW_CHARS),
-        _preview_text(case.summary, CASE_LIST_SUMMARY_PREVIEW_CHARS),
-        _preview_text(case.status, CASE_LIST_STATUS_PREVIEW_CHARS),
-        _preview_text(case.priority, CASE_LIST_PRIORITY_PREVIEW_CHARS),
-        bool(case.emergency),
-        case.responsible_id,
-        _conversation_stamp(case.created_at),
-        _conversation_stamp(case.closed_at),
-    ]
+    return [extract(case) for _name, extract in CASE_LIST_COLUMN_SPECS]
 
 
 def _open_cases(session, args: CasesArgs):
@@ -2318,7 +2311,7 @@ CUSTOMER_MEMORY_READ_FIELDS = (
 
 def _customer_memory_projection(row) -> dict:
     """Explicit digest: embedding and storage metadata never leave the tool."""
-    return {
+    values = {
         "id": row.id,
         "scope": row.scope,
         "entity_id": row.entity_id,
@@ -2331,6 +2324,7 @@ def _customer_memory_projection(row) -> dict:
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     }
+    return {field: values[field] for field in CUSTOMER_MEMORY_READ_FIELDS}
 
 
 def _read_memory(session, args: MemoryArgs, *, trusted_thread_id: int | None, proyecto: str = "default", owner_id: int | None = None):
