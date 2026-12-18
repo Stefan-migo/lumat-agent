@@ -843,6 +843,27 @@ text route (`request_id` replay returns the sent message, conflicts `409`,
 in-progress `409`, failed `502`). The template send leaves `reply_window_open`
 unchanged; only a fresh customer inbound reopens the 24 h window.
 
+### 2.8.9 Chat continuity (F6b)
+
+- **Inactivity (24 h, bot state only):** before rebuilding state, a `bot`
+  conversation whose gap from its latest earlier message (any direction) is
+  `>= 24 h` resets `turn_count` to 0, drops `_pending` from `captured_data`
+  (keeping captured fields and `_skipped`) and records an `inactivity_reset`
+  event. History, customer row and memories are untouched. The gap is measured
+  on conversation activity, never on the WhatsApp reply window.
+- **Closed thread link:** a new conversation records `previous_conversation_id`
+  pointing at the customer's latest closed conversation (`created_at desc, id
+  desc`) without modifying the closed row. The bot's prompt context for the new
+  conversation includes the previous conversation's summary and last 10
+  messages rendered like the transcript; original conversations get none.
+- **Return to bot (`human -> bot`):** drops stale `_pending` from
+  `captured_data` while keeping captured fields, `_skipped` and `turn_count`,
+  so answered questions are not re-asked. The conversation `summary` and the
+  operator messages already in the window are included in the bot prompt
+  context. Conversation state and `reply_window_open` stay independent: state
+  transitions never change the derived window, and window expiry/reopening
+  never changes state.
+
 ### 2.9 Release record
 
 One row per deploy; it is the evidence that the tagged release is in production.

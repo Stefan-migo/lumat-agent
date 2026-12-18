@@ -13,7 +13,7 @@ scratch.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from operator import add
 from typing import Annotated
 
@@ -29,6 +29,7 @@ from app.models import (
     ConversationState as ConvState,
     Customer,
     Message,
+    MessageDirection,
     MessageType,
 )
 from app.services.customers import get_or_create_customer
@@ -39,6 +40,11 @@ from app.services.users import technician_display_name
 
 # Context window: last N messages of the conversation (design Data Flow).
 WINDOW_SIZE = 10
+
+# F6b/S3 (automatizaciones-f6): 24 h of conversation inactivity resets the
+# bot flow (turn counter + stale pending capture marker) while keeping
+# history, customer data and memories.
+INACTIVITY_RESET = timedelta(hours=24)
 
 # Standard replies (SS-5 settings source).
 GREETING_HEADER = MESSAGE_DEFAULTS["greeting"]
@@ -90,6 +96,10 @@ def collapse_trailing_burst(window: list[dict]) -> list[dict]:
     return [*window[:start], merged]
 
 
+def _transcript_line(direction: str, text: str) -> str:
+    return f"{'Cliente' if direction == 'inbound' else 'Asistente'}: {text}"
+
+
 def conversation_transcript(window: list[dict], limit: int = 6) -> str:
     """Render recent prior turns, excluding the current message."""
     prior_messages = window[:-1]
@@ -97,9 +107,42 @@ def conversation_transcript(window: list[dict], limit: int = 6) -> str:
     if not messages:
         return "(sin mensajes previos)"
     return "\n".join(
-        f"{'Cliente' if message['direction'] == 'inbound' else 'Asistente'}: {message['text']}"
+        _transcript_line(message["direction"], message["text"])
         for message in messages
     )
+
+
+def previous_conversation_context(session: Session, conversation: Conversation) -> str | None:
+    """F6b/T4 (S4): summary + last messages of the closed thread this one continues."""
+    previous_id = conversation.previous_conversation_id
+    if previous_id is None:
+        return None
+    previous = session.get(Conversation, previous_id)
+    if previous is None or previous.customer_id != conversation.customer_id:
+        return None
+    parts: list[str] = []
+    if previous.summary:
+        parts.append(f"Resumen de la conversación anterior: {previous.summary}")
+    messages = session.scalars(
+        select(Message)
+        .where(Message.conversation_id == previous_id)
+        .order_by(Message.id.desc())
+        .limit(WINDOW_SIZE)
+    ).all()
+    if messages:
+        lines = []
+        for message in reversed(messages):
+            text = (
+                message.transcript
+                if message.msg_type == MessageType.AUDIO and message.transcript
+                else message.text or ""
+            )
+            direction = (
+                "inbound" if message.direction == MessageDirection.INBOUND else "outbound"
+            )
+            lines.append(_transcript_line(direction, text))
+        parts.append("Conversación anterior:\n" + "\n".join(lines))
+    return "\n\n".join(parts) or None
 
 
 def greeting(header: str = GREETING_HEADER) -> str:
@@ -119,11 +162,24 @@ def get_or_create_conversation(session: Session, customer: Customer, phone_e164:
             Conversation.customer_id == customer.id,
             Conversation.state != ConvState.CLOSED,
         )
-        .order_by(Conversation.created_at.desc())
+        .order_by(Conversation.created_at.desc(), Conversation.id.desc())
         .limit(1)
     )
     if conversation is None:
-        conversation = Conversation(customer_id=customer.id, wa_phone=phone_e164)
+        previous = session.scalar(
+            select(Conversation)
+            .where(
+                Conversation.customer_id == customer.id,
+                Conversation.state == ConvState.CLOSED,
+            )
+            .order_by(Conversation.created_at.desc(), Conversation.id.desc())
+            .limit(1)
+        )
+        conversation = Conversation(
+            customer_id=customer.id,
+            wa_phone=phone_e164,
+            previous_conversation_id=previous.id if previous is not None else None,
+        )
         session.add(conversation)
         session.flush()
     return conversation
@@ -174,6 +230,15 @@ def set_conversation_state(
     if conversation.state == new_state:
         return conversation
     before = conversation.state.value
+    if conversation.state == ConvState.HUMAN and new_state == ConvState.BOT:
+        # F6b/T5 (S5): returning attention to the bot drops the stale capture
+        # marker while keeping every captured field, `_skipped` and turn_count
+        # so the flow resumes instead of re-asking answered questions.
+        captured = conversation.captured_data
+        if isinstance(captured, dict) and "_pending" in captured:
+            updated = dict(captured)
+            updated.pop("_pending", None)
+            conversation.captured_data = updated
     conversation.state = new_state
     if new_state == ConvState.CLOSED:
         conversation.closed_at = datetime.now(timezone.utc)
@@ -232,6 +297,9 @@ class ConversationState:
     # classifier (never consent); merged into `captured` by the capture node.
     extracted: dict = field(default_factory=dict)
     summary: str | None = None
+    # F6b/T4 (S4): closed-thread summary + transcript injected for a new
+    # conversation; None for an original thread (or one with no linked history).
+    previous_context: str | None = None
     emergency: bool = False
     # set by the emergency_gate: "strong" | "weak" | None (EM-1/EM-5, T4.2)
     emergency_hit: str | None = None
@@ -346,6 +414,8 @@ class ConversationState:
             unknown_count=int(unknown_count),
             captured=dict(conversation.captured_data or {}),
             window=window,
+            summary=conversation.summary,
+            previous_context=previous_conversation_context(session, conversation),
             memory_context=load_customer_context(session, conversation.customer_id),
             booking=(
                 {
