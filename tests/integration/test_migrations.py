@@ -848,7 +848,23 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("083_automation_activation",),
         ("084_meta_templates",),
         ("085_notification_provider_status",),
+        ("086_conversation_previous",),
     ]
+
+
+def test_migration_086_adds_previous_conversation_link(migrated_db, admin_conn):
+    column = admin_conn.execute(
+        "SELECT data_type, is_nullable FROM information_schema.columns "
+        "WHERE table_name = 'conversations' AND column_name = 'previous_conversation_id'"
+    ).fetchone()
+    assert column == ("integer", "YES")
+    foreign_key = admin_conn.execute(
+        "SELECT c.confrelid::regclass::text FROM pg_constraint c "
+        "JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1] "
+        "WHERE c.contype = 'f' AND c.conrelid = 'conversations'::regclass "
+        "AND a.attname = 'previous_conversation_id'"
+    ).fetchone()
+    assert foreign_key == ("conversations",)
 
 
 def test_migration_085_adds_provider_status_columns_and_attempt_index(migrated_db, admin_conn):
