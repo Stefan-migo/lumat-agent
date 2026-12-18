@@ -7,10 +7,13 @@ business effect, and session A must observe B's committed state.
 """
 
 from datetime import datetime, timezone
+import re
+import threading
+import time
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select, text
 
 from app.chat.assistant.approval import (
     consume_approval,
@@ -18,7 +21,7 @@ from app.chat.assistant.approval import (
     issue_approval,
 )
 from app.chat.assistant.tools.registry import ToolValidationError, execute_tool
-from app.db import SessionLocal
+from app.db import SessionLocal, engine
 from app.models import AuditLog, Case, Customer, CustomerState, User, UserRole
 from app.services import cases, customers
 from app.services.prompts import load_assistant_config
@@ -374,6 +377,229 @@ def test_cases_update_rejects_concurrently_changed_responsible_target_without_ef
     with SessionLocal() as reader:
         assert reader.get(Case, case_id).responsible_id is None
         assert _audits(reader, "case.updated", str(case_id)) == []
+
+
+def test_cases_update_rejects_concurrently_changed_responsible_role_without_effect(migrated_db):
+    with SessionLocal() as session:
+        actor = _user(session, role="operador")
+        customer = _seed_customer(session)
+        technician = _user(session, role="tecnico", active=True, username="role-tech")
+        case = _seed_case(session, customer=customer, status="abierto")
+        session.commit()
+        case_id, technician_id = case.id, technician.id
+        arguments = {"case_id": case_id, "responsible_id": technician_id}
+        approval = _approve(session, "cases.update", arguments, actor=actor)
+        assert approval["execution_context"]["preconditions"]["responsible_target"]["role"] == "tecnico"
+
+        with SessionLocal() as concurrent:
+            concurrent.get(User, technician_id).role = UserRole.OPERADOR
+            concurrent.commit()
+
+        assert session.get(User, technician_id).role is UserRole.TECNICO
+
+        with pytest.raises(ToolValidationError, match=STALE_PRECONDITIONS):
+            _run(session, "cases.update", arguments, approval, actor=actor)
+        session.rollback()
+
+    with SessionLocal() as reader:
+        assert reader.get(Case, case_id).responsible_id is None
+        assert _audits(reader, "case.updated", str(case_id)) == []
+        assert reader.get(User, technician_id).role is UserRole.OPERADOR
+
+
+def _wait_for_lock_wait_or_completion(pid, finished, *, timeout=10) -> str:
+    """Wait until the concurrent transaction blocks on a lock or finishes."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if finished.is_set():
+            return "completed"
+        with SessionLocal() as observer:
+            wait_type = observer.execute(
+                text("SELECT wait_event_type FROM pg_stat_activity WHERE pid = :pid"),
+                {"pid": pid},
+            ).scalar_one_or_none()
+        if wait_type == "Lock":
+            return "blocked"
+        time.sleep(0.01)
+    raise AssertionError("timed out observing the concurrent transaction lock state")
+
+
+def _run_case_update_race(migrated_db, mutate_target):
+    """Pause an approved cases.update before its write while B edits the target user."""
+    with SessionLocal() as setup:
+        actor = _user(setup, role="operador")
+        customer = _seed_customer(setup)
+        technician = _user(setup, role="tecnico", active=True)
+        case = _seed_case(setup, customer=customer, status="abierto")
+        setup.commit()
+        actor_id, case_id, technician_id = actor.id, case.id, technician.id
+        arguments = {"case_id": case_id, "responsible_id": technician_id}
+        approval = _approve(setup, "cases.update", arguments, actor=actor)
+
+    validated = threading.Event()
+    allow_write = threading.Event()
+    b_ready = threading.Event()
+    b_finished = threading.Event()
+    errors: dict[str, BaseException] = {}
+    b_state: dict[str, int] = {}
+
+    def write_case():
+        with SessionLocal() as session:
+            def park_before_write(sess, flush_context, instances):
+                pending_case_write = (
+                    any(isinstance(obj, Case) for obj in sess.dirty)
+                    or any(isinstance(obj, AuditLog) for obj in sess.new)
+                )
+                if not pending_case_write or validated.is_set():
+                    return
+                validated.set()
+                if not allow_write.wait(timeout=15):
+                    raise RuntimeError("timed out waiting for case write release")
+
+            event.listen(session, "before_flush", park_before_write)
+            try:
+                _run(
+                    session,
+                    "cases.update",
+                    arguments,
+                    approval,
+                    actor=session.get(User, actor_id),
+                )
+                session.commit()
+            except BaseException as exc:
+                errors["a"] = exc
+            finally:
+                event.remove(session, "before_flush", park_before_write)
+
+    def change_technician():
+        with SessionLocal() as session:
+            try:
+                session.execute(text("SET LOCAL statement_timeout = '15s'"))
+                b_state["pid"] = session.execute(
+                    text("SELECT pg_backend_pid()")
+                ).scalar_one()
+                technician = session.get(User, technician_id)
+                mutate_target(technician)
+                b_ready.set()
+                session.commit()
+            except BaseException as exc:
+                errors["b"] = exc
+                b_ready.set()
+            finally:
+                b_finished.set()
+
+    thread_a = threading.Thread(target=write_case)
+    thread_b = threading.Thread(target=change_technician)
+    try:
+        thread_a.start()
+        assert validated.wait(timeout=10), "case write did not reach the pre-commit pause"
+        thread_b.start()
+        assert b_ready.wait(timeout=10), "concurrent target change did not start"
+        outcome = _wait_for_lock_wait_or_completion(b_state["pid"], b_finished, timeout=10)
+        assert outcome == "blocked", (
+            "concurrent target change completed before the parked case write committed"
+        )
+    finally:
+        allow_write.set()
+        thread_a.join(timeout=15)
+        thread_b.join(timeout=15)
+    assert not thread_a.is_alive(), "case write thread did not finish"
+    assert not thread_b.is_alive(), "concurrent target change thread did not finish"
+    assert "a" not in errors, errors.get("a")
+    assert "b" not in errors, errors.get("b")
+
+    with SessionLocal() as reader:
+        row = reader.get(Case, case_id)
+        assert row.responsible_id == technician_id
+        audits = _audits(reader, "case.updated", str(case_id))
+        assert [audit.after["responsible_id"] for audit in audits] == [technician_id]
+        return reader.get(User, technician_id)
+
+
+def test_cases_update_serializes_with_concurrent_responsible_deactivation(migrated_db):
+    def deactivate(technician):
+        technician.active = False
+
+    user = _run_case_update_race(migrated_db, deactivate)
+    assert user.active is False
+
+
+@pytest.mark.parametrize("change", ["username", "role"])
+def test_cases_update_serializes_with_concurrent_responsible_identity_change(migrated_db, change):
+    changed: dict[str, str] = {}
+
+    def mutate(technician):
+        if change == "username":
+            changed["username"] = f"runtime-renamed-{uuid4().hex[:10]}"
+            technician.username = changed["username"]
+        else:
+            technician.role = UserRole.OPERADOR
+
+    user = _run_case_update_race(migrated_db, mutate)
+    if change == "username":
+        assert user.username == changed["username"]
+    else:
+        assert user.role is UserRole.OPERADOR
+
+
+def _for_update_tables(statements: list[str]) -> list[str]:
+    tables: list[str] = []
+    for statement in statements:
+        low = statement.lower()
+        if "for update" not in low:
+            continue
+        for table in ("customers", "cases", "users"):
+            if re.search(rf"\bfrom\s+{table}\b", low) or re.search(
+                rf"\bupdate\s+{table}\b", low
+            ):
+                if table not in tables:
+                    tables.append(table)
+    return tables
+
+
+def test_cases_update_locks_customer_case_user_in_order(migrated_db):
+    scenarios = [
+        ({"responsible_id": True}, ["cases", "users"]),
+        (
+            {"status": "cerrado", "responsible_id": True},
+            ["customers", "cases", "users"],
+        ),
+    ]
+    for fields, expected in scenarios:
+        with SessionLocal() as session:
+            actor = _user(session, role="operador")
+            customer = _seed_customer(session)
+            technician = _user(session, role="tecnico", active=True)
+            case = _seed_case(session, customer=customer, status="abierto")
+            session.commit()
+            actor_id, case_id, technician_id = actor.id, case.id, technician.id
+            arguments = {"case_id": case_id}
+            if "status" in fields:
+                arguments["status"] = fields["status"]
+            if "responsible_id" in fields:
+                arguments["responsible_id"] = technician_id
+            approval = _approve(session, "cases.update", arguments, actor=actor)
+
+        statements: list[str] = []
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            if "for update" in statement.lower():
+                statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            with SessionLocal() as session:
+                _run(
+                    session,
+                    "cases.update",
+                    arguments,
+                    approval,
+                    actor=session.get(User, actor_id),
+                )
+                session.commit()
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+        assert _for_update_tables(statements) == expected
 
 
 def test_cases_create_rejects_concurrent_customer_archive_without_effect(migrated_db):

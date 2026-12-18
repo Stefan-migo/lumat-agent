@@ -141,11 +141,18 @@ def lock_case(session: Session, case_id: int) -> Case | None:
 
 
 def current_case_responsible(session: Session, responsible_id, *, actor=None):
-    """Revalidate a case responsible against current persisted data and return the user.
+    """Lock and revalidate a case responsible against current persisted data.
 
-    The user row is refreshed before the eligibility check because `session.get` would
-    otherwise answer from a stale identity map and miss a concurrent deactivation or
-    identity change.
+    The user row is refreshed with `populate_existing` before the eligibility check
+    because `session.get` would otherwise answer from a stale identity map and miss a
+    concurrent deactivation or identity change. It is also locked `FOR UPDATE` until the
+    caller's transaction commits, so a deactivation or role change cannot interleave
+    between validation and the case write.
+
+    Callers must already hold the case lock, and the customer lock when the write
+    recalculates customer state. Global lock order is Customer -> Case -> User: this is
+    consistent with `merge_customers` (Customer before Case) and `delete_user` (Case bulk
+    updates before the User row delete at flush), and no path locks User before Case.
     """
     if responsible_id is None:
         return None
@@ -154,6 +161,7 @@ def current_case_responsible(session: Session, responsible_id, *, actor=None):
     session.scalar(
         select(User)
         .where(User.id == responsible_id)
+        .with_for_update()
         .execution_options(populate_existing=True)
     )
     validate_case_responsible(session, responsible_id, actor=actor)
