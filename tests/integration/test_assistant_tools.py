@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
-from app.chat.assistant.approval import issue_approval
+from app.chat.assistant.approval import execution_context_inputs, issue_approval
 from app.db import SessionLocal
 from app.models import AuditLog, AutomationInstallation, AutomationRule, InternalChatMessage, InternalChatThread, User
 from app.services import automation
@@ -24,15 +24,26 @@ def test_approved_assistant_rule_is_persisted_audited_and_worker_visible(migrate
         session.flush()
         run_id = f"runtime-{suffix}"
         plan = {"tool": "automation.create_rule", "arguments": assistant_rule_args, "requires_approval": True}
-        approval = issue_approval(plan)
         thread = InternalChatThread(
             user_id=user.id,
             active_run_id=run_id,
             current_plan=plan,
-            assistant_state={"stage": "approval_pending", "approval": approval, "actor_role": "admin"},
+            assistant_state={},
         )
         session.add(thread)
         session.flush()
+        context = execution_context_inputs(
+            session,
+            "automation.create_rule",
+            assistant_rule_args,
+            actor=user,
+            actor_role="admin",
+            scope={"thread_id": thread.id, "proyecto": "default"},
+        )
+        approval = issue_approval(plan, context=context)
+        thread.assistant_state = {
+            "stage": "approval_pending", "approval": approval, "actor_role": "admin",
+        }
         session.add(InternalChatMessage(
             thread_id=thread.id,
             author="admin",
