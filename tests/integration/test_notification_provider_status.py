@@ -626,3 +626,20 @@ def test_message_delivered_without_timestamp_is_ignored(client, monkeypatch):
         message = session.get(Message, message_id)
         assert message.delivered_at is None
         assert message.delivery_status == DeliveryStatus.SENT
+
+
+def test_message_delivered_with_invalid_timestamp_is_ignored(client, monkeypatch):
+    from app.webhook import router as router_module
+
+    monkeypatch.setattr(router_module, "sweep_received", lambda limit=50: 0)
+    message_id = _outbound_message("wamid.msg-bad-ts")
+    assert _post(
+        client,
+        _statuses_payload(
+            [{"id": "wamid.msg-bad-ts", "status": "delivered", "timestamp": "not-a-number"}]
+        ),
+    ).status_code == 200
+    with SessionLocal() as session:
+        message = session.get(Message, message_id)
+        assert message.delivered_at is None
+        assert message.delivery_status == DeliveryStatus.SENT

@@ -773,8 +773,9 @@ The provider axis is stored next to the operation's own state machine
 
 - Order is `sent` < `delivered` < `read`; `failed` is terminal and never
   overrides a `delivered`/`read` already confirmed.
-- Duplicate and late/out-of-order statuses are total no-ops: no row change, no
-  timestamp regression, no duplicated audit (`notification.provider_status`).
+- Duplicate and late/out-of-order statuses are total no-ops when neither the
+  attempt nor the operation transitions: no row change, no timestamp
+  regression, no duplicated audit (`notification.provider_status`).
 - An invalid or unparseable `timestamp` skips the transition (same as the
   `Message` path); a missing `timestamp` uses arrival time.
 - A status callback never rewrites `notification_operations.status` and never
