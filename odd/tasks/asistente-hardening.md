@@ -593,3 +593,23 @@ código final; `origin/main` actual `38b745577`). Gates sobre el árbol combinad
 final sobre el árbol combinado con `38b745577`: **6042 passed in 891.96s (0:14:51), EXIT=0** (log
 `/tmp/hardening_full_combined_final2.log`). Sin push, PR ni merge a main: pendiente autorización
 explícita del owner para publicar.
+
+L20: Autorización de push/PR (owner): "Autorizo el push de odd/asistente-hardening y la creación
+del PR contra main, utilizando la sesión autenticada de GitHub para Stefan-migo/lumat-agent. Sin
+labels y sin merge. Antes del merge, verificar puntualmente si la respuesta inicial de
+retry_message puede diferir de su outcome registrado cuando otro intento autorizado modifica el
+mensaje entre la finalización y la relectura final de deliver_message. Si se confirma, devolver la
+misma proyección capturada durante la finalización y agregar una prueba de regresión determinista.
+No ampliar el alcance ni iniciar otra auditoría general. Esperar los checks obligatorios del PR y
+presentarme el resultado antes de solicitar autorización para mergear." Verificación puntual
+**confirmada en RED** (`tests/integration/test_assistant_messaging_hardening.py` nuevo test
+determinista con dos aprobaciones y pausa `after_commit` tras la finalización de A): A falla
+(FAILED/attempts=1), B reintenta autorizado y deja la fila en SENT/attempts=2 antes de la relectura
+final de `deliver_message`; la respuesta inicial de A devolvía `sent`/attempts=2 (fila viva) mientras
+su outcome registrado era `failed`/attempts=1. Corregido en `d7a3accac`: `deliver_message` conserva
+la fila finalizada (snapshot de la transacción de finalización) y la devuelve en lugar de releer la
+fila viva cuando hubo finalización propia; para el caso sin finalización/fence saltado mantiene la
+relectura final con callback único. Así la respuesta inicial de `retry_message` coincide exactamente
+con el outcome registrado; el replay A devuelve `failed`/attempts=1 y la fila viva queda
+SENT/attempts=2. Pruebas: 40 passed en hardening; 115 passed en la suite focal de mensajería/panel/
+conversaciones; `bash scripts/test.sh quick` exit 0. Sin cambio de esquema ni ampliación de alcance.
