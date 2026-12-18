@@ -1,0 +1,196 @@
+# Asistente — Hardening del asistente LLM y MCP de Lumat
+
+Endurece las escrituras aprobadas de Casos (concurrencia), la mensajería del asistente (replay,
+destinatario y clasificación stale) y los contratos de respuesta/validación del MCP, sin
+funcionalidades nuevas ni cambios de contrato público. Base `origin/main` `165c056d3` (PR #983,
+cierre de los slices 0–6). Diagnóstico previo aprobado por el owner en Log L1.
+
+## Specs
+
+### S1 — Hardening de concurrencia en Casos (H1)
+
+> "1. H1: acepto el patrón de bloqueo + populate_existing + revalidación
+>    bajo lock. Antes de fijar el orden de locks, verificar todos los
+>    caminos existentes que adquieren esas entidades para evitar
+>    deadlocks. Cubrir individualmente las seis escrituras."
+
+> "Garantizar que:
+>
+> - Las precondiciones relevantes se revaliden sobre datos actuales.
+> - No exista una ventana entre validación y escritura que permita
+>   sobrescribir una modificación concurrente incompatible.
+> - Se utilice un mecanismo de bloqueo o control de concurrencia adecuado,
+>   consistente con la arquitectura existente.
+> - Se tenga en cuenta el identity map de SQLAlchemy al refrescar entidades.
+> - Una aprobación obsoleta no produzca efectos de negocio.
+> - Se mantengan las garantías de auditoría y rollback.
+> - No se introduzcan deadlocks por un orden inconsistente de bloqueos."
+
+Las seis escrituras (`cases.create`, `cases.update`, `cases.archive`, `cases.unarchive`,
+`cases.ack`, `cases.start_evaluation`) revalidan sus precondiciones aprobadas bajo el mismo bloqueo
+transaccional que protege la escritura, con el patrón de `conversations` (`with_for_update` +
+`populate_existing` + `precondition_check` bajo lock). Antes de fijar el orden de bloqueos se
+verifican todos los caminos existentes que toman esas entidades. Pruebas de integración con dos
+sesiones independientes de PostgreSQL y sincronización determinista, sin limitarse a mocks.
+
+### S2 — Idempotencia y replay de mensajería (H2)
+
+> "2. H2: la reproducción actual demuestra el defecto mediante
+>    redespacho directo de execute_tool, pero no demuestra todavía su
+>    alcanzabilidad mediante resume_thread. Agregar una reproducción
+>    end-to-end con interrupción realista, persistencia del estado del
+>    hilo y recuperación mediante el mecanismo público. No fabricar
+>    artificialmente un estado pending que el flujo real no produciría.
+>    Corregir igualmente la idempotencia como defensa en profundidad."
+
+> "Garantizar que:
+>
+> - Repetir una aprobación consumida no genere otro envío.
+> - Redespachar la misma operación lógica no produzca un envío adicional
+>   no autorizado.
+> - Una operación fallida no se convierta silenciosamente en una nueva
+>   autorización de retry.
+> - Un retry intencional tenga su propia aprobación e identidad de operación.
+> - Un replay devuelva el resultado registrado cuando corresponda.
+> - Los estados SENT, FAILED, SENDING y UNKNOWN tengan semánticas explícitas.
+> - Los escenarios de recuperación tras una interrupción sean seguros.
+> - No se introduzcan reintentos automáticos ante resultados ambiguos
+>   del proveedor."
+
+Se documentan las garantías reales y sus límites (no se promete exactly-once frente a Meta si el
+proveedor no lo ofrece).
+
+### S3 — Consistencia transaccional del destinatario (H3)
+
+> "3. H3: garantizar que una finalización corresponda al intento de
+>    entrega que la originó. Una guarda basada exclusivamente en
+>    SENDING no es suficiente si existe un intento posterior.
+>    Evaluar reutilizar delivery_attempts como identificador de
+>    generación antes de proponer cambios de esquema."
+
+> "Garantizar que:
+>
+> - Un cambio de destinatario impida el envío.
+> - La detección y persistencia del rechazo sean atómicas cuando corresponda.
+> - Una finalización tardía no sobrescriba un estado más reciente.
+> - El proveedor reciba exclusivamente el destinatario aprobado.
+> - No se mantengan transacciones ni conexiones de base de datos abiertas
+>   durante llamadas de red externas."
+
+Pruebas de concurrencia y de interrupción entre etapas.
+
+### S4 — Clasificación stale de aprobación en el endpoint real (unidad B)
+
+> "4. Incorporar la clasificación incorrecta de elegibilidad
+>    (ToolValidationError → HTTP 500) dentro de la unidad B.
+>    Exigir una prueba de integración mediante el endpoint real
+>    de aprobación y verificar 409, rollback y ausencia de efectos."
+
+El supuesto defecto `ApprovalStaleError → HTTP 500` ya está corregido en
+`app/panel/api/routes/chat.py:544-548` (verificado, no se modifica); el hueco real es el
+`ToolValidationError` de elegibilidad que escapa de `approve_plan`. La prueba usa el endpoint real
+de aprobación y verifica 409, rollback y ausencia de efectos.
+
+### S5 — Contratos de respuesta MCP y validaciones de lectura (H4 + H5)
+
+> "5. H4: mantenerlo como mejora preventiva. No introducir
+>    complejidad innecesaria ni modificar el contrato público MCP."
+
+> "### H4 — Truncamiento de respuestas MCP [MEDIA]
+>
+> ...
+>
+> Garantizar que:
+>
+> - Se respete siempre el presupuesto máximo de bytes.
+> - Se conserven filas completas cuando sea posible.
+> - No se pierdan metadatos relevantes de paginación y contexto.
+> - El consumidor pueda distinguir una respuesta vacía de una truncada.
+> - Los indicadores de truncamiento sean coherentes y veraces.
+> - No se expongan campos adicionales ni información sensible.
+> - Se preserve la compatibilidad del contrato MCP existente.
+>
+> No implementar un truncador recursivo genérico sin justificar que
+> respeta la semántica de cada respuesta."
+
+> "### H5 — Validación de fechas límite [BAJA]
+>
+> Revisar FailedMessagesArgs y conversations.failed_messages.
+>
+> La entrada date_to=9999-12-31 puede provocar un OverflowError al sumar
+> un día para construir el límite superior exclusivo.
+>
+> Corregir la validación o el cálculo del intervalo y agregar pruebas de
+> límites, incluyendo la zona horaria del negocio.
+>
+> Una entrada inválida debe producir un error de validación controlado,
+> no una excepción interna."
+
+### S6 — Advisories funcionales y cosméticos separados
+
+> "6. Incluir los advisories funcionales. Dejar los cosméticos en
+>    un commit independiente al final."
+
+Funcionales: contradicciones de `assistant_plan.md` sobre escrituras y mensajería; omisión de
+`policy.text_only` en `needs_conversation`; duplicación de la política de vencimiento de 24 horas;
+clasificación incorrecta de precondiciones obsoletas frente a errores de elegibilidad (ya cubierta
+en S4); descripciones incompletas de los efectos sobre `responsible_id`. Cosméticos (commit
+independiente al final): desalineación `CASE_LIST_FIELDS` / `_case_list_row`; `CUSTOMER_MEMORY_READ_FIELDS`
+sin usar; clasificación imprecisa de `WRITES` en los tests del Slice 6.
+
+### S7 — Restricciones de alcance y registro de iniciativa posterior
+
+> "7. Registrar como iniciativa posterior la revisión de las demás
+>    escrituras aprobadas que actualmente no tienen providers de
+>    precondiciones. No ampliar esta feature silenciosamente."
+
+> "## 4. Restricciones de alcance
+>
+> - No agregar herramientas nuevas.
+> - No habilitar escrituras por MCP.
+> - Mantener el catálogo MCP cerrado de 21 lecturas.
+> - No relajar permisos, aprobaciones ni políticas opt_in.
+> - No cambiar silenciosamente los contratos del panel.
+> - No modificar las decisiones de producto D1/D5 pendientes de
+>   homologación del panel.
+> - No introducir migraciones, dependencias o infraestructura adicional
+>   sin demostrar su necesidad y discutirlas previamente.
+> - No realizar envíos reales a Meta.
+> - No operar contra producción.
+> - No tocar worktrees ni cambios locales ajenos.
+> - No hacer push, abrir PR ni mergear sin autorización explícita."
+
+## Tasks
+
+T0 | S1-S7 | abrir ficha con diagnóstico aprobado, specs verbatim y consentimiento de worktree | pendiente
+T1 | S1 | unidad A: hardening de concurrencia en las seis escrituras de Casos + tests de dos sesiones | pendiente
+T2 | S2, S3, S4 | unidad B: replay/resume de mensajería, generación de entrega del destinatario y clasificación stale 409 | pendiente
+T3 | S5 | unidad C: cap_payload preventivo para dicts anidados y validación de date_to | pendiente
+T4 | S6 | unidad D: advisories funcionales; cosméticos en commit independiente final | pendiente
+T5 | S7 | verify independiente, quick+shape+full, native review RDD y cierre | pendiente
+
+## Log
+
+L1: Pedido del owner (17-12-2026) — aprobación del alcance de las unidades A–D con las precisiones
+1–7 transcriptas verbatim en S1–S7, más las secciones "1. Investigación previa obligatoria",
+"2. Hallazgos que debemos abordar" (H1–H5), "3. Revisar advisories pendientes", "5. Estrategia de
+ejecución", "6. Criterios de aceptación" y "7. Primer entregable" del mensaje del owner. Diagnóstico
+presentado y aprobado: H1 confirmado en las seis escrituras de Casos (sin lock ni revalidación bajo
+lock; identity map obsoleto reproduce lost update en dos sesiones); H2 confirmado (replay/resume de
+la aprobación consumida tras FAILED reenvía; verificado además que el POST duplicado de aprobación
+normal no reenvía); H3 confirmado (detección y finalización en transacciones separadas; finalize
+tardío pisa SENT); H4 mecanismo confirmado y alcance actual latente (cap_payload descarta todo
+resultado dict >32 KiB y pierde metadatos; las 21 respuestas actuales están acotadas muy por debajo
+de 32 KiB); H5 confirmado (`date_to=9999-12-31` devuelve error interno "date value out of range").
+Advisory `ApprovalStaleError → 500` descartado: `app/panel/api/routes/chat.py:544-548` ya devuelve
+409 en `165c056d3`; el hueco real es `ToolValidationError` de elegibilidad que escapa de
+`approve_plan` hacia el endpoint (sin handler global). Advisories funcionales y cosméticos
+clasificados en S6.
+
+L2: Consentimiento de worktree (17-12-2026): "Sí: crear worktree y ejecutar hardenings A–D" —
+worktree `../lumat-agent-odd-asistente-hardening`, rama `odd/asistente-hardening`, base `origin/main`
+`165c056d31d2bcbe54d845d3f3302208beb5e80b`. Graph Check ejecutado en el worktree con el
+graphify-out del baseline: `graphify query "cases archive unarchive ack start_evaluation update_case
+lock"`, `graphify query "approval replay resume_thread deliver_message delivery_attempts"`,
+`graphify query "cap_payload truncation failed_messages date_to"` → nodos `update_case()`,
+`deliver_message()`, `resume_thread()`, `approval.py`, `registry.py`, `tests/integration`.
