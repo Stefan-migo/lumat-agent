@@ -108,6 +108,10 @@ APPROVED_RECIPIENT_CHANGED_ERROR = (
 )
 
 
+class _DeliveryAttemptSuperseded(Exception):
+    """Internal signal: the media attempt was superseded before send_media."""
+
+
 def _record_delivery_outcome_audit(
     session,
     row: Message,
@@ -232,14 +236,16 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
                     else:
                         row.meta_media_id = media_id
                 if stale:
-                    with session_scope() as session:
-                        row = _locked_message(session, message_id)
-                        if row is not None:
-                            notify_finalized(session, row)
-                        return row
+                    raise _DeliveryAttemptSuperseded
             else:
                 media_id = meta_media_id
             wamid = send_media(phone, media_id, msg_type.value, caption, filename)
+    except _DeliveryAttemptSuperseded:
+        with session_scope() as session:
+            row = _locked_message(session, message_id)
+            if row is not None:
+                notify_finalized(session, row)
+            return row
     except httpx.HTTPStatusError as exc:
         _finalize_delivery(
             message_id, DeliveryStatus.FAILED, str(exc), attempt=attempt,

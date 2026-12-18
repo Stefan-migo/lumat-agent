@@ -1654,3 +1654,106 @@ def test_deliver_message_early_noop_invokes_finalized_callback(
         row = reader.get(Message, message_id)
         assert row.delivery_status == status
         assert row.delivery_attempts == 0
+
+
+def _seed_media_attempt(*, msg_type=MessageType.TEXT, **kwargs):
+    with SessionLocal() as seed:
+        _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        message = _seed_outbound(seed, conversation, msg_type=msg_type, **kwargs)
+        if msg_type != MessageType.TEXT:
+            message.stored_path = "/tmp/verifier-nonexistent-media"
+            message.content_type = "image/jpeg"
+        seed.commit()
+        return message.id, conversation.wa_phone
+
+
+@pytest.mark.parametrize("status", [DeliveryStatus.SENT, DeliveryStatus.SENDING, DeliveryStatus.UNKNOWN])
+def test_early_noop_notifies_finalized_once(migrated_db, monkeypatch, status):
+    monkeypatch.setattr("app.services.send.send_text", lambda *a: pytest.fail("provider called"))
+    message_id, phone = _seed_media_attempt(delivery_status=status)
+    seen = []
+    result = deliver_message(
+        message_id, recipient=phone,
+        on_finalized=lambda s, r: seen.append((r.id, r.delivery_status, r.delivery_attempts)),
+    )
+    assert seen == [(message_id, status, 0)]
+    assert (result.id, result.delivery_status, result.delivery_attempts) == (message_id, status, 0)
+
+
+def test_final_return_after_generation_fence_notifies_once(migrated_db, monkeypatch):
+    target = []
+
+    def provider(phone, text):
+        with SessionLocal() as other:
+            row = other.get(Message, target[0])
+            row.delivery_attempts = 2
+            row.delivery_status = DeliveryStatus.SENT
+            row.wamid = "wamid-newer"
+            other.commit()
+        return "wamid-old"
+
+    monkeypatch.setattr("app.services.send.send_text", provider)
+    message_id, phone = _seed_media_attempt(delivery_status=DeliveryStatus.FAILED)
+    target.append(message_id)
+    seen = []
+    result = deliver_message(
+        message_id, recipient=phone,
+        on_finalized=lambda s, r: seen.append((r.delivery_status, r.delivery_attempts)),
+    )
+    assert seen == [(DeliveryStatus.SENT, 2)]
+    assert (result.delivery_status, result.delivery_attempts, result.wamid) == (
+        DeliveryStatus.SENT, 2, "wamid-newer",
+    )
+
+
+def test_media_stale_success_notifies_once(migrated_db, monkeypatch):
+    message_id, phone = _seed_media_attempt(
+        msg_type=MessageType.IMAGE, delivery_status=DeliveryStatus.FAILED,
+    )
+
+    def upload(path, content_type):
+        with SessionLocal() as other:
+            row = other.get(Message, message_id)
+            row.delivery_attempts, row.delivery_status = 3, DeliveryStatus.FAILED
+            other.commit()
+        return "media-1"
+
+    monkeypatch.setattr("app.services.send.upload_media", upload)
+    monkeypatch.setattr("app.services.send.send_media", lambda *a: pytest.fail("send_media called"))
+    seen = []
+    result = deliver_message(
+        message_id, recipient=phone,
+        on_finalized=lambda s, r: seen.append((r.delivery_status, r.delivery_attempts)),
+    )
+    assert seen == [(DeliveryStatus.FAILED, 3)]
+    assert (result.delivery_status, result.delivery_attempts) == (DeliveryStatus.FAILED, 3)
+
+
+def test_media_stale_callback_failure_propagates_once(migrated_db, monkeypatch):
+    message_id, phone = _seed_media_attempt(
+        msg_type=MessageType.IMAGE, delivery_status=DeliveryStatus.FAILED,
+    )
+
+    def upload(path, content_type):
+        with SessionLocal() as other:
+            row = other.get(Message, message_id)
+            row.delivery_attempts, row.delivery_status = 3, DeliveryStatus.FAILED
+            other.commit()
+        return "media-1"
+
+    monkeypatch.setattr("app.services.send.upload_media", upload)
+    monkeypatch.setattr("app.services.send.send_media", lambda *a: pytest.fail("send_media called"))
+    seen = []
+
+    def bad_cb(session, row):
+        seen.append((row.delivery_status, row.delivery_attempts))
+        raise RuntimeError("injected media-stale callback failure")
+
+    with pytest.raises(RuntimeError, match="injected media-stale callback failure"):
+        deliver_message(message_id, recipient=phone, on_finalized=bad_cb)
+    assert seen == [(DeliveryStatus.FAILED, 3)]
+    with SessionLocal() as reader:
+        row = reader.get(Message, message_id)
+        assert (row.delivery_status, row.delivery_attempts) == (DeliveryStatus.FAILED, 3)
