@@ -116,8 +116,8 @@ handler ni a un efecto parcial.
 
 ## Tasks
 
-T0 | S0-S5 | abrir ficha con diagnóstico (providers existentes: 10 claves; 14 escrituras sin provider) y consentimiento de worktree | pendiente
-T1 | S0, S1, S4, S5 | `customers.*` (6 escrituras): providers, snapshot aprobado, revalidación bajo lock, tests unit/integración/concurrencia | pendiente
+T0 | S0-S5 | abrir ficha con diagnóstico (providers existentes: 10 claves; 14 escrituras sin provider) y consentimiento de worktree | be24e1c0c
+T1 | S0, S1, S4, S5 | `customers.*` (6 escrituras): providers, snapshot aprobado, revalidación bajo lock, tests unit/integración/concurrencia | 605e78918, 4fe13ff35
 T2 | S0, S2, S4, S5 | `kb.propose_document`, `settings.update`, `settings.revert`: providers, revalidación pre-estado, tests | pendiente
 T3 | S0, S3, S4, S5 | `project.create/rename/archive/merge`, `automation.create_rule`: providers, snapshot de resolución/conflictos, tests | pendiente
 T4 | S4, S5 | docs, verify independiente, quick+shape+full sobre árbol combinado, native review RDD y cierre | pendiente
@@ -167,3 +167,28 @@ ejecutar por actividad viva), `kb.propose_document` (chequeo de título duplicad
 (conflictos recalculados al ejecutar), `project.rename` (proyecto/alias sin snapshot), `project.archive`
 (estado previo sin snapshot), `project.merge` (status/colisiones sin snapshot),
 `automation.create_rule` (`RecipeAlreadyInstalled` ValueError → error genérico de handler).
+
+L4: T1 (`customers.*`) implementado por gentle-ai-worker y commiteado en `605e78918` (comportamiento:
+`app/chat/assistant/tools/registry.py`, `app/services/customers.py`, `agent/skills/assistant/tools.md`,
+`tests/unit/test_assistant_customers_writes.py` y adaptación de `tests/unit/test_assistant_tools.py`)
+y `4fe13ff35` (`tests/integration/test_assistant_customers_writes_db.py`,
+`tests/integration/test_assistant_customers_concurrency.py`, helper de
+`tests/integration/test_assistant_customer_tools.py`). Seis providers registrados en
+`EXECUTION_CONTEXT_PROVIDERS`; cada handler reconstruye el snapshot aprobado desde
+execution_context["preconditions"], bloquea/recarga filas Customer → Case → User y revalida antes de
+cualquier mutación o auditoría; snapshot ausente/malformado → `approval preconditions are required`;
+race/stale → `preconditions are no longer satisfied` sin efectos ni auditoría. `merge_customers`
+suma `expected_survivor_id` opcional y conserva la resolución superviviente/absorbido aprobada (si
+la viva difiere → stale). Superficies ampliadas a `tests/unit/test_assistant_tools.py` y
+`tests/integration/test_assistant_customer_tools.py` porque afirmaban handler directo sin contexto
+y aprobación emitida sin contexto; cobertura preservada adaptando los snapshots/helper. Evidencia
+del worker: RED 39 fallas unit + 5 fallas integración antes de implementar; GREEN focal 270 passed
+(`tests/unit/test_assistant_customers_writes.py`, `tests/unit/test_assistant_tools.py`,
+`tests/integration/test_assistant_customers_writes_db.py`, `..._concurrency.py`,
+`test_assistant_customer_tools.py`); regresión 99 passed (`test_customers.py`,
+`test_assistant_cases_writes_db.py`, `test_assistant_conversation_writes_db.py`);
+`bash scripts/test.sh quick` exit 0 con env de test-db del worktree. Advisory: en create concurrente
+el duplicado de teléfono (`PhoneAlreadyExists`/`IntegrityError`) se mapea al camino stale, mientras
+que a nivel provider el duplicado al emitir sigue mostrando el mensaje legible. Slice acumulado
+~2110 líneas authored en 3 commits (por encima de ~400): registrar la frontera y elegir forma de
+entrega al publicar.
