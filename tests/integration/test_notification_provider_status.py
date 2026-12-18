@@ -10,6 +10,7 @@ and nothing read it. These tests pin the correlation, the provider-status axis o
 import hashlib
 import hmac
 import json
+import threading
 from datetime import datetime, timezone
 
 import psycopg
@@ -29,6 +30,7 @@ from app.models import (
     NotificationAttempt,
     NotificationOperation,
 )
+from app.webhook.ingest import apply_delivery_statuses
 from _testdb import admin_database_url
 
 WEBHOOK_URL = "/webhook/whatsapp"
@@ -87,6 +89,40 @@ def _operation_with_attempt(wamid: str) -> tuple[int, int]:
         session.add(attempt)
         session.commit()
         return operation.id, attempt.id
+
+
+def _operation_with_two_attempts(wamid_one: str, wamid_two: str) -> tuple[int, int, int]:
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        operation = NotificationOperation(
+            recipient="+56911111111",
+            channel="whatsapp",
+            content="Visit reminder",
+            source_entity="appointment",
+            source_id="42",
+            idempotency_key=f"provider-status:{wamid_one}",
+            status="sent",
+            attempts=2,
+            next_attempt_at=now,
+            delivered_at=now,
+        )
+        session.add(operation)
+        session.flush()
+        first = NotificationAttempt(
+            operation_id=operation.id,
+            attempt_number=1,
+            status="sent",
+            external_id=wamid_one,
+        )
+        second = NotificationAttempt(
+            operation_id=operation.id,
+            attempt_number=2,
+            status="sent",
+            external_id=wamid_two,
+        )
+        session.add_all([first, second])
+        session.commit()
+        return operation.id, first.id, second.id
 
 
 def _outbound_message(wamid: str) -> int:
@@ -428,3 +464,165 @@ def test_multiple_attempts_with_same_wamid_pick_latest_attempt(client, monkeypat
         assert earlier.provider_status is None
         assert earlier.provider_status_at is None
         assert operation.provider_status == "delivered"
+
+
+def test_lower_status_on_another_attempt_records_on_attempt_without_operation_audit(
+    client, monkeypatch
+):
+    from app.webhook import router as router_module
+
+    monkeypatch.setattr(router_module, "sweep_received", lambda limit=50: 0)
+    operation_id, first_id, second_id = _operation_with_two_attempts(
+        "wamid.att-1", "wamid.att-2"
+    )
+    assert _post(
+        client,
+        _statuses_payload([{"id": "wamid.att-1", "status": "delivered", "timestamp": "1723000060"}]),
+    ).status_code == 200
+    audits_before = _audit_count()
+    assert audits_before == 1
+
+    # A lower state on a different attempt of the same operation is recorded on
+    # that attempt only: the operation already confirmed `delivered`.
+    assert _post(
+        client,
+        _statuses_payload([{"id": "wamid.att-2", "status": "sent", "timestamp": "1723000100"}]),
+    ).status_code == 200
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        first = session.get(NotificationAttempt, first_id)
+        second = session.get(NotificationAttempt, second_id)
+        assert first.provider_status == "delivered"
+        assert second.provider_status == "sent"
+        assert operation.provider_status == "delivered"
+    assert _audit_count() == audits_before
+
+    late_failed = {
+        "id": "wamid.att-2",
+        "status": "failed",
+        "timestamp": "1723000200",
+        "errors": [{"code": 131053, "title": "Media upload error", "message": "late"}],
+    }
+    assert _post(client, _statuses_payload([late_failed])).status_code == 200
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        second = session.get(NotificationAttempt, second_id)
+        assert second.provider_status == "failed"
+        assert second.provider_error == "131053: Media upload error — late"
+        assert operation.provider_status == "delivered"
+        assert operation.provider_error is None
+    assert _audit_count() == audits_before
+
+
+def test_replayed_status_repairs_lagging_operation_mirror(client, monkeypatch):
+    from app.webhook import router as router_module
+
+    monkeypatch.setattr(router_module, "sweep_received", lambda limit=50: 0)
+    operation_id, attempt_id = _operation_with_attempt("wamid.op-repair")
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        attempt = session.get(NotificationAttempt, attempt_id)
+        attempt.provider_status = "delivered"
+        attempt.provider_status_at = datetime.fromtimestamp(1723000060, timezone.utc)
+        operation.provider_status = "sent"
+        session.commit()
+    assert _audit_count() == 0
+
+    # The attempt already holds `delivered`; replaying it must repair the stale
+    # operation mirror instead of returning early.
+    assert _post(
+        client,
+        _statuses_payload(
+            [{"id": "wamid.op-repair", "status": "delivered", "timestamp": "1723000060"}]
+        ),
+    ).status_code == 200
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        attempt = session.get(NotificationAttempt, attempt_id)
+        assert operation.provider_status == "delivered"
+        assert operation.provider_status_at == datetime.fromtimestamp(1723000060, timezone.utc)
+        assert attempt.provider_status == "delivered"
+    assert _audit_count() == 1
+
+    assert _post(
+        client,
+        _statuses_payload(
+            [{"id": "wamid.op-repair", "status": "delivered", "timestamp": "1723000060"}]
+        ),
+    ).status_code == 200
+    assert _audit_count() == 1
+
+
+def test_concurrent_callbacks_serialize_on_the_operation_lock(client, monkeypatch):
+    from app.webhook import router as router_module
+
+    monkeypatch.setattr(router_module, "sweep_received", lambda limit=50: 0)
+    operation_id, _first_id, second_id = _operation_with_two_attempts(
+        "wamid.race-1", "wamid.race-2"
+    )
+    locked = threading.Event()
+    release = threading.Event()
+    errors: list[BaseException] = []
+
+    def holder() -> None:
+        try:
+            with SessionLocal() as session:
+                operation = session.scalar(
+                    select(NotificationOperation)
+                    .where(NotificationOperation.id == operation_id)
+                    .with_for_update()
+                )
+                operation.provider_status = "delivered"
+                operation.provider_status_at = datetime.fromtimestamp(1723000060, timezone.utc)
+                session.flush()
+                locked.set()
+                release.wait(timeout=10)
+                session.commit()
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+            locked.set()
+
+    def callback() -> None:
+        try:
+            apply_delivery_statuses(
+                [{"id": "wamid.race-2", "status": "sent", "timestamp": "1723000100"}]
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    hold_thread = threading.Thread(target=holder)
+    hold_thread.start()
+    assert locked.wait(timeout=5)
+    callback_thread = threading.Thread(target=callback)
+    callback_thread.start()
+    try:
+        callback_thread.join(timeout=1.0)
+        blocked_while_locked = callback_thread.is_alive()
+    finally:
+        release.set()
+        hold_thread.join(timeout=10)
+        callback_thread.join(timeout=10)
+    assert not errors
+    assert blocked_while_locked
+    assert not callback_thread.is_alive()
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        second = session.get(NotificationAttempt, second_id)
+        assert second.provider_status == "sent"
+        assert operation.provider_status == "delivered"
+    assert _audit_count() == 0
+
+
+def test_message_delivered_without_timestamp_is_ignored(client, monkeypatch):
+    from app.webhook import router as router_module
+
+    monkeypatch.setattr(router_module, "sweep_received", lambda limit=50: 0)
+    message_id = _outbound_message("wamid.msg-no-ts")
+    assert _post(
+        client,
+        _statuses_payload([{"id": "wamid.msg-no-ts", "status": "delivered"}]),
+    ).status_code == 200
+    with SessionLocal() as session:
+        message = session.get(Message, message_id)
+        assert message.delivered_at is None
+        assert message.delivery_status == DeliveryStatus.SENT

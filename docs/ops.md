@@ -779,6 +779,14 @@ The provider axis is stored next to the operation's own state machine
   `Message` path); a missing `timestamp` uses arrival time.
 - A status callback never rewrites `notification_operations.status` and never
   triggers a retry or a sweep.
+- The operation mirror is serialized with a row lock on `notification_operations`
+  (the attempt row is locked first), so concurrent callbacks from different
+  attempts of one operation cannot walk a confirmed `delivered`/`read` back to
+  `sent` or let a late `failed` override it. The `notification.provider_status`
+  audit is written only when the operation's own provider state transitions: a
+  lower state accepted on another attempt records on that attempt without
+  auditing, and replaying the attempt's current state still repairs a lagging
+  operation mirror.
 
 ### 2.9 Release record
 
