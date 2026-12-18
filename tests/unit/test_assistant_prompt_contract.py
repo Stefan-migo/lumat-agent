@@ -144,3 +144,21 @@ def test_plan_prompt_allows_memory_write_and_follow_up_together():
     prompt = _read("prompts/assistant_plan.md")
     assert "`memory.write` runs without approval" in prompt
     assert "A turn can both write memory and answer by setting `follow_up: true`" in prompt
+
+
+def test_plan_prompt_scopes_no_message_rule_to_state_and_assignment_writes():
+    prompt = _read("prompts/assistant_plan.md")
+    assert "When a plan proposes a conversation write," not in prompt
+    assert (
+        "When a plan proposes a conversation state or assignment write "
+        "(`conversations.set_state` or `conversations.assign`), its `summary` must name the "
+        "exact change and must never imply that a message is sent to the customer: "
+        "`conversations.set_state` only changes the conversation state (and its `responsible_id` "
+        "side effect), and `conversations.assign` only changes `responsible_id`."
+    ) in prompt
+    assert (
+        "The only tools that send a message to the customer are `conversations.reply` and "
+        "`conversations.retry_message` (both `opt_in`, with a real WhatsApp send): for those, "
+        "the `summary` must state that a real message is sent and name the exact text to send, "
+        "or the exact failed message id being retried."
+    ) in prompt

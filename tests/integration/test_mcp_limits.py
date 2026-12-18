@@ -34,6 +34,7 @@ from app.db import SessionLocal
 from app.main import create_app
 from app.models import AuditLog, Customer, McpConnection, McpRateEvent, User, UserRole
 from app.mcp import MCP_PATH, catalog, limits
+from app.mcp.limits import cap_payload
 from app.mcp.oauth import router as oauth_router
 from app.mcp.server import router as server_router
 from app.services import mcp_connections
@@ -536,6 +537,225 @@ def test_a_result_over_the_byte_cap_is_truncated_and_says_so_in_the_payload(monk
     # Sizes and counts only: the row never carries the result it describes.
     assert "result" not in row.after
     assert "x" * 400 not in json.dumps(row.after)
+
+
+def test_cap_payload_trims_oversized_failed_messages_dict_and_keeps_context_metadata():
+    fields = ["id", "text"]
+    rows = [[index, f"T{index}" + "x" * 400] for index in range(200)]
+    payload = {
+        "tool": "conversations.failed_messages",
+        "status": "completed",
+        "read_only": True,
+        "result": {
+            "timezone": "America/Santiago",
+            "fields": fields,
+            "rows": rows,
+            "has_more": False,
+        },
+    }
+    original_bytes = limits.payload_bytes(payload)
+    assert original_bytes > RESULT_BYTE_CAP
+
+    capped, truncated = cap_payload(payload)
+
+    assert truncated is True
+    assert limits.payload_bytes(capped) <= RESULT_BYTE_CAP
+    assert capped["truncated"] is True
+    assert capped["byte_limit"] == RESULT_BYTE_CAP
+    assert capped["original_bytes"] == original_bytes
+    assert capped["tool"] == "conversations.failed_messages"
+    result = capped["result"]
+    assert isinstance(result, dict)
+    assert set(result) == {"timezone", "fields", "rows", "has_more"}
+    assert result["timezone"] == "America/Santiago"
+    assert result["fields"] == fields
+    assert 0 < len(result["rows"]) < len(rows)
+    assert result["rows"] == rows[: len(result["rows"])]
+    assert result["has_more"] is True
+    assert capped["returned"] == len(result["rows"])
+    assert capped["available"] == len(rows)
+
+    payload_with_more = {**payload, "result": {**payload["result"], "has_more": True}}
+    capped_more, truncated_more = cap_payload(payload_with_more)
+    assert truncated_more is True
+    assert capped_more["result"]["has_more"] is True
+
+
+def test_cap_payload_zero_rows_fit_keeps_empty_rows_and_distinguishes_truncation():
+    fields = ["id", "text"]
+    rows = [[index, "x" * (RESULT_BYTE_CAP + 100)] for index in range(3)]
+    payload = {
+        "status": "completed",
+        "result": {
+            "timezone": "America/Santiago",
+            "fields": fields,
+            "rows": rows,
+            "has_more": False,
+        },
+    }
+
+    capped, truncated = cap_payload(payload)
+
+    assert truncated is True
+    assert limits.payload_bytes(capped) <= RESULT_BYTE_CAP
+    assert capped["truncated"] is True
+    assert capped["returned"] == 0
+    assert capped["available"] == 3
+    assert capped["result"] == {
+        "timezone": "America/Santiago",
+        "fields": fields,
+        "rows": [],
+        "has_more": True,
+    }
+    assert "note" not in capped
+
+
+def test_cap_payload_leaves_empty_rows_dict_untouched_without_truncation_marker():
+    payload = {
+        "status": "completed",
+        "result": {
+            "timezone": "America/Santiago",
+            "fields": ["id", "text"],
+            "rows": [],
+            "has_more": False,
+        },
+    }
+    before = json.dumps(payload, default=str)
+
+    capped, truncated = cap_payload(payload)
+
+    assert truncated is False
+    assert capped == payload
+    assert "truncated" not in capped
+    assert "truncated" not in capped["result"]
+    assert json.dumps(capped, default=str) == before
+
+
+def test_cap_payload_trims_oversized_operational_history_and_keeps_section_has_more_truthful():
+    cases = [{"id": index, "summary": f"case-{index}-" + "x" * 2000} for index in range(5)]
+    appointments = [
+        {"id": index, "service": f"appt-{index}-" + "y" * 2000} for index in range(20)
+    ]
+    payload = {
+        "status": "completed",
+        "result": {
+            "cases": cases,
+            "appointments": appointments,
+            "has_more": {"cases": False, "appointments": False},
+        },
+    }
+    original_bytes = limits.payload_bytes(payload)
+    assert original_bytes > RESULT_BYTE_CAP
+
+    capped, truncated = cap_payload(payload)
+
+    assert truncated is True
+    assert limits.payload_bytes(capped) <= RESULT_BYTE_CAP
+    assert capped["truncated"] is True
+    assert capped["byte_limit"] == RESULT_BYTE_CAP
+    assert capped["original_bytes"] == original_bytes
+    result = capped["result"]
+    assert isinstance(result, dict)
+    assert set(result) == {"cases", "appointments", "has_more"}
+    # Documented deterministic order: appointments are trimmed from the end first.
+    assert result["cases"] == cases
+    assert 0 < len(result["appointments"]) < len(appointments)
+    assert result["appointments"] == appointments[: len(result["appointments"])]
+    assert result["has_more"] == {"cases": False, "appointments": True}
+    assert capped["returned"] == len(result["cases"]) + len(result["appointments"])
+    assert capped["available"] == len(cases) + len(appointments)
+
+
+def test_cap_payload_operational_history_zero_rows_fit_and_preserves_true_has_more():
+    payload = {
+        "status": "completed",
+        "result": {
+            "cases": [{"id": 1, "summary": "x" * (RESULT_BYTE_CAP + 100)}],
+            "appointments": [{"id": 2, "service": "y" * (RESULT_BYTE_CAP + 100)}],
+            "has_more": {"cases": False, "appointments": True},
+        },
+    }
+
+    capped, truncated = cap_payload(payload)
+
+    assert truncated is True
+    assert limits.payload_bytes(capped) <= RESULT_BYTE_CAP
+    assert capped["truncated"] is True
+    assert capped["returned"] == 0
+    assert capped["available"] == 2
+    assert capped["result"] == {
+        "cases": [],
+        "appointments": [],
+        "has_more": {"cases": True, "appointments": True},
+    }
+
+
+def test_cap_payload_known_rows_dict_falls_back_when_marker_cannot_fit():
+    payload = {
+        "status": "completed",
+        "result": {
+            "fields": ["x" * (RESULT_BYTE_CAP + 100)],
+            "rows": [],
+            "has_more": False,
+        },
+    }
+    original_bytes = limits.payload_bytes(payload)
+
+    capped, truncated = cap_payload(payload)
+
+    assert truncated is True
+    assert limits.payload_bytes(capped) <= RESULT_BYTE_CAP
+    assert capped["result"] is None
+    assert capped["returned"] == 0
+    assert capped["truncated"] is True
+    assert capped["byte_limit"] == RESULT_BYTE_CAP
+    assert capped["original_bytes"] == original_bytes
+    assert capped["note"] == (
+        "The complete result exceeds the MCP response budget, and no part of it fits."
+    )
+
+
+def test_cap_payload_oversized_unknown_dict_result_keeps_truncation_only_fallback():
+    payload = {
+        "status": "completed",
+        "result": {"id": 1, "summary": "s" * (RESULT_BYTE_CAP + 1000)},
+    }
+    original_bytes = limits.payload_bytes(payload)
+
+    capped, truncated = cap_payload(payload)
+
+    assert truncated is True
+    assert limits.payload_bytes(capped) <= RESULT_BYTE_CAP
+    assert capped["result"] is None
+    assert capped["returned"] == 0
+    assert capped["truncated"] is True
+    assert capped["byte_limit"] == RESULT_BYTE_CAP
+    assert capped["original_bytes"] == original_bytes
+    assert capped["note"] == (
+        "The complete result exceeds the MCP response budget, and no part of it fits."
+    )
+
+
+def test_cap_payload_oversized_nonconforming_rows_dict_keeps_truncation_only_fallback():
+    payload = {
+        "status": "completed",
+        "result": {
+            "fields": "not-a-list",
+            "rows": [[1, "x" * (RESULT_BYTE_CAP + 100)]],
+            "has_more": False,
+        },
+    }
+
+    capped, truncated = cap_payload(payload)
+
+    assert truncated is True
+    assert limits.payload_bytes(capped) <= RESULT_BYTE_CAP
+    assert capped["result"] is None
+    assert capped["returned"] == 0
+    assert capped["truncated"] is True
+    assert capped["note"] == (
+        "The complete result exceeds the MCP response budget, and no part of it fits."
+    )
 
 
 def test_a_request_body_above_the_cap_is_refused_without_execution(monkeypatch):
