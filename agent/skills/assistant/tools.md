@@ -112,10 +112,25 @@ use the exact argument shape the catalog gives you.
   `conversation_id` and `message_id`. The assistant requires a `human` conversation, an open 24h
   reply window and a failed text message (media messages are not retried here; the panel keeps
   its own wider policy). It resends the stored text to the approved recipient and audits
-  `message.retry_requested`; an unknown delivery outcome is never resent, and only a message's
-  last attempt is known — never a full attempt history. It is `opt_in` with external I/O and the
-  same approval, precondition and recipient guarantees as `conversations.reply`; not part of the
-  MCP catalog.
+  `message.retry_requested`; only a message's last attempt is known — never a full attempt
+  history. It is `opt_in` with external I/O and the same approval, precondition and recipient
+  guarantees as `conversations.reply`; not part of the MCP catalog.
+- Messaging delivery states are explicit: `sent` is terminal for this message; `failed` is a
+  definite rejection and the only state a retry may start from; `sending` is an attempt in
+  progress; `unknown` is an ambiguous Meta outcome that is never resent automatically and needs
+  manual reconciliation. A replay of the same approved operation (same `operation_id`) returns
+  the recorded message projection — `sent` stays `sent`, a duplicate `retry_message` returns the
+  stored state without another send or audit, and replayed `reply` never calls Meta twice;
+  `pending`/`sending` is refused as in progress and `failed`/`unknown` is refused without a new
+  send. No new retry of a failed attempt is authorized by a replay: an intentional retry needs
+  its own new approval and operation identity. There is no exactly-once promise against Meta:
+  if the provider accepted a message but the local finalization was interrupted, the row may
+  stay `sending` or `unknown` even though the customer received it, so an uncertain outcome is
+  left for reconciliation instead of being resent. A changed conversation phone after the
+  message was persisted fails closed without calling Meta, and that rejection (status, error
+  and audit) is persisted in the same transaction that detects it. Each delivery attempt is
+  identified by `delivery_attempts`: a late finalization from an older attempt is ignored and
+  cannot overwrite a newer attempt's state.
 - `settings.update` changes a live DB-backed chatbot setting. Its assistant-writable keys
   include `tone.style`, `messages.*`, `hours.*`, `scope_rules`, `chat.conduct`,
   `capture.questions`, `messages.templates`, `reply.texts`, `persona.texts`,

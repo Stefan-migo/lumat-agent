@@ -718,17 +718,23 @@ def _persist_operator_media(
     return deliver_message(message.id)
 
 
-def retry_operator_message(session: Session, conversation_id: int, message_id: int, actor: User, request_id: str, expected_status: str, *, commit: bool = True, policy: RetryPolicy = PANEL_RETRY_POLICY, recipient: str | None = None, precondition_check=None) -> Message:
-    """Retry one failed outbound message; an unknown outcome is never resent.
+def _retry_operator_message(
+    session: Session,
+    conversation_id: int,
+    message_id: int,
+    actor: User,
+    request_id: str,
+    expected_status: str,
+    *,
+    commit: bool = True,
+    policy: RetryPolicy = PANEL_RETRY_POLICY,
+    recipient: str | None = None,
+    precondition_check=None,
+) -> tuple[Message, bool]:
+    """Lock and validate one retry; report whether this call created its audit.
 
-    With `commit=False` the retry audit stays in the caller's transaction and delivery is
-    deferred until after the caller commits; the panel keeps the default commit-then-send.
-
-    `policy` is the explicit retry contract: the panel keeps `PANEL_RETRY_POLICY` (only
-    the failed status rule, any message type), the assistant passes
-    `ASSISTANT_RETRY_POLICY` (D5: HUMAN conversation, open 24h window, text only).
-    `precondition_check(session, conversation, message)` runs under the row locks before
-    anything is written; `recipient` is the approved phone passed to `deliver_message`.
+    `created` is `False` when the exact `request_id` was already audited for this
+    message: the recorded retry is returned without another audit, commit or send.
     """
     message = session.scalar(
         select(Message)
@@ -741,7 +747,7 @@ def retry_operator_message(session: Session, conversation_id: int, message_id: i
     audits = session.scalars(select(AuditLog).where(AuditLog.entity_id == str(message.id), AuditLog.action == "message.retry_requested")).all()
     for entry in audits:
         if (entry.after or {}).get("request_id") == request_id:
-            return message
+            return message, False
     if expected_status != "failed" or message.delivery_status == DeliveryStatus.UNKNOWN:
         raise HTTPException(status_code=409, detail="outcome unknown; manual reconciliation required" if message.delivery_status == DeliveryStatus.UNKNOWN else "only failed messages can be retried")
     if message.delivery_status != DeliveryStatus.FAILED:
@@ -770,8 +776,51 @@ def retry_operator_message(session: Session, conversation_id: int, message_id: i
     record_audit(session, actor=actor.username, action="message.retry_requested", entity="message", entity_id=str(message.id), after={"request_id": request_id, "conversation_id": message.conversation_id})
     if not commit:
         session.flush()
-        return message
+        return message, True
     session.commit()
     if recipient is None:
-        return deliver_message(message.id)
-    return deliver_message(message.id, recipient=recipient)
+        return deliver_message(message.id), True
+    return deliver_message(message.id, recipient=recipient), True
+
+
+def retry_operator_message(session: Session, conversation_id: int, message_id: int, actor: User, request_id: str, expected_status: str, *, commit: bool = True, policy: RetryPolicy = PANEL_RETRY_POLICY, recipient: str | None = None, precondition_check=None) -> Message:
+    """Retry one failed outbound message; an unknown outcome is never resent.
+
+    With `commit=False` the retry audit stays in the caller's transaction and delivery is
+    deferred until after the caller commits; the panel keeps the default commit-then-send.
+
+    `policy` is the explicit retry contract: the panel keeps `PANEL_RETRY_POLICY` (only
+    the failed status rule, any message type), the assistant passes
+    `ASSISTANT_RETRY_POLICY` (D5: HUMAN conversation, open 24h window, text only).
+    `precondition_check(session, conversation, message)` runs under the row locks before
+    anything is written; `recipient` is the approved phone passed to `deliver_message`.
+    """
+    message, _created = _retry_operator_message(
+        session,
+        conversation_id,
+        message_id,
+        actor,
+        request_id,
+        expected_status,
+        commit=commit,
+        policy=policy,
+        recipient=recipient,
+        precondition_check=precondition_check,
+    )
+    return message
+
+
+def retry_operator_message_outcome(session: Session, conversation_id: int, message_id: int, actor: User, request_id: str, expected_status: str, *, commit: bool = True, policy: RetryPolicy = PANEL_RETRY_POLICY, recipient: str | None = None, precondition_check=None) -> tuple[Message, bool]:
+    """Same contract as `retry_operator_message`, plus whether this call created the retry."""
+    return _retry_operator_message(
+        session,
+        conversation_id,
+        message_id,
+        actor,
+        request_id,
+        expected_status,
+        commit=commit,
+        policy=policy,
+        recipient=recipient,
+        precondition_check=precondition_check,
+    )

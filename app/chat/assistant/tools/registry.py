@@ -2053,7 +2053,7 @@ def _retry_conversation_message_tool(
     approved_preconditions = _approved_messaging_preconditions(execution_context)
     approved_phone = _approved_recipient_phone(execution_context)
     try:
-        message = conversations.retry_operator_message(
+        message, created = conversations.retry_operator_message_outcome(
             session,
             args.conversation_id,
             args.message_id,
@@ -2068,6 +2068,10 @@ def _retry_conversation_message_tool(
         raise ToolValidationError(str(exc)) from exc
     except HTTPException as exc:
         raise ToolValidationError(str(exc.detail)) from exc
+    if not created:
+        # A replay of the same logical operation returns the recorded state; the message is
+        # never sent twice and no second retry audit is written.
+        return _message_write_projection(message)
     session.commit()
     delivered = deliver_message(message.id, recipient=approved_phone)
     return _message_write_projection(delivered)
