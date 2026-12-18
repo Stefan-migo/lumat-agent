@@ -118,7 +118,7 @@ handler ni a un efecto parcial.
 
 T0 | S0-S5 | abrir ficha con diagnóstico (providers existentes: 10 claves; 14 escrituras sin provider) y consentimiento de worktree | be24e1c0c
 T1 | S0, S1, S4, S5 | `customers.*` (6 escrituras): providers, snapshot aprobado, revalidación bajo lock, tests unit/integración/concurrencia | 605e78918, 4fe13ff35
-T2 | S0, S2, S4, S5 | `kb.propose_document`, `settings.update`, `settings.revert`: providers, revalidación pre-estado, tests | pendiente
+T2 | S0, S2, S4, S5 | `kb.propose_document`, `settings.update`, `settings.revert`: providers, revalidación pre-estado, tests | a624e8bf6, 683b9dbce
 T3 | S0, S3, S4, S5 | `project.create/rename/archive/merge`, `automation.create_rule`: providers, snapshot de resolución/conflictos, tests | pendiente
 T4 | S4, S5 | docs, verify independiente, quick+shape+full sobre árbol combinado, native review RDD y cierre | pendiente
 
@@ -192,3 +192,25 @@ el duplicado de teléfono (`PhoneAlreadyExists`/`IntegrityError`) se mapea al ca
 que a nivel provider el duplicado al emitir sigue mostrando el mensaje legible. Slice acumulado
 ~2110 líneas authored en 3 commits (por encima de ~400): registrar la frontera y elegir forma de
 entrega al publicar.
+
+L5: T2 (`kb.propose_document`, `settings.update`, `settings.revert`) implementado por gentle-ai-worker y commiteado en `a624e8bf6` (comportamiento: `registry.py`,
+`app/services/kb.py`, `app/services/settings.py`, `agent/skills/assistant/tools.md` y unit tests)
+y `683b9dbce` (suites de integración/concurrencia y adaptaciones legacy). Nueve providers nuevos
+registrados (19 claves en `EXECUTION_CONTEXT_PROVIDERS`). KB: snapshot = ausencia de documento
+activo con el mismo título plegado (`_kb_title_key`), revalidada en la transacción de escritura
+(sin índice único de título) con `LOCK TABLE kb_documents IN SHARE ROW EXCLUSIVE MODE`;
+`app/services/kb.py` suma la búsqueda por título plegado y el lock de tabla. Settings: snapshot del
+valor efectivo vigente (estado ausente vs presente distinto) y de la versión a restaurar;
+`set_setting`/`delete_setting` suman `expected_before` opcional y `SettingPreconditionError` que el
+handler mapea a stale sin efectos ni auditoría; comportamiento por defecto sin cambios. Evidencia
+del worker: RED 30/35 unit y 15/16 integración antes de implementar; GREEN focal nuevo 51 passed;
+focal ampliado 257 passed; regresión cases/conversations/customers DB+concurrency 80 passed;
+concurrency repetido 3x 3/3; `scripts/test.sh quick` exit 0 con env de test-db. Superficies de
+tests ampliadas a `tests/unit/test_assistant_*.py`, `tests/integration/test_assistant_*.py` y
+`tests/functional/test_assistant_*.py`; se adaptaron `test_assistant_approval_decision.py`,
+`test_assistant_kb_propose.py`, `test_assistant_settings_{widened,revert,write}.py` y 9 archivos
+`test_assistant_write_chain*` / `test_assistant_write_reentry_probes.py` (capturaban aprobaciones
+sin contexto de ejecución), cobertura preservada. Advisory de lock: el `LOCK TABLE` de KB serializa
+brevemente otras escrituras de documentos KB mientras commitea el insert aprobado (correcto frente
+a inserts concurrentes, ventana corta) — revisar en lente de resiliencia. Slice acumulado ~3840
+líneas authored en 6 commits.
