@@ -556,3 +556,16 @@ ocultaba omisión en no-op; atendido por `notify_finalized`), R2-002 (mensaje de
 malformado dice `missing`; cosmético), R2-003 (prefijo `test_verifier_` en probes; cosmético),
 R4-001 (si el callback falla tras aceptación de Meta se pierde el SENT/WAMID y se requiere
 reconciliación; documentado en `send.py` y tools.md; transacción atómica deliberada).
+
+L18: Verify independiente del fix R1-001/R3-001 sobre el árbol combinado (`b08629e2b` merge de
+`origin/main` 1bf957a9a): 101 passed focales + quick exit 0 (3005 unit); **S2/L15/L17 PARCIAL**:
+R1-001/R3-001 resueltos (carrera de dos aprobaciones determinista, replays A/B registrados, 1 envío,
+2 outcomes; callbacks en no-ops SENT/SENDING/UNKNOWN; fence final; rollback atómico), pero la rama
+media stale invocaba `notify_finalized` dentro del `try` externo: una excepción del callback era
+capturada por `except Exception`, finalizaba UNKNOWN falsamente y el retorno final volvía a invocar
+el callback (2 invocaciones, log engañoso). Corregido en `f11f3feef` (señal interna
+`_DeliveryAttemptSuperseded` lanzada desde el `try` y manejada en un `except` propio fuera del
+manejador de errores del proveedor, con callback único y propagación de la excepción). Tests nuevos
+en `tests/integration/test_assistant_messaging_hardening.py`: early no-op SENT/SENDING/UNKNOWN,
+retorno final tras fence, media stale exitoso y falla de callback media stale (RED confirmado: 2
+invocaciones; GREEN 35 passed en el archivo).
