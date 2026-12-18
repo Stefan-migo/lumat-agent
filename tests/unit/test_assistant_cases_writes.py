@@ -427,3 +427,36 @@ def test_case_update_approval_digest_distinguishes_omitted_null_and_zero():
     )
     assert reordered["arguments"] == explicit_null["arguments"]
     assert reordered["arguments_sha256"] == explicit_null["arguments_sha256"]
+
+
+@pytest.mark.parametrize(
+    ("handler_name", "args_model", "arguments", "execution_context"),
+    [
+        ("_create_case", registry.CaseCreateArgs, {"customer_id": 1, "service": "reparacion"}, None),
+        ("_create_case", registry.CaseCreateArgs, {"customer_id": 1, "service": "reparacion"}, {"preconditions": {}}),
+        ("_create_case", registry.CaseCreateArgs, {"customer_id": 1, "service": "reparacion"}, {"preconditions": {"customer": {"id": 1}}}),
+        ("_create_case", registry.CaseCreateArgs, {"customer_id": 1, "service": "reparacion"}, {"preconditions": {"customer": {"id": "1", "archived": False}}}),
+        ("_update_case_tool", registry.CaseUpdateArgs, {"case_id": 1, "priority": "alta"}, None),
+        ("_update_case_tool", registry.CaseUpdateArgs, {"case_id": 1, "priority": "alta"}, {"preconditions": {}}),
+        ("_update_case_tool", registry.CaseUpdateArgs, {"case_id": 1, "priority": "alta"}, {"preconditions": {"case": {"id": "1"}}}),
+        ("_update_case_tool", registry.CaseUpdateArgs, {"case_id": 1, "priority": "alta"}, {"preconditions": {"case": {"id": 1}, "responsible_target": "bad"}}),
+        ("_archive_case_tool", registry.CaseGetArgs, {"case_id": 1}, None),
+        ("_unarchive_case_tool", registry.CaseGetArgs, {"case_id": 1}, {"preconditions": {}}),
+        ("_ack_case_tool", registry.CaseGetArgs, {"case_id": 1}, {"preconditions": {"case": {}}}),
+        ("_start_evaluation_tool", registry.CaseGetArgs, {"case_id": 1}, None),
+        ("_start_evaluation_tool", registry.CaseGetArgs, {"case_id": 1}, {"preconditions": {"case": {"id": True}}}),
+    ],
+)
+def test_case_write_handlers_require_approved_preconditions(
+    handler_name, args_model, arguments, execution_context
+):
+    handler = getattr(registry, handler_name)
+    with pytest.raises(
+        registry.ToolValidationError, match="^approval preconditions are required$"
+    ):
+        handler(
+            None,
+            args_model.model_validate(arguments),
+            actor={"username": "oper"},
+            execution_context=execution_context,
+        )

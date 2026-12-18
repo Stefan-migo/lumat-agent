@@ -1292,19 +1292,80 @@ def _require_case_write_actor(actor) -> str:
     return username
 
 
-def _case_for_write(session, case_id: int):
-    case = cases.get_case(session, case_id)
+def _approved_case_snapshot(execution_context) -> dict:
+    preconditions = (
+        execution_context.get("preconditions") if isinstance(execution_context, dict) else None
+    )
+    snapshot = preconditions.get("case") if isinstance(preconditions, dict) else None
+    if not isinstance(snapshot, dict) or type(snapshot.get("id")) is not int:
+        raise ToolValidationError("approval preconditions are required")
+    return snapshot
+
+
+def _approved_customer_snapshot(execution_context) -> dict:
+    preconditions = (
+        execution_context.get("preconditions") if isinstance(execution_context, dict) else None
+    )
+    snapshot = preconditions.get("customer") if isinstance(preconditions, dict) else None
+    if (
+        not isinstance(snapshot, dict)
+        or type(snapshot.get("id")) is not int
+        or type(snapshot.get("archived")) is not bool
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return snapshot
+
+
+def _approved_responsible_target(execution_context) -> dict | None:
+    preconditions = (
+        execution_context.get("preconditions") if isinstance(execution_context, dict) else None
+    )
+    if not isinstance(preconditions, dict) or "responsible_target" not in preconditions:
+        return None
+    target = preconditions.get("responsible_target")
+    if not isinstance(target, dict) or type(target.get("id")) is not int:
+        raise ToolValidationError("approval preconditions are required")
+    return target
+
+
+def _case_for_write(session, case_id: int, approved_snapshot: dict):
+    """Lock the case row and revalidate the approved snapshot against current data."""
+    case = cases.lock_case(session, case_id)
     if case is None:
         raise ToolValidationError("case not found")
+    if _case_snapshot(case) != approved_snapshot:
+        raise ToolValidationError("preconditions are no longer satisfied")
     return case
 
 
-def _create_case(session, args: CaseCreateArgs, *, actor=None):
+def _locked_case_with_customer(session, case_id: int, approved_snapshot: dict):
+    """Lock the owning customer before the case (global order) and revalidate the case."""
+    current = cases.get_current_case(session, case_id)
+    if current is None:
+        raise ToolValidationError("case not found")
+    customer = cases.lock_customer(session, current.customer_id)
+    case = cases.lock_case(session, case_id)
+    if case is None:
+        raise ToolValidationError("case not found")
+    if customer is None or case.customer_id != customer.id:
+        # A concurrent customer merge moved the case after the peek: refuse without effects.
+        raise ToolValidationError("preconditions are no longer satisfied")
+    if _case_snapshot(case) != approved_snapshot:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    return case
+
+
+def _create_case(session, args: CaseCreateArgs, *, actor=None, execution_context=None):
     from app.services.audit import record_audit
 
     username = _require_case_write_actor(actor)
-    if session.get(Customer, args.customer_id) is None:
+    approved_customer = _approved_customer_snapshot(execution_context)
+    customer = cases.lock_customer(session, args.customer_id)
+    if customer is None:
         raise ToolValidationError("customer not found")
+    current_customer = {"id": customer.id, "archived": customer.archived_at is not None}
+    if current_customer != approved_customer:
+        raise ToolValidationError("preconditions are no longer satisfied")
     try:
         case = cases.create_manual_case(
             session, args.customer_id, args.service, summary=args.summary, amount=args.amount
@@ -1331,9 +1392,35 @@ def _create_case(session, args: CaseCreateArgs, *, actor=None):
     return _case_detail_projection(case)
 
 
-def _update_case_tool(session, args: CaseUpdateArgs, *, actor=None):
+def _update_case_recalculates_customer(args: CaseUpdateArgs, approved_snapshot: dict) -> bool:
+    """Whether the approved update reaches `customers` through the closing-status recalc."""
+    provided = args.model_fields_set
+    writes_fields = (
+        ("status" in provided and args.status is not None)
+        or "responsible_id" in provided
+        or "amount" in provided
+    )
+    if not writes_fields:
+        return False
+    resulting_status = (
+        args.status
+        if "status" in provided and args.status is not None
+        else approved_snapshot.get("status")
+    )
+    # `cases.update_case` recalculates the customer state only for these closed statuses.
+    return resulting_status in {"cerrado", "closed"}
+
+
+def _update_case_tool(session, args: CaseUpdateArgs, *, actor=None, execution_context=None):
     username = _require_case_write_actor(actor)
-    case = _case_for_write(session, args.case_id)
+    approved_case = _approved_case_snapshot(execution_context)
+    approved_target = _approved_responsible_target(execution_context)
+    # The closing-status recalculation writes the customer row, so that path takes the
+    # customer lock first and keeps the global customer -> case order `merge_customers` uses.
+    if _update_case_recalculates_customer(args, approved_case):
+        case = _locked_case_with_customer(session, args.case_id, approved_case)
+    else:
+        case = _case_for_write(session, args.case_id, approved_case)
     provided = args.model_fields_set
     try:
         status_value = None
@@ -1341,7 +1428,18 @@ def _update_case_tool(session, args: CaseUpdateArgs, *, actor=None):
             status_value = cases.validate_case_status(args.status)
         responsible = cases._UNSET
         if "responsible_id" in provided:
-            responsible = cases.validate_case_responsible(session, args.responsible_id, actor=actor)
+            if args.responsible_id is None:
+                responsible = None
+            else:
+                target = cases.current_case_responsible(
+                    session, args.responsible_id, actor=actor
+                )
+                if (
+                    approved_target is not None
+                    and _responsible_target_snapshot(target) != approved_target
+                ):
+                    raise ToolValidationError("preconditions are no longer satisfied")
+                responsible = args.responsible_id
         amount = cases._UNSET
         if "amount" in provided:
             amount = cases.validate_case_amount(args.amount)
@@ -1364,9 +1462,9 @@ def _update_case_tool(session, args: CaseUpdateArgs, *, actor=None):
     return _case_detail_projection(case)
 
 
-def _archive_case_tool(session, args: CaseGetArgs, *, actor=None):
+def _archive_case_tool(session, args: CaseGetArgs, *, actor=None, execution_context=None):
     username = _require_case_write_actor(actor)
-    case = _case_for_write(session, args.case_id)
+    case = _case_for_write(session, args.case_id, _approved_case_snapshot(execution_context))
     try:
         cases.assert_case_archivable(case)
         cases.archive_case(session, case, actor=username)
@@ -1376,9 +1474,9 @@ def _archive_case_tool(session, args: CaseGetArgs, *, actor=None):
     return _case_detail_projection(case)
 
 
-def _unarchive_case_tool(session, args: CaseGetArgs, *, actor=None):
+def _unarchive_case_tool(session, args: CaseGetArgs, *, actor=None, execution_context=None):
     username = _require_case_write_actor(actor)
-    case = _case_for_write(session, args.case_id)
+    case = _case_for_write(session, args.case_id, _approved_case_snapshot(execution_context))
     try:
         cases.assert_case_unarchivable(case)
         cases.unarchive_case(session, case, actor=username)
@@ -1388,9 +1486,9 @@ def _unarchive_case_tool(session, args: CaseGetArgs, *, actor=None):
     return _case_detail_projection(case)
 
 
-def _ack_case_tool(session, args: CaseGetArgs, *, actor=None):
+def _ack_case_tool(session, args: CaseGetArgs, *, actor=None, execution_context=None):
     username = _require_case_write_actor(actor)
-    case = _case_for_write(session, args.case_id)
+    case = _case_for_write(session, args.case_id, _approved_case_snapshot(execution_context))
     try:
         cases.assert_case_acknowledgeable(case)
         acknowledged = notify.acknowledge_case(session, case, actor=username)
@@ -1402,9 +1500,12 @@ def _ack_case_tool(session, args: CaseGetArgs, *, actor=None):
     return _case_detail_projection(case)
 
 
-def _start_evaluation_tool(session, args: CaseGetArgs, *, actor=None):
+def _start_evaluation_tool(session, args: CaseGetArgs, *, actor=None, execution_context=None):
     username = _require_case_write_actor(actor)
-    case = _case_for_write(session, args.case_id)
+    # Starting evaluation recalculates the customer state: lock the customer before the case.
+    case = _locked_case_with_customer(
+        session, args.case_id, _approved_case_snapshot(execution_context)
+    )
     try:
         cases.assert_case_evaluation_startable(case)
         cases.start_case_evaluation(session, case, actor=username)
@@ -1421,6 +1522,16 @@ def _provider_actor_user(session, actor):
             return session.get(User, actor_id)
         return None
     return actor
+
+
+def _responsible_target_snapshot(user) -> dict:
+    role = user.role.value if isinstance(user.role, Enum) else user.role
+    return {
+        "id": user.id,
+        "username": user.username,
+        "role": role,
+        "active": True,
+    }
 
 
 def _case_snapshot(case) -> dict:
@@ -1496,13 +1607,7 @@ def _cases_update_context(session, arguments, *, actor=None, scope=None):
                 )
                 if target is None:
                     raise cases.CaseValidationError("responsible user is not eligible for cases")
-                role = target.role.value if isinstance(target.role, Enum) else target.role
-                preconditions["responsible_target"] = {
-                    "id": target.id,
-                    "username": target.username,
-                    "role": role,
-                    "active": True,
-                }
+                preconditions["responsible_target"] = _responsible_target_snapshot(target)
     except cases.CaseValidationError as exc:
         raise ToolValidationError(str(exc)) from exc
     return {
