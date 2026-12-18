@@ -718,3 +718,36 @@ def test_failed_attempt_repairs_lagging_mirror_with_stored_error(client, monkeyp
         assert len(audits) == 1
         assert audits[0].after["status"] == "failed"
         assert audits[0].after["error_code"] == "131053"
+
+
+def test_replayed_failed_repairs_lagging_mirror_from_attempt_error(client, monkeypatch):
+    from app.webhook import router as router_module
+
+    monkeypatch.setattr(router_module, "sweep_received", lambda limit=50: 0)
+    operation_id, attempt_id = _operation_with_attempt("wamid.op-lag-failed-replay")
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        attempt = session.get(NotificationAttempt, attempt_id)
+        attempt.provider_status = "failed"
+        attempt.provider_error = "131053: Media upload error — Audio rejected"
+        attempt.provider_status_at = datetime.fromtimestamp(1723000060, timezone.utc)
+        operation.provider_status = "sent"
+        session.commit()
+
+    assert _post(
+        client,
+        _statuses_payload(
+            [{"id": "wamid.op-lag-failed-replay", "status": "failed", "timestamp": "1723000100"}]
+        ),
+    ).status_code == 200
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        assert operation.provider_status == "failed"
+        assert operation.provider_error == "131053: Media upload error — Audio rejected"
+        assert operation.provider_status_at == datetime.fromtimestamp(1723000060, timezone.utc)
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "notification.provider_status")
+        ).all()
+        assert len(audits) == 1
+        assert audits[0].after["status"] == "failed"
+        assert audits[0].after["error_code"] == "131053"

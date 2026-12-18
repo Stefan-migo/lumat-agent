@@ -292,11 +292,15 @@ def _apply_message_delivery_status(
 
 
 def _error_code_from_message(error: str | None) -> str | None:
-    """Recover Meta's error code from a stored `provider_error` (see `_delivery_error`)."""
+    """Recover Meta's error codes from a stored `provider_error` (see `_delivery_error`)."""
     if not error:
         return None
-    head = error.split(" — ", 1)[0].split(": ", 1)[0]
-    return head if head.isdigit() else None
+    codes: list[str] = []
+    for part in error.split("; "):
+        head = part.split(" — ", 1)[0].split(": ", 1)[0]
+        if head.isdigit():
+            codes.append(head)
+    return ",".join(codes) or None
 
 
 def _apply_operation_delivery_status(
@@ -361,16 +365,16 @@ def _apply_operation_delivery_status(
         operation.provider_status = effective_state
         mirrored_at = provider_at
         audit_code = code
-        if effective_state != state:
+        if not attempt_transition:
             # The operation mirrors the state the attempt already held, so its
             # timestamp, error and audit code come from the attempt instead of
             # this callback.
             mirrored_at = attempt.provider_status_at or provider_at
             audit_code = None
+            if effective_state == "failed":
+                audit_code = _error_code_from_message(attempt.provider_error)
         if effective_state == "failed":
             operation.provider_error = attempt.provider_error
-            if effective_state != state:
-                audit_code = _error_code_from_message(attempt.provider_error)
         if operation.provider_status_at is None or mirrored_at > operation.provider_status_at:
             operation.provider_status_at = mirrored_at
         record_audit(
