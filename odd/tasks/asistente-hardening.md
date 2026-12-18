@@ -33,6 +33,25 @@ transaccional que protege la escritura, con el patrón de `conversations` (`with
 verifican todos los caminos existentes que toman esas entidades. Pruebas de integración con dos
 sesiones independientes de PostgreSQL y sincronización determinista, sin limitarse a mocks.
 
+Corrección posterior (18-12-2026, L10), concurrencia del responsable en `cases.update`:
+
+> "1. Concurrencia del responsable en cases.update.
+>
+> current_case_responsible refresca User mediante populate_existing,
+> pero no protege la fila frente a una desactivación o cambio de rol
+> posterior a la validación y anterior a la escritura del caso.
+>
+> Investigar y reproducir con dos sesiones PostgreSQL independientes.
+> Garantizar la consistencia de la elegibilidad durante la operación,
+> verificando previamente el orden global de locks y posibles deadlocks."
+
+La elegibilidad del responsable aprobado debe permanecer estable durante toda la operación de
+`cases.update`: la fila `User` del responsable se bloquea y refresca (`FOR UPDATE` +
+`populate_existing`) dentro de la misma transacción de la escritura, respetando el orden global de
+locks verificado contra los demás caminos (incluida la baja/borrado de usuarios). Una desactivación
+o cambio de rol posterior a la validación y anterior a la escritura no puede quedar aceptado; una
+aprobación obsoleta no produce efectos.
+
 ### S2 — Idempotencia y replay de mensajería (H2)
 
 > "2. H2: la reproducción actual demuestra el defecto mediante
@@ -59,6 +78,29 @@ sesiones independientes de PostgreSQL y sincronización determinista, sin limita
 
 Se documentan las garantías reales y sus límites (no se promete exactly-once frente a Meta si el
 proveedor no lo ofrece).
+
+Corrección posterior (18-12-2026, L10), replay de `conversations.retry_message` tras `SENT`:
+
+> "2. Replay de conversations.retry_message tras SENT.
+>
+> El provider de contexto rechaza mensajes que ya no están FAILED
+> antes de alcanzar la deduplicación del handler.
+>
+> Agregar una prueba mediante execute_tool con la misma aprobación
+> consumida después de un retry exitoso.
+>
+> Debe devolver el resultado registrado sin llamadas adicionales al
+> proveedor, sin nuevas auditorías ni incrementos de intentos.
+>
+> No debilitar la validación de nuevas operaciones, la identidad,
+> los permisos ni las garantías de aprobación exacta."
+
+El replay de una operación de `retry_message` ya registrada (mismo `operation_id` / audit
+`message.retry_requested` y aprobación exacta consumida para el mismo actor, argumentos y scope)
+devuelve el resultado registrado del mensaje sin llamar al proveedor, sin nuevas auditorías y sin
+incrementar `delivery_attempts`, aun cuando el mensaje ya no esté en `FAILED`. Una operación nueva
+(otra aprobación u `operation_id`) sobre un mensaje no elegible sigue rechazándose por la
+validación de elegibilidad, y la identidad, permisos y validez exacta de la aprobación se mantienen.
 
 ### S3 — Consistencia transaccional del destinatario (H3)
 
@@ -167,7 +209,9 @@ T1 | S1 | unidad A: hardening de concurrencia en las seis escrituras de Casos + 
 T2 | S2, S3, S4 | unidad B: replay/resume de mensajería, generación de entrega del destinatario y clasificación stale 409 | d9e3053fd
 T3 | S5 | unidad C: cap_payload preventivo para dicts anidados y validación de date_to | ca5b3f625
 T4 | S6 | unidad D: advisories funcionales; cosméticos en commit independiente final | c0a8c8b6f, 2c4742a13
-T5 | S7 | verify independiente, quick+shape+full, native review RDD y cierre | 730dea114, commit de cierre
+T5 | S7 | verify independiente, quick+shape+full, native review RDD y cierre | 730dea114, b16e9544d
+T6 | S1 | corrección final: lock del User responsable en cases.update + reproducción dos sesiones | pendiente
+T7 | S2 | corrección final: replay de conversations.retry_message tras SENT devuelve resultado registrado | pendiente
 
 ## Log
 
@@ -331,3 +375,20 @@ quedan para reconciliación manual); las demás escrituras aprobadas sin provide
 quedan como iniciativa posterior registrada en L8. Sin push, PR ni merge: requieren autorización
 explícita del owner; antes de abrir PR hay que integrar `origin/main` en la rama y correr `shape` y
 `full` sobre el árbol combinado.
+
+L10: Pedido del owner (18-12-2026) — última ronda de correcciones sobre la misma rama
+`odd/asistente-hardening`, antes de publicar: "Antes de publicar, realizá una última ronda de
+correcciones sobre la misma rama odd/asistente-hardening." Dos posibles brechas de una revisión
+independiente: (1) `current_case_responsible` refresca `User` con `populate_existing` pero no
+protege la fila frente a desactivación/cambio de rol posterior a la validación y anterior a la
+escritura del caso; investigar y reproducir con dos sesiones PostgreSQL independientes, garantizar
+consistencia de elegibilidad durante la operación verificando orden global de locks y deadlocks;
+(2) replay de `conversations.retry_message` tras `SENT`: el provider de contexto rechaza mensajes
+que ya no están `FAILED` antes de la deduplicación del handler; agregar prueba mediante
+`execute_tool` con la misma aprobación consumida después de un retry exitoso que devuelva el
+resultado registrado sin llamadas adicionales al proveedor, sin nuevas auditorías ni incrementos de
+intentos, sin debilitar validación de nuevas operaciones, identidad, permisos ni garantías de
+aprobación exacta. Para ambos: confirmar/descartar con evidencia reproducible, RED→GREEN, actualizar
+ficha, verificación independiente y native review aplicable; integrar `origin/main` antes de la
+verificación final cuando esté autorizado y correr `full` sobre el árbol combinado; no ampliar
+alcance ni incorporar herramientas; no hacer push, PR ni merge todavía.
