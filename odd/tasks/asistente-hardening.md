@@ -166,7 +166,7 @@ T0 | S1-S7 | abrir ficha con diagnóstico aprobado, specs verbatim y consentimie
 T1 | S1 | unidad A: hardening de concurrencia en las seis escrituras de Casos + tests de dos sesiones | 3665aa970
 T2 | S2, S3, S4 | unidad B: replay/resume de mensajería, generación de entrega del destinatario y clasificación stale 409 | d9e3053fd
 T3 | S5 | unidad C: cap_payload preventivo para dicts anidados y validación de date_to | ca5b3f625
-T4 | S6 | unidad D: advisories funcionales; cosméticos en commit independiente final | c0a8c8b6f
+T4 | S6 | unidad D: advisories funcionales; cosméticos en commit independiente final | c0a8c8b6f, 2c4742a13
 T5 | S7 | verify independiente, quick+shape+full, native review RDD y cierre | pendiente
 
 ## Log
@@ -276,3 +276,12 @@ equivalencia del helper), `test_assistant_prompt_contract.py` (prompt no contrad
 efectos). RED 10 failed/28 passed; GREEN 38 new/changed y 77 en la suite focal; re-verificado por el
 padre: 66 passed; unit 2999 passed; `bash scripts/test.sh quick` exit 0. Cosméticos siguen sin
 tocarse en este commit.
+
+L7: Cosméticos en commit independiente `2c4742a13` (S6): `CASE_LIST_COLUMN_SPECS` es la única
+declaración de campos y extractores de `cases.list` (`CASE_LIST_FIELDS` derivado y `_case_list_row`
+recorriendo los mismos extractores, sin cambio de salida); `_customer_memory_projection` construye su
+dict desde `CUSTOMER_MEMORY_READ_FIELDS`; en `tests/integration/test_mcp_slice6_verifier_probe.py`
+la constante `WRITES` se renombró a `EXCLUDED_NAMES` (comentario aclara que incluye
+`customers.merge_preview` read-only fuera del catálogo) y el test a
+`test_catalog_is_21_read_only_default_and_excluded_names_never_execute`. Re-verificado por el padre:
+22 passed en read projections + slice 6 probe + slice2 reads db; `bash scripts/test.sh quick` exit 0.
