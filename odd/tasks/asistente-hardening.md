@@ -163,7 +163,7 @@ sin usar; clasificación imprecisa de `WRITES` en los tests del Slice 6.
 ## Tasks
 
 T0 | S1-S7 | abrir ficha con diagnóstico aprobado, specs verbatim y consentimiento de worktree | pendiente
-T1 | S1 | unidad A: hardening de concurrencia en las seis escrituras de Casos + tests de dos sesiones | pendiente
+T1 | S1 | unidad A: hardening de concurrencia en las seis escrituras de Casos + tests de dos sesiones | 3665aa970
 T2 | S2, S3, S4 | unidad B: replay/resume de mensajería, generación de entrega del destinatario y clasificación stale 409 | pendiente
 T3 | S5 | unidad C: cap_payload preventivo para dicts anidados y validación de date_to | pendiente
 T4 | S6 | unidad D: advisories funcionales; cosméticos en commit independiente final | pendiente
@@ -194,3 +194,23 @@ graphify-out del baseline: `graphify query "cases archive unarchive ack start_ev
 lock"`, `graphify query "approval replay resume_thread deliver_message delivery_attempts"`,
 `graphify query "cap_payload truncation failed_messages date_to"` → nodos `update_case()`,
 `deliver_message()`, `resume_thread()`, `approval.py`, `registry.py`, `tests/integration`.
+
+L3: Unidad A (H1/S1) implementada en `3665aa970`. `app/services/cases.py` suma `get_current_case`,
+`lock_customer`, `lock_case` (con `populate_existing=True`) y `current_case_responsible` (refresca el
+usuario antes de validar elegibilidad); los contratos públicos del panel no cambian. Los seis handlers
+de escritura de Casos en `registry.py` declaran `execution_context`, toman los snapshots aprobados
+(`_approved_case_snapshot`, `_approved_customer_snapshot`, `_approved_responsible_target`),
+bloquean y refrescan antes de escribir, y rechazan stale con
+`ToolValidationError("preconditions are no longer satisfied")` (o `approval preconditions are
+required`) sin efectos. Orden de locks verificado contra `merge_customers` (Customers ordenados por
+id → UPDATE Case): `cases.create` y `cases.start_evaluation` y `cases.update` que recalcula cliente
+(estado resultante `cerrado`/`closed`) bloquean Customer → Case con `_locked_case_with_customer`
+(rechaza caso movido por merge); `update` sin recálculo y `archive`/`unarchive`/`ack` bloquean sólo
+Case (sin ciclo con merge). TDD: RED observado en
+`tests/integration/test_assistant_cases_concurrency.py` (9 failed, todos `DID NOT RAISE
+ToolValidationError` sobre las handlers base); GREEN `tests/integration/test_assistant_cases_concurrency.py`
++ `test_assistant_cases_writes_db.py` + `tests/unit/test_assistant_cases_writes.py`: 144 passed;
+re-verificado por el padre en concurrency + unit: 108 passed; `bash scripts/test.sh quick` exit 0
+(unit 2988 passed). Tests nuevos con dos sesiones PostgreSQL deterministas cubren las seis
+escrituras, identity map obsoleto, target de responsable desactivado/cambiado, merge que mueve el
+caso y archivado concurrente del cliente.
