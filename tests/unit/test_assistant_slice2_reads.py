@@ -119,6 +119,50 @@ def test_failed_messages_rejects_contradictory_and_inverted_time_filters_with_ex
         model.model_validate({"since_hours": 24, "date_from": date(2026, 9, 6)})
 
 
+def test_failed_messages_rejects_date_to_at_max_date_through_controlled_validation():
+    model = get_tool("conversations.failed_messages").args_model
+    with pytest.raises(ValueError, match="date_to must be earlier than 9999-12-31"):
+        model.model_validate({"date_to": date(9999, 12, 31)})
+    with pytest.raises(ToolValidationError, match="invalid arguments for conversations.failed_messages"):
+        execute_tool(
+            SimpleNamespace(),
+            "conversations.failed_messages",
+            {"date_to": "9999-12-31"},
+            role="admin",
+        )
+    # date_from alone at the maximum date stays valid; only the inclusive upper bound overflows.
+    assert model.model_validate({"date_from": date(9999, 12, 31)}).date_from == date(9999, 12, 31)
+
+
+def test_failed_messages_accepts_date_to_boundary_with_exclusive_upper_bound(monkeypatch):
+    from zoneinfo import ZoneInfo
+
+    calls = []
+    monkeypatch.setattr(
+        "app.chat.assistant.tools.registry.get_hours_timezone",
+        lambda session: "America/Santiago",
+    )
+    monkeypatch.setattr(
+        "app.services.conversations.list_failed_messages",
+        lambda session, **kwargs: calls.append(kwargs) or [],
+    )
+    monkeypatch.setattr("app.services.conversations.latest_inbound_times", lambda session, ids: {})
+
+    execute_tool(
+        SimpleNamespace(),
+        "conversations.failed_messages",
+        {"date_to": date(9999, 12, 30)},
+        role="admin",
+    )
+
+    expected = datetime.combine(
+        date(9999, 12, 31), datetime.min.time(), tzinfo=ZoneInfo("America/Santiago")
+    ).astimezone(timezone.utc)
+    assert calls[-1]["attempt_from"] is None
+    assert calls[-1]["attempt_to"] == expected
+    assert calls[-1]["attempt_to"].date() == date(9999, 12, 31)
+
+
 def test_failed_messages_defaults_and_bound_are_explicit():
     model = get_tool("conversations.failed_messages").args_model
     parsed = model.model_validate({})

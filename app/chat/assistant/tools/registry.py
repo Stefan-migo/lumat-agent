@@ -272,6 +272,10 @@ class FailedMessagesArgs(BaseModel):
             raise ValueError("date_from must not be after date_to")
         if self.since_hours is not None and (self.date_from is not None or self.date_to is not None):
             raise ValueError("since_hours cannot be combined with date_from or date_to")
+        if self.date_to is not None and self.date_to >= date.max:
+            raise ValueError(
+                "date_to must be earlier than 9999-12-31: the exclusive upper bound would overflow"
+            )
         return self
 
 
