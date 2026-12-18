@@ -167,7 +167,7 @@ T1 | S1 | unidad A: hardening de concurrencia en las seis escrituras de Casos + 
 T2 | S2, S3, S4 | unidad B: replay/resume de mensajería, generación de entrega del destinatario y clasificación stale 409 | d9e3053fd
 T3 | S5 | unidad C: cap_payload preventivo para dicts anidados y validación de date_to | ca5b3f625
 T4 | S6 | unidad D: advisories funcionales; cosméticos en commit independiente final | c0a8c8b6f, 2c4742a13
-T5 | S7 | verify independiente, quick+shape+full, native review RDD y cierre | pendiente
+T5 | S7 | verify independiente, quick+shape+full, native review RDD y cierre | 730dea114, commit de cierre
 
 ## Log
 
@@ -299,3 +299,35 @@ las demás escrituras aprobadas que actualmente no tienen providers de precondic
 `settings.update/revert`, `project.create/rename/archive/merge`, `automation.create_rule`). Probes
 durables entregados por el verify incorporados como
 `tests/integration/test_assistant_hardening_verifier_probes.py` (S1/S2/S3/S5).
+
+L9: Cierre (17-12-2026). Re-chequeo del verify independiente: **S7 MET** (L8 registra la iniciativa
+posterior; delta posterior a 24498b931 sólo docs + archivo de probes; probes 3 passed exit 0; S1–S6
+sin afectación). Native review RDD lineage `review-8c6782ee75657bba`, lentes en orden canónico
+risk/readability/reliability/resilience, tier high por escalación item 4, baseRef explícito
+`165c056d31d2bcbe54d845d3f3302208beb5e80b`, committedOnly: **aprobada y `acknowledge-approved`**
+(authority burned; target_identity
+`sha256:d62e1e7ff4dab62c1b138483cbbc3d8d81a0162db0aac63ff196755f8964a4a9`, consumed_revision
+`sha256:86411ae07e801c7bb1fbe563064642594394d459ce651599ebb8e1cdad5b9549`, burn_evidence
+`gentle-ai.review-acknowledged/v1`). El primer START rebotó con `lens_context_budget_exceeded` porque
+el `requestContextPath` (esta ficha) excedía el presupuesto de contexto de lentes; el proveedor
+indicó reintentar sin `--request-context` (sin autoridad creada) y el reintento sin ese archivo
+aprobó. Advisory findings informacionales (no bloquean ni reabren): R2-001 (el predicado
+`{"cerrado","closed"}` de `_update_case_recalculates_customer` duplica la regla del servicio de
+Casos y controla el orden de locks; convendría predicado canónico compartido); R2-002 (la guarda de
+generación de entrega se repite en tres caminos de finalización de `send.py`; convendría helper
+nombrado); R3-001 (el reviewer afirma que el test de replay UNKNOWN no puede pasar porque el replay
+retornaría antes del guard de estado; refutado por ejecución: la validación del provider ocurre en
+`execute_tool` antes del handler y el test pasa en las corridas focales y la full). Suite full sobre
+el árbol de la rama: **5937 passed in 927.54s (0:15:27), EXIT=0** (log `/tmp/hardening_full.log`).
+`bash scripts/test.sh shape 165c056d3` exit 3 (superficie `agent/prompts/assistant_plan.md`). Commits
+de la rama (base 165c056d3): 1295ea02a (ficha), 3665aa970 (unidad A), 663cce110 (docs), d9e3053fd
+(unidad B), 527c66d46 (docs), ca5b3f625 (unidad C), 1d0562859 (docs), c0a8c8b6f (unidad D),
+331eab56f (docs), 2c4742a13 (cosméticos), 24498b931 (docs), 730dea114 (probes del verify + registro
+L8) y este commit de cierre. `origin/main` avanzó durante la feature a `1c5efe228` (PR #984 ajeno,
+`automatizaciones-templates`); la rama sigue basada en `165c056d3` y no se integró. Riesgos
+residuales documentados: la interrupción real deja `execution_status=running` y el replay se alcanza
+vía `create_run_message` + GET público; no hay promesa exactly-once frente a Meta (SENDING/UNKNOWN
+quedan para reconciliación manual); las demás escrituras aprobadas sin providers de precondiciones
+quedan como iniciativa posterior registrada en L8. Sin push, PR ni merge: requieren autorización
+explícita del owner; antes de abrir PR hay que integrar `origin/main` en la rama y correr `shape` y
+`full` sobre el árbol combinado.
