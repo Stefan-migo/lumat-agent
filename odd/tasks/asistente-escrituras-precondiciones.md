@@ -119,7 +119,7 @@ handler ni a un efecto parcial.
 T0 | S0-S5 | abrir ficha con diagnóstico (providers existentes: 10 claves; 14 escrituras sin provider) y consentimiento de worktree | be24e1c0c
 T1 | S0, S1, S4, S5 | `customers.*` (6 escrituras): providers, snapshot aprobado, revalidación bajo lock, tests unit/integración/concurrencia | 605e78918, 4fe13ff35
 T2 | S0, S2, S4, S5 | `kb.propose_document`, `settings.update`, `settings.revert`: providers, revalidación pre-estado, tests | a624e8bf6, 683b9dbce
-T3 | S0, S3, S4, S5 | `project.create/rename/archive/merge`, `automation.create_rule`: providers, snapshot de resolución/conflictos, tests | pendiente
+T3 | S0, S3, S4, S5 | `project.create/rename/archive/merge`, `automation.create_rule`: providers, snapshot de resolución/conflictos, tests | b50906cf1, c4e1d8a0c
 T4 | S4, S5 | docs, verify independiente, quick+shape+full sobre árbol combinado, native review RDD y cierre | pendiente
 
 ## Log
@@ -214,3 +214,33 @@ sin contexto de ejecución), cobertura preservada. Advisory de lock: el `LOCK TA
 brevemente otras escrituras de documentos KB mientras commitea el insert aprobado (correcto frente
 a inserts concurrentes, ventana corta) — revisar en lente de resiliencia. Slice acumulado ~3840
 líneas authored en 6 commits.
+
+L6: T3 (`project.create/rename/archive/merge`, `automation.create_rule`) implementado por
+gentle-ai-worker y commiteado en `b50906cf1` (comportamiento: `registry.py`,
+`app/services/projects.py`, `app/services/automation_installations.py`,
+`agent/skills/assistant/tools.md` y unit tests) y `c4e1d8a0c` (suites de integración/concurrencia y
+adaptaciones legacy). 24 claves en `EXECUTION_CONTEXT_PROVIDERS` (4 conversations.* + 6 cases.* + 6
+customers.* + kb.propose_document + settings.update/revert + 4 project.* + automation.create_rule) y
+aserción unitaria global de los 14 tools de S4; `app/chat/assistant/approval.py` no se modificó.
+Snapshots: `project.create` (nombre/slug normalizado + ausencia de conflictos que resuelve
+`projects.create`, preservando `_ApprovedProjectDecision`), `project.rename` (snapshot del proyecto
++ target libre + alias únicos), `project.archive` (snapshot + estado de archivo), `project.merge`
+(source/target, alias, colisiones de memoria y resolución), `automation.create_rule` (receta
+existente, parámetros validados, no instalada). Locks: orden de filas de proyectos vigente +
+locks breves de tabla (`projects`, `project_aliases`, `automation_installations`) para serializar la
+revalidación; `_lock_projects(refresh=True)` opcional preserva el comportamiento por defecto.
+Evidencia del worker: RED 45/50 unit + 27/28 integración antes de implementar; GREEN nuevos 50 unit
++ 28 integración; focal combinado 304 passed; `tests/unit/test_assistant_*.py` 1256 passed;
+regresión proyectos/automatizaciones 190 passed con 1 falla previa al fix de refresh de lock,
+corregida y revalidada (`tests/spec/test_projects_spec.py::test_agent_context_and_merge_require_project_owner`
++ suites DB/concurrency: 29 passed); `scripts/test.sh quick` exit 0 con env de test-db. Advisory:
+`project.create` provider llama `kb.embed_texts` al capturar conflictos (misma dependencia que la
+creación); locks breves de tabla en projects/aliases/automation_installations a revisar en lente de
+resiliencia; el worker dejó `/tmp/t3_quick.log` fuera del worktree — eliminado por el padre.
+
+L7: Merge de `origin/main` en la rama: `origin/main` avanzó a `d09fb8ae6` (merge PR #988,
+automatizaciones-panel, sesión ajena) durante la feature; integrado con merge commit `0172a5bae`
+sin conflictos (12 archivos, 1511 inserciones del panel ajeno). Frontera de slice: ~6962 líneas
+authored en 9 commits (docs+comportamiento+tests por dominio); forma de entrega a decidir con el
+owner al publicar (probable PRs encadenados por dominio: customers / kb+settings /
+project+automation).
