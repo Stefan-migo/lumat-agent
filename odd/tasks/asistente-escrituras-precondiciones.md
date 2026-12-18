@@ -1,0 +1,169 @@
+# Asistente — Providers de precondiciones para las escrituras aprobadas sin provider
+
+Lleva las 14 escrituras aprobadas del asistente que hoy no tienen provider de precondiciones
+(`customers.*`, `kb.propose_document`, `settings.update/revert`, `project.*`,
+`automation.create_rule`) al mismo contrato de contexto de ejecución que ya tienen `cases.*` y
+`conversations.*`: snapshot de precondiciones al emitir la aprobación, rechazo stale antes de
+consumir y revalidación bajo lock en el handler, sin funcionalidades nuevas ni cambios de contrato
+público. Base `origin/main` `8160f5801` (merge de PR #987).
+
+## Specs
+
+### S0 — Contrato común de providers (paridad con `cases.*` y `conversations.*`)
+
+Contrato MUST vigente en `openspec/specs/assistant-tools/spec.md:460-474`:
+
+> "Issuing an approval MUST capture a server-side execution context — tool, canonical arguments,
+> authenticated actor and thread scope, server-derived preconditions, relevant effects, recipient
+> when applicable and a stable `operation_id` — with its own canonical digest."
+
+> "execution validation MUST reject an approval whose context no longer matches the current
+> authenticated actor, scope, preconditions or recipient; an obsolete approval is refused without
+> consuming or executing."
+
+Cada una de las 14 escrituras registra su provider en `EXECUTION_CONTEXT_PROVIDERS[tool_id]`
+(`app/chat/assistant/tools/registry.py`) con la firma vigente
+`provider(session, arguments, *, actor=None, scope=None) -> {"preconditions", "effects", "recipient"}`
+(el `arguments` recibido es el dict canónico ya validado). El provider deriva sus `preconditions`
+solo de los argumentos canónicos, del actor/scope autenticados y del estado del servidor, y es
+determinista: el mismo estado produce el mismo objeto `preconditions` byte a byte (el digest del
+contexto lo exige). El handler reconstruye el snapshot aprobado desde
+`execution_context["preconditions"]` y lo revalida dentro de la transacción de escritura, con los
+locks de fila consistentes con el orden global vigente (Customer → Case → User), antes de cualquier
+mutación o auditoría:
+
+- snapshot ausente o malformado → `ToolValidationError("approval preconditions are required")`;
+- snapshot que ya no se cumple bajo lock → `ToolValidationError("preconditions are no longer satisfied")`,
+  sin efectos ni auditoría;
+- contexto stale al emitir/consumir → `ApprovalStaleError` (no se consume ni ejecuta).
+
+Los errores esperables de carrera de esos dominios (conflicto de unicidad, receta ya instalada,
+transición ilegal, proyecto archivado, etc.) pasan a este camino stale, no a un error genérico del
+handler ni a un efecto parcial.
+
+### S1 — `customers.*` (6 escrituras)
+
+> "revisar escrituras aprobadas sin providers de precondiciones: customers.create/update/set_state/archive/unarchive/merge"
+
+`customers.create`, `customers.update`, `customers.set_state`, `customers.archive`,
+`customers.unarchive` y `customers.merge` capturan al emitir:
+
+- `customers.create`: teléfono normalizado E.164 y ausencia de cliente con ese teléfono.
+- `customers.update`: cliente existente y snapshot de los campos que el plan asume (identidad,
+  teléfono, nombre, estado), de modo que un borrado/merge/edición concurrente invalide la aprobación.
+- `customers.set_state`: cliente existente, estado actual y ausencia de trabajo abierto (casos
+  abiertos / visitas agendadas) que habilitaba la transición.
+- `customers.archive` / `customers.unarchive`: cliente existente y estado de archivo que el plan
+  asumió; una aprobación ya obsoleta (archivado/desarchivado en medio) no produce efectos.
+- `customers.merge`: snapshot de ambos clientes y de la resolución aprobada (superviviente y
+  absorbido, según la resolución vigente al aprobar). La escritura usa la resolución aprobada: si la
+  resolución viva difiere, la aprobación es stale y no se mergea.
+
+### S2 — `kb.propose_document`, `settings.update`, `settings.revert`
+
+> "kb.propose_document, settings.update/revert"
+
+- `kb.propose_document`: ausencia de documento activo con el mismo título plegado (misma clave que
+  usa el chequeo de duplicados actual), revalidada en la transacción de escritura (no hay índice
+  único de título); si el duplicado apareció en medio → stale, sin insertar.
+- `settings.update`: clave en `ASSISTANT_WRITABLE_SETTINGS`, valor validado, y snapshot del valor
+  vigente (`before`) que el owner aprobó; si el valor cambió (panel u otra aprobación) antes de
+  ejecutar → stale, sin escribir.
+- `settings.revert`: clave, versión a restaurar y snapshot del valor vigente que el owner vio; si el
+  valor vigente cambió antes de ejecutar → stale, sin escribir.
+
+### S3 — `project.create/rename/archive/merge`, `automation.create_rule`
+
+> "project.create/rename/archive/merge, automation.create_rule"
+
+- `project.create`: nombre/slug normalizado y ausencia de conflicto al aprobar (slug, propósito
+  normalizado y candidato semántico que resuelve `projects.create`); si apareció un proyecto en
+  conflicto antes de ejecutar → stale, sin crear.
+- `project.rename`: snapshot del proyecto (slug, nombre, estado de archivo), target libre y alias
+  únicos; un renombrado/archivado concurrente o un alias tomado en medio → stale.
+- `project.archive`: snapshot del proyecto y de su estado de archivo; ya archivado o reactivado en
+  medio → stale.
+- `project.merge`: snapshot de source/target (estado, nombres, alias y conflictos de memoria del
+  merge) y de la resolución aprobada; un cambio en el estado o en las colisiones → stale.
+- `automation.create_rule`: receta existente no instalada al aprobar y parámetros validados; una
+  instalación/remoción concurrente → stale con resultado stale (no error genérico del handler), sin
+  auditar instalación.
+
+### S4 — Registro, permisos, pruebas y documentación
+
+- Test unitario que afirma provider registrado en `EXECUTION_CONTEXT_PROVIDERS` para las 14
+  escrituras (paridad con `tests/unit/test_assistant_cases_writes.py:371` y
+  `tests/unit/test_assistant_conversations_writes.py:109`) y tabla de contrato que rechaza
+  preconditions ausentes/malformadas con `"approval preconditions are required"`.
+- Pruebas de integración con PostgreSQL real y dos sesiones independientes con sincronización
+  determinista (no solo mocks) por cada escritura con superficie de carrera: afirman el rechazo
+  stale, que los datos almacenados no cambian, que no se emiten auditorías y que no hay efectos;
+  una prueba de contexto stale rechazado al emitir/consumir (`ApprovalStaleError`, nada consumido).
+- Regresión: los 10 providers existentes (`cases.*`, `conversations.*`) siguen igual; argumentos,
+  esquemas, catálogo MCP y contratos públicos de tools sin cambios; sin migraciones.
+- Documentación: actualizar `agent/skills/assistant/tools.md` / prompt solo si el texto describe el
+  comportamiento de precondiciones de estas herramientas; registrar evidencia en esta ficha.
+
+### S5 — Control de alcance y entrega
+
+> "No ampliar alcance sin consentimiento; ficha nueva + worktree."
+
+- No tocar `D1` ni `D5` (homologaciones de panel), ni los cosméticos del hardening, ni ninguna de
+  las 10 escrituras que ya tienen provider.
+- Sin funcionalidades nuevas, sin cambios de contrato público, sin migraciones de esquema.
+- Commits convencionales por dominio (sin `Co-Authored-By`), ~≤400 líneas authored; push, PR y merge
+  solo con autorización explícita del owner.
+
+## Tasks
+
+T0 | S0-S5 | abrir ficha con diagnóstico (providers existentes: 10 claves; 14 escrituras sin provider) y consentimiento de worktree | pendiente
+T1 | S0, S1, S4, S5 | `customers.*` (6 escrituras): providers, snapshot aprobado, revalidación bajo lock, tests unit/integración/concurrencia | pendiente
+T2 | S0, S2, S4, S5 | `kb.propose_document`, `settings.update`, `settings.revert`: providers, revalidación pre-estado, tests | pendiente
+T3 | S0, S3, S4, S5 | `project.create/rename/archive/merge`, `automation.create_rule`: providers, snapshot de resolución/conflictos, tests | pendiente
+T4 | S4, S5 | docs, verify independiente, quick+shape+full sobre árbol combinado, native review RDD y cierre | pendiente
+
+## Log
+
+L1: Handoff del owner (18-12-2026) — pendiente 1: "Iniciativa posterior registrada en
+odd/tasks/asistente-hardening.md L8: revisar escrituras aprobadas sin providers de precondiciones:
+customers.create/update/set_state/archive/unarchive/merge, kb.propose_document,
+settings.update/revert, project.create/rename/archive/merge, automation.create_rule. No ampliar
+alcance sin consentimiento; ficha nueva + worktree." Elección del owner en la pregunta de
+pendientes: "L8: escrituras aprobadas sin providers" con descripción "Revisar y llevar a providers
+de precondiciones customers.*, kb.propose_document, settings.*, project.*, automation.create_rule.
+Ficha nueva + worktree desde origin/main." Consentimiento de worktree: "Sí, creá el worktree al
+confirmar". Registro original en `odd/tasks/asistente-hardening.md` L8: "revisión de las demás
+escrituras aprobadas que actualmente no tienen providers de precondiciones
+(`customers.create/update/set_state/archive/unarchive/merge`, `kb.propose_document`,
+`settings.update/revert`, `project.create/rename/archive/merge`, `automation.create_rule`)".
+
+L2: Worktree sibling `../lumat-agent-odd-asistente-escrituras-precondiciones` creado con `rapso
+worktree create asistente-escrituras-precondiciones --yes` sobre `origin/main` `8160f5801`
+(`.venv` enlazado a `/home/stefan/repos/lumat-agent/.venv`). `main` local (81e1c9af6) y worktrees
+ajenos sin tocar.
+
+L3: Diagnóstico (explorer read-only, worktree en `8160f5801`): `EXECUTION_CONTEXT_PROVIDERS`
+(`app/chat/assistant/approval.py:23`, consumido en `execution_context_inputs` `A:88-110`) tiene 10
+claves registradas en `app/chat/assistant/tools/registry.py:3800-3811` (4 `conversations.*` + 6
+`cases.*`). Ninguna de las 14 escrituras de L1/L8 tiene entrada: `execute_tool` (`R:3744-3770`)
+resuelve `preconditions` = `{}` en ambos lados, así que `execution_context_mismatch` (`A:140-158`)
+solo puede reportar diferencias de tool/arguments/actor/scope/recipient. Handlers sin
+`precondition_check` bajo lock: `customers.*` (`R:973-1106`), `kb.propose_document` (`R:2149-2193`),
+`settings.update/revert` (`R:2239-2310`), `project.*` (`R:2647-2664`), `automation.create_rule`
+(`R:2597-2606`). Contrato de provider vigente: `A:88-110` (`allowed` args canónicos, actor, scope;
+retorno `preconditions`/`effects`/`recipient`), rechazo stale en `approve_plan` (`AC:1088-1116`:
+`ToolValidationError` previo → `ApprovalStaleError`, mismatch de digest → `ApprovalStaleError`),
+`ApprovalStaleError` → HTTP 409 en `app/panel/api/routes/chat.py:533-548`. Patrón de referencia:
+`_conversations_set_state_context` (`R:1792-1813`) + `_set_conversation_state_tool` (`R:1696-1725`,
+snapshot `R:1757-1773`, `precondition_check` bajo lock en `app/services/conversations.py:275-317`) y
+`_cases_update_context` (`R:1581-1616`) + `_case_for_write`/`_locked_case_with_customer`
+(`R:1329-1354`). Strings canónicos: `"approval preconditions are required"` y `"preconditions are
+no longer satisfied"` (`R:1299-1439`). Huecos de dominio detectados en el diagnóstico:
+`customers.create` (unicidad de teléfono sin snapshot), `customers.update` (sin lock, sin
+snapshot), `customers.set_state` (trabajo abierto re-chequeado sin lock), `customers.archive`/
+`unarchive` (idempotencia silenciosa), `customers.merge` (resolución superviviente recalculada al
+ejecutar por actividad viva), `kb.propose_document` (chequeo de título duplicado sin índice único),
+`settings.update`/`revert` (valor aplicado sin pre-estado verificado), `project.create`
+(conflictos recalculados al ejecutar), `project.rename` (proyecto/alias sin snapshot), `project.archive`
+(estado previo sin snapshot), `project.merge` (status/colisiones sin snapshot),
+`automation.create_rule` (`RecipeAlreadyInstalled` ValueError → error genérico de handler).
