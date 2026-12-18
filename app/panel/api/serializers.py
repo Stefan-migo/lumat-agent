@@ -535,6 +535,8 @@ def to_notification_dict(operation: NotificationOperation) -> dict:
         "next_attempt_at": _iso(operation.next_attempt_at),
         "last_attempt_at": _iso(operation.last_attempt_at),
         "delivered_at": _iso(operation.delivered_at),
+        "provider_status": operation.provider_status,
+        "provider_error": operation.provider_error,
         "action": "retry" if operation.status in {"retryable", "failed", "permanently_failed"} else None,
     }
 
