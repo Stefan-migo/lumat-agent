@@ -211,7 +211,7 @@ T3 | S5 | unidad C: cap_payload preventivo para dicts anidados y validación de 
 T4 | S6 | unidad D: advisories funcionales; cosméticos en commit independiente final | c0a8c8b6f, 2c4742a13
 T5 | S7 | verify independiente, quick+shape+full, native review RDD y cierre | 730dea114, b16e9544d
 T6 | S1 | corrección final: lock del User responsable en cases.update + reproducción dos sesiones | 5fb034cfc
-T7 | S2 | corrección final: replay de conversations.retry_message tras SENT devuelve resultado registrado | pendiente
+T7 | S2 | corrección final: replay de conversations.retry_message tras SENT devuelve resultado registrado | 16dfac860
 
 ## Log
 
@@ -409,3 +409,26 @@ el fix: 149 passed en concurrency + cases writes DB + unit cases; re-verificado 
 passed; `bash scripts/test.sh quick` exit 0. Tests nuevos: carreras de desactivación/username/rol
 serializadas por el lock del User, rechazo previo de cambio de rol sin efectos, y captura filtrada
 de SQL con orden `['cases','users']` y `['customers','cases','users']`.
+
+L12: Hallazgo 2 (replay de `conversations.retry_message` tras `SENT`) **confirmado** y corregido en
+`16dfac860`. `registry.py` agrega `_recorded_retry_message_replay`, acotado a
+`conversations.retry_message` y evaluado en `execute_tool` después de validar argumentos,
+rol/whitelist/costo/owner y resolver el actor, y antes de capturar el contexto del provider. Solo
+actúa si la aprobación es exacta y consumida (`validate_execution` sin contexto actual: status,
+expiración, digests de argumentos/contexto, tool/arguments/operation_id), el actor y scope
+aprobados coinciden con los actuales, existe un audit `message.retry_requested` para el mismo
+`operation_id` y `conversation_id`, y el mensaje existe, pertenece a la conversación y es outbound;
+entonces devuelve la proyección almacenada con el mismo envelope que un handler. Devuelve sin
+llamada al proveedor, sin audit nuevo y sin incrementar `delivery_attempts`, para cualquier estado
+registrado (SENT/UNKNOWN/SENDING/FAILED). Si algo no coincide cae al camino normal: una operación
+nueva sobre un mensaje SENT/UNKNOWN sigue rechazada por el provider (`only failed outbound messages
+can be retried`), y aprobaciones pendientes/vencidas/de otro actor/scope/argumentos/mensaje no toman
+el atajo. RED observado: 2 failed (SENT y UNKNOWN devolvían `only failed outbound messages can be
+retried`); GREEN 4 passed focalizados; suite focal amplia (hardening + messaging db + verifier
+probes + hardening verifier probes + api conversations): 84 passed en el worker; re-verificado por el
+padre (sin conversation writes db): 61 passed; `bash scripts/test.sh quick` exit 0. Tests
+actualizados/nuevos: replay SENT vía `execute_tool` con la misma aprobación consumida devuelve
+proyección igual a la registrada (misma sesión y sesión nueva), 1 llamada al proveedor en total, 1
+audit de retry, 1 de delivery_sent, attempts=1; replay UNKNOWN devuelve proyección registrada;
+nueva aprobación sobre SENT rechazada; y rechazos de replay con aprobación pendiente/vencida, otro
+actor/scope/argumentos, otro mensaje/conversación sin efectos.
