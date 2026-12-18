@@ -145,7 +145,7 @@ def _locked_message(session, message_id: int) -> Message | None:
     )
 
 
-def deliver_message(message_id: int, *, recipient: str | None = None) -> Message:
+def deliver_message(message_id: int, *, recipient: str | None = None, on_finalized=None) -> Message:
     """Claim one operator message, call Meta, and durably finalize its outcome.
 
     `recipient` is the phone approved for this send (assistant path). The provider call
@@ -156,6 +156,10 @@ def deliver_message(message_id: int, *, recipient: str | None = None) -> Message
     The claim increments `delivery_attempts` inside the locked transaction; every
     finalization is fenced by that attempt generation so a late outcome from an older
     attempt can never overwrite a newer state or audit a stale result.
+
+    `on_finalized(session, row)` runs inside the same transaction that persists a newly
+    finalized outcome (payload recipient rejection, SENT, FAILED or UNKNOWN), so a caller's
+    recorded result commits atomically with it and is never missing after a persisted outcome.
     """
     customer_id = None
     accepted_reply = False
@@ -182,6 +186,8 @@ def deliver_message(message_id: int, *, recipient: str | None = None) -> Message
                 message.delivery_error,
                 cause="Meta rejected delivery",
             )
+            if on_finalized is not None:
+                on_finalized(session, message)
             return message
         message.delivery_status = DeliveryStatus.SENDING
         message.delivery_attempts += 1
@@ -223,17 +229,25 @@ def deliver_message(message_id: int, *, recipient: str | None = None) -> Message
                 media_id = meta_media_id
             wamid = send_media(phone, media_id, msg_type.value, caption, filename)
     except httpx.HTTPStatusError as exc:
-        _finalize_delivery(message_id, DeliveryStatus.FAILED, str(exc), attempt=attempt)
+        _finalize_delivery(
+            message_id, DeliveryStatus.FAILED, str(exc), attempt=attempt,
+            on_finalized=on_finalized,
+        )
     except ValueError as exc:
-        _finalize_delivery(message_id, DeliveryStatus.FAILED, str(exc), attempt=attempt)
+        _finalize_delivery(
+            message_id, DeliveryStatus.FAILED, str(exc), attempt=attempt,
+            on_finalized=on_finalized,
+        )
     except httpx.HTTPError as exc:
         _finalize_delivery(
-            message_id, DeliveryStatus.UNKNOWN, "Meta transport outcome is unknown", attempt=attempt
+            message_id, DeliveryStatus.UNKNOWN, "Meta transport outcome is unknown", attempt=attempt,
+            on_finalized=on_finalized,
         )
         logger.warning("Meta transport outcome is unknown for outbound message %s", message_id)
     except Exception:
         _finalize_delivery(
-            message_id, DeliveryStatus.UNKNOWN, "Meta response outcome is unknown", attempt=attempt
+            message_id, DeliveryStatus.UNKNOWN, "Meta response outcome is unknown", attempt=attempt,
+            on_finalized=on_finalized,
         )
         logger.exception("Meta response outcome is unknown for outbound message %s", message_id)
     else:
@@ -259,6 +273,8 @@ def deliver_message(message_id: int, *, recipient: str | None = None) -> Message
                     None,
                     cause="Meta delivery succeeded",
                 )
+                if on_finalized is not None:
+                    on_finalized(session, row)
     # Recalculate only after Meta acceptance and durable delivery recording. This is
     # a separate short transaction after the network call; ingest never sends here.
     if accepted_reply and customer_id is not None:
@@ -273,7 +289,7 @@ def deliver_message(message_id: int, *, recipient: str | None = None) -> Message
 
 
 def _finalize_delivery(
-    message_id: int, status: DeliveryStatus, error: str, *, attempt: int
+    message_id: int, status: DeliveryStatus, error: str, *, attempt: int, on_finalized=None
 ) -> bool:
     """Finalize the claimed delivery only if `attempt` is still the current generation."""
     with session_scope() as session:
@@ -297,6 +313,8 @@ def _finalize_delivery(
         _record_delivery_outcome_audit(
             session, row, status, row.delivery_error, cause=cause
         )
+        if on_finalized is not None:
+            on_finalized(session, row)
         return True
 
 

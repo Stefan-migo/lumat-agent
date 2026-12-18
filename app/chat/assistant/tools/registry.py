@@ -31,7 +31,7 @@ from app.chat.assistant.approval import (
     validate_execution,
 )
 from app.chat.assistant.budgets import PROJECT_READ_FILE_PAGE_LIMIT
-from app.db import release_transaction, session_scope
+from app.db import release_transaction
 from app.chat.assistant.tools import fetch as webfetch
 from app.chat.assistant.tools import search as websearch
 from app.chat.assistant.tools.search import SearchFailure
@@ -1864,6 +1864,7 @@ MESSAGE_WRITE_FIELDS = (
     "last_attempt_at",
     "delivered_at",
 )
+RETRY_OUTCOME_MISSING_ERROR = "recorded retry outcome is missing; manual reconciliation required"
 
 
 def _enum_value(value):
@@ -2079,32 +2080,31 @@ def _retry_conversation_message_tool(
     except HTTPException as exc:
         raise ToolValidationError(str(exc.detail)) from exc
     if not created:
-        # A replay of the same logical operation returns the recorded state; the message is
-        # never sent twice and no second retry audit is written.
-        return _message_write_projection(message)
+        # A replay needs the outcome recorded by the original operation; reconstructing it
+        # from the mutable row could misattribute a later attempt.
+        raise ToolValidationError(RETRY_OUTCOME_MISSING_ERROR)
     session.commit()
-    delivered = deliver_message(message.id, recipient=approved_phone)
-    projection = _plain(_message_write_projection(delivered))
-    from app.services.audit import record_audit
 
-    # Persist this operation's recorded outcome (not a live-row recomputation) so replaying
-    # the same consumed approval later returns exactly what this retry produced, even after
-    # a later approval changes the message state or attempts. The handler's request session
-    # is committed and inside execute_tool's savepoint, so the outcome uses a short own txn.
-    with session_scope() as outcome_session:
+    def record_outcome(outcome_session, finalized):
+        from app.services.audit import record_audit
+
         record_audit(
             outcome_session,
             actor=actor_user.username,
             action="message.retry_outcome",
             entity="message",
-            entity_id=str(delivered.id),
+            entity_id=str(finalized.id),
             after={
                 "request_id": command_id,
-                "conversation_id": delivered.conversation_id,
-                "result": projection,
+                "conversation_id": finalized.conversation_id,
+                "result": _plain(_message_write_projection(finalized)),
             },
         )
-    return projection
+
+    delivered = deliver_message(
+        message.id, recipient=approved_phone, on_finalized=record_outcome
+    )
+    return _plain(_message_write_projection(delivered))
 
 
 def _assignable_users(session, args: AssignableUsersArgs, *, role=None, actor=None):
@@ -3603,7 +3603,7 @@ def _recorded_retry_message_replay(
         None,
     )
     if not isinstance(recorded, dict) or set(recorded) != set(MESSAGE_WRITE_FIELDS):
-        return None
+        raise ToolValidationError(RETRY_OUTCOME_MISSING_ERROR)
     message = session.scalar(
         select(Message)
         .where(Message.id == message_id)
