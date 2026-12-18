@@ -244,3 +244,32 @@ sin conflictos (12 archivos, 1511 inserciones del panel ajeno). Frontera de slic
 authored en 9 commits (docs+comportamiento+tests por dominio); forma de entrega a decidir con el
 owner al publicar (probable PRs encadenados por dominio: customers / kb+settings /
 project+automation).
+
+L8: Verify independiente (gentle-ai-verify, task mxte9mcq-6-6cfo, Risk item 4 con item 3 en el
+alcance, rango origin/main..HEAD): **S0–S5 MET**, sin blockers. Evidencia: nuevas suites (9
+archivos) 196 passed; unit focal 440 passed; `tests/unit/test_assistant_*.py` 1256 passed;
+regresión 11 archivos 180 passed (incluye `tests/spec/test_projects_spec.py`, DB/concurrency de
+project/automation, customers/cases/conversations/messaging); `bash scripts/test.sh quick` exit 0;
+probes propios (scratch) 21 passed con asserts reales de lock-wait (`pg_stat_activity.wait_event_type='Lock'`:
+el handler bloquea en `FOR UPDATE`/table lock y luego rechaza stale sin tocar datos ni auditar)
+para settings.update, customers.update/archive/set_state, kb.propose_document,
+project.create/archive/rename, automation.create_rule, más contrato exact-string
+`approval preconditions are required` para los 14 tools × 3 contextos; probe de default callers
+baseline `d09fb8ae6` vs candidato: ambos 3 passed, digests idénticos para panel
+`set_setting`/`delete_setting`, `merge_customers` default y `_lock_projects`/`rename`/`archive`
+default. Diferencia no pedida evaluada como mejora de corrección: `merge_customers` default ahora
+usa `populate_existing=True` al lockear (sin caller que dependa de estado viejo; probe
+baseline/candidato idéntico); `projects.rename` extrae `rename_preconditions_snapshot` (queries
+booleanas equivalentes + `order_by(id)`) y `_semantic_candidates` agrega desempate `(slug, id)`
+para snapshots byte-estables. Advisories no bloqueantes: (1) `_require_exact_execution` aplica el
+string canónico stale solo a los 5 tools de T3; los otros 9 conservan
+`"approval does not match exact tool arguments"` genérico (comportamiento baseline
+cases/conversations preservado); (2) el pre-chequeo post-consumo puede mostrar texto de dominio
+(duplicado de slug/receta/título KB) en vez del string stale, pero `approve_plan` convierte a
+`ApprovalStaleError` y el handler devuelve stale bajo lock, sin efectos; (3)
+`cases.create_manual_case`/`scheduling.book` no bloquean la fila del customer: carrera estrecha
+preexistente con la revalidación de trabajo abierto de `customers.set_state`; (4) locks de tabla
+de KB/projects/automation cubren revalidación/embedding (resiliencia); (5) cobertura:
+stale-at-consume directo solo para `customers.update` entre los 6 de customers, el resto depende de
+`approve_plan` compartido + determinismo de providers; probes de lock-wait eran scratch
+(`/tmp/vfy-esc-KJ4lRh`) — el padre delega su incorporación durable como tests del repo.
