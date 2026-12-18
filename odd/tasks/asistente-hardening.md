@@ -449,3 +449,33 @@ cambio de esquema) en su propia transacción corta tras finalizar `deliver_messa
 falla (FAILED/attempts=1), aprobación B posterior envía (SENT/attempts=2), replay de A devuelve
 exactamente el resultado grabado de A (FAILED/attempts=1) sin llamadas extra al proveedor ni
 audits/intentos nuevos, con 2 `retry_outcome` y la fila viva en SENT/attempts=2.
+
+L14: Cierre de la ronda final de correcciones (18-12-2026). La native review del delta
+`730dea114..HEAD` (`review-e0a4bf4ac878375c`, baseRef `730dea1148de4e746262455a5d5e7d5d66840fb0`,
+lentes risk/readability/reliability/resilience, tier high por escalación item 4) aprobó la
+corrección R4-001 previa validación dirigida: el plan de corrección 170 líneas se aplicó en
+`e00bcf6b8` (diff 169 líneas), el validador dirigido (forecast `transport=pi_host_relay`,
+`model_runs=1`, `roles=[review-validator]`) devolvió `approved` y `acknowledge-approved` quemó la
+autoridad (`target_identity sha256:96517ecd5616c337c9118e4778b710940a24e35a2e16461152ae36c9c0723e1f`,
+`consumed_revision sha256:56b449c676e41470028ac43434d70a330d98a77dc7bc544c419a2dac3ee75709`,
+`burn_evidence gentle-ai.review-acknowledged/v1`). La corrida previa de review sobre el rango
+completo `165c056d3..HEAD` había rebotado en preflight con `lens_context_budget_exceeded` (sin
+autoridad creada); la review de la ronda final se hizo como candidato encadenado delta
+`730dea114..HEAD`, cubriendo el recibo previo `review-8c6782ee75657bba` el rango anterior. Verify
+independiente de la corrección R4-001: **PASS** (red reproducida en el padre `16dfac860` y en el
+baseline; candidato confirma replay A = FAILED/attempts=1 exacto aunque B deje la fila
+SENT/attempts=2, replay B = SENT/attempts=2, sin proveedor/audits/intentos extra, field order
+exacto; nuevas aprobaciones sobre SENT/UNKNOWN rechazadas; aprobaciones pendientes/vencidas/ajenas/
+scope/args/mismatch rechazadas sin efectos; 62 passed focales; `bash scripts/test.sh quick` exit 0,
+2999 unit). Suite `full` final sobre el árbol de la rama (código en `e00bcf6b8`): **5945 passed in
+870.86s (0:14:30), EXIT=0** (log `/tmp/hardening_full_final.log`). Advisories informacionales del
+validador (no bloquean ni reabren): R2-001 (el helper de replay se documenta/nombra como resultado
+registrado pero releía la fila viva; atendido por el almacenamiento de `retry_outcome`), R2-002
+(`_for_update_tables` tiene una rama de matching `UPDATE` inalcanzable porque sólo captura SQL con
+`for update`; nota cosmética de test), R3-001 (el replay no devolvía el resultado registrado de la
+operación; atendido por `retry_outcome`). Commits de la ronda final en `odd/asistente-hardening`
+(base `165c056d3`): `5fb034cfc` (lock User responsable), `16dfac860` (replay `retry_message`),
+`ae50e0eac` (docs), `e00bcf6b8` (R4-001 resultado registrado) y este commit de cierre. `origin/main`
+sigue en `1c5efe228` (PR #984 ajeno) sin integrar: no hay merge autorizado todavía. Sin push, PR ni
+merge; antes de publicar, el owner debe autorizar la integración de `origin/main` en la rama y
+correr `shape` + `full` sobre el árbol combinado.
