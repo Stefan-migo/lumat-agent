@@ -522,3 +522,17 @@ inyectar fallo del `message.retry_outcome` tras `deliver_message`, la finalizaci
 persistida sin outcome (no atómica). Decisión: persistir el outcome atómicamente con la
 finalización (callback `on_finalized` dentro de la misma transacción de `deliver_message`; sin
 esquema ni infraestructura nueva) y fallar explícitamente si falta el resultado histórico.
+
+L16: Verify independiente del escenario L15 (Risk item 2 + item 4): **PASS S2/L15**. Confirmó el
+callback `on_finalized` dentro de las tres transacciones de finalización (`send.py`: rechazo por
+destinatario FAILED, SENT, FAILED/UNKNOWN con fence), rollback completo ante falla del callback
+(fila SENDING/attempts=1 sin audits de entrega ni outcome; 7 probes propios: 7 passed candidato, 7
+failed baseline), rechazo explícito de outcome ausente/malformado antes del provider/handler (sin
+atribución de intento posterior), handler `not created` explícito y sin reenvío; 92 passed focales +
+quick exit 0. Probes durables del verify incorporados a
+`tests/integration/test_assistant_messaging_hardening.py` (finalization rollback FAILED/UNKNOWN,
+outcome malformado, handler duplicate, mismatch rollback) en `888a59112`; re-verificado por el
+padre: 25 passed en el archivo. Advisories no bloqueantes: la validación del audit sólo comprueba
+forma y campos exactos (no tipos; requeriría edición admin corrupta), y en no-ops tempranos de
+`deliver_message` el handler devuelve la proyección viva sin outcome (un replay posterior falla
+explícito).
