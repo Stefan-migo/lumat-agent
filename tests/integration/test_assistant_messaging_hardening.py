@@ -1321,3 +1321,213 @@ def test_retry_outcome_is_persisted_atomically_with_delivery_finalization(
         ):
             _run(session, "conversations.retry_message", arguments, approval, actor=actor)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("mode", ["failed", "unknown"])
+def test_verifier_non_sent_finalization_rolls_back_atomically(migrated_db, monkeypatch, mode):
+    calls = []
+
+    def provider(phone, text):
+        calls.append((phone, text))
+        if mode == "failed":
+            raise _provider_http_error()
+        raise httpx.ReadTimeout(
+            "timeout", request=httpx.Request("POST", "https://graph.facebook.com/test")
+        )
+
+    monkeypatch.setattr("app.services.send.send_text", provider)
+    with SessionLocal() as seed:
+        actor = _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        failed = _seed_outbound(seed, conversation, text="rollback")
+        seed.commit()
+        actor_id, conversation_id, message_id = actor.id, conversation.id, failed.id
+    arguments = {"conversation_id": conversation_id, "message_id": message_id}
+    from app.services import audit as audit_module
+
+    real = audit_module.record_audit
+
+    def fail_outcome(session, **kwargs):
+        if kwargs.get("action") == "message.retry_outcome":
+            raise RuntimeError("injected outcome interruption")
+        return real(session, **kwargs)
+
+    monkeypatch.setattr(audit_module, "record_audit", fail_outcome)
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        approval = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        outcome = _run(session, "conversations.retry_message", arguments, approval, actor=actor)
+    assert outcome["status"] == "error"
+    assert "injected outcome interruption" in outcome["error"]
+    assert len(calls) == 1
+    with SessionLocal() as reader:
+        row = reader.get(Message, message_id)
+        assert (row.delivery_status, row.delivery_attempts, row.wamid, row.delivered_at) == (
+            DeliveryStatus.SENDING, 1, None, None,
+        )
+        for action in (
+            "message.retry_outcome",
+            "message.delivery_sent",
+            "message.delivery_failed",
+            "message.delivery_unknown",
+        ):
+            assert _audits(reader, action, str(message_id)) == []
+        assert len(_audits(reader, "message.retry_requested", str(message_id))) == 1
+    monkeypatch.setattr(audit_module, "record_audit", real)
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        with pytest.raises(
+            ToolValidationError,
+            match="^recorded retry outcome is missing; manual reconciliation required$",
+        ):
+            _run(session, "conversations.retry_message", arguments, approval, actor=actor)
+    assert len(calls) == 1
+
+
+def test_verifier_malformed_outcome_replay_is_explicit_without_attribution(
+    migrated_db, monkeypatch
+):
+    calls = []
+
+    def first(phone, text):
+        calls.append((phone, text))
+        raise _provider_http_error()
+
+    monkeypatch.setattr("app.services.send.send_text", first)
+    with SessionLocal() as seed:
+        actor = _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        failed = _seed_outbound(seed, conversation, text="malformed")
+        seed.commit()
+        actor_id, conversation_id, message_id = actor.id, conversation.id, failed.id
+    arguments = {"conversation_id": conversation_id, "message_id": message_id}
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        approval_a = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        first_a = _run(session, "conversations.retry_message", arguments, approval_a, actor=actor)
+    assert first_a["result"]["delivery_status"] == "failed"
+    with psycopg.connect(admin_database_url(), autocommit=True) as conn:
+        conn.execute(
+            "UPDATE audit_log SET after = jsonb_set(after, '{result}', "
+            "(after->'result') - 'delivery_status') "
+            "WHERE entity_id=%s AND action='message.retry_outcome' AND after->>'request_id'=%s",
+            (str(message_id), approval_a["operation_id"]),
+        )
+
+    def later(phone, text):
+        calls.append((phone, text))
+        return "wamid-b"
+
+    monkeypatch.setattr("app.services.send.send_text", later)
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        approval_b = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        first_b = _run(session, "conversations.retry_message", arguments, approval_b, actor=actor)
+    assert (first_b["result"]["delivery_status"], first_b["result"]["delivery_attempts"]) == (
+        "sent", 2,
+    )
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        with pytest.raises(
+            ToolValidationError,
+            match="^recorded retry outcome is missing; manual reconciliation required$",
+        ):
+            _run(session, "conversations.retry_message", arguments, approval_a, actor=actor)
+    assert len(calls) == 2
+    with SessionLocal() as reader:
+        row = reader.get(Message, message_id)
+        assert (row.delivery_status, row.delivery_attempts) == (DeliveryStatus.SENT, 2)
+        assert len(_audits(reader, "message.retry_requested", str(message_id))) == 2
+        assert len(_audits(reader, "message.retry_outcome", str(message_id))) == 2
+
+
+def test_verifier_handler_duplicate_not_created_raises_missing_outcome(
+    migrated_db, monkeypatch
+):
+    from app.chat.assistant.tools.registry import _retry_conversation_message_tool
+
+    calls = []
+
+    def first(phone, text):
+        calls.append((phone, text))
+        raise _provider_http_error()
+
+    monkeypatch.setattr("app.services.send.send_text", first)
+    with SessionLocal() as seed:
+        actor = _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        failed = _seed_outbound(seed, conversation, text="duplicate handler")
+        seed.commit()
+        actor_id, conversation_id, message_id = actor.id, conversation.id, failed.id
+    arguments = {"conversation_id": conversation_id, "message_id": message_id}
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        approval = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        _run(session, "conversations.retry_message", arguments, approval, actor=actor)
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        with pytest.raises(
+            ToolValidationError,
+            match="^recorded retry outcome is missing; manual reconciliation required$",
+        ):
+            _retry_conversation_message_tool(
+                session,
+                SimpleNamespace(conversation_id=conversation_id, message_id=message_id),
+                actor=actor,
+                operation_id=approval["operation_id"],
+                request_id=approval["operation_id"],
+                execution_context=approval["execution_context"],
+            )
+    assert len(calls) == 1
+
+
+def test_verifier_mismatch_on_finalized_rolls_back_claim_transaction(migrated_db, monkeypatch):
+    monkeypatch.setattr("app.services.send.send_text", lambda *a: pytest.fail("provider called"))
+    with SessionLocal() as seed:
+        actor = _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        message = conversations.send_operator_message(
+            seed, conversation.id, actor, "mismatch outcome", "verify-mm", commit=False
+        )
+        seed.commit()
+        conversation_id, message_id = conversation.id, message.id
+        approved_phone = conversation.wa_phone
+    with SessionLocal() as concurrent:
+        row = concurrent.get(Conversation, conversation_id)
+        row.wa_phone = "+56990000999"
+        concurrent.commit()
+    seen = []
+
+    def cb(session, row):
+        seen.append((row.delivery_status, row.delivery_attempts))
+        raise RuntimeError("injected mismatch interruption")
+
+    with pytest.raises(RuntimeError, match="injected mismatch interruption"):
+        deliver_message(message_id, recipient=approved_phone, on_finalized=cb)
+    assert seen == [(DeliveryStatus.FAILED, 0)]
+    with SessionLocal() as reader:
+        row = reader.get(Message, message_id)
+        assert (row.delivery_status, row.delivery_error, row.delivery_attempts, row.wamid, row.delivered_at) == (
+            DeliveryStatus.PENDING, None, 0, None, None,
+        )
+        assert _audits(reader, "message.delivery_failed", str(message_id)) == []
