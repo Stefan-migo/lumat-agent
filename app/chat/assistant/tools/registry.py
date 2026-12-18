@@ -24,6 +24,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.models import AssistantAttachment, Customer, CustomerState, InternalChatThread, KbVisibility, MemoryVisibility, User, UserRole
 from app.chat.assistant.approval import (
     EXECUTION_CONTEXT_PROVIDERS,
+    actor_binding,
     approval_operation_id,
     execution_context_inputs,
     issue_approval,
@@ -272,6 +273,10 @@ class FailedMessagesArgs(BaseModel):
             raise ValueError("date_from must not be after date_to")
         if self.since_hours is not None and (self.date_from is not None or self.date_to is not None):
             raise ValueError("since_hours cannot be combined with date_from or date_to")
+        if self.date_to is not None and self.date_to >= date.max:
+            raise ValueError(
+                "date_to must be earlier than 9999-12-31: the exclusive upper bound would overflow"
+            )
         return self
 
 
@@ -896,19 +901,6 @@ def _appointment_projection(appointment):
     }
 
 
-CASE_LIST_FIELDS = (
-    "id",
-    "customer_id",
-    "conversation_id",
-    "service",
-    "summary",
-    "status",
-    "priority",
-    "emergency",
-    "responsible_id",
-    "created_at",
-    "closed_at",
-)
 # Caps chosen by measurement: twenty worst-case rows stay inside the listing share of the evidence
 # budget. The detail (amount, evaluation, ack, archive) belongs to cases.get, not to a listing.
 CASE_LIST_SERVICE_PREVIEW_CHARS = 30
@@ -926,21 +918,27 @@ def _preview_text(value, limit: int):
     return text[: limit - 1] + "…"
 
 
+# One declaration owns the public field order and every row extractor, so the fields list and
+# the positional row cannot drift apart silently.
+CASE_LIST_COLUMN_SPECS = (
+    ("id", lambda case: case.id),
+    ("customer_id", lambda case: case.customer_id),
+    ("conversation_id", lambda case: case.conversation_id),
+    ("service", lambda case: _preview_text(case.service, CASE_LIST_SERVICE_PREVIEW_CHARS)),
+    ("summary", lambda case: _preview_text(case.summary, CASE_LIST_SUMMARY_PREVIEW_CHARS)),
+    ("status", lambda case: _preview_text(case.status, CASE_LIST_STATUS_PREVIEW_CHARS)),
+    ("priority", lambda case: _preview_text(case.priority, CASE_LIST_PRIORITY_PREVIEW_CHARS)),
+    ("emergency", lambda case: bool(case.emergency)),
+    ("responsible_id", lambda case: case.responsible_id),
+    ("created_at", lambda case: _conversation_stamp(case.created_at)),
+    ("closed_at", lambda case: _conversation_stamp(case.closed_at)),
+)
+CASE_LIST_FIELDS = tuple(name for name, _extract in CASE_LIST_COLUMN_SPECS)
+
+
 def _case_list_row(case) -> list:
     """Explicit listing projection: only these fields can ever leave the tool."""
-    return [
-        case.id,
-        case.customer_id,
-        case.conversation_id,
-        _preview_text(case.service, CASE_LIST_SERVICE_PREVIEW_CHARS),
-        _preview_text(case.summary, CASE_LIST_SUMMARY_PREVIEW_CHARS),
-        _preview_text(case.status, CASE_LIST_STATUS_PREVIEW_CHARS),
-        _preview_text(case.priority, CASE_LIST_PRIORITY_PREVIEW_CHARS),
-        bool(case.emergency),
-        case.responsible_id,
-        _conversation_stamp(case.created_at),
-        _conversation_stamp(case.closed_at),
-    ]
+    return [extract(case) for _name, extract in CASE_LIST_COLUMN_SPECS]
 
 
 def _open_cases(session, args: CasesArgs):
@@ -1292,19 +1290,80 @@ def _require_case_write_actor(actor) -> str:
     return username
 
 
-def _case_for_write(session, case_id: int):
-    case = cases.get_case(session, case_id)
+def _approved_case_snapshot(execution_context) -> dict:
+    preconditions = (
+        execution_context.get("preconditions") if isinstance(execution_context, dict) else None
+    )
+    snapshot = preconditions.get("case") if isinstance(preconditions, dict) else None
+    if not isinstance(snapshot, dict) or type(snapshot.get("id")) is not int:
+        raise ToolValidationError("approval preconditions are required")
+    return snapshot
+
+
+def _approved_customer_snapshot(execution_context) -> dict:
+    preconditions = (
+        execution_context.get("preconditions") if isinstance(execution_context, dict) else None
+    )
+    snapshot = preconditions.get("customer") if isinstance(preconditions, dict) else None
+    if (
+        not isinstance(snapshot, dict)
+        or type(snapshot.get("id")) is not int
+        or type(snapshot.get("archived")) is not bool
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return snapshot
+
+
+def _approved_responsible_target(execution_context) -> dict | None:
+    preconditions = (
+        execution_context.get("preconditions") if isinstance(execution_context, dict) else None
+    )
+    if not isinstance(preconditions, dict) or "responsible_target" not in preconditions:
+        return None
+    target = preconditions.get("responsible_target")
+    if not isinstance(target, dict) or type(target.get("id")) is not int:
+        raise ToolValidationError("approval preconditions are required")
+    return target
+
+
+def _case_for_write(session, case_id: int, approved_snapshot: dict):
+    """Lock the case row and revalidate the approved snapshot against current data."""
+    case = cases.lock_case(session, case_id)
     if case is None:
         raise ToolValidationError("case not found")
+    if _case_snapshot(case) != approved_snapshot:
+        raise ToolValidationError("preconditions are no longer satisfied")
     return case
 
 
-def _create_case(session, args: CaseCreateArgs, *, actor=None):
+def _locked_case_with_customer(session, case_id: int, approved_snapshot: dict):
+    """Lock the owning customer before the case (global order) and revalidate the case."""
+    current = cases.get_current_case(session, case_id)
+    if current is None:
+        raise ToolValidationError("case not found")
+    customer = cases.lock_customer(session, current.customer_id)
+    case = cases.lock_case(session, case_id)
+    if case is None:
+        raise ToolValidationError("case not found")
+    if customer is None or case.customer_id != customer.id:
+        # A concurrent customer merge moved the case after the peek: refuse without effects.
+        raise ToolValidationError("preconditions are no longer satisfied")
+    if _case_snapshot(case) != approved_snapshot:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    return case
+
+
+def _create_case(session, args: CaseCreateArgs, *, actor=None, execution_context=None):
     from app.services.audit import record_audit
 
     username = _require_case_write_actor(actor)
-    if session.get(Customer, args.customer_id) is None:
+    approved_customer = _approved_customer_snapshot(execution_context)
+    customer = cases.lock_customer(session, args.customer_id)
+    if customer is None:
         raise ToolValidationError("customer not found")
+    current_customer = {"id": customer.id, "archived": customer.archived_at is not None}
+    if current_customer != approved_customer:
+        raise ToolValidationError("preconditions are no longer satisfied")
     try:
         case = cases.create_manual_case(
             session, args.customer_id, args.service, summary=args.summary, amount=args.amount
@@ -1331,9 +1390,35 @@ def _create_case(session, args: CaseCreateArgs, *, actor=None):
     return _case_detail_projection(case)
 
 
-def _update_case_tool(session, args: CaseUpdateArgs, *, actor=None):
+def _update_case_recalculates_customer(args: CaseUpdateArgs, approved_snapshot: dict) -> bool:
+    """Whether the approved update reaches `customers` through the closing-status recalc."""
+    provided = args.model_fields_set
+    writes_fields = (
+        ("status" in provided and args.status is not None)
+        or "responsible_id" in provided
+        or "amount" in provided
+    )
+    if not writes_fields:
+        return False
+    resulting_status = (
+        args.status
+        if "status" in provided and args.status is not None
+        else approved_snapshot.get("status")
+    )
+    # `cases.update_case` recalculates the customer state only for these closed statuses.
+    return resulting_status in {"cerrado", "closed"}
+
+
+def _update_case_tool(session, args: CaseUpdateArgs, *, actor=None, execution_context=None):
     username = _require_case_write_actor(actor)
-    case = _case_for_write(session, args.case_id)
+    approved_case = _approved_case_snapshot(execution_context)
+    approved_target = _approved_responsible_target(execution_context)
+    # The closing-status recalculation writes the customer row, so that path takes the
+    # customer lock first and keeps the global customer -> case order `merge_customers` uses.
+    if _update_case_recalculates_customer(args, approved_case):
+        case = _locked_case_with_customer(session, args.case_id, approved_case)
+    else:
+        case = _case_for_write(session, args.case_id, approved_case)
     provided = args.model_fields_set
     try:
         status_value = None
@@ -1341,7 +1426,18 @@ def _update_case_tool(session, args: CaseUpdateArgs, *, actor=None):
             status_value = cases.validate_case_status(args.status)
         responsible = cases._UNSET
         if "responsible_id" in provided:
-            responsible = cases.validate_case_responsible(session, args.responsible_id, actor=actor)
+            if args.responsible_id is None:
+                responsible = None
+            else:
+                target = cases.current_case_responsible(
+                    session, args.responsible_id, actor=actor
+                )
+                if (
+                    approved_target is not None
+                    and _responsible_target_snapshot(target) != approved_target
+                ):
+                    raise ToolValidationError("preconditions are no longer satisfied")
+                responsible = args.responsible_id
         amount = cases._UNSET
         if "amount" in provided:
             amount = cases.validate_case_amount(args.amount)
@@ -1364,9 +1460,9 @@ def _update_case_tool(session, args: CaseUpdateArgs, *, actor=None):
     return _case_detail_projection(case)
 
 
-def _archive_case_tool(session, args: CaseGetArgs, *, actor=None):
+def _archive_case_tool(session, args: CaseGetArgs, *, actor=None, execution_context=None):
     username = _require_case_write_actor(actor)
-    case = _case_for_write(session, args.case_id)
+    case = _case_for_write(session, args.case_id, _approved_case_snapshot(execution_context))
     try:
         cases.assert_case_archivable(case)
         cases.archive_case(session, case, actor=username)
@@ -1376,9 +1472,9 @@ def _archive_case_tool(session, args: CaseGetArgs, *, actor=None):
     return _case_detail_projection(case)
 
 
-def _unarchive_case_tool(session, args: CaseGetArgs, *, actor=None):
+def _unarchive_case_tool(session, args: CaseGetArgs, *, actor=None, execution_context=None):
     username = _require_case_write_actor(actor)
-    case = _case_for_write(session, args.case_id)
+    case = _case_for_write(session, args.case_id, _approved_case_snapshot(execution_context))
     try:
         cases.assert_case_unarchivable(case)
         cases.unarchive_case(session, case, actor=username)
@@ -1388,9 +1484,9 @@ def _unarchive_case_tool(session, args: CaseGetArgs, *, actor=None):
     return _case_detail_projection(case)
 
 
-def _ack_case_tool(session, args: CaseGetArgs, *, actor=None):
+def _ack_case_tool(session, args: CaseGetArgs, *, actor=None, execution_context=None):
     username = _require_case_write_actor(actor)
-    case = _case_for_write(session, args.case_id)
+    case = _case_for_write(session, args.case_id, _approved_case_snapshot(execution_context))
     try:
         cases.assert_case_acknowledgeable(case)
         acknowledged = notify.acknowledge_case(session, case, actor=username)
@@ -1402,9 +1498,12 @@ def _ack_case_tool(session, args: CaseGetArgs, *, actor=None):
     return _case_detail_projection(case)
 
 
-def _start_evaluation_tool(session, args: CaseGetArgs, *, actor=None):
+def _start_evaluation_tool(session, args: CaseGetArgs, *, actor=None, execution_context=None):
     username = _require_case_write_actor(actor)
-    case = _case_for_write(session, args.case_id)
+    # Starting evaluation recalculates the customer state: lock the customer before the case.
+    case = _locked_case_with_customer(
+        session, args.case_id, _approved_case_snapshot(execution_context)
+    )
     try:
         cases.assert_case_evaluation_startable(case)
         cases.start_case_evaluation(session, case, actor=username)
@@ -1421,6 +1520,16 @@ def _provider_actor_user(session, actor):
             return session.get(User, actor_id)
         return None
     return actor
+
+
+def _responsible_target_snapshot(user) -> dict:
+    role = user.role.value if isinstance(user.role, Enum) else user.role
+    return {
+        "id": user.id,
+        "username": user.username,
+        "role": role,
+        "active": True,
+    }
 
 
 def _case_snapshot(case) -> dict:
@@ -1496,13 +1605,7 @@ def _cases_update_context(session, arguments, *, actor=None, scope=None):
                 )
                 if target is None:
                     raise cases.CaseValidationError("responsible user is not eligible for cases")
-                role = target.role.value if isinstance(target.role, Enum) else target.role
-                preconditions["responsible_target"] = {
-                    "id": target.id,
-                    "username": target.username,
-                    "role": role,
-                    "active": True,
-                }
+                preconditions["responsible_target"] = _responsible_target_snapshot(target)
     except cases.CaseValidationError as exc:
         raise ToolValidationError(str(exc)) from exc
     return {
@@ -1749,6 +1852,19 @@ def _conversations_assign_context(session, arguments, *, actor=None, scope=None)
 
 MESSAGE_WRITE_TEXT_PREVIEW_CHARS = 120
 MESSAGE_WRITE_ERROR_PREVIEW_CHARS = 200
+MESSAGE_WRITE_FIELDS = (
+    "id",
+    "conversation_id",
+    "direction",
+    "msg_type",
+    "text",
+    "delivery_status",
+    "delivery_error",
+    "delivery_attempts",
+    "last_attempt_at",
+    "delivered_at",
+)
+RETRY_OUTCOME_MISSING_ERROR = "recorded retry outcome is missing; manual reconciliation required"
 
 
 def _enum_value(value):
@@ -1948,7 +2064,7 @@ def _retry_conversation_message_tool(
     approved_preconditions = _approved_messaging_preconditions(execution_context)
     approved_phone = _approved_recipient_phone(execution_context)
     try:
-        message = conversations.retry_operator_message(
+        message, created = conversations.retry_operator_message_outcome(
             session,
             args.conversation_id,
             args.message_id,
@@ -1963,9 +2079,32 @@ def _retry_conversation_message_tool(
         raise ToolValidationError(str(exc)) from exc
     except HTTPException as exc:
         raise ToolValidationError(str(exc.detail)) from exc
+    if not created:
+        # A replay needs the outcome recorded by the original operation; reconstructing it
+        # from the mutable row could misattribute a later attempt.
+        raise ToolValidationError(RETRY_OUTCOME_MISSING_ERROR)
     session.commit()
-    delivered = deliver_message(message.id, recipient=approved_phone)
-    return _message_write_projection(delivered)
+
+    def record_outcome(outcome_session, finalized):
+        from app.services.audit import record_audit
+
+        record_audit(
+            outcome_session,
+            actor=actor_user.username,
+            action="message.retry_outcome",
+            entity="message",
+            entity_id=str(finalized.id),
+            after={
+                "request_id": command_id,
+                "conversation_id": finalized.conversation_id,
+                "result": _plain(_message_write_projection(finalized)),
+            },
+        )
+
+    delivered = deliver_message(
+        message.id, recipient=approved_phone, on_finalized=record_outcome
+    )
+    return _plain(_message_write_projection(delivered))
 
 
 def _assignable_users(session, args: AssignableUsersArgs, *, role=None, actor=None):
@@ -2205,7 +2344,7 @@ CUSTOMER_MEMORY_READ_FIELDS = (
 
 def _customer_memory_projection(row) -> dict:
     """Explicit digest: embedding and storage metadata never leave the tool."""
-    return {
+    values = {
         "id": row.id,
         "scope": row.scope,
         "entity_id": row.entity_id,
@@ -2218,6 +2357,7 @@ def _customer_memory_projection(row) -> dict:
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     }
+    return {field: values[field] for field in CUSTOMER_MEMORY_READ_FIELDS}
 
 
 def _read_memory(session, args: MemoryArgs, *, trusted_thread_id: int | None, proyecto: str = "default", owner_id: int | None = None):
@@ -2908,7 +3048,7 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         ConversationSetStateArgs,
         False,
         _set_conversation_state_tool,
-        "Change a customer conversation's state among the canonical states bot, human and closed. Legal transitions: bot -> human; human -> bot or closed; closed -> bot. Setting human takes over the conversation for the operator inbox and auto-assigns the acting operator when it is unassigned; setting bot returns control to the assistant and clears the acting operator's own assignment. State and version preconditions are revalidated at execution. It only changes the conversation state and never sends any message to the customer; messaging is separate and not available here.",
+        "Change a customer conversation's state among the canonical states bot, human and closed. Legal transitions: bot -> human; human -> bot or closed; closed -> bot. Setting human takes over the conversation for the operator inbox and auto-assigns the acting operator when it is unassigned, setting `responsible_id` to the acting operator; setting bot returns control to the assistant and clears `responsible_id` only when it equals the acting operator's own assignment. State and version preconditions are revalidated at execution. It only changes the conversation state (and `responsible_id` as described) and never sends any message to the customer; messaging is separate and not available here.",
         tier="default",
         approval=ApprovalClass.APPROVED_WRITE,
         justification="Changes the state of a customer conversation every operator can see.",
@@ -3400,6 +3540,89 @@ def _tool_error_result(name: str, definition: ToolDefinition, reason: str) -> di
     }
 
 
+def _recorded_retry_message_replay(
+    session, name, arguments, approval, *, actor, role, trusted_thread_id, proyecto
+):
+    """Return the outcome recorded for an exact consumed retry operation, if any.
+
+    Replaying an already-recorded `conversations.retry_message` returns the projection that
+    operation recorded (`message.retry_outcome`), not a live-row recomputation, with no provider
+    call, audit or attempt increment, even when a later retry changed the message. Approval
+    exactness, identity/scope and the recorded audits must match; otherwise the caller falls
+    through to the normal validation path.
+    """
+    if name != "conversations.retry_message" or not isinstance(approval, dict):
+        return None
+    if not _provider_session_available(session):
+        return None
+    approved_context = approval.get("execution_context")
+    if not isinstance(approved_context, dict):
+        return None
+    if approved_context.get("actor") != actor_binding(actor, role):
+        return None
+    if (approved_context.get("scope") or {}) != {
+        "thread_id": trusted_thread_id,
+        "proyecto": proyecto,
+    }:
+        return None
+    if not validate_execution({"tool": name, "arguments": arguments}, approval):
+        return None
+    operation_id = approval_operation_id(approval)
+    if not operation_id:
+        return None
+    from sqlalchemy import select
+    from app.models import AuditLog, Message, MessageDirection
+
+    conversation_id = arguments.get("conversation_id")
+    message_id = arguments.get("message_id")
+    audits = session.scalars(
+        select(AuditLog).where(
+            AuditLog.entity_id == str(message_id),
+            AuditLog.action == "message.retry_requested",
+        )
+    ).all()
+    if not any(
+        (entry.after or {}).get("request_id") == operation_id
+        and (entry.after or {}).get("conversation_id") == conversation_id
+        for entry in audits
+    ):
+        return None
+    outcomes = session.scalars(
+        select(AuditLog).where(
+            AuditLog.entity_id == str(message_id),
+            AuditLog.action == "message.retry_outcome",
+        )
+    ).all()
+    recorded = next(
+        (
+            (entry.after or {}).get("result")
+            for entry in outcomes
+            if (entry.after or {}).get("request_id") == operation_id
+            and (entry.after or {}).get("conversation_id") == conversation_id
+        ),
+        None,
+    )
+    if not isinstance(recorded, dict) or set(recorded) != set(MESSAGE_WRITE_FIELDS):
+        raise ToolValidationError(RETRY_OUTCOME_MISSING_ERROR)
+    message = session.scalar(
+        select(Message)
+        .where(Message.id == message_id)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        message is None
+        or message.conversation_id != conversation_id
+        or message.direction != MessageDirection.OUTBOUND
+    ):
+        return None
+    return {
+        "tool": name,
+        "status": "completed",
+        "read_only": False,
+        "result": _plain({field: recorded[field] for field in MESSAGE_WRITE_FIELDS}),
+    }
+
+
 def execute_tool(
     session,
     name: str,
@@ -3452,6 +3675,18 @@ def execute_tool(
     if owner_id is not None and callable(getattr(session, "get", None)):
         actor = session.get(User, owner_id)
     parsed_arguments = parsed.model_dump()
+    replay = _recorded_retry_message_replay(
+        session,
+        name,
+        parsed_arguments,
+        approval,
+        actor=actor,
+        role=role,
+        trusted_thread_id=trusted_thread_id,
+        proyecto=proyecto,
+    )
+    if replay is not None:
+        return replay
     current_inputs = execution_context_inputs(
         session,
         name,

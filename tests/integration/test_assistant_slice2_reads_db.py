@@ -13,6 +13,7 @@ import pytest
 
 from app.chat.assistant.tools.registry import ToolValidationError, execute_tool
 from app.db import SessionLocal
+from app.mcp.adapter import call_tool
 from app.models import (
     Case,
     Conversation,
@@ -539,6 +540,45 @@ def test_failed_messages_date_range_handles_fall_back_dst_day():
             role="admin",
         )["result"]
         assert [row[0] for row in april_fourth["rows"]] == [before_id]
+
+
+def test_failed_messages_rejects_max_date_to_on_assistant_and_mcp_paths():
+    with SessionLocal() as session:
+        admin = _user(session, "maxdate_admin", UserRole.ADMIN)
+        session.commit()
+        admin_id = admin.id
+
+    with SessionLocal() as session:
+        with pytest.raises(ToolValidationError, match="invalid arguments for conversations.failed_messages"):
+            execute_tool(
+                session,
+                "conversations.failed_messages",
+                {"date_to": "9999-12-31"},
+                role="admin",
+                owner_id=admin_id,
+            )
+        with pytest.raises(ToolValidationError, match="invalid arguments for conversations.failed_messages"):
+            call_tool(
+                session,
+                "conversations.failed_messages",
+                {"date_to": "9999-12-31"},
+                owner_id=admin_id,
+                role="admin",
+            )
+
+
+def test_failed_messages_accepts_date_to_boundary_with_business_timezone():
+    with SessionLocal() as session:
+        result = execute_tool(
+            session,
+            "conversations.failed_messages",
+            {"date_to": "9999-12-30"},
+            role="admin",
+        )
+        assert result["status"] == "completed"
+        assert result["result"]["timezone"] == "America/Santiago"
+        assert result["result"]["rows"] == []
+        assert result["result"]["has_more"] is False
 
 
 def test_failed_messages_since_hours_uses_last_attempt_at_with_created_at_fallback():

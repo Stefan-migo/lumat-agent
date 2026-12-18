@@ -108,97 +108,192 @@ APPROVED_RECIPIENT_CHANGED_ERROR = (
 )
 
 
-def deliver_message(message_id: int, *, recipient: str | None = None) -> Message:
+class _DeliveryAttemptSuperseded(Exception):
+    """Internal signal: the media attempt was superseded before send_media."""
+
+
+def _record_delivery_outcome_audit(
+    session,
+    row: Message,
+    status: DeliveryStatus,
+    error: str | None,
+    *,
+    cause: str,
+) -> None:
+    actor = session.scalar(select(User.username).where(User.id == row.author_id))
+    after = {
+        "conversation_id": row.conversation_id,
+        "request_id": row.request_id,
+        "status": status.value,
+        "error": error,
+        "cause": cause,
+    }
+    if status == DeliveryStatus.SENT:
+        after["wamid"] = row.wamid
+    record_audit(
+        session,
+        actor=actor or "system",
+        action=f"message.delivery_{status.value}",
+        entity="message",
+        entity_id=str(row.id),
+        after=after,
+    )
+
+
+def _locked_message(session, message_id: int) -> Message | None:
+    return session.scalar(
+        select(Message)
+        .where(Message.id == message_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+def deliver_message(message_id: int, *, recipient: str | None = None, on_finalized=None) -> Message:
     """Claim one operator message, call Meta, and durably finalize its outcome.
 
     `recipient` is the phone approved for this send (assistant path). The provider call
     then uses exactly that value and never re-derives it from the conversation row, and a
     conversation phone that no longer equals it fails the delivery without calling Meta.
     Without `recipient` the legacy behavior re-reads `Conversation.wa_phone` (panel).
+
+    The claim increments `delivery_attempts` inside the locked transaction; every
+    finalization is fenced by that attempt generation so a late outcome from an older
+    attempt can never overwrite a newer state or audit a stale result.
+
+    `on_finalized(session, row)` runs inside the same transaction that persists a newly
+    finalized outcome (payload recipient rejection, SENT, FAILED or UNKNOWN), so a caller's
+    recorded result commits atomically with it and is never missing after a persisted outcome.
     """
     customer_id = None
     accepted_reply = False
-    recipient_changed = False
+    finalized_message = None
+    finalized_callback_done = False
+
+    def notify_finalized(session, row):
+        nonlocal finalized_callback_done
+        if on_finalized is not None and not finalized_callback_done:
+            on_finalized(session, row)
+            finalized_callback_done = True
+
     with session_scope() as session:
-        message = session.scalar(select(Message).where(Message.id == message_id).with_for_update())
+        message = _locked_message(session, message_id)
         if message is None:
             raise ValueError("message not found")
         if message.delivery_status == DeliveryStatus.SENT:
+            notify_finalized(session, message)
             return message
         if message.delivery_status in (DeliveryStatus.SENDING, DeliveryStatus.UNKNOWN):
+            notify_finalized(session, message)
             return message
         phone = session.scalar(
             select(Conversation.wa_phone).where(Conversation.id == message.conversation_id)
         )
         if recipient is not None and phone != recipient:
-            recipient_changed = True
-        else:
-            message.delivery_status = DeliveryStatus.SENDING
-            message.delivery_attempts += 1
-            message.last_attempt_at = datetime.now(timezone.utc)
-            if recipient is not None:
-                phone = recipient
-            msg_type = message.msg_type
-            stored_path = message.stored_path
-            content_type = message.content_type
-            caption = message.caption
-            filename = message.filename
-
-    if recipient_changed:
-        _finalize_delivery(message_id, DeliveryStatus.FAILED, APPROVED_RECIPIENT_CHANGED_ERROR)
-        with session_scope() as session:
-            return session.get(Message, message_id)
+            # Detection and rejection persistence share the claim transaction and its row
+            # lock: no provider call, no attempt increment, and no intermediate state.
+            message.delivery_status = DeliveryStatus.FAILED
+            message.delivery_error = APPROVED_RECIPIENT_CHANGED_ERROR[:2000]
+            _record_delivery_outcome_audit(
+                session,
+                message,
+                DeliveryStatus.FAILED,
+                message.delivery_error,
+                cause="Meta rejected delivery",
+            )
+            notify_finalized(session, message)
+            return message
+        message.delivery_status = DeliveryStatus.SENDING
+        message.delivery_attempts += 1
+        message.last_attempt_at = datetime.now(timezone.utc)
+        attempt = message.delivery_attempts
+        if recipient is not None:
+            phone = recipient
+        msg_type = message.msg_type
+        text = message.text or ""
+        stored_path = message.stored_path
+        content_type = message.content_type
+        caption = message.caption
+        filename = message.filename
+        meta_media_id = message.meta_media_id
 
     try:
         if msg_type == MessageType.TEXT:
-            wamid = send_text(phone, message.text or "")
+            wamid = send_text(phone, text)
         else:
             if not stored_path:
                 raise ValueError("media message has no stored_path")
-            if not message.meta_media_id:
+            if not meta_media_id:
                 media_id = upload_media(Path(stored_path), content_type or "application/octet-stream")
+                stale = False
                 with session_scope() as session:
-                    session.get(Message, message_id).meta_media_id = media_id
+                    row = _locked_message(session, message_id)
+                    if (
+                        row is None
+                        or row.delivery_status != DeliveryStatus.SENDING
+                        or row.delivery_attempts != attempt
+                    ):
+                        stale = True
+                    else:
+                        row.meta_media_id = media_id
+                if stale:
+                    raise _DeliveryAttemptSuperseded
             else:
-                media_id = message.meta_media_id
+                media_id = meta_media_id
             wamid = send_media(phone, media_id, msg_type.value, caption, filename)
+    except _DeliveryAttemptSuperseded:
+        with session_scope() as session:
+            row = _locked_message(session, message_id)
+            if row is not None:
+                notify_finalized(session, row)
+            return row
     except httpx.HTTPStatusError as exc:
-        _finalize_delivery(message_id, DeliveryStatus.FAILED, str(exc))
+        finalized_message = _finalize_delivery(
+            message_id, DeliveryStatus.FAILED, str(exc), attempt=attempt,
+            on_finalized=notify_finalized,
+        )
     except ValueError as exc:
-        _finalize_delivery(message_id, DeliveryStatus.FAILED, str(exc))
+        finalized_message = _finalize_delivery(
+            message_id, DeliveryStatus.FAILED, str(exc), attempt=attempt,
+            on_finalized=notify_finalized,
+        )
     except httpx.HTTPError as exc:
-        _finalize_delivery(message_id, DeliveryStatus.UNKNOWN, "Meta transport outcome is unknown")
+        finalized_message = _finalize_delivery(
+            message_id, DeliveryStatus.UNKNOWN, "Meta transport outcome is unknown", attempt=attempt,
+            on_finalized=notify_finalized,
+        )
         logger.warning("Meta transport outcome is unknown for outbound message %s", message_id)
     except Exception:
-        _finalize_delivery(message_id, DeliveryStatus.UNKNOWN, "Meta response outcome is unknown")
+        finalized_message = _finalize_delivery(
+            message_id, DeliveryStatus.UNKNOWN, "Meta response outcome is unknown", attempt=attempt,
+            on_finalized=notify_finalized,
+        )
         logger.exception("Meta response outcome is unknown for outbound message %s", message_id)
     else:
         with session_scope() as session:
-            row = session.get(Message, message_id)
-            row.delivery_status = DeliveryStatus.SENT
-            row.wamid = wamid
-            row.delivery_error = None
-            row.delivered_at = datetime.now(timezone.utc)
-            row.cost_meta = meta_message_cost(session)
-            conversation = session.get(Conversation, row.conversation_id)
-            customer_id = conversation.customer_id if conversation is not None else None
-            accepted_reply = row.direction == MessageDirection.OUTBOUND and row.msg_type == MessageType.TEXT
-            actor = session.scalar(select(User.username).where(User.id == row.author_id))
-            record_audit(
-                session,
-                actor=actor or "system",
-                action="message.delivery_sent",
-                entity="message",
-                entity_id=str(message_id),
-                after={
-                    "conversation_id": row.conversation_id,
-                    "request_id": row.request_id,
-                    "status": "sent",
-                    "error": None,
-                    "cause": "Meta delivery succeeded",
-                    "wamid": wamid,
-                },
-            )
+            row = _locked_message(session, message_id)
+            if (
+                row is not None
+                and row.delivery_status == DeliveryStatus.SENDING
+                and row.delivery_attempts == attempt
+            ):
+                row.delivery_status = DeliveryStatus.SENT
+                row.wamid = wamid
+                row.delivery_error = None
+                row.delivered_at = datetime.now(timezone.utc)
+                row.cost_meta = meta_message_cost(session)
+                conversation = session.get(Conversation, row.conversation_id)
+                customer_id = conversation.customer_id if conversation is not None else None
+                accepted_reply = row.direction == MessageDirection.OUTBOUND and row.msg_type == MessageType.TEXT
+                _record_delivery_outcome_audit(
+                    session,
+                    row,
+                    DeliveryStatus.SENT,
+                    None,
+                    cause="Meta delivery succeeded",
+                )
+                notify_finalized(session, row)
+                finalized_message = row
     # Recalculate only after Meta acceptance and durable delivery recording. This is
     # a separate short transaction after the network call; ingest never sends here.
     if accepted_reply and customer_id is not None:
@@ -208,38 +303,43 @@ def deliver_message(message_id: int, *, recipient: str | None = None) -> Message
             customer = session.get(Customer, customer_id)
             if customer is not None:
                 recalculate_customer_state(session, customer, actor="system")
+    if finalized_message is not None:
+        return finalized_message
     with session_scope() as session:
-        return session.get(Message, message_id)
+        row = _locked_message(session, message_id)
+        if row is not None:
+            notify_finalized(session, row)
+        return row
 
 
-def _finalize_delivery(message_id: int, status: DeliveryStatus, error: str) -> None:
+def _finalize_delivery(
+    message_id: int, status: DeliveryStatus, error: str, *, attempt: int, on_finalized=None
+) -> Message | None:
+    """Finalize the claimed delivery only if `attempt` is still the current generation."""
     with session_scope() as session:
-        row = session.get(Message, message_id)
+        row = _locked_message(session, message_id)
+        if (
+            row is None
+            or row.delivery_status != DeliveryStatus.SENDING
+            or row.delivery_attempts != attempt
+        ):
+            return None
         row.delivery_status = status
         row.delivery_error = error[:2000]
         if status == DeliveryStatus.FAILED:
             # Meta 131053 rejects the send for an uploaded media id it will never process.
             row.meta_media_id = None
-        actor = session.scalar(select(User.username).where(User.id == row.author_id))
         cause = (
             "Meta rejected delivery"
             if status == DeliveryStatus.FAILED
             else "Meta transport outcome is unknown"
         )
-        record_audit(
-            session,
-            actor=actor or "system",
-            action=f"message.delivery_{status.value}",
-            entity="message",
-            entity_id=str(message_id),
-            after={
-                "conversation_id": row.conversation_id,
-                "request_id": row.request_id,
-                "status": status.value,
-                "error": row.delivery_error,
-                "cause": cause,
-            },
+        _record_delivery_outcome_audit(
+            session, row, status, row.delivery_error, cause=cause
         )
+        if on_finalized is not None:
+            on_finalized(session, row)
+        return row
 
 
 def meta_message_cost(session) -> float:

@@ -30,7 +30,7 @@ from app.chat.assistant.approval import (
 )
 from app.chat.assistant.evidence import make_evidence
 from app.chat.assistant.nodes import execute
-from app.chat.assistant.tools.registry import BUSINESS_MEMORY_ROLES
+from app.chat.assistant.tools.registry import BUSINESS_MEMORY_ROLES, ToolValidationError
 from app.chat.assistant import nodes as assistant_nodes
 from app.chat.assistant.attachments import prepare_attachment_context
 from app.chat.assistant.state import estimate_tokens, merge_assistant_state
@@ -1090,13 +1090,18 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
             binding = approved_project_binding(approval, resolved)
         context_tool = approval.get("tool") or plan.get("tool")
         context_arguments = approval.get("arguments") or plan.get("arguments") or {}
-        inputs = execution_context_inputs(
-            session,
-            context_tool,
-            context_arguments,
-            actor=user,
-            scope={"thread_id": thread.id, "proyecto": thread.proyecto or "default"},
-        )
+        try:
+            inputs = execution_context_inputs(
+                session,
+                context_tool,
+                context_arguments,
+                actor=user,
+                scope={"thread_id": thread.id, "proyecto": thread.proyecto or "default"},
+            )
+        except ToolValidationError as exc:
+            if approval.get("execution_context") is not None:
+                raise ApprovalStaleError(str(exc)) from exc
+            raise
         consumed_context = build_execution_context(
             context_tool,
             context_arguments,

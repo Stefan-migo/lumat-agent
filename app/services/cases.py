@@ -26,7 +26,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.chat.state import ConversationState
-from app.models import Case, Conversation, Customer, Message
+from app.models import Case, Conversation, Customer, Message, User
 from app.services.audit import record_audit
 from app.services.events import publish_event
 
@@ -107,6 +107,69 @@ def validate_case_responsible(session: Session, responsible_id, *, actor=None) -
 
 def get_case(session: Session, case_id: int) -> Case | None:
     return session.get(Case, case_id)
+
+
+def get_current_case(session: Session, case_id: int) -> Case | None:
+    """Read one case row with current persisted data, without locking it."""
+    return session.scalar(
+        select(Case).where(Case.id == case_id).execution_options(populate_existing=True)
+    )
+
+
+def lock_customer(session: Session, customer_id: int) -> Customer | None:
+    """Lock one customer row and reload it. Global lock order: customer before case."""
+    return session.scalar(
+        select(Customer)
+        .where(Customer.id == customer_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+def lock_case(session: Session, case_id: int) -> Case | None:
+    """Lock one case row and reload it so a write revalidates current committed data.
+
+    `populate_existing` refreshes the Session identity map, so a concurrent committed
+    change is seen instead of the copy loaded when the approval was issued.
+    """
+    return session.scalar(
+        select(Case)
+        .where(Case.id == case_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+def current_case_responsible(session: Session, responsible_id, *, actor=None):
+    """Lock and revalidate a case responsible against current persisted data.
+
+    The user row is refreshed with `populate_existing` before the eligibility check
+    because `session.get` would otherwise answer from a stale identity map and miss a
+    concurrent deactivation or identity change. It is also locked `FOR UPDATE` until the
+    caller's transaction commits, so a deactivation or role change cannot interleave
+    between validation and the case write.
+
+    Callers must already hold the case lock, and the customer lock when the write
+    recalculates customer state. Global lock order is Customer -> Case -> User: this is
+    consistent with `merge_customers` (Customer before Case) and `delete_user` (Case bulk
+    updates before the User row delete at flush), and no path locks User before Case.
+    """
+    if responsible_id is None:
+        return None
+    if isinstance(responsible_id, bool) or not isinstance(responsible_id, int) or responsible_id <= 0:
+        return validate_case_responsible(session, responsible_id, actor=actor)
+    session.scalar(
+        select(User)
+        .where(User.id == responsible_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    validate_case_responsible(session, responsible_id, actor=actor)
+    from app.services import users
+
+    return users.eligible_responsible_user(
+        session, domain="cases", user_id=responsible_id, actor=actor
+    )
 
 
 def assert_case_archivable(case: Case) -> Case:

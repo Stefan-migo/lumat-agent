@@ -311,6 +311,94 @@ def _truncation_only(payload: dict, marker: dict) -> dict:
     return trimmed
 
 
+def _marked_dict(payload: dict, result: dict, marker: dict, returned: int, available: int) -> dict:
+    """Top-level marker for a dict result, matching the list path's marker keys."""
+    return {
+        **payload,
+        "result": result,
+        **marker,
+        "available": available,
+        "returned": returned,
+    }
+
+
+def _cap_rows_dict(
+    payload: dict, result: dict, marker: dict, max_bytes: int
+) -> tuple[dict, bool]:
+    """Trim complete nested rows from the end of a `{fields, rows, ...}` result.
+
+    This is an explicit shape contract, not a recursive truncator: the row list is the only
+    variable-size collection, and every sibling (`timezone`, `fields`, `has_more`, ...) is
+    carried unchanged. When rows are dropped, a boolean `has_more` stays truthful by becoming
+    true; a zero-row fit still returns the dict shape so the caller can tell it apart from an
+    untruncated empty result through the top-level marker.
+    """
+    rows = result["rows"]
+    available = len(rows)
+    kept: list = []
+    for row in rows:
+        kept.append(row)
+        candidate = {**result, "rows": kept}
+        if len(kept) < available and isinstance(result.get("has_more"), bool):
+            candidate["has_more"] = True
+        if payload_bytes(_marked_dict(payload, candidate, marker, len(kept), available)) > max_bytes:
+            kept.pop()
+            break
+    dropped = len(kept) < available
+    trimmed_result = {**result, "rows": kept}
+    if dropped and isinstance(result.get("has_more"), bool):
+        trimmed_result["has_more"] = True
+    trimmed = _marked_dict(payload, trimmed_result, marker, len(kept), available)
+    if payload_bytes(trimmed) > max_bytes:
+        return _truncation_only(payload, marker), True
+    return trimmed, True
+
+
+def _cap_operational_history(
+    payload: dict, result: dict, marker: dict, max_bytes: int
+) -> tuple[dict, bool]:
+    """Trim `{cases, appointments, has_more}` deterministically to fit the budget.
+
+    Explicit shape handling for `customers.operational_history`. Rows are dropped from the
+    end in a documented order: appointments first, then cases. Each section's `has_more`
+    stays truthful: true when its original value was true or any of its rows were dropped.
+    `returned` and `available` count rows across both sections.
+    """
+    cases = result["cases"]
+    appointments = result["appointments"]
+    available = len(cases) + len(appointments)
+    kept_cases = list(cases)
+    kept_appointments = list(appointments)
+
+    def build() -> dict:
+        trimmed_result = {
+            **result,
+            "cases": kept_cases,
+            "appointments": kept_appointments,
+        }
+        has_more = result.get("has_more")
+        if isinstance(has_more, dict):
+            updated = dict(has_more)
+            if len(kept_cases) < len(cases):
+                updated["cases"] = True
+            if len(kept_appointments) < len(appointments):
+                updated["appointments"] = True
+            trimmed_result["has_more"] = updated
+        returned = len(kept_cases) + len(kept_appointments)
+        return _marked_dict(payload, trimmed_result, marker, returned, available)
+
+    while True:
+        trimmed = build()
+        if payload_bytes(trimmed) <= max_bytes:
+            return trimmed, True
+        if kept_appointments:
+            kept_appointments.pop()
+        elif kept_cases:
+            kept_cases.pop()
+        else:
+            return _truncation_only(payload, marker), True
+
+
 def cap_payload(payload: dict, *, max_bytes: int = MAX_RESULT_BYTES) -> tuple[dict, bool]:
     """Bound a tool result to `max_bytes`, advertising the cut inside the payload (S20).
 
@@ -318,24 +406,38 @@ def cap_payload(payload: dict, *, max_bytes: int = MAX_RESULT_BYTES) -> tuple[di
     parses the payload: `truncated`, `byte_limit`, `original_bytes`, `returned` and
     `available` together say "this is a page, not the whole answer". A row larger than the
     whole budget is replaced by the marker alone — a half row is not a result.
+
+    List results have always been trimmed row by row. Dict results only get explicit,
+    shape-aware handling for the known nested-row shapes (`{fields, rows, ...}` and
+    operational history `{cases, appointments, has_more}`); any other dict keeps the safe
+    truncation-only fallback instead of a generic recursive truncator guessing semantics.
     """
     size = payload_bytes(payload)
     if size <= max_bytes:
         return payload, False
     marker = {"truncated": True, "byte_limit": max_bytes, "original_bytes": size}
     rows = payload.get("result")
-    if not isinstance(rows, list):
-        return _truncation_only(payload, marker), True
-    kept: list = []
-    for row in rows:
-        candidate = _marked(payload, kept + [row], marker, len(rows))
-        if payload_bytes(candidate) > max_bytes:
-            break
-        kept.append(row)
-    trimmed = _marked(payload, kept, marker, len(rows))
-    if not kept or payload_bytes(trimmed) > max_bytes:
-        return _truncation_only(payload, marker), True
-    return trimmed, True
+    if isinstance(rows, list):
+        kept: list = []
+        for row in rows:
+            candidate = _marked(payload, kept + [row], marker, len(rows))
+            if payload_bytes(candidate) > max_bytes:
+                break
+            kept.append(row)
+        trimmed = _marked(payload, kept, marker, len(rows))
+        if not kept or payload_bytes(trimmed) > max_bytes:
+            return _truncation_only(payload, marker), True
+        return trimmed, True
+    if isinstance(rows, dict):
+        if isinstance(rows.get("rows"), list) and isinstance(rows.get("fields"), list):
+            return _cap_rows_dict(payload, rows, marker, max_bytes)
+        if (
+            isinstance(rows.get("cases"), list)
+            and isinstance(rows.get("appointments"), list)
+            and isinstance(rows.get("has_more"), dict)
+        ):
+            return _cap_operational_history(payload, rows, marker, max_bytes)
+    return _truncation_only(payload, marker), True
 
 
 # ---------------------------------------------------------------------------

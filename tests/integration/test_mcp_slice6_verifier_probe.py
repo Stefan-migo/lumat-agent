@@ -24,7 +24,9 @@ from app.models import (
 )
 
 NEW = ("users.assignable", "conversations.get", "conversations.failed_messages", "cases.get")
-WRITES = (
+# Names the closed catalog must never execute. Most are registered writes; `customers.merge_preview`
+# is read-only but deliberately outside the catalog, so this list is about exclusion, not a write class.
+EXCLUDED_NAMES = (
     "cases.create", "cases.update", "cases.archive", "cases.unarchive", "cases.ack",
     "cases.start_evaluation", "conversations.set_state", "conversations.assign",
     "conversations.reply", "conversations.retry_message", "memory.write", "settings.update",
@@ -34,7 +36,7 @@ WRITES = (
 )
 
 
-def test_catalog_is_21_read_only_default_and_no_write_executes():
+def test_catalog_is_21_read_only_default_and_excluded_names_never_execute():
     entries = list_tools()
     assert len(entries) == 21
     assert all(e["annotations"]["readOnlyHint"] is True for e in entries)
@@ -42,7 +44,7 @@ def test_catalog_is_21_read_only_default_and_no_write_executes():
         d = TOOL_REGISTRY[e["name"]]
         assert d.read_only is True and d.tier == "default"
     names = {e["name"] for e in entries}
-    for w in WRITES:
+    for w in EXCLUDED_NAMES:
         assert w not in names
         with SessionLocal() as s:
             with pytest.raises(ToolValidationError, match="not part of the MCP catalog"):
