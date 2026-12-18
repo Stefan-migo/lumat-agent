@@ -755,6 +755,31 @@ recorded. While the flag is off the count can be non-zero — that is the detect
 working, not a message sent. A template name without Meta's approval fails at
 send time and is logged; nothing else in the sweep is affected.
 
+### 2.8.6 Provider delivery status callbacks (F4)
+
+Meta delivery status callbacks (`sent`, `delivered`, `read`, `failed`) land in
+`app/webhook/ingest.py:apply_delivery_statuses`. They keep updating an outbound
+`messages` row as before (`message.delivery_failed` audit, `delivered_at`), and
+they now also correlate the wamid to the notification attempt that produced it —
+`notification_attempts.external_id`. Template notifications have no `Message`
+row, so that correlation is the only path from a provider receipt to the
+`notification_operations` record.
+
+The provider axis is stored next to the operation's own state machine
+(migration `085_notification_provider_status`): `provider_status`,
+`provider_error` and `provider_status_at` on `notification_operations` and
+`notification_attempts`. `GET /panel/api/notification-operations` exposes
+`provider_status` and `provider_error` read-only. Rules:
+
+- Order is `sent` < `delivered` < `read`; `failed` is terminal and never
+  overrides a `delivered`/`read` already confirmed.
+- Duplicate and late/out-of-order statuses are total no-ops: no row change, no
+  timestamp regression, no duplicated audit (`notification.provider_status`).
+- An invalid or unparseable `timestamp` skips the transition (same as the
+  `Message` path); a missing `timestamp` uses arrival time.
+- A status callback never rewrites `notification_operations.status` and never
+  triggers a retry or a sweep.
+
 ### 2.9 Release record
 
 One row per deploy; it is the evidence that the tagged release is in production.
