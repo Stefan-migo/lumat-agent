@@ -45,6 +45,8 @@ from app.models import (
     MessageDirection,
     MessageStatus,
     MessageType,
+    NotificationAttempt,
+    NotificationOperation,
     User,
 )
 from app.services.emergency import classify_emergency, compile_keywords
@@ -213,6 +215,143 @@ def _delivery_error(status: dict) -> tuple[str, str | None]:
     return ("; ".join(parts) or "Meta no informó el motivo")[:2000], ",".join(codes) or None
 
 
+# Meta's provider delivery axis for notification operations/attempts (F4 S3).
+# `failed` is terminal and, like `delivered`/`read`, never walks back.
+_PROVIDER_STATUS_RANK = {"sent": 1, "delivered": 2, "read": 3, "failed": 4}
+
+
+def _accepts_provider_status(current: str | None, incoming: str) -> bool:
+    current_rank = _PROVIDER_STATUS_RANK.get(current or "", 0)
+    if current_rank >= _PROVIDER_STATUS_RANK[incoming]:
+        return False
+    # A late `failed` never overrides a delivery Meta already confirmed.
+    if incoming == "failed" and current in {"delivered", "read"}:
+        return False
+    return True
+
+
+def _parse_status_timestamp(status: dict) -> datetime | None:
+    """Meta's unix `timestamp` as UTC, or None when it is missing or invalid."""
+    timestamp = status.get("timestamp")
+    if timestamp is None:
+        return None
+    try:
+        return datetime.fromtimestamp(int(timestamp), timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _apply_message_delivery_status(
+    session, row: Message, status: dict, wamid: str, state: str
+) -> None:
+    """Existing `Message` callback path (odd/tasks/meta-delivery-statuses.md), unchanged."""
+    if state == "failed":
+        if row.delivery_status == DeliveryStatus.FAILED:
+            return
+        error, code = _delivery_error(status)
+        row.delivery_status = DeliveryStatus.FAILED
+        row.delivery_error = error
+        # The real 131053 arrives here, not as a rejected send: Meta answers
+        # the send with a wamid and fails the media afterwards. Dropping the
+        # cached id is what lets `Reintentar entrega` upload the file again
+        # instead of re-sending an id Meta will never process.
+        row.meta_media_id = None
+        actor = session.scalar(select(User.username).where(User.id == row.author_id))
+        record_audit(
+            session,
+            actor=actor or "system",
+            action="message.delivery_failed",
+            entity="message",
+            entity_id=str(row.id),
+            after={
+                "conversation_id": row.conversation_id,
+                "request_id": row.request_id,
+                "status": "failed",
+                "error": row.delivery_error,
+                "cause": "Meta rejected delivery",
+                "wamid": wamid,
+                "code": code,
+                # The formatted line can only carry 2000 chars; the raw
+                # array is what makes a wrong formatter recoverable.
+                "meta_errors": str(status.get("errors"))[:2000],
+            },
+        )
+    elif state in {"delivered", "read"}:
+        if row.delivery_status != DeliveryStatus.SENT:
+            return
+        timestamp = status.get("timestamp")
+        try:
+            delivered_at = datetime.fromtimestamp(int(timestamp), timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            logger.warning("Meta delivery status ignored: invalid timestamp for wamid=%s", wamid)
+            return
+        if row.delivered_at is None or delivered_at > row.delivered_at:
+            row.delivered_at = delivered_at
+    # `sent` and anything else Meta may add later need no transition:
+    # `sent` is already written when Meta accepts the message (the wamid
+    # comes from that same response), and S2 forbids letting a late
+    # `sent` walk a `failed` row back.
+
+
+def _apply_operation_delivery_status(
+    session, attempt: NotificationAttempt, status: dict, wamid: str, state: str
+) -> None:
+    """Record a provider delivery status on the attempt and mirror it on the operation.
+
+    The operation's own state machine (`status`) is never rewritten here and no
+    retry is triggered: this is the provider's axis stored alongside it (F4 S2/S3).
+    """
+    if state not in _PROVIDER_STATUS_RANK:
+        logger.warning(
+            "Meta delivery status ignored for operation: unsupported status=%s wamid=%s",
+            state,
+            wamid,
+        )
+        return
+    if attempt.provider_status == state:
+        return
+    if not _accepts_provider_status(attempt.provider_status, state):
+        return
+    if "timestamp" in status and status.get("timestamp") is not None:
+        provider_at = _parse_status_timestamp(status)
+        if provider_at is None:
+            logger.warning("Meta delivery status ignored: invalid timestamp for wamid=%s", wamid)
+            return
+    else:
+        provider_at = datetime.now(timezone.utc)
+    error: str | None = None
+    code: str | None = None
+    if state == "failed":
+        error, code = _delivery_error(status)
+        attempt.provider_error = error
+    attempt.provider_status = state
+    if attempt.provider_status_at is None or provider_at > attempt.provider_status_at:
+        attempt.provider_status_at = provider_at
+
+    operation = session.get(NotificationOperation, attempt.operation_id)
+    if operation is not None and _accepts_provider_status(operation.provider_status, state):
+        operation.provider_status = state
+        if state == "failed":
+            operation.provider_error = error
+        if operation.provider_status_at is None or provider_at > operation.provider_status_at:
+            operation.provider_status_at = provider_at
+
+    record_audit(
+        session,
+        actor="system",
+        action="notification.provider_status",
+        entity="notification_operation",
+        entity_id=str(attempt.operation_id),
+        after={
+            "operation_id": attempt.operation_id,
+            "attempt_id": attempt.id,
+            "wamid": wamid,
+            "status": state,
+            "error_code": code,
+        },
+    )
+
+
 def apply_delivery_statuses(statuses: list[dict]) -> None:
     """Apply Meta delivery callbacks without allowing stale statuses to regress."""
     for status in statuses:
@@ -222,61 +361,28 @@ def apply_delivery_statuses(statuses: list[dict]) -> None:
             logger.warning("Meta delivery status ignored: missing id or status")
             continue
         with session_scope() as session:
-            row = session.scalar(
+            message = session.scalar(
                 select(Message).where(
                     Message.wamid == wamid,
                     Message.direction == MessageDirection.OUTBOUND,
                 ).with_for_update()
             )
-            if row is None:
-                logger.warning("Meta delivery status ignored for unknown wamid=%s", wamid)
-                continue
-            if state == "failed":
-                if row.delivery_status == DeliveryStatus.FAILED:
-                    continue
-                error, code = _delivery_error(status)
-                row.delivery_status = DeliveryStatus.FAILED
-                row.delivery_error = error
-                # The real 131053 arrives here, not as a rejected send: Meta answers
-                # the send with a wamid and fails the media afterwards. Dropping the
-                # cached id is what lets `Reintentar entrega` upload the file again
-                # instead of re-sending an id Meta will never process.
-                row.meta_media_id = None
-                actor = session.scalar(select(User.username).where(User.id == row.author_id))
-                record_audit(
-                    session,
-                    actor=actor or "system",
-                    action="message.delivery_failed",
-                    entity="message",
-                    entity_id=str(row.id),
-                    after={
-                        "conversation_id": row.conversation_id,
-                        "request_id": row.request_id,
-                        "status": "failed",
-                        "error": row.delivery_error,
-                        "cause": "Meta rejected delivery",
-                        "wamid": wamid,
-                        "code": code,
-                        # The formatted line can only carry 2000 chars; the raw
-                        # array is what makes a wrong formatter recoverable.
-                        "meta_errors": str(status.get("errors"))[:2000],
-                    },
+            if message is not None:
+                _apply_message_delivery_status(session, message, status, wamid, state)
+            attempt = session.scalar(
+                select(NotificationAttempt)
+                .where(NotificationAttempt.external_id == wamid)
+                .order_by(
+                    NotificationAttempt.attempt_number.desc(),
+                    NotificationAttempt.id.desc(),
                 )
-            elif state in {"delivered", "read"}:
-                if row.delivery_status != DeliveryStatus.SENT:
-                    continue
-                timestamp = status.get("timestamp")
-                try:
-                    delivered_at = datetime.fromtimestamp(int(timestamp), timezone.utc)
-                except (TypeError, ValueError, OverflowError):
-                    logger.warning("Meta delivery status ignored: invalid timestamp for wamid=%s", wamid)
-                    continue
-                if row.delivered_at is None or delivered_at > row.delivered_at:
-                    row.delivered_at = delivered_at
-            # `sent` and anything else Meta may add later need no transition:
-            # `sent` is already written when Meta accepts the message (the wamid
-            # comes from that same response), and S2 forbids letting a late
-            # `sent` walk a `failed` row back.
+                .limit(1)
+                .with_for_update()
+            )
+            if attempt is not None:
+                _apply_operation_delivery_status(session, attempt, status, wamid, state)
+            elif message is None:
+                logger.warning("Meta delivery status ignored for unknown wamid=%s", wamid)
 
 
 def iter_delivery_statuses(payload: dict) -> Iterable[dict]:
