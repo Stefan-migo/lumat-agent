@@ -164,7 +164,7 @@ sin usar; clasificación imprecisa de `WRITES` en los tests del Slice 6.
 
 T0 | S1-S7 | abrir ficha con diagnóstico aprobado, specs verbatim y consentimiento de worktree | pendiente
 T1 | S1 | unidad A: hardening de concurrencia en las seis escrituras de Casos + tests de dos sesiones | 3665aa970
-T2 | S2, S3, S4 | unidad B: replay/resume de mensajería, generación de entrega del destinatario y clasificación stale 409 | pendiente
+T2 | S2, S3, S4 | unidad B: replay/resume de mensajería, generación de entrega del destinatario y clasificación stale 409 | d9e3053fd
 T3 | S5 | unidad C: cap_payload preventivo para dicts anidados y validación de date_to | pendiente
 T4 | S6 | unidad D: advisories funcionales; cosméticos en commit independiente final | pendiente
 T5 | S7 | verify independiente, quick+shape+full, native review RDD y cierre | pendiente
@@ -214,3 +214,31 @@ re-verificado por el padre en concurrency + unit: 108 passed; `bash scripts/test
 (unit 2988 passed). Tests nuevos con dos sesiones PostgreSQL deterministas cubren las seis
 escrituras, identity map obsoleto, target de responsable desactivado/cambiado, merge que mueve el
 caso y archivado concurrente del cliente.
+
+L4: Unidad B (H2/H3/S4) implementada en `d9e3053fd`. `retry_operator_message_outcome` informa si el
+llamado creó el audit de retry (la firma pública `retry_operator_message` queda igual para el panel);
+el handler del asistente en replay devuelve la proyección del mensaje registrado sin commit, envío ni
+audit nuevo. `conversations.reply` mantiene las ramas seguras por estado sin doble proveedor. En
+`app/services/send.py` el rechazo por destinatario cambiado fija `FAILED` + error + audit dentro de
+la misma transacción y lock que detecta el mismatch (sin incrementar `delivery_attempts` ni llamar a
+Meta), y toda finalización (`SENT`, `FAILED`, `UNKNOWN` y guardado de `meta_media_id`) queda cercada
+por `(delivery_status == SENDING, delivery_attempts == attempt)` tomando lock de fila con
+`populate_existing`. `approve_plan` convierte `ToolValidationError` de `execution_context_inputs` en
+`ApprovalStaleError` cuando la aprobación ya tiene `execution_context` → HTTP 409 con rollback y sin
+efectos. `agent/skills/assistant/tools.md` documenta estados explícitos, replay y límites (sin
+promesa exactly-once frente a Meta). Tests nuevos:
+`tests/integration/test_assistant_messaging_hardening.py` (14: replay de retry, interrupción realista
+con estado persistido real `execution_status=running`, rechazo inmediato seguro vía GET público,
+replay por `create_run_message` + GET público sin segundo envío, estados de reply, duplicado del
+panel, rechazo atómico de destinatario, finalización tardía de intento viejo sobre SENT/FAILED/UNKNOWN/
+SENDING, teléfono aprobado, propuesta) y `tests/functional/test_api_assistant_messaging_hardening.py`
+(3 paramétricos por el endpoint real `/panel/api/chat/threads/{id}/approval`: 409, rollback, sin
+efectos para estado/ventana/recipient). RED observado en base: 8/11 fallos en hardening (segundo
+envío en replay e interrupciones; audit de mismatch sin lock; finalización tardía pisando estado
+nuevo) y 3/3 HTTP 500 en endpoint. GREEN: 14 passed + 3 passed; suites de mensajería/panel/Slice 4:
+81 passed; re-verificado por el padre (hardening integración+funcional + messaging db + conversation
+writes): 51 passed; unit 2988 passed; `bash scripts/test.sh quick` exit 0. Nota de alcanzabilidad
+honesta: la interrupción real deja `execution_status=running` (el claim se commitea en el mismo commit
+del handler), el GET inmediato no reanuda, y el replay se alcanza cuando un mensaje nuevo real
+(`create_run_message`, mismo camino que el POST público de mensajes) vuelve a dejar
+`execution_status=pending` con `stage=executing`; el fix impide el segundo envío igualmente.
