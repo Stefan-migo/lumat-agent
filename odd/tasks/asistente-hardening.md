@@ -285,3 +285,17 @@ la constante `WRITES` se renombró a `EXCLUDED_NAMES` (comentario aclara que inc
 `customers.merge_preview` read-only fuera del catálogo) y el test a
 `test_catalog_is_21_read_only_default_and_excluded_names_never_execute`. Re-verificado por el padre:
 22 passed en read projections + slice 6 probe + slice2 reads db; `bash scripts/test.sh quick` exit 0.
+
+L8: Verify independiente (gentle-ai-verify, task mxsaylru-8-7gdi, Risk: item 4 con item 2/3 en el
+alcance, rango 165c056d3..24498b931): **PASS S1–S6** con probes propios (S1 9 checks incluyendo
+orden SQL de locks y contención real; S2/S3 4 checks; S5 9 checks; S6 4 checks; baseline/candidate
+sin cambios de contrato salvo la descripción de `conversations.set_state`; 372 passed en 18
+archivos focales; quick exit 0 con 2999 unit; `shape 165c056d3` exit 3 por
+`agent/prompts/assistant_plan.md` → full obligatoria, ejecutada por el padre). S7 quedó observado
+únicamente porque la iniciativa posterior no estaba registrada en la ficha; **subsanado en este
+mismo commit**: iniciativa posterior registrada (fuera de esta feature, sin cambios acá): revisión de
+las demás escrituras aprobadas que actualmente no tienen providers de precondiciones
+(`customers.create/update/set_state/archive/unarchive/merge`, `kb.propose_document`,
+`settings.update/revert`, `project.create/rename/archive/merge`, `automation.create_rule`). Probes
+durables entregados por el verify incorporados como
+`tests/integration/test_assistant_hardening_verifier_probes.py` (S1/S2/S3/S5).
