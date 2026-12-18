@@ -24,6 +24,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.models import AssistantAttachment, Customer, CustomerState, InternalChatThread, KbVisibility, MemoryVisibility, User, UserRole
 from app.chat.assistant.approval import (
     EXECUTION_CONTEXT_PROVIDERS,
+    actor_binding,
     approval_operation_id,
     execution_context_inputs,
     issue_approval,
@@ -3507,6 +3508,71 @@ def _tool_error_result(name: str, definition: ToolDefinition, reason: str) -> di
     }
 
 
+def _recorded_retry_message_replay(
+    session, name, arguments, approval, *, actor, role, trusted_thread_id, proyecto
+):
+    """Return the recorded result of an exact consumed retry operation, if any.
+
+    Replaying an already-recorded `conversations.retry_message` must return the stored
+    projection without a provider call, audit or attempt increment, even when the message
+    is no longer FAILED. Approval exactness, identity/scope and the recorded audit must all
+    match; otherwise the caller falls through to the normal validation path.
+    """
+    if name != "conversations.retry_message" or not isinstance(approval, dict):
+        return None
+    if not _provider_session_available(session):
+        return None
+    approved_context = approval.get("execution_context")
+    if not isinstance(approved_context, dict):
+        return None
+    if approved_context.get("actor") != actor_binding(actor, role):
+        return None
+    if (approved_context.get("scope") or {}) != {
+        "thread_id": trusted_thread_id,
+        "proyecto": proyecto,
+    }:
+        return None
+    if not validate_execution({"tool": name, "arguments": arguments}, approval):
+        return None
+    operation_id = approval_operation_id(approval)
+    if not operation_id:
+        return None
+    from sqlalchemy import select
+    from app.models import AuditLog, Message, MessageDirection
+
+    conversation_id = arguments.get("conversation_id")
+    message_id = arguments.get("message_id")
+    audits = session.scalars(
+        select(AuditLog).where(
+            AuditLog.entity_id == str(message_id),
+            AuditLog.action == "message.retry_requested",
+        )
+    ).all()
+    if not any(
+        (entry.after or {}).get("request_id") == operation_id
+        and (entry.after or {}).get("conversation_id") == conversation_id
+        for entry in audits
+    ):
+        return None
+    message = session.scalar(
+        select(Message)
+        .where(Message.id == message_id)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        message is None
+        or message.conversation_id != conversation_id
+        or message.direction != MessageDirection.OUTBOUND
+    ):
+        return None
+    return {
+        "tool": name,
+        "status": "completed",
+        "read_only": False,
+        "result": _plain(_message_write_projection(message)),
+    }
+
+
 def execute_tool(
     session,
     name: str,
@@ -3559,6 +3625,18 @@ def execute_tool(
     if owner_id is not None and callable(getattr(session, "get", None)):
         actor = session.get(User, owner_id)
     parsed_arguments = parsed.model_dump()
+    replay = _recorded_retry_message_replay(
+        session,
+        name,
+        parsed_arguments,
+        approval,
+        actor=actor,
+        role=role,
+        trusted_thread_id=trusted_thread_id,
+        proyecto=proyecto,
+    )
+    if replay is not None:
+        return replay
     current_inputs = execution_context_inputs(
         session,
         name,

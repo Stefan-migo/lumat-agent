@@ -503,7 +503,7 @@ def test_phone_change_between_message_persistence_and_provider_call_fails_closed
 # ---------------------------------------------------------------------------
 
 
-def test_conversations_retry_message_happy_path_sends_once_and_replay_is_rejected(
+def test_conversations_retry_message_happy_path_sends_once_and_replay_returns_recorded_result(
     migrated_db, provider
 ):
     with SessionLocal() as seed:
@@ -527,10 +527,15 @@ def test_conversations_retry_message_happy_path_sends_once_and_replay_is_rejecte
         arguments = {"conversation_id": conversation_id, "message_id": failed_id}
         approval = _approve(session, "conversations.retry_message", arguments, actor=actor)
         result = _run(session, "conversations.retry_message", arguments, approval, actor=actor)
+        same_session_replay = _run(
+            session, "conversations.retry_message", arguments, approval, actor=actor
+        )
+    assert same_session_replay["result"] == result["result"]
 
     assert result["status"] == "completed"
     assert result["result"]["id"] == failed_id
     assert result["result"]["delivery_status"] == "sent"
+    assert list(result["result"]) == EXPECTED_MESSAGE_WRITE_FIELDS
     assert provider == [(approved_phone, approved_text)]
 
     with SessionLocal() as reader:
@@ -544,17 +549,30 @@ def test_conversations_retry_message_happy_path_sends_once_and_replay_is_rejecte
             "request_id": approval["operation_id"],
             "conversation_id": conversation_id,
         }
+        assert len(_audits(reader, "message.delivery_sent", str(failed_id))) == 1
 
     with SessionLocal() as fresh:
         actor = fresh.get(User, actor_id)
-        with pytest.raises(
-            ToolValidationError, match="^only failed outbound messages can be retried$"
-        ):
-            _run(fresh, "conversations.retry_message", arguments, approval, actor=actor)
+        replay = _run(fresh, "conversations.retry_message", arguments, approval, actor=actor)
+
+    assert replay["status"] == "completed"
+    assert replay["tool"] == "conversations.retry_message"
+    assert replay["read_only"] is False
+    assert set(replay) == set(result)
+    assert replay["result"] == result["result"]
+    assert replay["result"]["delivery_status"] == "sent"
+    assert replay["result"]["delivery_attempts"] == 1
+    assert replay["result"]["id"] == failed_id
+    assert list(replay["result"]) == EXPECTED_MESSAGE_WRITE_FIELDS
 
     assert provider == [(approved_phone, approved_text)]
     with SessionLocal() as reader:
+        row = reader.get(Message, failed_id)
+        assert row.delivery_status == DeliveryStatus.SENT
+        assert row.delivery_attempts == 1
+        assert row.wamid == "wamid-test"
         assert len(_audits(reader, "message.retry_requested", str(failed_id))) == 1
+        assert len(_audits(reader, "message.delivery_sent", str(failed_id))) == 1
 
 
 def test_conversations_retry_message_rejects_media_message(migrated_db, provider):

@@ -447,7 +447,9 @@ def test_reply_replay_while_pending_or_sending_returns_in_progress_without_resen
     assert len(calls) == 1
 
 
-def test_retry_replay_after_unknown_outcome_is_refused_without_resend(migrated_db, monkeypatch):
+def test_retry_replay_after_unknown_outcome_returns_recorded_result_without_resend(
+    migrated_db, monkeypatch
+):
     calls = []
 
     def unknown(phone, text):
@@ -476,14 +478,195 @@ def test_retry_replay_after_unknown_outcome_is_refused_without_resend(migrated_d
     assert len(calls) == 1
     with SessionLocal() as fresh:
         actor = fresh.get(User, actor_id)
-        with pytest.raises(ToolValidationError, match="^only failed outbound messages can be retried$"):
-            _run(fresh, "conversations.retry_message", arguments, approval, actor=actor)
+        replay = _run(fresh, "conversations.retry_message", arguments, approval, actor=actor)
+    assert replay["status"] == "completed"
+    assert replay["result"]["id"] == failed_id
+    assert replay["result"]["delivery_status"] == "unknown"
+    assert replay["result"]["delivery_attempts"] == 1
+    assert replay["result"] == first["result"]
+    assert set(replay) == set(first)
     assert len(calls) == 1
     with SessionLocal() as reader:
         row = reader.get(Message, failed_id)
         assert row.delivery_status == DeliveryStatus.UNKNOWN
         assert row.delivery_attempts == 1
         assert len(_audits(reader, "message.retry_requested", str(failed_id))) == 1
+        assert _audits(reader, "message.delivery_sent", str(failed_id)) == []
+
+
+def test_retry_message_new_approval_on_sent_message_is_rejected_without_effects(
+    migrated_db, monkeypatch
+):
+    calls = []
+
+    def sent(phone, text):
+        calls.append((phone, text))
+        return "wamid-sent"
+
+    monkeypatch.setattr("app.services.send.send_text", sent)
+    with SessionLocal() as seed:
+        actor = _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        failed = _seed_outbound(seed, conversation, text="Reintento ya enviado")
+        seed.commit()
+        actor_id, conversation_id, failed_id = actor.id, conversation.id, failed.id
+
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        arguments = {"conversation_id": conversation_id, "message_id": failed_id}
+        first_approval = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        new_approval = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        assert new_approval["operation_id"] != first_approval["operation_id"]
+        first = _run(
+            session, "conversations.retry_message", arguments, first_approval, actor=actor
+        )
+    assert first["result"]["delivery_status"] == "sent"
+    assert len(calls) == 1
+
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        with pytest.raises(
+            ToolValidationError, match="^only failed outbound messages can be retried$"
+        ):
+            execution_context_inputs(
+                session,
+                "conversations.retry_message",
+                arguments,
+                actor=actor,
+                actor_role="operador",
+                scope={"thread_id": 1, "proyecto": "default"},
+            )
+        session.rollback()
+        with pytest.raises(
+            ToolValidationError, match="^only failed outbound messages can be retried$"
+        ):
+            _run(session, "conversations.retry_message", arguments, new_approval, actor=actor)
+
+    assert len(calls) == 1
+    with SessionLocal() as reader:
+        row = reader.get(Message, failed_id)
+        assert row.delivery_status == DeliveryStatus.SENT
+        assert row.delivery_attempts == 1
+        assert len(_audits(reader, "message.retry_requested", str(failed_id))) == 1
+        assert len(_audits(reader, "message.delivery_sent", str(failed_id))) == 1
+
+
+def test_retry_message_replay_requires_exact_consumed_approval_and_identity(
+    migrated_db, monkeypatch
+):
+    calls = []
+
+    def sent(phone, text):
+        calls.append((phone, text))
+        return "wamid-sent"
+
+    monkeypatch.setattr("app.services.send.send_text", sent)
+    with SessionLocal() as seed:
+        actor = _user(seed, role="operador")
+        other_actor = _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        failed = _seed_outbound(seed, conversation, text="Reintento exacto")
+        other_failed = _seed_outbound(seed, conversation, text="Otro fallido")
+        other_conversation = _seed_conversation(
+            seed, customer=customer, state=ConversationState.HUMAN
+        )
+        _seed_inbound(
+            seed, other_conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        seed.commit()
+        actor_id, other_actor_id = actor.id, other_actor.id
+        conversation_id, failed_id = conversation.id, failed.id
+        other_failed_id, other_conversation_id = other_failed.id, other_conversation.id
+
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        arguments = {"conversation_id": conversation_id, "message_id": failed_id}
+        approval = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        pending_approval = issue_approval(
+            {"tool": "conversations.retry_message", "arguments": arguments},
+            context=execution_context_inputs(
+                session,
+                "conversations.retry_message",
+                arguments,
+                actor=actor,
+                actor_role="operador",
+                scope={"thread_id": 1, "proyecto": "default"},
+            ),
+        )
+        assert pending_approval["status"] == "pending"
+        first = _run(session, "conversations.retry_message", arguments, approval, actor=actor)
+    assert first["result"]["delivery_status"] == "sent"
+    assert len(calls) == 1
+
+    expired = {**approval, "expires_at": "2000-01-01T00:00:00+00:00"}
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        with pytest.raises(ToolValidationError):
+            _run(session, "conversations.retry_message", arguments, pending_approval, actor=actor)
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        with pytest.raises(
+            ToolValidationError, match="^only failed outbound messages can be retried$"
+        ):
+            _run(session, "conversations.retry_message", arguments, expired, actor=actor)
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        with pytest.raises(
+            ToolValidationError, match="^only failed outbound messages can be retried$"
+        ):
+            _run(session, "conversations.retry_message", arguments, approval, actor=actor, scope={"thread_id": 99, "proyecto": "otro"})
+    with SessionLocal() as session:
+        actor = session.get(User, other_actor_id)
+        with pytest.raises(
+            ToolValidationError, match="^only failed outbound messages can be retried$"
+        ):
+            _run(session, "conversations.retry_message", arguments, approval, actor=actor)
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        with pytest.raises(
+            ToolValidationError, match="^approval does not match exact tool arguments$"
+        ):
+            _run(
+                session,
+                "conversations.retry_message",
+                {"conversation_id": conversation_id, "message_id": other_failed_id},
+                approval,
+                actor=actor,
+            )
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        with pytest.raises(ToolValidationError):
+            _run(
+                session,
+                "conversations.retry_message",
+                {"conversation_id": other_conversation_id, "message_id": failed_id},
+                approval,
+                actor=actor,
+            )
+
+    assert len(calls) == 1
+    with SessionLocal() as reader:
+        row = reader.get(Message, failed_id)
+        assert row.delivery_status == DeliveryStatus.SENT
+        assert row.delivery_attempts == 1
+        assert len(_audits(reader, "message.retry_requested", str(failed_id))) == 1
+        assert len(_audits(reader, "message.delivery_sent", str(failed_id))) == 1
+        other = reader.get(Message, other_failed_id)
+        assert other.delivery_status == DeliveryStatus.FAILED
+        assert other.delivery_attempts == 0
+        assert _audits(reader, "message.retry_requested", str(other_failed_id)) == []
+        assert _audits(reader, "message.delivery_sent", str(other_failed_id)) == []
 
 
 def test_external_io_messaging_writes_never_auto_retry_failed_tool_steps():
