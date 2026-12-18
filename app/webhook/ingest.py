@@ -291,6 +291,14 @@ def _apply_message_delivery_status(
     # `sent` walk a `failed` row back.
 
 
+def _error_code_from_message(error: str | None) -> str | None:
+    """Recover Meta's error code from a stored `provider_error` (see `_delivery_error`)."""
+    if not error:
+        return None
+    head = error.split(" — ", 1)[0].split(": ", 1)[0]
+    return head if head.isdigit() else None
+
+
 def _apply_operation_delivery_status(
     session, attempt: NotificationAttempt, status: dict, wamid: str, state: str
 ) -> None:
@@ -301,10 +309,14 @@ def _apply_operation_delivery_status(
 
     The attempt row is already locked by the caller; the operation row is locked
     here too so callbacks from different attempts of the same operation serialize
-    before deciding whether a transition is accepted. The audit is written only
-    when the operation's own provider state transitions: a lower state accepted on
-    a different attempt records on that attempt without touching the operation, and
-    replaying the attempt's current state still repairs a lagging operation mirror.
+    before deciding whether a transition is accepted. The attempt's axis is
+    authoritative for its own delivery: a callback the attempt rejects (a late
+    `failed` after `delivered`/`read`, or a lower state) never moves the operation,
+    even when the operation mirror lags behind the attempt. The audit is written
+    only when the operation's own provider state transitions: a lower state
+    accepted on a different attempt records on that attempt without touching the
+    operation, and replaying the attempt's current state still repairs a lagging
+    operation mirror.
     """
     if state not in _PROVIDER_STATUS_RANK:
         logger.warning(
@@ -326,8 +338,12 @@ def _apply_operation_delivery_status(
         .where(NotificationOperation.id == attempt.operation_id)
         .with_for_update()
     )
-    operation_transition = operation is not None and _accepts_provider_status(
-        operation.provider_status, state
+    # The operation mirrors the state the attempt holds after this callback. A
+    # callback the attempt rejects must not move the operation either: a late
+    # `failed` cannot override a confirmed delivery just because the mirror lags.
+    effective_state = state if attempt_transition else attempt.provider_status
+    operation_transition = operation is not None and effective_state is not None and (
+        _accepts_provider_status(operation.provider_status, effective_state)
     )
     if not attempt_transition and not operation_transition:
         return
@@ -341,14 +357,22 @@ def _apply_operation_delivery_status(
         attempt.provider_status = state
         if attempt.provider_status_at is None or provider_at > attempt.provider_status_at:
             attempt.provider_status_at = provider_at
-    if operation_transition:
-        operation.provider_status = state
-        if state == "failed":
-            # The attempt is the source of truth for the error text: on a repair
-            # replay the callback may omit the errors the attempt already stored.
+    if operation is not None and operation_transition:
+        operation.provider_status = effective_state
+        mirrored_at = provider_at
+        audit_code = code
+        if effective_state != state:
+            # The operation mirrors the state the attempt already held, so its
+            # timestamp, error and audit code come from the attempt instead of
+            # this callback.
+            mirrored_at = attempt.provider_status_at or provider_at
+            audit_code = None
+        if effective_state == "failed":
             operation.provider_error = attempt.provider_error
-        if operation.provider_status_at is None or provider_at > operation.provider_status_at:
-            operation.provider_status_at = provider_at
+            if effective_state != state:
+                audit_code = _error_code_from_message(attempt.provider_error)
+        if operation.provider_status_at is None or mirrored_at > operation.provider_status_at:
+            operation.provider_status_at = mirrored_at
         record_audit(
             session,
             actor="system",
@@ -359,8 +383,8 @@ def _apply_operation_delivery_status(
                 "operation_id": attempt.operation_id,
                 "attempt_id": attempt.id,
                 "wamid": wamid,
-                "status": state,
-                "error_code": code,
+                "status": effective_state,
+                "error_code": audit_code,
             },
         )
 

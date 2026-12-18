@@ -643,3 +643,78 @@ def test_message_delivered_with_invalid_timestamp_is_ignored(client, monkeypatch
         message = session.get(Message, message_id)
         assert message.delivered_at is None
         assert message.delivery_status == DeliveryStatus.SENT
+
+
+def test_late_failed_on_lagging_mirror_repairs_to_delivered_not_failed(client, monkeypatch):
+    from app.webhook import router as router_module
+
+    monkeypatch.setattr(router_module, "sweep_received", lambda limit=50: 0)
+    operation_id, attempt_id = _operation_with_attempt("wamid.op-lag-fail")
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        attempt = session.get(NotificationAttempt, attempt_id)
+        attempt.provider_status = "delivered"
+        attempt.provider_status_at = datetime.fromtimestamp(1723000060, timezone.utc)
+        operation.provider_status = "sent"
+        session.commit()
+
+    # The attempt already confirmed `delivered`; the late `failed` callback is
+    # rejected for the attempt, so it must repair the lagging mirror to
+    # `delivered` instead of walking the operation to terminal `failed`.
+    late_failed = {
+        "id": "wamid.op-lag-fail",
+        "status": "failed",
+        "timestamp": "1723000200",
+        "errors": [{"code": 131053, "title": "Media upload error", "message": "late"}],
+    }
+    assert _post(client, _statuses_payload([late_failed])).status_code == 200
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        attempt = session.get(NotificationAttempt, attempt_id)
+        assert attempt.provider_status == "delivered"
+        assert operation.provider_status == "delivered"
+        assert operation.provider_error is None
+        assert operation.provider_status_at == datetime.fromtimestamp(1723000060, timezone.utc)
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "notification.provider_status")
+        ).all()
+        assert len(audits) == 1
+        assert audits[0].after["status"] == "delivered"
+        assert audits[0].after["error_code"] is None
+
+
+def test_failed_attempt_repairs_lagging_mirror_with_stored_error(client, monkeypatch):
+    from app.webhook import router as router_module
+
+    monkeypatch.setattr(router_module, "sweep_received", lambda limit=50: 0)
+    operation_id, attempt_id = _operation_with_attempt("wamid.op-lag-failed-attempt")
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        attempt = session.get(NotificationAttempt, attempt_id)
+        attempt.provider_status = "failed"
+        attempt.provider_error = "131053: Media upload error — Audio rejected"
+        attempt.provider_status_at = datetime.fromtimestamp(1723000060, timezone.utc)
+        operation.provider_status = "sent"
+        session.commit()
+
+    # The terminal `failed` attempt rejects `delivered`; the operation mirror
+    # must follow the attempt's stored state, error and timestamp.
+    assert _post(
+        client,
+        _statuses_payload(
+            [{"id": "wamid.op-lag-failed-attempt", "status": "delivered", "timestamp": "1723000100"}]
+        ),
+    ).status_code == 200
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        attempt = session.get(NotificationAttempt, attempt_id)
+        assert attempt.provider_status == "failed"
+        assert operation.provider_status == "failed"
+        assert operation.provider_error == "131053: Media upload error — Audio rejected"
+        assert operation.provider_status_at == datetime.fromtimestamp(1723000060, timezone.utc)
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "notification.provider_status")
+        ).all()
+        assert len(audits) == 1
+        assert audits[0].after["status"] == "failed"
+        assert audits[0].after["error_code"] == "131053"
