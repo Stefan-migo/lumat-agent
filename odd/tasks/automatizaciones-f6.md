@@ -1,0 +1,59 @@
+# automatizaciones-f6 — F6a (plantillas operador / ventana 24 h) y F6b (continuidad del chat)
+
+Feature F6 del roadmap de Automatizaciones. Worktree `../lumat-agent-odd-automatizaciones-f6`, rama `odd/automatizaciones-f6`, base `origin/main` `d09fb8ae6`.
+
+## Specs
+
+- **S1 — F6a plantillas operador**: «El operador elige una plantilla WhatsApp aprobada (registrada local) y la envía al cliente desde la conversación; la respuesta del cliente reabre la ventana de 24 h.»
+- **S2 — F6a ventana 24 h**: «El compositor libre se reemplaza por «Enviar plantilla» con las plantillas aprobadas disponibles; al responder el cliente se reabre la ventana y vuelve el texto libre.»
+- **S3 — F6b inactividad**: «Inactividad: reiniciar el flujo del bot después de 24 h de inactividad, conservando el historial y los datos del cliente.»
+- **S4 — F6b hilo cerrado**: «Hilo cerrado: si el cliente vuelve a escribir, iniciar una nueva conversación vinculada al historial anterior, sin modificar la conversación cerrada.»
+- **S5 — F6b retorno al bot**: «Retorno al bot: cuando el operador devuelve la atención al bot, este debe recuperar el contexto relevante y evitar repetir preguntas ya respondidas.»
+- **S6 — F6b independencia**: «La ventana de WhatsApp y el estado interno de la conversación deben gestionarse de forma independiente.»
+
+## Contracts
+
+### F6a API (T1 backend / T2 frontend)
+
+- `GET /panel/api/conversations/{conversation_id}/templates` (`require_operator_json`) → 404 `conversation not found`; 200 `{"ok": true, "templates": [{"event": <event key>, "name": <effective Meta template name>, "language": "es", "parameters": [<param names in positional order>], "content": <local content with {param} placeholders>}]}`.
+  - Entries: `META_TEMPLATE_CATALOG` bindings with `renderer=True` and `event` not None whose latest local `NotificationTemplateVersion` (event, channel=whatsapp, locale=es) exists and `approved=True`. Deterministic order = catalog order.
+  - `name` = `get_setting(session, binding.setting_key, default=binding.meta_name)` when `setting_key` else `binding.meta_name` (same resolution renderers use).
+- `POST /panel/api/conversations/{conversation_id}/messages/template` (`require_operator_json`), body `{"event": str, "variables": {name: str}, "request_id": str}` (all required; `request_id` non-empty) → 200 `{"ok": true, "message": <to_message_dict>}`.
+  - 404 `conversation not found`.
+  - Eligibility: requires `conversation.state == human`; else 422 `operator messages require human conversation` (audited `message.send_rejected`, no row created). **No WhatsApp 24h window check** (templates are the reopen path; S6).
+  - Template gate: reuse `notifications._require_approved_whatsapp_template(session, event)` (missing → 422 `<event> WhatsApp template is not published`; not approved → 422 `WhatsApp template must be approved`) and reject events without a catalog binding (`renderer=True`, `event` not None) with 422 `unknown template`. All audited `message.send_rejected`, non-mutating.
+  - Variables: unknown key → 422 `unknown template variable: <key>`; missing or blank value → 422 `missing template variable: <name>`. Positional Meta params = `[variables[name] for name in binding.parameters]`. Rendered text = `render_content(template.content, variables)`.
+  - Idempotency mirrors `send_operator_message`: outbound `request_id` reused with different conversation/event/variables → 409 `request_id already used for another message`; same payload + `delivery_status == sent` → 200 returning existing message; same payload + pending/sending → 409 `message delivery in progress`; same payload + failed → 502 `message delivery failed`.
+  - Persist `Message`: direction outbound, `msg_type=text`, `text` = rendered content, `author_id=actor.id`, `request_id`, `status=processed`, `delivery_status=pending`, `payload={"template": {"event", "name", "language": "es", "variables"}}`; `conversation.last_message_at = now`; audit `message.send_requested` (after includes request_id, conversation_id, template event/name/variables) before send; commit first, then deliver via `notify.send_template(conversation.wa_phone, params, template_name=<effective name>)`.
+  - On provider success: store `wamid` from the returned Meta id, `delivery_status=sent`, `delivered_at=now`, audit `message.delivery_sent` (after conversation_id, request_id, status, wamid, cause=template). On provider failure: `delivery_status=failed`, `delivery_error` = provider error text, `last_attempt_at=now`, audit `message.delivery_failed`, no 500 leak. Route maps non-sent outcome to 502 `message delivery failed` (same detail as the text endpoint).
+  - After a successful template send `reply_window_open` stays unchanged (still false without a fresh inbound); a subsequent customer inbound reopens the window (`reply_window_open == true`) and the free-text composer returns.
+
+### F6a UI (T2)
+
+- `ConversationThread` with `conversation.state === "human"`: `reply_window_open === true` → existing free-text/media composer untouched; `reply_window_open === false` → no free-text/media composer; show the window-closed notice and a button labelled exactly «Enviar plantilla».
+- «Enviar plantilla» opens a picker listing the templates from the API (content preview + one input per `parameters` name, labels from the parameter names). Submit disabled while busy or any parameter blank. On submit: `POST .../messages/template` with `{event, variables, request_id}` (request id generated like existing `api.ts` helpers). Success → refresh the thread (`mutate`) + close picker + feedback; backend error → show the backend `detail` honestly inline; empty list → honest empty state; load error → message + retry; 403 → denied handling.
+- `web/DESIGN_SYSTEM.md`: read the `ConversationThread`/conversations page entry and follow it; amend the entry in the same change if a new section/dialog is added.
+
+### F6b behaviour (T3–T5 backend)
+
+- **T3 inactivity reset (S3, S6)**: constant `INACTIVITY_RESET = timedelta(hours=24)`. In `run_conversation` (graph entry), before `ConversationState.from_db`, if the conversation is in `bot` state and the gap between this inbound message and the conversation's previous activity (latest earlier `Message.created_at` in the same conversation, `Message.id < current id`) is `>= INACTIVITY_RESET`: reset `conversation.turn_count = 0`, drop the stale flow marker `_pending` from `captured_data` (keep every captured data field and `_skipped`), record a `ConversationEvent(event="inactivity_reset", cause=...)`, flush. Messages, customer row and memories are untouched. Never triggers for `human` or `closed` conversations. The gap is measured on conversation activity, never on the WhatsApp window (S6: window = latest INBOUND age; state/flow reset = own activity).
+- **T4 closed thread link (S4)**: migration `db/migrations/086_conversation_previous.sql` adds nullable `previous_conversation_id INTEGER REFERENCES conversations(id)` to `conversations` (idempotent `ADD COLUMN IF NOT EXISTS`, rollback comment; no new grants needed — table-level grants cover new columns). `Conversation.previous_conversation_id` mapped. `get_or_create_conversation` sets it when creating a new conversation to the customer's latest `closed` conversation (by `created_at desc, id desc`), never modifying the closed row. History link exposed to the bot: `ConversationState` gains `previous_context: str | None` built in `from_db` from the previous conversation (its `summary` if present + transcript of its last up-to-10 messages, using the same message rendering as `conversation_transcript`), rendered into the bot prompt context for the new conversation only; existing prompts stay untouched (inject through the `conversation` block in `respond.py`, not by editing prompt templates). Closed conversation rows must remain byte-identical after the new conversation opens (assert snapshot in test).
+- **T5 handback to bot (S5, S6)**: on `human -> bot` (`set_conversation_state`), drop the stale `_pending` flow marker from `captured_data` (keep captured fields, `_skipped`, and `turn_count` so the bot resumes instead of re-greeting from scratch). The bot's next state rebuild already sees operator + customer messages in `window`; additionally expose the conversation `summary` (handoff/summary text) to the bot context when present (`ConversationState.summary` populated in `from_db` and injected in `respond.py` context). Deterministic tests assert: after `human -> bot` the next inbound leaves captured fields intact and `_pending` cleared (no re-asked answered questions), window includes the operator messages, and the rendered model context carries the operator-period context/summary. `bot`/`human`/`closed` transitions never alter the derived `reply_window_open` and window expiry never changes `state`.
+
+## Tasks
+
+- T1 — F6a backend (S1, S2, S6): contrato API arriba en `app/services/conversations.py` + `app/services/send.py` + `app/panel/api/routes/conversations.py`; tests `tests/functional/test_api_conversation_templates.py`; `docs/ops.md`. Route: gentle-ai-worker. Commit: pending.
+- T2 — F6a frontend (S1, S2): composer cerrado → «Enviar plantilla» + picker/parámetros en `ConversationThread`; tipos/API; tests y stories; `web/DESIGN_SYSTEM.md`. Route: gentle-ai-worker. Commit: pending.
+- T3 — F6b inactividad 24 h (S3, S6): reset de flujo en `run_conversation`; tests. Route: gentle-ai-worker. Commit: pending.
+- T4 — F6b hilo cerrado vinculado (S4): migración `086_conversation_previous.sql` + modelo + `get_or_create_conversation` + `previous_context` en `ConversationState`/`respond.py`; tests. Route: gentle-ai-worker. Commit: pending.
+- T5 — F6b retorno al bot (S5, S6): `_pending` limpio en `human -> bot` y contexto/summary expuesto al bot; tests de independencia ventana/estado. Route: gentle-ai-worker. Commit: pending.
+- T6 — Verificación F6a/F6b: `scripts/test.sh quick`, `shape origin/main` (exige `full` por migración/models), `scripts/test.sh full` en base aislada, frontend `npm ci` + `npm run build` + `npm test`, verify independiente S1–S6, RDD native review. Route: parent + gentle-ai-verify. Commit: pending.
+
+## Log
+
+- **L1** (owner, 2026-12-18): «ok perfecto esta super bien. solo queria saber que tenemos pendiente y asegurar me que este registrado por ahora continua con F6 (F6a y F6b), luego F7 y finalmente nos haremos cargo de los otros pendientes como F4 resend, followups de F5/F4 y F3»
+- **L2** (owner, respuestas de alcance 2026-12-18):
+  - F6a «plantillas operador»: «Enviar plantilla desde el hilo» («El operador elige una plantilla WhatsApp aprobada (registrada local) y la envía al cliente desde la conversación; la respuesta del cliente reabre la ventana de 24 h.»).
+  - F6a ventana de 24 h cerrada: «Composer → elegir plantilla» («El compositor libre se reemplaza por «Enviar plantilla» con las plantillas aprobadas disponibles; al responder el cliente se reabre la ventana y vuelve el texto libre.»).
+  - F6b «continuidad del chat» (texto libre del owner): «F6b debe garantizar la continuidad de la conversación: - Inactividad: reiniciar el flujo del bot después de 24 h de inactividad, conservando el historial y los datos del cliente. - Hilo cerrado: si el cliente vuelve a escribir, iniciar una nueva conversación vinculada al historial anterior, sin modificar la conversación cerrada. - Retorno al bot: cuando el operador devuelve la atención al bot, este debe recuperar el contexto relevante y evitar repetir preguntas ya respondidas. - La ventana de WhatsApp y el estado interno de la conversación deben gestionarse de forma independiente.»
+- **L3** (decisión técnica, 2026-12-18): una sola ficha y rama para F6a+F6b; worktree creado con `rapso worktree create automatizaciones-f6 --yes` (base `d09fb8ae6`); base de test aislada `lumat_automatizaciones_f6` en el Postgres de test (5986).
