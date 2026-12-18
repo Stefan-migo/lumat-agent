@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { ApiError } from '../../api';
 import { AutomationRecipesPage } from './AutomationRecipesPage';
 import { ToastProvider } from '../primitives/Toast';
-import type { AutomationInstallation, AutomationRecipe, MetaTemplateEntry, MetaTemplatesResponse } from '../../types';
+import type { AutomationInstallation, AutomationRecipe, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationAttempt, NotificationOperationsResponse } from '../../types';
 
 const recipes: AutomationRecipe[] = [
   { recipe_id: 'appointment_confirmation', name: 'Confirmación de reserva', description: 'Envía un mensaje automático al confirmar una reserva.', category: 'reservas', trigger_kind: 'event', event_type: 'appointment.booked', channel_allowed: ['whatsapp'], recipient_target: 'customer', content: 'Tu visita quedó registrada.', cooldown_seconds: 0, parameters: [{ key: 'channel', label: 'Canal', type: 'channel', required: true, default: 'whatsapp' }] },
@@ -35,6 +35,7 @@ const page = (
   loadMetaTemplates={async () => metaTemplates}
   syncMetaTemplates={syncTemplates}
   registerLocalTemplate={registerTemplate}
+  loadNotificationOperations={async () => ({ operations: [] })}
 /></ToastProvider>);
 const rowFor = (name: string) => {
   const article = screen.getByRole('heading', { name }).closest('article');
@@ -582,5 +583,443 @@ describe('AutomationRecipesPage — Plantillas de Meta', () => {
     await screen.findByRole('heading', { name: recipes[0].name });
     expect(screen.queryByText('Reprogramación de visita')).not.toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Catálogo (2)' })).toBeInTheDocument();
+  });
+});
+
+const notificationAttempt = (overrides: Partial<NotificationOperationAttempt> = {}): NotificationOperationAttempt => ({
+  attempt_number: 1,
+  status: 'sent',
+  error: null,
+  external_id: 'wamid.ABC123',
+  provider_status: 'delivered',
+  provider_error: null,
+  provider_status_at: '2026-12-18T10:00:05Z',
+  created_at: '2026-12-18T10:00:00Z',
+  ...overrides,
+});
+
+const notificationOperation = (overrides: Partial<NotificationOperation> = {}): NotificationOperation => ({
+  id: 1,
+  recipient: '+56912345678',
+  channel: 'whatsapp',
+  source_entity: 'test',
+  source_id: 'test',
+  status: 'sent',
+  attempts: 1,
+  error: null,
+  next_attempt_at: '2026-12-18T10:00:00Z',
+  last_attempt_at: '2026-12-18T10:00:00Z',
+  delivered_at: '2026-12-18T10:00:05Z',
+  provider_status: 'delivered',
+  provider_error: null,
+  action: null,
+  created_at: '2026-12-18T10:00:00Z',
+  content: 'Prueba de notificación',
+  max_attempts: 3,
+  provider_status_at: '2026-12-18T10:00:05Z',
+  attempts_log: [notificationAttempt()],
+  ...overrides,
+});
+
+const sentOperation = notificationOperation();
+const retryableOperation = notificationOperation({
+  id: 2,
+  recipient: 'ops@example.com',
+  channel: 'email',
+  source_entity: 'appointment',
+  source_id: '77',
+  status: 'retryable',
+  attempts: 2,
+  error: 'timeout',
+  provider_status: 'failed',
+  provider_error: 'Meta rechazó el mensaje',
+  action: 'retry',
+  attempts_log: [
+    notificationAttempt({ status: 'failed', external_id: null, provider_status: 'failed', provider_error: 'Meta rechazó el mensaje', error: 'timeout' }),
+    notificationAttempt({ attempt_number: 2, status: 'failed', external_id: null, provider_status: null, provider_error: null, error: 'timeout' }),
+  ],
+});
+const permanentlyFailedOperation = notificationOperation({
+  id: 3,
+  recipient: 'admin@lumat.cl',
+  channel: 'panel',
+  source_entity: 'panel',
+  source_id: '5',
+  status: 'permanently_failed',
+  attempts: 3,
+  error: 'no destination',
+  delivered_at: null,
+  provider_status: null,
+  provider_error: null,
+  provider_status_at: null,
+  action: null,
+  attempts_log: [],
+});
+const pendingOperation = notificationOperation({
+  id: 4,
+  recipient: '+56987654321',
+  channel: 'push',
+  source_entity: 'notification_failure',
+  source_id: '9',
+  status: 'pending',
+  attempts: 0,
+  error: null,
+  delivered_at: null,
+  provider_status: null,
+  provider_error: null,
+  provider_status_at: null,
+  action: null,
+  attempts_log: [],
+});
+const sendingOperation = notificationOperation({
+  id: 5,
+  recipient: '+56911112222',
+  channel: 'whatsapp',
+  source_entity: 'case',
+  source_id: '12',
+  status: 'sending',
+  attempts: 1,
+  delivered_at: null,
+  provider_status: 'sent',
+  provider_error: null,
+  action: null,
+  attempts_log: [notificationAttempt({ status: 'sending', external_id: null, provider_status: null })],
+});
+const cancelledOperation = notificationOperation({
+  id: 6,
+  recipient: '+56900000000',
+  channel: 'whatsapp',
+  source_entity: 'visit_actions',
+  source_id: '3',
+  status: 'cancelled',
+  attempts: 0,
+  error: null,
+  delivered_at: null,
+  provider_status: null,
+  provider_error: null,
+  provider_status_at: null,
+  action: null,
+  attempts_log: [],
+});
+
+const renderOperations = (loadOperations: () => Promise<NotificationOperationsResponse>) => render(<ToastProvider><AutomationRecipesPage
+  initialTab="operations"
+  loadRecipes={async () => ({ recipes })}
+  loadInstallations={async () => ({ installations: [] })}
+  loadMetaTemplates={loadNoTemplates}
+  loadNotificationOperations={loadOperations}
+/></ToastProvider>);
+
+const operationsTable = (): HTMLElement => {
+  const table = document.querySelector('.automation-recipes__operations-table');
+  if (!table) throw new Error('No encontramos la tabla de envíos');
+  return table as HTMLElement;
+};
+
+const operationsRow = (recipient: string, scope: ParentNode = operationsTable()): HTMLElement => {
+  const row = Array.from(scope.querySelectorAll('tbody tr')).find((candidate) => candidate.textContent?.includes(recipient));
+  if (!row) throw new Error(`No encontramos la fila de ${recipient}`);
+  return row as HTMLElement;
+};
+
+describe('AutomationRecipesPage — Envíos', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('renders the Envíos tab with translated states, channels, origins, provider detail and attempts', async () => {
+    renderOperations(async () => ({ operations: [sentOperation, retryableOperation, permanentlyFailedOperation, pendingOperation, sendingOperation, cancelledOperation] }));
+    expect(await screen.findByRole('tab', { name: 'Envíos' })).toHaveAttribute('aria-selected', 'true');
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+    const table = operationsTable();
+
+    const sent = operationsRow('+56912345678', table);
+    expect(within(sent).getByText('Prueba')).toBeInTheDocument();
+    expect(within(sent).getByText('WhatsApp')).toBeInTheDocument();
+    expect(within(sent).getByText('Enviada')).toBeInTheDocument();
+    expect(within(sent).getByText('Entregado')).toBeInTheDocument();
+    expect(within(sent).getByText('1/3')).toBeInTheDocument();
+    expect(sent.querySelector('time')).toHaveAttribute('datetime', '2026-12-18T10:00:00Z');
+
+    const retryable = operationsRow('ops@example.com', table);
+    expect(within(retryable).getByText('Email')).toBeInTheDocument();
+    expect(within(retryable).getByText('appointment')).toBeInTheDocument();
+    expect(within(retryable).getByText('Reintentable')).toBeInTheDocument();
+    expect(within(retryable).getByText('Fallido')).toBeInTheDocument();
+    expect(within(retryable).getByText('Meta rechazó el mensaje')).toBeInTheDocument();
+    expect(within(retryable).getByText('2/3')).toBeInTheDocument();
+
+    const permanentlyFailed = operationsRow('admin@lumat.cl', table);
+    expect(within(permanentlyFailed).getByText('Panel')).toBeInTheDocument();
+    expect(within(permanentlyFailed).getByText('Fallida definitivamente')).toBeInTheDocument();
+    expect(within(permanentlyFailed).getByText('3/3')).toBeInTheDocument();
+    expect(within(permanentlyFailed).getByText('—')).toBeInTheDocument();
+
+    const pending = operationsRow('+56987654321', table);
+    expect(within(pending).getByText('Push')).toBeInTheDocument();
+    expect(within(pending).getByText('notification_failure')).toBeInTheDocument();
+    expect(within(pending).getByText('Pendiente')).toBeInTheDocument();
+    expect(within(pending).getByText('0/3')).toBeInTheDocument();
+
+    const sending = operationsRow('+56911112222', table);
+    expect(within(sending).getByText('Enviando')).toBeInTheDocument();
+    expect(within(sending).getByText('Enviado')).toBeInTheDocument();
+    expect(within(sending).getByText('case')).toBeInTheDocument();
+
+    const cancelled = operationsRow('+56900000000', table);
+    expect(within(cancelled).getByText('Cancelada')).toBeInTheDocument();
+    expect(within(cancelled).getByText('visit_actions')).toBeInTheDocument();
+
+    const cards = document.querySelector('.automation-recipes__operation-cards');
+    expect(cards?.querySelectorAll('.automation-recipes__operation-card')).toHaveLength(6);
+    const retryableCard = Array.from(cards?.querySelectorAll('.automation-recipes__operation-card') ?? []).find((card) => card.textContent?.includes('ops@example.com'));
+    expect(retryableCard).toBeTruthy();
+    expect(within(retryableCard as HTMLElement).getByText('Meta rechazó el mensaje')).toBeInTheDocument();
+    expect(within(retryableCard as HTMLElement).getByText('2/3')).toBeInTheDocument();
+    expect(within(retryableCard as HTMLElement).getByText('Reintentable')).toBeInTheDocument();
+    expect(within(retryableCard as HTMLElement).getByText('Ver intentos')).toBeInTheDocument();
+  });
+
+  it('offers Reintentar only for retryable and failed operations, disables it in flight, calls the retry endpoint and refreshes', async () => {
+    const failedOperation = notificationOperation({
+      id: 8,
+      recipient: 'fallo@example.com',
+      channel: 'email',
+      source_entity: 'appointment',
+      status: 'failed',
+      attempts: 1,
+      error: 'smtp down',
+      provider_status: null,
+      provider_error: null,
+      action: 'retry',
+      attempts_log: [],
+    });
+    let finishRetry!: (response: Response) => void;
+    const pendingRetry = new Promise<Response>((resolve) => { finishRetry = resolve; });
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input) === '/panel/api/notification-operations/2/retry' && init?.method === 'POST') return pendingRetry;
+      throw new Error(`unexpected fetch ${String(input)}`);
+    });
+    let loads = 0;
+    const loadOperations = vi.fn(async (): Promise<NotificationOperationsResponse> => {
+      loads += 1;
+      return {
+        operations: loads === 1
+          ? [retryableOperation, failedOperation, sentOperation, permanentlyFailedOperation]
+          : [{ ...retryableOperation, status: 'pending', error: null }, failedOperation, sentOperation, permanentlyFailedOperation],
+      };
+    });
+    renderOperations(loadOperations);
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+
+    expect(within(operationsRow('+56912345678')).queryByRole('button', { name: 'Reintentar' })).not.toBeInTheDocument();
+    expect(within(operationsRow('admin@lumat.cl')).queryByRole('button', { name: 'Reintentar' })).not.toBeInTheDocument();
+    expect(within(operationsRow('fallo@example.com')).getByRole('button', { name: 'Reintentar' })).toBeEnabled();
+
+    fireEvent.click(within(operationsRow('ops@example.com')).getByRole('button', { name: 'Reintentar' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/notification-operations/2/retry', expect.objectContaining({ method: 'POST' })));
+    const busy = within(operationsRow('ops@example.com')).getByRole('button', { name: 'Reintentando…' });
+    expect(busy).toBeDisabled();
+
+    finishRetry(json({ ok: true, operation: { ...retryableOperation, status: 'pending' } }));
+    expect(await screen.findByText('Reintento solicitado.', { selector: '.toast__message' })).toBeInTheDocument();
+    await waitFor(() => expect(loadOperations).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(within(operationsRow('ops@example.com')).getByText('Pendiente')).toBeInTheDocument());
+    expect(within(operationsRow('ops@example.com')).queryByRole('button', { name: 'Reintentar' })).not.toBeInTheDocument();
+  });
+
+  it('shows the honest backend detail when a retry is rejected and re-enables Reintentar', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).endsWith('/retry')) return json({ detail: { code: 'notification_not_retryable', message: 'notification is not retryable' } }, 409);
+      throw new Error(`unexpected fetch ${String(input)}`);
+    });
+    renderOperations(async () => ({ operations: [retryableOperation] }));
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+    fireEvent.click(within(operationsRow('ops@example.com')).getByRole('button', { name: 'Reintentar' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/notification-operations/2/retry', expect.objectContaining({ method: 'POST' })));
+    expect(await within(operationsRow('ops@example.com')).findByRole('alert')).toHaveTextContent('notification is not retryable');
+    expect(within(operationsRow('ops@example.com')).getByRole('button', { name: 'Reintentar' })).toBeEnabled();
+  });
+
+  it('shows the attempt log in a dialog with attempt status, errors, provider detail and external id', async () => {
+    const operation = notificationOperation({
+      id: 7,
+      recipient: 'intentos@example.com',
+      channel: 'email',
+      source_entity: 'appointment',
+      status: 'retryable',
+      attempts: 2,
+      error: 'timeout',
+      action: 'retry',
+      provider_status: 'failed',
+      provider_error: 'Meta rechazó el mensaje',
+      attempts_log: [
+        notificationAttempt({ attempt_number: 1, status: 'failed', error: 'timeout', external_id: 'wamid.1', provider_status: 'failed', provider_error: 'Meta rechazó el mensaje' }),
+        notificationAttempt({ attempt_number: 2, status: 'failed', error: 'timeout', external_id: null, provider_status: null, provider_error: null }),
+      ],
+    });
+    renderOperations(async () => ({ operations: [operation] }));
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+    fireEvent.click(within(operationsRow('intentos@example.com')).getByRole('button', { name: 'Ver intentos' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Intentos de envío' });
+    expect(within(dialog).getByText('Intento 1')).toBeInTheDocument();
+    expect(within(dialog).getByText('Intento 2')).toBeInTheDocument();
+    expect(within(dialog).getByText('wamid.1')).toBeInTheDocument();
+    expect(within(dialog).getAllByText('timeout')).toHaveLength(2);
+    expect(within(dialog).getByText('Meta rechazó el mensaje')).toBeInTheDocument();
+    expect(within(dialog).getAllByText('Fallido')).toHaveLength(3);
+  });
+
+  it('opens the test-send dialog, swaps the recipient label by channel, sends the payload and refreshes the history', async () => {
+    const created = notificationOperation({ id: 99, recipient: 'ops@example.com', channel: 'email', source_entity: 'test', status: 'sent', provider_status: 'delivered', attempts: 1 });
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input) === '/panel/api/notification-operations/test' && init?.method === 'POST') return json({ ok: true, operation: created });
+      throw new Error(`unexpected fetch ${String(input)}`);
+    });
+    let loads = 0;
+    const loadOperations = vi.fn(async (): Promise<NotificationOperationsResponse> => {
+      loads += 1;
+      return { operations: loads === 1 ? [] : [created, sentOperation] };
+    });
+    renderOperations(loadOperations);
+    expect(await screen.findByText('Aún no hay envíos registrados')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Actualizar' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar prueba' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Envío de prueba' });
+    const channel = within(dialog).getByLabelText('Canal');
+    expect(channel).toHaveValue('whatsapp');
+    expect(within(dialog).getByLabelText('Número de WhatsApp')).toHaveAttribute('type', 'tel');
+
+    fireEvent.change(channel, { target: { value: 'email' } });
+    expect(within(dialog).queryByLabelText('Número de WhatsApp')).not.toBeInTheDocument();
+    const recipient = within(dialog).getByLabelText('Correo electrónico');
+    expect(recipient).toHaveAttribute('type', 'email');
+    expect(within(dialog).getByText('0/1000')).toBeInTheDocument();
+
+    fireEvent.change(recipient, { target: { value: 'ops@example.com' } });
+    fireEvent.change(within(dialog).getByLabelText('Mensaje'), { target: { value: 'Hola desde el panel' } });
+    expect(within(dialog).getByText('19/1000')).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Enviar prueba' }));
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/notification-operations/test', expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ channel: 'email', recipient: 'ops@example.com', message: 'Hola desde el panel' }),
+    })));
+    expect(await screen.findByText('Envío de prueba enviado.', { selector: '.toast__message' })).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() => expect(loadOperations).toHaveBeenCalledTimes(2));
+    expect(await within(operationsRow('ops@example.com')).findByText('Enviada')).toBeInTheDocument();
+  });
+
+  it('keeps Enviar prueba disabled for an empty or whitespace-only message', async () => {
+    renderOperations(async () => ({ operations: [] }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Enviar prueba' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Envío de prueba' });
+    const submit = within(dialog).getByRole('button', { name: 'Enviar prueba' });
+    expect(submit).toBeDisabled();
+    fireEvent.change(within(dialog).getByLabelText('Mensaje'), { target: { value: '   ' } });
+    expect(submit).toBeDisabled();
+    fireEvent.change(within(dialog).getByLabelText('Mensaje'), { target: { value: 'Mensaje válido' } });
+    expect(submit).toBeEnabled();
+  });
+
+  it('surfaces the real operation error when the test send is not delivered and refreshes the history', async () => {
+    const failed = notificationOperation({
+      id: 98,
+      recipient: '+56912345678',
+      channel: 'whatsapp',
+      source_entity: 'test',
+      status: 'retryable',
+      attempts: 1,
+      error: 'whatsapp 24h window closed',
+      provider_status: 'failed',
+      provider_error: 'Meta rechazó el mensaje',
+      action: 'retry',
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input) === '/panel/api/notification-operations/test' && init?.method === 'POST') return json({ ok: true, operation: failed });
+      throw new Error(`unexpected fetch ${String(input)}`);
+    });
+    let loads = 0;
+    const loadOperations = vi.fn(async (): Promise<NotificationOperationsResponse> => {
+      loads += 1;
+      return { operations: loads === 1 ? [] : [failed] };
+    });
+    renderOperations(loadOperations);
+    fireEvent.click(await screen.findByRole('button', { name: 'Enviar prueba' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Envío de prueba' });
+    fireEvent.change(within(dialog).getByLabelText('Número de WhatsApp'), { target: { value: '+56912345678' } });
+    fireEvent.change(within(dialog).getByLabelText('Mensaje'), { target: { value: 'Hola' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Enviar prueba' }));
+
+    const toast = await screen.findByText(/whatsapp 24h window closed/, { selector: '.toast__message' });
+    expect(toast).toHaveTextContent('Reintentable');
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() => expect(loadOperations).toHaveBeenCalledTimes(2));
+    expect(await within(operationsRow('+56912345678')).findByText('Reintentable')).toBeInTheDocument();
+  });
+
+  it('keeps the send dialog open with the backend detail on a validation error and enters denied on 403', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input) === '/panel/api/notification-operations/test') return json({ detail: 'invalid recipient' }, 422);
+      throw new Error(`unexpected fetch ${String(input)}`);
+    });
+    const first = renderOperations(async () => ({ operations: [] }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Enviar prueba' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Envío de prueba' });
+    fireEvent.change(within(dialog).getByLabelText('Número de WhatsApp'), { target: { value: 'not-a-number' } });
+    fireEvent.change(within(dialog).getByLabelText('Mensaje'), { target: { value: 'Hola' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Enviar prueba' }));
+    expect(await within(dialog).findByText('invalid recipient')).toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: 'Envío de prueba' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Enviar prueba' })).toBeEnabled();
+    first.unmount();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input) === '/panel/api/notification-operations/test') return json({ detail: 'admin role required' }, 403);
+      throw new Error(`unexpected fetch ${String(input)}`);
+    });
+    renderOperations(async () => ({ operations: [] }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Enviar prueba' }));
+    const second = await screen.findByRole('dialog', { name: 'Envío de prueba' });
+    fireEvent.change(within(second).getByLabelText('Mensaje'), { target: { value: 'Hola' } });
+    fireEvent.click(within(second).getByRole('button', { name: 'Enviar prueba' }));
+    expect(await screen.findByText('No tienes permiso para ver los envíos')).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Enviar prueba' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Actualizar' })).not.toBeInTheDocument();
+  });
+
+  it('renders loading, error with reload, denied and Actualizar refresh states for the Envíos tab', async () => {
+    let resolveOps!: (value: NotificationOperationsResponse) => void;
+    const loading = renderOperations(() => new Promise((resolve) => { resolveOps = resolve; }));
+    expect(await screen.findByRole('status', { name: 'Cargando los envíos' })).toBeInTheDocument();
+    resolveOps({ operations: [sentOperation] });
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+    loading.unmount();
+
+    let attempts = 0;
+    const errorRender = renderOperations(async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('network');
+      return { operations: [sentOperation] };
+    });
+    expect(await screen.findByText('No pudimos cargar los envíos')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Reintentar' }));
+    await waitFor(() => expect(attempts).toBe(2));
+    await waitFor(() => expect(within(operationsRow('+56912345678')).getByText('Enviada')).toBeInTheDocument());
+    errorRender.unmount();
+
+    const denied = renderOperations(async () => { throw new ApiError(403, 'Forbidden'); });
+    expect(await screen.findByText('No tienes permiso para ver los envíos')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Actualizar' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Enviar prueba' })).not.toBeInTheDocument();
+    denied.unmount();
+
+    const loadOperations = vi.fn(async (): Promise<NotificationOperationsResponse> => ({ operations: [sentOperation] }));
+    renderOperations(loadOperations);
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+    expect(loadOperations).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Actualizar' }));
+    await waitFor(() => expect(loadOperations).toHaveBeenCalledTimes(2));
   });
 });

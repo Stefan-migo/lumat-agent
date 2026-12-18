@@ -1,7 +1,13 @@
 from datetime import datetime, timezone
 
 from app.db import SessionLocal
-from app.models import NotificationOperation
+from app.models import AuditLog, NotificationAttempt, NotificationOperation
+
+
+def _login(client, make_user, username, password, role):
+    make_user(username, password, role=role)
+    response = client.post("/panel/api/login", json={"username": username, "password": password})
+    assert response.status_code == 200
 
 
 def test_notification_operations_and_retry_are_admin_only(client, make_user):
@@ -141,3 +147,354 @@ def test_push_subscription_endpoint_cannot_be_claimed_from_another_user(client, 
         from app.models import PushSubscription
         row = session.query(PushSubscription).filter_by(endpoint="https://push.example.test/owned").one()
         assert row.user_id == original_user_id
+
+
+def test_test_send_requires_admin_and_admin_gets_200(client, make_user, monkeypatch):
+    from app.services import notifications
+
+    monkeypatch.setattr(notifications, "send_whatsapp", lambda recipient, content: "wamid-role-gate")
+    url = "/panel/api/notification-operations/test"
+    body = {"channel": "whatsapp", "recipient": "+56911112222", "message": "Prueba"}
+    assert client.post(url, json=body).status_code == 401
+
+    for role in ("operador", "tecnico"):
+        username = f"test-send-{role}"
+        password = f"test-send-{role}-pass"
+        _login(client, make_user, username, password, role)
+        assert client.post(url, json=body).status_code == 403
+        client.post("/panel/api/logout")
+
+    _login(client, make_user, "test-send-admin", "test-send-admin-pass", "admin")
+    response = client.post(url, json=body)
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["ok"] is True
+    assert payload["operation"]["source_entity"] == "test"
+    assert payload["operation"]["status"] == "sent"
+
+
+def test_test_send_whatsapp_happy_path_persists_operation_attempt_and_audits(client, make_user, monkeypatch):
+    from app.services import notifications
+
+    calls = []
+
+    def fake_send_whatsapp(recipient, content):
+        calls.append((recipient, content))
+        return "wamid-wa-test-1"
+
+    monkeypatch.setattr(notifications, "send_whatsapp", fake_send_whatsapp)
+    _login(client, make_user, "test-send-wa-admin", "test-send-wa-pass", "admin")
+
+    response = client.post(
+        "/panel/api/notification-operations/test",
+        json={
+            "channel": "whatsapp",
+            "recipient": "+56 9 1234 5678",
+            "message": "  Hola prueba  ",
+        },
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["ok"] is True
+    operation = payload["operation"]
+    assert operation["source_entity"] == "test"
+    assert operation["source_id"] == "test"
+    assert operation["channel"] == "whatsapp"
+    assert operation["recipient"] == "+56912345678"
+    assert operation["content"] == "Hola prueba"
+    assert operation["status"] == "sent"
+    assert operation["attempts"] == 1
+    assert operation["max_attempts"] == 3
+    assert operation["action"] is None
+    assert operation["created_at"] is not None
+    assert len(operation["attempts_log"]) == 1
+    attempt = operation["attempts_log"][0]
+    assert attempt["attempt_number"] == 1
+    assert attempt["status"] == "sent"
+    assert attempt["external_id"] == "wamid-wa-test-1"
+    assert attempt["error"] is None
+    assert calls == [("+56912345678", "Hola prueba")]
+
+    with SessionLocal() as session:
+        stored = session.get(NotificationOperation, operation["id"])
+        assert stored is not None
+        assert stored.status == "sent"
+        assert stored.source_entity == "test"
+        assert stored.source_id == "test"
+        assert stored.attempts == 1
+        assert stored.max_attempts == 3
+        attempts = session.query(NotificationAttempt).filter_by(operation_id=stored.id).all()
+        assert len(attempts) == 1
+        assert attempts[0].status == "sent"
+        assert attempts[0].external_id == "wamid-wa-test-1"
+        requested = session.query(AuditLog).filter_by(
+            action="notification.test_send_requested"
+        ).one()
+        assert requested.actor == "test-send-wa-admin"
+        assert requested.entity == "notification_operation"
+        assert requested.entity_id == str(stored.id)
+        assert requested.after == {"channel": "whatsapp", "recipient": "+56912345678"}
+        sent = session.query(AuditLog).filter_by(action="notification.operation_sent").one()
+        assert sent.entity == "notification_operation"
+        assert sent.entity_id == str(stored.id)
+
+
+def test_test_send_email_happy_path_uses_fixed_subject(client, make_user, monkeypatch):
+    from app.services import notify
+
+    calls = []
+
+    def fake_send_email(session, recipient, subject, body, *, from_name="unset"):
+        calls.append((recipient, subject, body, from_name))
+
+    monkeypatch.setattr(notify, "send_email", fake_send_email)
+    _login(client, make_user, "test-send-email-admin", "test-send-email-pass", "admin")
+
+    response = client.post(
+        "/panel/api/notification-operations/test",
+        json={
+            "channel": "email",
+            "recipient": " Ops@Example.COM ",
+            "message": "Correo de prueba",
+        },
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["ok"] is True
+    operation = payload["operation"]
+    assert operation["channel"] == "email"
+    assert operation["recipient"] == "ops@example.com"
+    assert operation["content"] == "Correo de prueba"
+    assert operation["status"] == "sent"
+    assert operation["attempts"] == 1
+    assert operation["attempts_log"][0]["status"] == "sent"
+    assert calls == [
+        ("ops@example.com", "Prueba de notificación — Lumat", "Correo de prueba", None)
+    ]
+
+    with SessionLocal() as session:
+        requested = session.query(AuditLog).filter_by(
+            action="notification.test_send_requested"
+        ).one()
+        assert requested.after == {"channel": "email", "recipient": "ops@example.com"}
+        sent = session.query(AuditLog).filter_by(action="notification.operation_sent").one()
+        assert sent.entity_id == str(operation["id"])
+
+
+def test_test_send_provider_failure_returns_200_honest_state_and_is_retryable(client, make_user, monkeypatch):
+    from app.services import notifications
+
+    def failing_send(recipient, content):
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(notifications, "send_whatsapp", failing_send)
+    _login(client, make_user, "test-send-fail-admin", "test-send-fail-pass", "admin")
+
+    response = client.post(
+        "/panel/api/notification-operations/test",
+        json={"channel": "whatsapp", "recipient": "+56911112222", "message": "Falla"},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["ok"] is True
+    operation = payload["operation"]
+    assert operation["status"] == "retryable"
+    assert operation["error"] == "provider down"
+    assert operation["action"] == "retry"
+    assert operation["attempts"] == 1
+    assert len(operation["attempts_log"]) == 1
+    assert operation["attempts_log"][0]["status"] == "failed"
+    assert operation["attempts_log"][0]["error"] == "provider down"
+
+    with SessionLocal() as session:
+        stored = session.get(NotificationOperation, operation["id"])
+        assert stored is not None and stored.status == "retryable"
+        assert stored.error == "provider down"
+        failed = session.query(AuditLog).filter_by(action="notification.attempt_failed").one()
+        assert failed.entity_id == str(stored.id)
+        assert failed.after["error"] == "provider down"
+
+    retried = client.post(f"/panel/api/notification-operations/{operation['id']}/retry")
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["operation"]["status"] == "pending"
+
+
+def test_test_send_validation_errors_are_exact_and_leave_no_rows(client, make_user, monkeypatch):
+    from app.services import notifications, notify
+
+    provider_calls = []
+    monkeypatch.setattr(notifications, "send_whatsapp", lambda *args: provider_calls.append(args))
+    monkeypatch.setattr(notify, "send_email", lambda *args, **kwargs: provider_calls.append(args))
+    _login(client, make_user, "test-send-validation-admin", "test-send-validation-pass", "admin")
+
+    cases = [
+        (
+            {"channel": "sms", "recipient": "+56911112222", "message": "Hola"},
+            "invalid channel",
+        ),
+        (
+            {"channel": "whatsapp", "recipient": "abc", "message": "Hola"},
+            "invalid recipient",
+        ),
+        (
+            {"channel": "email", "recipient": "not-an-email", "message": "Hola"},
+            "invalid recipient",
+        ),
+        (
+            {"channel": "whatsapp", "recipient": "+56911112222", "message": ""},
+            "message must be between 1 and 1000 characters",
+        ),
+        (
+            {"channel": "whatsapp", "recipient": "+56911112222", "message": "   "},
+            "message must be between 1 and 1000 characters",
+        ),
+        (
+            {"channel": "email", "recipient": "ops@example.com", "message": "x" * 1001},
+            "message must be between 1 and 1000 characters",
+        ),
+    ]
+    for body, detail in cases:
+        response = client.post("/panel/api/notification-operations/test", json=body)
+        assert response.status_code == 422, (body, response.text)
+        assert response.json()["detail"] == detail, (body, response.text)
+
+    assert provider_calls == []
+    with SessionLocal() as session:
+        assert session.query(NotificationOperation).count() == 0
+        assert session.query(NotificationAttempt).count() == 0
+        notification_audits = session.query(AuditLog).filter(
+            AuditLog.action.in_(
+                [
+                    "notification.test_send_requested",
+                    "notification.operation_sent",
+                    "notification.attempt_failed",
+                ]
+            )
+        ).all()
+        assert notification_audits == []
+
+
+def test_notification_history_exposes_new_fields_and_preserves_existing(client, make_user):
+    created_at = datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc)
+    provider_at = datetime(2026, 5, 1, 12, 5, tzinfo=timezone.utc)
+    with SessionLocal() as session:
+        operation = NotificationOperation(
+            recipient="+56911112222",
+            channel="whatsapp",
+            content="Mensaje de prueba",
+            source_entity="appointment",
+            source_id="77",
+            idempotency_key="history:new-fields",
+            status="sent",
+            attempts=2,
+            max_attempts=4,
+            next_attempt_at=created_at,
+            last_attempt_at=provider_at,
+            delivered_at=provider_at,
+            created_at=created_at,
+            provider_status="delivered",
+            provider_error=None,
+            provider_status_at=provider_at,
+        )
+        session.add(operation)
+        session.flush()
+        second = NotificationAttempt(
+            operation_id=operation.id,
+            attempt_number=2,
+            status="failed",
+            error="timeout",
+            provider_status="failed",
+            provider_error="500",
+            provider_status_at=created_at,
+        )
+        first = NotificationAttempt(
+            operation_id=operation.id,
+            attempt_number=1,
+            status="sent",
+            external_id="wamid-1",
+            provider_status="delivered",
+            provider_status_at=provider_at,
+        )
+        session.add_all([second, first])
+        session.commit()
+        operation_id = operation.id
+
+    _login(client, make_user, "history-fields-admin", "history-fields-pass", "admin")
+    response = client.get("/panel/api/notification-operations")
+    assert response.status_code == 200, response.text
+    row = next(item for item in response.json()["operations"] if item["id"] == operation_id)
+    existing_keys = {
+        "id",
+        "recipient",
+        "channel",
+        "source_entity",
+        "source_id",
+        "status",
+        "attempts",
+        "error",
+        "next_attempt_at",
+        "last_attempt_at",
+        "delivered_at",
+        "provider_status",
+        "provider_error",
+        "action",
+    }
+    new_keys = {"created_at", "content", "max_attempts", "provider_status_at", "attempts_log"}
+    assert set(row) == existing_keys | new_keys
+    assert row["created_at"] == created_at.isoformat()
+    assert row["content"] == "Mensaje de prueba"
+    assert row["max_attempts"] == 4
+    assert row["provider_status_at"] == provider_at.isoformat()
+    assert row["action"] is None
+    assert [entry["attempt_number"] for entry in row["attempts_log"]] == [1, 2]
+    attempt_keys = {
+        "attempt_number",
+        "status",
+        "error",
+        "external_id",
+        "provider_status",
+        "provider_error",
+        "provider_status_at",
+        "created_at",
+    }
+    assert all(set(entry) == attempt_keys for entry in row["attempts_log"])
+    first_entry, second_entry = row["attempts_log"]
+    assert first_entry["status"] == "sent"
+    assert first_entry["external_id"] == "wamid-1"
+    assert first_entry["provider_status"] == "delivered"
+    assert first_entry["provider_status_at"] == provider_at.isoformat()
+    assert second_entry["status"] == "failed"
+    assert second_entry["error"] == "timeout"
+    assert second_entry["provider_error"] == "500"
+    assert second_entry["provider_status_at"] == created_at.isoformat()
+
+
+def test_notification_action_is_retry_only_for_retryable_and_failed(client, make_user):
+    now = datetime.now(timezone.utc)
+    statuses = ["retryable", "failed", "permanently_failed", "sent", "pending", "cancelled"]
+    with SessionLocal() as session:
+        for index, status in enumerate(statuses):
+            session.add(
+                NotificationOperation(
+                    recipient="+56911112222",
+                    channel="whatsapp",
+                    content=f"Action {status}",
+                    source_entity="appointment",
+                    source_id=str(index),
+                    idempotency_key=f"action:{status}",
+                    status=status,
+                    next_attempt_at=now,
+                )
+            )
+        session.commit()
+
+    _login(client, make_user, "action-pin-admin", "action-pin-pass", "admin")
+    response = client.get("/panel/api/notification-operations")
+    assert response.status_code == 200, response.text
+    actions = {row["status"]: row["action"] for row in response.json()["operations"]}
+    assert actions["retryable"] == "retry"
+    assert actions["failed"] == "retry"
+    assert actions["permanently_failed"] is None
+    assert actions["sent"] is None
+    assert actions["pending"] is None
+    assert actions["cancelled"] is None

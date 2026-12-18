@@ -792,6 +792,27 @@ The provider axis is stored next to the operation's own state machine
   records on that attempt without auditing, and replaying the attempt's current
   state still repairs a lagging operation mirror.
 
+### 2.8.7 Panel test-send endpoint (F5)
+
+`POST /panel/api/notification-operations/test` is admin-only (`401` without a
+session, `403` for non-admin roles). Body: `channel` (`whatsapp` or `email`),
+`recipient` and `message` (trimmed, 1–1000 characters). Validation failures
+return `422` with `invalid channel`, `invalid recipient` or
+`message must be between 1 and 1000 characters`. WhatsApp recipients are
+normalized to E.164 and sent as free text via `send_text` (deliverable only
+inside Meta's 24 h window); email is sent via `notify.send_email` with the
+fixed subject `Prueba de notificación — Lumat`.
+
+The endpoint creates a real `notification_operations` row (`source_entity` /
+`source_id` = `test`, unique `idempotency_key` `test-send:<uuid4 hex>`), audits
+`notification.test_send_requested`, processes it immediately in the request
+with `process_operation` (audits `notification.operation_sent` or
+`notification.attempt_failed`), commits and returns `200`
+`{"ok": true, "operation": ...}`. A provider failure is not a `500`: the
+response reflects the honest `retryable` / `permanently_failed` state and error,
+and a `retryable` operation can be retried through the existing retry route. It
+touches neither the sweep/worker pipeline nor any migration.
+
 ### 2.9 Release record
 
 One row per deploy; it is the evidence that the tagged release is in production.

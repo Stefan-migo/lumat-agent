@@ -1,6 +1,7 @@
 """Authenticated operational notification status and recovery actions."""
 
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
@@ -13,7 +14,8 @@ from app.panel.api.serializers import to_notification_dict, to_notification_pref
 from app.panel.deps import get_db
 from app.config import get_settings
 from app.services.audit import record_audit
-from app.services.notifications import NOTIFICATION_EVENTS, list_panel_notifications, mark_all_notifications_read, mark_notification_read
+from app.services.notifications import NOTIFICATION_EVENTS, create_operation, list_panel_notifications, mark_all_notifications_read, mark_notification_read, process_operation
+from app.services.recipes import normalize_recipient_list
 
 router = APIRouter(tags=["panel-api-notifications"])
 
@@ -31,6 +33,12 @@ class PushSubscriptionBody(BaseModel):
     p256dh: str
     auth: str
     user_agent: str | None = None
+
+
+class TestNotificationBody(BaseModel):
+    channel: str
+    recipient: str
+    message: str
 
 
 @router.get("/notification-operations")
@@ -122,6 +130,64 @@ def delete_push_subscription(endpoint: str, session: Session = Depends(get_db), 
         row.active = False
         session.commit()
     return {"ok": True}
+
+
+@router.post("/notification-operations/test")
+def send_test_notification(
+    body: TestNotificationBody,
+    session: Session = Depends(get_db),
+    current: User = Depends(require_admin_json),
+) -> dict:
+    if body.channel not in {"whatsapp", "email"}:
+        raise HTTPException(status_code=422, detail="invalid channel")
+    try:
+        recipient = normalize_recipient_list(body.channel, [body.recipient])[0]
+    except ValueError:
+        raise HTTPException(status_code=422, detail="invalid recipient")
+    message = body.message.strip()
+    if not 1 <= len(message) <= 1000:
+        raise HTTPException(
+            status_code=422,
+            detail="message must be between 1 and 1000 characters",
+        )
+    now = datetime.now(timezone.utc)
+    operation = create_operation(
+        session,
+        recipient=recipient,
+        channel=body.channel,
+        content=message,
+        source_entity="test",
+        source_id="test",
+        idempotency_key=f"test-send:{uuid4().hex}",
+        status="pending",
+        next_attempt_at=now,
+    )
+    record_audit(
+        session,
+        actor=current.username,
+        action="notification.test_send_requested",
+        entity="notification_operation",
+        entity_id=str(operation.id),
+        after={"channel": body.channel, "recipient": recipient},
+    )
+    if body.channel == "email":
+        from app.services import notify
+
+        def deliver(recipient_value: str, content: str):
+            return notify.send_email(
+                session,
+                recipient_value,
+                "Prueba de notificación — Lumat",
+                content,
+                from_name=None,
+            )
+
+        process_operation(session, operation.id, now=now, deliver=deliver)
+    else:
+        process_operation(session, operation.id, now=now)
+    session.commit()
+    session.refresh(operation)
+    return {"ok": True, "operation": to_notification_dict(operation)}
 
 
 @router.post("/notification-operations/{operation_id}/retry")
