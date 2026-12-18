@@ -89,6 +89,45 @@ export interface AutomationInstallationsResponse { installations: AutomationInst
 export interface AutomationInstallationResponse { installation: AutomationInstallation; }
 export interface AutomationImpact { cancelled: number; in_flight: number; }
 
+export interface MetaTemplateRegistryStatus { present: boolean; approved: boolean; version: number | null; id: number | null; }
+export interface MetaTemplateEntry {
+  id: number | null;
+  name: string;
+  language: string | null;
+  category: string | null;
+  status: string | null;
+  meta_template_id: string | null;
+  rejected_reason: string | null;
+  header: string | null;
+  body: string | null;
+  variable_count: number | null;
+  last_synced_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  missing: boolean;
+  extra: boolean;
+  event: string | null;
+  setting_key: string | null;
+  consumer: string | null;
+  parameters: string[];
+  renderer: boolean;
+  registry: MetaTemplateRegistryStatus;
+}
+export interface MetaTemplatesResponse { templates: MetaTemplateEntry[]; last_synced_at: string | null; }
+export interface RegisteredLocalTemplate {
+  id: number;
+  event: string;
+  channel: string;
+  locale: string;
+  version: number;
+  content: string;
+  required_variables: string[];
+  approved: boolean;
+  smtp_allowed: boolean;
+  created_at: string | null;
+}
+export interface RegisterLocalMetaTemplateResponse { ok: true; template: RegisteredLocalTemplate; }
+
 export interface LoginResponse {
   ok: true;
   id: number;

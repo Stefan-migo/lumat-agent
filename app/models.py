@@ -1350,6 +1350,28 @@ class NotificationAttempt(Base):
     operation: Mapped[NotificationOperation] = relationship(back_populates="attempts_log")
 
 
+class MetaTemplate(Base):
+    """Read-only Meta template metadata snapshot (084_meta_templates.sql, S7)."""
+
+    __tablename__ = "meta_templates"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    language: Mapped[str] = mapped_column(Text, nullable=False)
+    category: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    meta_template_id: Mapped[str] = mapped_column(Text, nullable=False)
+    rejected_reason: Mapped[str | None] = mapped_column(Text)
+    header: Mapped[str | None] = mapped_column(Text)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    variable_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    last_synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
 class OpsHeartbeat(Base):
     """One persistent heartbeat row per ops process (077_ops_heartbeats.sql)."""
 

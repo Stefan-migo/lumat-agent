@@ -187,7 +187,7 @@ def send_emergency_notification(
     """EM-4: notify the owner/technician of an emergency; never raises.
 
     Primary channel: the `emergency_alert` WhatsApp template to
-    `notify.owner_whatsapp` (customer phone + location when known + context);
+    `notify.owner_whatsapp` (customer name + phone + location when known + context);
     an unset/numberless owner skips WhatsApp and is audited (S16).
     Fallback: email to `notify.owner_email` when Meta fails. `case.notified_at`
     is set when a channel delivers (drives the reminder sweep); every attempt
@@ -214,13 +214,14 @@ def send_emergency_notification(
         return _send_email_fallback(session, case, customer, conversation, context)
     location = _customer_location(conversation) or "sin ubicación"
     unit_cost = meta_message_cost(session)
+    params = [customer.name or "sin nombre", customer.phone_e164, location, context]
 
     try:
         operation = create_operation(
             session,
             recipient=owner_whatsapp,
             channel="whatsapp",
-            content=f"{customer.phone_e164}|{location}|{context}",
+            content="|".join(params),
             source_entity="case",
             source_id=str(case.id),
             idempotency_key=f"case:{case.id}:emergency",
@@ -230,7 +231,7 @@ def send_emergency_notification(
             session,
             operation.id,
             deliver=lambda recipient, content: wamid_holder.setdefault(
-                "wamid", send_template(recipient, content.split("|"))
+                "wamid", send_template(recipient, params)
             ),
         )
         if not delivered:

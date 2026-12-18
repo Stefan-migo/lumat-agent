@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 import threading
 import time as time_module
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import func, select
@@ -17,12 +18,16 @@ from app.models import (
     AutomationExecution,
     AutomationInstallation,
     AutomationRule,
+    Case,
+    Conversation,
+    Customer,
     DomainEvent,
     NotificationOperation,
+    NotificationTemplateVersion,
 )
 from app.ops import worker
 from app.services import automation as automation_module
-from app.services import automation_preview, notifications
+from app.services import automation_preview, notifications, notify
 from app.services.automation import evaluate_event
 from app.services.automation_installations import (
     cancellation_counts,
@@ -158,6 +163,22 @@ def test_partial_recipient_fanout_resumes_only_missing_recipient(migrated_db):
 
 
 def _two_recipient_event(session, *, recipients=("+56911111111", "+56922222222")):
+    suffix = uuid4().hex[:10]
+    customer = Customer(phone_e164=f"+56947{suffix[:6]}", name="Ana")
+    session.add(customer)
+    session.flush()
+    conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
+    session.add(conversation)
+    session.flush()
+    case = Case(
+        conversation_id=conversation.id, customer_id=customer.id, service="calefont",
+    )
+    session.add(case)
+    session.flush()
+    session.add(NotificationTemplateVersion(
+        event="case.new_request", channel="whatsapp", locale="es", version=1, content="x",
+        required_variables=[], approved=True, smtp_allowed=True, created_by="test",
+    ))
     installation = install(
         session,
         "case_new_request",
@@ -169,9 +190,9 @@ def _two_recipient_event(session, *, recipients=("+56911111111", "+56922222222")
         session,
         event_type="case.created",
         entity_type="case",
-        entity_id="fanout-independent",
-        payload={},
-        dedupe_key="f2:independent:1",
+        entity_id=str(case.id),
+        payload={"customer_id": customer.id, "conversation_id": conversation.id},
+        dedupe_key=f"f2:independent:{suffix}",
     )
     assert evaluate_event(session, event) != []
     session.commit()
@@ -186,13 +207,13 @@ def test_sweep_isolates_provider_failure_per_recipient_and_never_resends(migrate
     fail_a = {"enabled": True}
     calls: list[str] = []
 
-    def flaky_send(recipient, content):
-        calls.append(recipient)
-        if recipient == "+56911111111" and fail_a["enabled"]:
+    def flaky_send(phone, params, *, template_name=None):
+        calls.append(phone)
+        if phone == "+56911111111" and fail_a["enabled"]:
             raise RuntimeError("provider down for A")
-        return f"wamid:{recipient}"
+        return f"wamid:{phone}"
 
-    monkeypatch.setattr(notifications, "send_text", flaky_send)
+    monkeypatch.setattr(notify, "send_template", flaky_send)
 
     # First sweep: A fails (retryable), B is delivered independently.
     assert notifications.sweep_due_operations(limit=10, now=now + timedelta(seconds=5)) == 1
@@ -234,12 +255,12 @@ def test_permanent_failure_of_one_recipient_does_not_cancel_or_alter_sibling(mig
 
     now = datetime.now(timezone.utc)
 
-    def flaky_send(recipient, content):
-        if recipient == "+56911111111":
+    def flaky_send(phone, params, *, template_name=None):
+        if phone == "+56911111111":
             raise RuntimeError("provider permanently down for A")
         return "wamid:B"
 
-    monkeypatch.setattr(notifications, "send_text", flaky_send)
+    monkeypatch.setattr(notify, "send_template", flaky_send)
     assert notifications.sweep_due_operations(limit=10, now=now + timedelta(seconds=5)) == 1
 
     with SessionLocal() as session:
