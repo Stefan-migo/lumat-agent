@@ -536,3 +536,23 @@ padre: 25 passed en el archivo. Advisories no bloqueantes: la validación del au
 forma y campos exactos (no tipos; requeriría edición admin corrupta), y en no-ops tempranos de
 `deliver_message` el handler devuelve la proyección viva sin outcome (un replay posterior falla
 explícito).
+
+L17: Native review RDD del delta `e00bcf6b8..HEAD` (lineage `review-edd8cedd93e9b480`, lentes
+risk/readability/reliability/resilience, tier high por escalación item 2): `correction_required` con
+dos CRITICAL confirmados **R1-001** y **R3-001** — `on_finalized` no se invocaba en los retornos
+no-op tempranos de `deliver_message` (SENT/SENDING/UNKNOWN ya finalizados por otra operación, rama
+media stale y retorno final tras fence): el handler devolvía éxito sin registrar
+`message.retry_outcome` y el replay posterior fallaba por outcome ausente en carreras de dos
+aprobaciones. Plan capturado `correction_lines=190`; corregido en `11ff8a171` con `notify_finalized`
+idempotente que invoca el callback exactamente una vez dentro de la transacción de cada retorno
+no-op/terminación (incluidos early SENT/SENDING/UNKNOWN, media stale y retorno final) además de las
+finalizaciones ya cubiertas; si el callback falla, la transacción se revierte y el error se
+propaga. Tests nuevos: carrera determinista de dos aprobaciones (B bloqueada antes de su
+`deliver_message`, A finaliza SENT, B toma no-op SENT y registra su outcome: 1 sola llamada al
+proveedor, 2 outcomes, replays A/B devuelven lo registrado sin fallo de outcome ausente) y callback
+en retornos no-op SENT/SENDING/UNKNOWN con rollback ante falla. Diff de corrección 157 líneas de
+código/tests + esta ficha (≤190). Advisories no bloqueantes del review: R2-001 (callback opcional
+ocultaba omisión en no-op; atendido por `notify_finalized`), R2-002 (mensaje de error para outcome
+malformado dice `missing`; cosmético), R2-003 (prefijo `test_verifier_` en probes; cosmético),
+R4-001 (si el callback falla tras aceptación de Meta se pierde el SENT/WAMID y se requiere
+reconciliación; documentado en `send.py` y tools.md; transacción atómica deliberada).
