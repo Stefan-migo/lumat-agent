@@ -163,13 +163,23 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
     """
     customer_id = None
     accepted_reply = False
+    finalized_callback_done = False
+
+    def notify_finalized(session, row):
+        nonlocal finalized_callback_done
+        if on_finalized is not None and not finalized_callback_done:
+            on_finalized(session, row)
+            finalized_callback_done = True
+
     with session_scope() as session:
         message = _locked_message(session, message_id)
         if message is None:
             raise ValueError("message not found")
         if message.delivery_status == DeliveryStatus.SENT:
+            notify_finalized(session, message)
             return message
         if message.delivery_status in (DeliveryStatus.SENDING, DeliveryStatus.UNKNOWN):
+            notify_finalized(session, message)
             return message
         phone = session.scalar(
             select(Conversation.wa_phone).where(Conversation.id == message.conversation_id)
@@ -186,8 +196,7 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
                 message.delivery_error,
                 cause="Meta rejected delivery",
             )
-            if on_finalized is not None:
-                on_finalized(session, message)
+            notify_finalized(session, message)
             return message
         message.delivery_status = DeliveryStatus.SENDING
         message.delivery_attempts += 1
@@ -224,30 +233,33 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
                         row.meta_media_id = media_id
                 if stale:
                     with session_scope() as session:
-                        return session.get(Message, message_id)
+                        row = _locked_message(session, message_id)
+                        if row is not None:
+                            notify_finalized(session, row)
+                        return row
             else:
                 media_id = meta_media_id
             wamid = send_media(phone, media_id, msg_type.value, caption, filename)
     except httpx.HTTPStatusError as exc:
         _finalize_delivery(
             message_id, DeliveryStatus.FAILED, str(exc), attempt=attempt,
-            on_finalized=on_finalized,
+            on_finalized=notify_finalized,
         )
     except ValueError as exc:
         _finalize_delivery(
             message_id, DeliveryStatus.FAILED, str(exc), attempt=attempt,
-            on_finalized=on_finalized,
+            on_finalized=notify_finalized,
         )
     except httpx.HTTPError as exc:
         _finalize_delivery(
             message_id, DeliveryStatus.UNKNOWN, "Meta transport outcome is unknown", attempt=attempt,
-            on_finalized=on_finalized,
+            on_finalized=notify_finalized,
         )
         logger.warning("Meta transport outcome is unknown for outbound message %s", message_id)
     except Exception:
         _finalize_delivery(
             message_id, DeliveryStatus.UNKNOWN, "Meta response outcome is unknown", attempt=attempt,
-            on_finalized=on_finalized,
+            on_finalized=notify_finalized,
         )
         logger.exception("Meta response outcome is unknown for outbound message %s", message_id)
     else:
@@ -273,8 +285,7 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
                     None,
                     cause="Meta delivery succeeded",
                 )
-                if on_finalized is not None:
-                    on_finalized(session, row)
+                notify_finalized(session, row)
     # Recalculate only after Meta acceptance and durable delivery recording. This is
     # a separate short transaction after the network call; ingest never sends here.
     if accepted_reply and customer_id is not None:
@@ -285,7 +296,10 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
             if customer is not None:
                 recalculate_customer_state(session, customer, actor="system")
     with session_scope() as session:
-        return session.get(Message, message_id)
+        row = _locked_message(session, message_id)
+        if row is not None:
+            notify_finalized(session, row)
+        return row
 
 
 def _finalize_delivery(

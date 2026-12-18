@@ -1531,3 +1531,126 @@ def test_verifier_mismatch_on_finalized_rolls_back_claim_transaction(migrated_db
             DeliveryStatus.PENDING, None, 0, None, None,
         )
         assert _audits(reader, "message.delivery_failed", str(message_id)) == []
+
+
+def test_retry_race_early_noop_records_its_outcome_and_replays_without_missing_error(
+    migrated_db, monkeypatch
+):
+    import threading
+    import app.services.send as send_module
+
+    calls = []
+
+    def provider(phone, text):
+        calls.append((phone, text))
+        return "wamid-race"
+
+    monkeypatch.setattr("app.services.send.send_text", provider)
+    with SessionLocal() as seed:
+        actor = _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        failed = _seed_outbound(seed, conversation, text="Carrera de reintentos")
+        seed.commit()
+        actor_id, conversation_id, message_id = actor.id, conversation.id, failed.id
+    arguments = {"conversation_id": conversation_id, "message_id": message_id}
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        approval_a = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        approval_b = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        assert approval_a["operation_id"] != approval_b["operation_id"]
+
+    real_deliver = send_module.deliver_message
+    b_entered = Event()
+    release_b = Event()
+
+    def gated_deliver(message_id, *, recipient=None, on_finalized=None):
+        if threading.current_thread().name == "retry-b":
+            b_entered.set()
+            assert release_b.wait(timeout=10)
+        return real_deliver(message_id, recipient=recipient, on_finalized=on_finalized)
+
+    monkeypatch.setattr(send_module, "deliver_message", gated_deliver)
+    results = {}
+
+    def run_b():
+        with SessionLocal() as session:
+            results["b"] = _run(
+                session, "conversations.retry_message", arguments, approval_b,
+                actor=session.get(User, actor_id),
+            )
+
+    thread_b = Thread(target=run_b, name="retry-b", daemon=True)
+    thread_b.start()
+    try:
+        assert b_entered.wait(timeout=10), "retry B did not reach its deliver call"
+        with SessionLocal() as session:
+            result_a = _run(
+                session, "conversations.retry_message", arguments, approval_a,
+                actor=session.get(User, actor_id),
+            )
+        assert result_a["result"]["delivery_status"] == "sent"
+        assert result_a["result"]["delivery_attempts"] == 1
+        assert len(calls) == 1
+    finally:
+        release_b.set()
+        thread_b.join(timeout=10)
+    assert not thread_b.is_alive()
+    assert results["b"]["status"] == "completed"
+    assert results["b"]["result"]["delivery_status"] == "sent"
+    assert results["b"]["result"]["delivery_attempts"] == 1
+    assert len(calls) == 1
+    with SessionLocal() as reader:
+        assert len(_audits(reader, "message.retry_requested", str(message_id))) == 2
+        assert len(_audits(reader, "message.retry_outcome", str(message_id))) == 2
+        assert len(_audits(reader, "message.delivery_sent", str(message_id))) == 1
+
+    with SessionLocal() as session:
+        replay_b = _run(
+            session, "conversations.retry_message", arguments, approval_b,
+            actor=session.get(User, actor_id),
+        )
+    assert replay_b["result"] == results["b"]["result"]
+    with SessionLocal() as session:
+        replay_a = _run(
+            session, "conversations.retry_message", arguments, approval_a,
+            actor=session.get(User, actor_id),
+        )
+    assert replay_a["result"] == result_a["result"]
+    assert len(calls) == 1
+    with SessionLocal() as reader:
+        assert len(_audits(reader, "message.retry_outcome", str(message_id))) == 2
+        assert len(_audits(reader, "message.delivery_sent", str(message_id))) == 1
+
+
+@pytest.mark.parametrize(
+    "status", [DeliveryStatus.SENT, DeliveryStatus.SENDING, DeliveryStatus.UNKNOWN]
+)
+def test_deliver_message_early_noop_invokes_finalized_callback(
+    migrated_db, monkeypatch, status
+):
+    monkeypatch.setattr("app.services.send.send_text", lambda *a: pytest.fail("provider called"))
+    with SessionLocal() as seed:
+        actor = _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        message = _seed_outbound(seed, conversation, delivery_status=status)
+        seed.commit()
+        message_id, approved_phone = message.id, conversation.wa_phone
+    seen = []
+
+    def cb(session, row):
+        seen.append((row.delivery_status, row.delivery_attempts))
+        raise RuntimeError("injected early callback failure")
+
+    with pytest.raises(RuntimeError, match="injected early callback failure"):
+        deliver_message(message_id, recipient=approved_phone, on_finalized=cb)
+    assert seen == [(status, 0)]
+    with SessionLocal() as reader:
+        row = reader.get(Message, message_id)
+        assert row.delivery_status == status
+        assert row.delivery_attempts == 0
