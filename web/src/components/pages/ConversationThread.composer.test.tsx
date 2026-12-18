@@ -53,9 +53,12 @@ describe('conversation media composer', () => {
     expect(screen.getByText(/large.pdf/)).toBeInTheDocument();
   });
 
-  it('disables attachments when the reply window is closed', () => {
+  it('hides the free-text and media composer when the reply window is closed', () => {
     render(<ConversationThread data={{ ...thread, conversation: { ...thread.conversation, reply_window_open: false } }} state="ready" interactive />);
-    expect(screen.getByRole('button', { name: 'Adjuntar archivo' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Adjuntar archivo' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name: /respuesta/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('status', { name: /fuera de la ventana de 24 horas/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Enviar plantilla' })).toBeEnabled();
   });
 
   it('records in the first supported WhatsApp mime type and sends it', async () => {

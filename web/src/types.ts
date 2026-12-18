@@ -531,6 +531,22 @@ export interface ConversationThread {
   messages_total: number;
 }
 
+/** One approved WhatsApp template the operator may send from a conversation.
+ *  Mirrors `GET /panel/api/conversations/{id}/templates` (F6a): `content` is
+ *  the local registry copy with `{param}` placeholders. */
+export interface ConversationTemplate {
+  event: string;
+  name: string;
+  language: string;
+  parameters: string[];
+  content: string;
+}
+
+export interface ConversationTemplatesResponse {
+  ok: true;
+  templates: ConversationTemplate[];
+}
+
 export interface UserRef {
   id: number;
   username: string;

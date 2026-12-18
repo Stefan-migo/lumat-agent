@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ConversationThread } from "../../components/pages/ConversationThread";
-import { ConversationThreadAudioView, ConversationThreadBubbles, ConversationThreadView, ConversationThreadWithManyMessagesView, InteractiveConversationThreadView } from "./ConversationThread.stories";import { conversations, messages } from "./_shared/mockData/conversations";
+import { ConversationThreadAudioView, ConversationThreadBubbles, ConversationThreadClosedWindowView, ConversationThreadView, ConversationThreadWithManyMessagesView, InteractiveConversationThreadView } from "./ConversationThread.stories";import { conversations, messages } from "./_shared/mockData/conversations";
 
 const conversation = conversations[0];
 describe("ConversationThread", () => {
@@ -61,6 +61,13 @@ describe("ConversationThread", () => {
   it("shows the message disclosure in the many-messages story", () => {
     render(<ConversationThreadWithManyMessagesView />);
     expect(screen.getByRole("button", { name: "2 mensajes anteriores · Ver todos" })).toBeInTheDocument();
+  });
+
+  it("renders the closed-window story with the template action instead of the free-text composer", () => {
+    render(<ConversationThreadClosedWindowView />);
+    expect(screen.getByRole("button", { name: "Enviar plantilla" })).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: /respuesta/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("status", { name: /fuera de la ventana de 24 horas/i })).toBeInTheDocument();
   });
 
   it("renders the interactive story inspector content", async () => {

@@ -25,6 +25,10 @@ export function ConversationThreadView({ state = "ready" }: { state?: Conversati
 export function InteractiveConversationThreadView() {
   return <ConversationThread data={{ conversation: interactiveConversation, messages, messages_total: messages.length }} state="ready" customerName={customerName} interactive />;
 }
+export function ConversationThreadClosedWindowView() {
+  const closedWindowConversation = { ...interactiveConversation, state: "human", reply_window_open: false };
+  return <ConversationThread data={{ conversation: closedWindowConversation, messages, messages_total: messages.length }} state="ready" customerName={customerName} interactive />;
+}
 export function ConversationThreadWithManyMessagesView() {
   return <ConversationThread data={{ conversation, messages, messages_total: 12 }} state="ready" customerName={customerName} />;
 }
@@ -83,7 +87,7 @@ export function ConversationThreadBubbles() {
 }
 export { NoReplyNote };
 
-const meta = { title: "pages/ConversationThread", parameters: { layout: "fullscreen" }, excludeStories: ["ConversationThreadView", "InteractiveConversationThreadView", "ConversationThreadWithManyMessagesView", "ConversationThreadAudioView", "ConversationThreadBubbles", "NoReplyNote"] } satisfies Meta;
+const meta = { title: "pages/ConversationThread", parameters: { layout: "fullscreen" }, excludeStories: ["ConversationThreadView", "InteractiveConversationThreadView", "ConversationThreadWithManyMessagesView", "ConversationThreadAudioView", "ConversationThreadBubbles", "NoReplyNote", "ConversationThreadClosedWindowView"] } satisfies Meta;
 export default meta;
 type Story = StoryObj<typeof meta>;
 export const Default: Story = { render: () => <ConversationThreadView /> };
@@ -92,4 +96,5 @@ export const ManyMessages: Story = { render: () => <ConversationThreadWithManyMe
 export const Loading: Story = { render: () => <ConversationThreadView state="loading" /> };
 export const Empty: Story = { render: () => <ConversationThreadView state="empty" /> };
 export const AudioMessage: Story = { render: () => <ConversationThreadAudioView /> };
+export const ClosedWindow: Story = { render: () => <ConversationThreadClosedWindowView /> };
 export const BubbleVariant: Story = { render: () => <ConversationThreadBubbles /> };
