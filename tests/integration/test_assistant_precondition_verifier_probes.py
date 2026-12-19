@@ -430,7 +430,7 @@ def test_project_create_waits_on_table_lock_and_refuses_stale(
         owner_id = owner.id
 
     def holder(session):
-        projects.lock_projects_for_write(session)
+        projects.lock_project_namespace_for_write(session)
         session.add(
             Project(
                 owner_id=owner_id,
