@@ -3,12 +3,13 @@
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, func, select
 
 from app.chat.assistant.approval import consume_approval, execution_context_inputs, issue_approval
-from app.chat.assistant.tools.registry import execute_tool
+from app.chat.assistant.tools import registry
+from app.chat.assistant.tools.registry import ToolValidationError, execute_tool
 from app.db import SessionLocal
-from app.models import Project, User, UserRole
+from app.models import Memory, MemoryType, Project, ProjectAlias, ProjectAudit, User, UserRole
 from app.services import projects
 from app.services.prompts import load_assistant_config
 
@@ -90,6 +91,90 @@ def test_project_writes_lock_namespace_tables_in_one_order_before_row_locks(
     row_locks = [i for i, s in enumerate(statements) if "FOR UPDATE" in s]
     if operation != "create":
         assert row_locks and alias_locks[0] < row_locks[0]
+
+def test_project_merge_revalidation_refuses_concurrent_memory_update_after_preload(migrated_db):
+    suffix = uuid4().hex[:8]
+    with SessionLocal() as session:
+        actor = User(username=f"merge-memory-{suffix}", password_hash="unused", role=UserRole.ADMIN)
+        session.add(actor)
+        session.flush()
+        source = _project(session, actor, f"merge-mem-src-{suffix}")
+        target = _project(session, actor, f"merge-mem-dst-{suffix}")
+        common = dict(
+            owner_id=actor.id,
+            scope="project",
+            entity_id=f"entity-{suffix}",
+            topic_key="shared",
+            tipo=MemoryType.DECISION,
+            titulo="Shared memory",
+            contenido="approved content",
+            embedding=[0.0] * 384,
+        )
+        source_memory = Memory(proyecto=source.slug, **common)
+        target_memory = Memory(proyecto=target.slug, **common)
+        session.add_all([source_memory, target_memory])
+        session.commit()
+        actor_id, source_id, target_id = actor.id, source.id, target.id
+        source_memory_id, target_memory_id = source_memory.id, target_memory.id
+        arguments = {"source": source.slug, "target": target.slug}
+        approval = _approve(session, "project.merge", arguments, actor=actor)
+        assert approval["execution_context"]["preconditions"]["memory_conflicts"] == []
+        # Preload the Memory ORM rows into this Session's identity map.
+        assert session.get(Memory, source_memory_id).contenido == "approved content"
+        assert session.get(Memory, target_memory_id).contenido == "approved content"
+
+        with SessionLocal() as concurrent:
+            concurrent.get(Memory, target_memory_id).contenido = "concurrent content"
+            concurrent.commit()
+
+        statements, stop = _record(session)
+        try:
+            with pytest.raises(
+                ToolValidationError, match="^preconditions are no longer satisfied$"
+            ):
+                registry._project_merge(
+                    session,
+                    registry.ProjectMergeArgs.model_validate(arguments),
+                    owner_id=actor_id,
+                    execution_context=approval["execution_context"],
+                )
+        finally:
+            stop()
+        session.rollback()
+
+    memory_locks = [
+        index for index, statement in enumerate(statements)
+        if "FROM MEMORIES" in statement and "FOR UPDATE" in statement
+    ]
+    assert memory_locks, statements
+    assert all(
+        "ORDER BY MEMORIES.ID" in statements[index] for index in memory_locks
+    )
+    namespace_lock = statements.index(PROJECTS_LOCK)
+    assert namespace_lock < memory_locks[0]
+    project_row_locks = [
+        index for index, statement in enumerate(statements)
+        if "FROM PROJECTS" in statement and "FOR UPDATE" in statement
+    ]
+    assert project_row_locks and project_row_locks[0] < memory_locks[0]
+
+    with SessionLocal() as reader:
+        assert reader.get(Memory, source_memory_id).proyecto == f"merge-mem-src-{suffix}"
+        assert reader.get(Memory, source_memory_id).contenido == "approved content"
+        assert reader.get(Memory, target_memory_id).proyecto == f"merge-mem-dst-{suffix}"
+        assert reader.get(Memory, target_memory_id).contenido == "concurrent content"
+        assert reader.get(Project, source_id).status == "active"
+        assert reader.scalar(
+            select(func.count(ProjectAlias.id)).where(
+                ProjectAlias.alias == f"merge-mem-src-{suffix}"
+            )
+        ) == 0
+        assert reader.scalar(
+            select(func.count(ProjectAudit.id)).where(
+                ProjectAudit.project_id == target_id, ProjectAudit.action == "merge"
+            )
+        ) == 0
+
 
 def test_project_create_embeds_before_any_namespace_table_lock(migrated_db, monkeypatch):
     monkeypatch.setattr(projects.kb, "embed_texts", lambda _texts: ([EMBEDDING], 0))

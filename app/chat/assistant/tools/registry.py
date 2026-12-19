@@ -3778,7 +3778,9 @@ def _project_merge(
         source_row, target_row = locked[source_slug], locked[target_slug]
         if source_row.slug == "default":
             raise ToolValidationError("default project cannot be merged away")
-        current = projects.merge_preconditions_snapshot(session, source_row, target_row)
+        current = projects.merge_preconditions_snapshot(
+            session, source_row, target_row, lock=True
+        )
         if current != approved:
             raise ToolValidationError("preconditions are no longer satisfied")
     try:

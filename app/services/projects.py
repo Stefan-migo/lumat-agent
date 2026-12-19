@@ -693,7 +693,11 @@ def _memory_equivalent(left: models.Memory, right: models.Memory) -> bool:
 
 
 def merge_preconditions_snapshot(
-    session: Session, source: models.Project, target: models.Project
+    session: Session,
+    source: models.Project,
+    target: models.Project,
+    *,
+    lock: bool = False,
 ) -> dict:
     alias_filter = _owner_filter(models.ProjectAlias, source.owner_id)
     alias_conflict = session.scalar(
@@ -701,18 +705,32 @@ def merge_preconditions_snapshot(
         .where(alias_filter, models.ProjectAlias.alias == source.slug)
         .order_by(models.ProjectAlias.id)
     )
-    source_memories = [*session.scalars(
-        select(models.Memory).where(
+    # Always re-read Memory rows from the database: the handler and provider share the
+    # Session, and SQLAlchemy would otherwise serve stale identity-map state after a
+    # concurrent committed memory update.
+    source_statement = (
+        select(models.Memory)
+        .where(
             models.Memory.proyecto == source.slug,
             models.Memory.owner_id == source.owner_id,
-        ).order_by(models.Memory.id)
-    ).all()]
-    target_memories = [*session.scalars(
-        select(models.Memory).where(
+        )
+        .order_by(models.Memory.id)
+        .execution_options(populate_existing=True)
+    )
+    target_statement = (
+        select(models.Memory)
+        .where(
             models.Memory.proyecto == target.slug,
             models.Memory.owner_id == target.owner_id,
-        ).order_by(models.Memory.id)
-    ).all()]
+        )
+        .order_by(models.Memory.id)
+        .execution_options(populate_existing=True)
+    )
+    if lock:
+        source_statement = source_statement.with_for_update()
+        target_statement = target_statement.with_for_update()
+    source_memories = [*session.scalars(source_statement).all()]
+    target_memories = [*session.scalars(target_statement).all()]
     target_by_key = {(m.scope, m.entity_id, m.topic_key): m for m in target_memories}
     target_by_hash = {
         (m.scope, m.entity_id, m.normalized_hash): m
