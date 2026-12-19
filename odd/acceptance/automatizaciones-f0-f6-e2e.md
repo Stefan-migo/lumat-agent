@@ -1,7 +1,7 @@
 # Acta E2E local — Automatizaciones F0–F6
 
 - **Fecha**: 2026-12-18
-- **Base**: `f80480297` (worktree `../lumat-agent-odd-automatizaciones-f7`, rama `odd/automatizaciones-f7`)
+- **Base**: `f80480297` (tip de `odd/automatizaciones-f6`; árbol idéntico a `40542b616`, merge de la PR #989; worktree `../lumat-agent-odd-automatizaciones-f7`, rama `odd/automatizaciones-f7`)
 - **Test durable**: `tests/integration/test_acceptance_automatizaciones_e2e.py`
 - **Alcance**: S2 de `odd/tasks/automatizaciones-f7.md` (flujo real local con salidas externas mockeadas; sin envíos reales y sin tocar producción).
 
