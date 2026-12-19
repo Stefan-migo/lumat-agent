@@ -874,7 +874,8 @@ Meta o el panel requiere **autorización explícita del owner**; lo observado se
 registra después en §2.9. Las mecánicas generales son las de §2.1 (deploy),
 §2.1.2 (smoke del panel), §2.2 (rollback) y §2.6 (settings); acá van solo los
 pasos propios de Automatizaciones. El contrato de cada superficie está en
-§2.8.6–§2.8.9.
+§2.8.6–§2.8.9. Los comandos de shell se ejecutan como el usuario `deploy`
+(desde root, prefijarlos con `sudo -u deploy`; §2).
 
 **Prerrequisitos (antes de tocar el VPS).**
 
@@ -985,8 +986,9 @@ docker exec lumat-db-1 psql -U lumat -d lumat -Atc \
 **Deploy por tag.** Los pasos son los de §2.1 — tag anotado sobre el commit cuyo
 `pyproject.toml` lleva la versión, `GIT_SHA` en todo `docker compose`, `up -d
 --build`, comparación del image id de `nginx` con `lumat-nginx:prod`, `nginx -t`
-dentro del contenedor nuevo y dump previo — y el smoke general es §2.1.2. Propio
-de esta release:
+dentro del contenedor nuevo —, más un dump previo tomado como `deploy`
+(`docker exec lumat-db-1 pg_dump`, como en las filas de §2.9), y el smoke
+general es §2.1.2. Propio de esta release:
 
 - [ ] Tag y commit anotados en §2.9 antes de desplegar; referencias de rollback
       guardadas (`lumat-api:rollback-<tag>` y el image id de `nginx`; §3,
