@@ -4,7 +4,7 @@ import threading
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 from app.chat.assistant.approval import (
     consume_approval,
@@ -12,7 +12,7 @@ from app.chat.assistant.approval import (
     issue_approval,
 )
 from app.chat.assistant.tools import registry
-from app.chat.assistant.tools.registry import ToolValidationError
+from app.chat.assistant.tools.registry import ToolValidationError, execute_tool
 from app.db import SessionLocal
 from app.models import (
     AuditLog,
@@ -29,10 +29,6 @@ from app.models import (
     UserRole,
 )
 
-from sqlalchemy import event
-from app.chat.assistant.approval import consume_approval, execution_context_inputs, issue_approval
-from app.chat.assistant.tools.registry import execute_tool
-from app.models import Memory, MemoryType, Project, ProjectAlias, ProjectAudit, User, UserRole
 from app.services import projects
 from app.services.prompts import load_assistant_config
 
@@ -425,14 +421,14 @@ PROJECTS_LOCK = "LOCK TABLE PROJECTS IN SHARE ROW EXCLUSIVE MODE"
 ALIASES_LOCK = "LOCK TABLE PROJECT_ALIASES IN SHARE ROW EXCLUSIVE MODE"
 EMBEDDING = [1.0] + [0.0] * 383
 
-def _corr_project(session, owner, slug):
+def _project_row(session, owner, slug):
     row = Project(slug=slug, name=slug, purpose=f"purpose {slug}",
                   purpose_embedding=[0.0] * 384, owner_id=owner.id)
     session.add(row)
     session.flush()
     return row
 
-def _corr_approve(session, tool, arguments, *, actor):
+def _approve_with_scope(session, tool, arguments, *, actor):
     plan = {"tool": tool, "arguments": arguments}
     if tool == "project.create":
         plan["project_payload"] = {
@@ -446,7 +442,7 @@ def _corr_approve(session, tool, arguments, *, actor):
     assert consume_approval(approval, approval["token"]) is True
     return approval
 
-def _corr_run(session, tool, arguments, approval, *, actor):
+def _execute_in_scope(session, tool, arguments, approval, *, actor):
     return execute_tool(
         session, tool, arguments, approval=approval,
         whitelist=set(load_assistant_config().tools_whitelist),
@@ -454,7 +450,7 @@ def _corr_run(session, tool, arguments, approval, *, actor):
         trusted_thread_id=SCOPE["thread_id"], proyecto=SCOPE["proyecto"],
     )
 
-def _corr_record(session):
+def _record_statements(session):
     statements = []
     def listener(_conn, _cursor, statement, _params, _context, _many):
         statements.append(" ".join(statement.upper().split()))
@@ -478,16 +474,16 @@ def test_project_writes_lock_namespace_tables_in_one_order_before_row_locks(
                 "purpose": f"purpose {suffix}",
             }
         elif operation == "rename":
-            row = _corr_project(session, actor, f"rename-src-{suffix}")
+            row = _project_row(session, actor, f"rename-src-{suffix}")
             tool, arguments = "project.rename", {"project": row.slug, "name": f"Renamed {suffix}"}
         else:
-            source = _corr_project(session, actor, f"merge-src-{suffix}")
-            target = _corr_project(session, actor, f"merge-dst-{suffix}")
+            source = _project_row(session, actor, f"merge-src-{suffix}")
+            target = _project_row(session, actor, f"merge-dst-{suffix}")
             tool, arguments = "project.merge", {"source": source.slug, "target": target.slug}
-        approval = _corr_approve(session, tool, arguments, actor=actor)
-        statements, stop = _corr_record(session)
+        approval = _approve_with_scope(session, tool, arguments, actor=actor)
+        statements, stop = _record_statements(session)
         try:
-            result = _corr_run(session, tool, arguments, approval, actor=actor)
+            result = _execute_in_scope(session, tool, arguments, approval, actor=actor)
         finally:
             stop()
         assert result["status"] == "completed", result
@@ -505,8 +501,8 @@ def test_project_merge_revalidation_refuses_concurrent_memory_update_after_prelo
         actor = User(username=f"merge-memory-{suffix}", password_hash="unused", role=UserRole.ADMIN)
         session.add(actor)
         session.flush()
-        source = _corr_project(session, actor, f"merge-mem-src-{suffix}")
-        target = _corr_project(session, actor, f"merge-mem-dst-{suffix}")
+        source = _project_row(session, actor, f"merge-mem-src-{suffix}")
+        target = _project_row(session, actor, f"merge-mem-dst-{suffix}")
         common = dict(
             owner_id=actor.id,
             scope="project",
@@ -524,7 +520,7 @@ def test_project_merge_revalidation_refuses_concurrent_memory_update_after_prelo
         actor_id, source_id, target_id = actor.id, source.id, target.id
         source_memory_id, target_memory_id = source_memory.id, target_memory.id
         arguments = {"source": source.slug, "target": target.slug}
-        approval = _corr_approve(session, "project.merge", arguments, actor=actor)
+        approval = _approve_with_scope(session, "project.merge", arguments, actor=actor)
         assert approval["execution_context"]["preconditions"]["memory_conflicts"] == []
         # Preload the Memory ORM rows into this Session's identity map.
         assert session.get(Memory, source_memory_id).contenido == "approved content"
@@ -534,7 +530,7 @@ def test_project_merge_revalidation_refuses_concurrent_memory_update_after_prelo
             concurrent.get(Memory, target_memory_id).contenido = "concurrent content"
             concurrent.commit()
 
-        statements, stop = _corr_record(session)
+        statements, stop = _record_statements(session)
         try:
             with pytest.raises(
                 ToolValidationError, match="^preconditions are no longer satisfied$"
@@ -591,8 +587,8 @@ def test_project_create_embeds_before_any_namespace_table_lock(migrated_db, monk
         session.add(actor)
         session.flush()
         arguments = {"slug": f"embed-order-{suffix}", "name": "Embed Order", "purpose": f"purpose {suffix}"}
-        approval = _corr_approve(session, "project.create", arguments, actor=actor)
-        statements, stop = _corr_record(session)
+        approval = _approve_with_scope(session, "project.create", arguments, actor=actor)
+        statements, stop = _record_statements(session)
         locks_at_embed = []
 
         def recording_embed(_texts):
@@ -601,7 +597,7 @@ def test_project_create_embeds_before_any_namespace_table_lock(migrated_db, monk
 
         monkeypatch.setattr(projects.kb, "embed_texts", recording_embed)
         try:
-            result = _corr_run(session, "project.create", arguments, approval, actor=actor)
+            result = _execute_in_scope(session, "project.create", arguments, approval, actor=actor)
         finally:
             stop()
         assert result["status"] == "completed", result

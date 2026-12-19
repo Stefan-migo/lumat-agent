@@ -19,8 +19,8 @@ from app.chat.assistant.approval import (
     execution_context_inputs,
     issue_approval,
 )
-from app.db import SessionLocal
 from app.chat.assistant.tools.registry import ToolValidationError, execute_tool
+from app.db import SessionLocal
 from app.models import InternalChatMessage, InternalChatThread, Project, ProjectAlias, ProjectAudit, User
 from app.services import projects
 from app.services.agent_chat import approve_plan
@@ -362,7 +362,12 @@ def _consume_project_approval(session, actor, tool, arguments, decision=None):
 
 
 def test_duplicate_slug_create_returns_readable_error_and_session_stays_usable(migrated_db, monkeypatch):
-    """S1/S3: a normalized slug collision is refused readably and the session stays usable."""
+    """S0/S3: a slug that collided after issuance is refused readably before the handler writes.
+
+    The collision appears between issuance and execution, so the execution-context capture that
+    `execute_tool` re-runs refuses it with the readable domain message and the handler never
+    reaches `projects.create`.
+    """
     _fixed_embedding(monkeypatch)
     with SessionLocal() as session:
         owner = _owner(session)
@@ -446,9 +451,12 @@ def test_merge_alias_conflict_returns_readable_error_without_partial_writes(migr
 
 
 def test_handler_database_error_rolls_back_savepoint_and_hides_driver_output(migrated_db, monkeypatch):
-    """S3: a handler-level DB failure rolls back only its savepoint; the session stays usable."""
-    from sqlalchemy.exc import SQLAlchemyError
+    """S0/S3: a write-time INSERT failure rolls back its savepoint and leaves no partial row.
 
+    The failing INSERT runs inside the handler's savepoint, so a regression that kept the
+    partial row or poisoned the session would fail here. The expected race error reaches the
+    caller through the stale path with no driver text.
+    """
     with SessionLocal() as session:
         owner = _owner(session)
         session.add(
@@ -478,20 +486,14 @@ def test_handler_database_error_rolls_back_savepoint_and_hides_driver_output(mig
             )
             session.flush()
 
-        monkeypatch.setattr(
-            "app.chat.assistant.tools.registry.projects.create",
-            lambda *args, **kwargs: (_ for _ in ()).throw(
-                SQLAlchemyError("INSERT ... duplicate key value violates unique constraint uq_projects_owner_normalized_slug")
-            ),
-        )
-        result = execute_tool(
-            session, "project.create", arguments, approval=approval, owner_id=owner.id, role="admin"
-        )
+        monkeypatch.setattr("app.chat.assistant.tools.registry.projects.create", failing_create)
+        with pytest.raises(ToolValidationError, match="preconditions are no longer satisfied") as refused:
+            execute_tool(
+                session, "project.create", arguments, approval=approval, owner_id=owner.id, role="admin"
+            )
 
-        assert result["status"] == "error"
-        assert result["error"] == "database operation failed; no changes were applied"
-        assert "psycopg" not in result["error"].lower()
-        assert "uq_projects" not in result["error"]
+        assert "psycopg" not in str(refused.value).lower()
+        assert "uq_projects" not in str(refused.value)
         assert session.scalar(
             select(func.count()).select_from(Project).where(Project.owner_id == owner.id)
         ) == 1
@@ -505,10 +507,10 @@ def test_handler_database_error_rolls_back_savepoint_and_hides_driver_output(mig
         session.rollback()
 
 
-def test_http_approval_of_colliding_create_returns_200_with_tool_error_evidence(
+def test_http_approval_of_colliding_create_is_refused_stale_without_duplicate(
     client, migrated_db, monkeypatch
 ):
-    """S1: a collision that appeared after issuance is stale at approval, never a 500 or duplicate."""
+    """S0/S1: a collision that appeared after issuance is stale at approval, never a 500 or duplicate."""
     _mount_client(monkeypatch)
     _fixed_embedding(monkeypatch)
     plan = _create_plan()
@@ -538,6 +540,11 @@ def test_http_approval_of_colliding_create_returns_200_with_tool_error_evidence(
     )
 
     assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert "e2e-temporal" in detail
+    assert "already exists" in detail
+    assert "psycopg" not in detail.lower()
+    assert "uq_projects" not in detail
     with SessionLocal() as session:
         state = session.get(InternalChatThread, thread_id).assistant_state
         assert state["approval"]["status"] == "pending"
