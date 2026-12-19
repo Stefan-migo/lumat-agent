@@ -40,6 +40,23 @@
 .conversation-thread__window-note { display: flex; align-items: center; gap: var(--space-2); margin: 0; padding: var(--space-2) var(--space-4); border-top: 1px solid var(--warning-border); color: var(--warning); font-size: var(--text-sm); }
 .conversation-thread__window-note > svg { flex: 0 0 auto; }
 
+/* F6a: outside the 24h window the composer is the template action (the picker opens in a Dialog). */
+.conversation-template-composer__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.conversation-thread__template-feedback { margin: 0; color: var(--success); font-size: var(--text-sm); }
+.conversation-template-picker { display: grid; gap: var(--space-3); }
+.conversation-template-picker__form { display: grid; gap: var(--space-3); }
+.conversation-template-picker__options { display: grid; gap: var(--space-2); margin: 0; padding: 0; border: 0; }
+.conversation-template-picker__legend { margin-bottom: var(--space-2); color: var(--text); font-size: var(--text-sm); font-weight: var(--weight-semibold); }
+.conversation-template-picker__option { display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); cursor: pointer; }
+.conversation-template-picker__option--selected { border-color: var(--primary-700); background: var(--surface-subtle); }
+.conversation-template-picker__radio { flex: 0 0 auto; margin-top: var(--space-1); accent-color: var(--primary-800); }
+.conversation-template-picker__option-body { display: grid; gap: var(--space-1); min-width: 0; }
+.conversation-template-picker__name { font-size: var(--text-sm); font-weight: var(--weight-semibold); overflow-wrap: anywhere; }
+.conversation-template-picker__preview { color: var(--corp-fg-muted); font-size: var(--text-sm); white-space: pre-wrap; overflow-wrap: anywhere; }
+.conversation-template-picker__variables { display: grid; gap: var(--space-2); }
+.conversation-template-picker__no-vars { margin: 0; color: var(--corp-fg-muted); font-size: var(--text-sm); }
+.conversation-template-picker__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); }
+
 /* The client details float over the thread instead of taking a column from it, which is what gives
    the conversation its width back. The workspace becomes the positioning context. */
 .conversation-thread-page .conversation-workspace { position: relative; grid-template-columns: minmax(0, 1fr); }

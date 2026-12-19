@@ -341,6 +341,11 @@ class Conversation(Base):
     version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     summary: Mapped[str | None] = mapped_column(Text)
     captured_data: Mapped[dict | None] = mapped_column(JSONB)  # 003: CM-2 capture state
+    # 086 (F6b/S4): the latest closed conversation this new thread continues;
+    # written only when the new row is created, never back to the closed row.
+    previous_conversation_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("conversations.id")
+    )
     # 064 / chat-rafagas S3: turns the bot has answered in this conversation. A
     # turn is one burst of customer messages, not one message, so a first contact
     # that arrives as "Hola" + "¿Cómo estás?" is still turn 1.

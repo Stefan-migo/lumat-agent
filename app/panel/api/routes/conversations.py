@@ -27,7 +27,7 @@ from app.config import get_settings
 from app.panel.api.deps import require_operator_json
 from app.panel.api.serializers import to_active_conversation_dict, to_conversation_dict, to_message_dict
 from app.panel.deps import get_db
-from app.services.conversations import assign, change_state, retry_operator_message, send_operator_media, send_operator_message
+from app.services.conversations import assign, change_state, list_operator_templates, retry_operator_message, send_operator_media, send_operator_message, send_operator_template
 from app.webhook.ingest import _safe_filename
 from app.services.cases import case_is_open_expr, not_simulated_expr
 router = APIRouter(tags=["panel-api-conversations"])
@@ -61,6 +61,12 @@ class AssignmentCommand(BaseModel):
 
 class MessageCommand(BaseModel):
     text: str
+    request_id: str = Field(min_length=1)
+
+
+class TemplateMessageCommand(BaseModel):
+    event: str
+    variables: dict[str, str]
     request_id: str = Field(min_length=1)
 
 
@@ -296,6 +302,38 @@ def state_command(conversation_id: int, body: StateCommand, session: Session = D
 def assignment_command(conversation_id: int, body: AssignmentCommand, session: Session = Depends(get_db), current: User = Depends(require_operator_json)) -> dict:
     conversation = assign(session, conversation_id, current, body.responsible_id, body.expected_version, body.request_id)
     return {"ok": True, "conversation": _conversation_payload(session, conversation)}
+
+
+@router.get("/conversations/{conversation_id}/templates")
+def conversation_templates(
+    conversation_id: int,
+    session: Session = Depends(get_db),
+    current: User = Depends(require_operator_json),
+) -> dict:
+    """List approved local WhatsApp templates the operator may send."""
+    _conversation_or_404(session, conversation_id)
+    return {"ok": True, "templates": list_operator_templates(session)}
+
+
+@router.post("/conversations/{conversation_id}/messages/template")
+def template_message_command(
+    conversation_id: int,
+    body: TemplateMessageCommand,
+    session: Session = Depends(get_db),
+    current: User = Depends(require_operator_json),
+) -> dict:
+    """Send one approved template from the conversation (reopens the window)."""
+    message = send_operator_template(
+        session,
+        conversation_id,
+        current,
+        body.event,
+        body.variables,
+        body.request_id,
+    )
+    if message.delivery_status != DeliveryStatus.SENT:
+        raise HTTPException(status_code=502, detail="message delivery failed")
+    return {"ok": True, "message": to_message_dict(message)}
 
 
 @router.post("/conversations/{conversation_id}/messages")

@@ -54,12 +54,16 @@ it('does not show message disclosure for ten or fewer messages', () => {
 
 afterEach(() => vi.restoreAllMocks());
 
-it('shows the composer and disables it outside the customer window', async () => {
+it('replaces the free-text composer with the template action outside the customer window', async () => {
   vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ...thread, conversation: { ...thread.conversation, reply_window_open: false } }), { status: 200 }));
   render(<ConversationThread interactive conversationId={9} />);
   expect(await screen.findByText('Hola')).toBeInTheDocument();
-  expect(screen.getByRole('textbox', { name: /respuesta/i })).toBeDisabled();
+  expect(screen.queryByRole('textbox', { name: /respuesta/i })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /adjuntar archivo/i })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /grabar audio/i })).not.toBeInTheDocument();
+  expect(screen.getByRole('status', { name: /fuera de la ventana de 24 horas/i })).toBeInTheDocument();
   expect(screen.getAllByText(/24 horas/i).length).toBeGreaterThan(0);
+  expect(screen.getByRole('button', { name: 'Enviar plantilla' })).toBeEnabled();
 });
 
 it('permits replying when the API says the customer window is open', async () => {
@@ -67,7 +71,10 @@ it('permits replying when the API says the customer window is open', async () =>
   render(<ConversationThread interactive conversationId={9} />);
   expect(await screen.findByText('Hola')).toBeInTheDocument();
   expect(screen.getByRole('textbox', { name: /respuesta/i })).toBeEnabled();
+  expect(screen.getByRole('button', { name: /adjuntar archivo/i })).toBeEnabled();
   expect(screen.getByRole('button', { name: /enviar/i })).toBeDisabled();
+  expect(screen.queryByRole('button', { name: 'Enviar plantilla' })).not.toBeInTheDocument();
+  expect(screen.queryByText(/fuera de la ventana de 24 horas/i)).not.toBeInTheDocument();
 });
 
 it('fails closed when the API omits the reply-window field', async () => {
@@ -78,7 +85,8 @@ it('fails closed when the API omits the reply-window field', async () => {
   }), { status: 200 }));
   render(<ConversationThread interactive conversationId={9} />);
   expect(await screen.findByText('Hola')).toBeInTheDocument();
-  expect(screen.getByRole('textbox', { name: /respuesta/i })).toBeDisabled();
+  expect(screen.queryByRole('textbox', { name: /respuesta/i })).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Enviar plantilla' })).toBeInTheDocument();
 });
 
 it('reports failed delivery and offers retry without optimistic message state', async () => {
@@ -290,7 +298,8 @@ it('shows truthful handoff and closed-window reply reason', () => {
 
   expect(screen.getByRole('status', { name: 'Atención humana' })).toBeInTheDocument();
   expect(screen.getByRole('status', { name: /ventana de 24 horas/i })).toBeInTheDocument();
-  expect(screen.getByRole('textbox', { name: /respuesta/i })).toBeDisabled();
+  expect(screen.queryByRole('textbox', { name: /respuesta/i })).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Enviar plantilla' })).toBeEnabled();
 });
 
 it('names the closed conversation as the reason instead of the customer window', () => {
