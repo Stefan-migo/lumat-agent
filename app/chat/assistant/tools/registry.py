@@ -3649,18 +3649,28 @@ def _project_create(
         or projects.normalize(args.purpose) != approved["purpose"]
     ):
         raise ToolValidationError("preconditions are no longer satisfied")
+    purpose_embedding = None
     if callable(getattr(session, "scalar", None)):
-        projects.lock_projects_for_write(session)
+        purpose_embedding = projects.embed_purpose(args.purpose)
+        projects.lock_project_namespace_for_write(session)
         current = projects.create_conflict_snapshot(
-            session, args.slug, args.name, args.purpose, owner_id=owner
+            session, args.slug, args.name, args.purpose,
+            owner_id=owner, purpose_embedding=purpose_embedding,
         )
         if current != approved:
             raise ToolValidationError("preconditions are no longer satisfied")
+    service_approval = _approval
+    if purpose_embedding is not None:
+        service_approval = projects._ApprovedProjectDecision(
+            operation=_approval.operation if _approval is not None else "create",
+            decision=_approval.decision if _approval is not None else {},
+            purpose_embedding=purpose_embedding,
+        )
     try:
         with _handler_savepoint(session):
             result = projects.create(
                 session, args.slug, args.name, args.purpose,
-                owner_id=owner, _approval=_approval,
+                owner_id=owner, _approval=service_approval,
             )
             if hasattr(session, "flush"):
                 session.flush()
@@ -3687,11 +3697,11 @@ def _project_rename(
     if target_alias != approved["target_alias"]:
         raise ToolValidationError("preconditions are no longer satisfied")
     if callable(getattr(session, "scalar", None)):
+        projects.lock_project_namespace_for_write(session)
         try:
             row = projects.lock_project_for_write(session, args.project, owner_id=owner)
         except ValueError as exc:
             raise ToolValidationError("preconditions are no longer satisfied") from exc
-        projects.lock_project_aliases_for_write(session)
         current = projects.rename_preconditions_snapshot(session, row, args.name)
         if current != approved:
             raise ToolValidationError("preconditions are no longer satisfied")
@@ -3721,6 +3731,7 @@ def _project_archive(
     if normalized_slug != approved["project"]["slug"]:
         raise ToolValidationError("preconditions are no longer satisfied")
     if callable(getattr(session, "scalar", None)):
+        projects.lock_project_namespace_for_write(session)
         try:
             row = projects.lock_project_for_write(session, args.project, owner_id=owner)
         except ValueError as exc:
@@ -3757,6 +3768,7 @@ def _project_merge(
     if source_slug == "default":
         raise ToolValidationError("default project cannot be merged away")
     if callable(getattr(session, "scalar", None)):
+        projects.lock_project_namespace_for_write(session)
         try:
             locked = projects._lock_projects(
                 session, source_slug, target_slug, owner_id=owner, refresh=True
@@ -3766,7 +3778,6 @@ def _project_merge(
         source_row, target_row = locked[source_slug], locked[target_slug]
         if source_row.slug == "default":
             raise ToolValidationError("default project cannot be merged away")
-        projects.lock_project_aliases_for_write(session)
         current = projects.merge_preconditions_snapshot(session, source_row, target_row)
         if current != approved:
             raise ToolValidationError("preconditions are no longer satisfied")

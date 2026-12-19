@@ -54,6 +54,7 @@ class _ApprovedProjectDecision:
 
     operation: str
     decision: dict[str, Any]
+    purpose_embedding: list[float] | None = None
 
 
 @dataclass(frozen=True)
@@ -120,7 +121,8 @@ def _purpose_duplicate_project(session: Session, normalized_purpose: str, owner_
 
 
 def create_conflict_snapshot(
-    session: Session, slug: str, name: str, purpose: str, *, owner_id: int | None = None
+    session: Session, slug: str, name: str, purpose: str, *,
+    owner_id: int | None = None, purpose_embedding: list[float] | None = None,
 ) -> dict:
     """Deterministic create preconditions: normalized identity and current conflicts."""
     normalized_slug = normalize_slug(slug)
@@ -132,8 +134,9 @@ def create_conflict_snapshot(
         if duplicate is not None
         else None
     )
-    embedding, _ = kb.embed_texts([purpose])
-    semantic = _semantic_candidates(session, embedding[0], owner_id).candidates
+    if purpose_embedding is None:
+        purpose_embedding = embed_purpose(purpose)
+    semantic = _semantic_candidates(session, purpose_embedding, owner_id).candidates
     return {
         "slug": normalized_slug,
         "name": name.strip(),
@@ -185,14 +188,16 @@ def archive_preconditions_snapshot(project: models.Project) -> dict:
     return {"project": project_snapshot(project)}
 
 
-def lock_projects_for_write(session: Session) -> None:
+def lock_project_namespace_for_write(session: Session) -> None:
+    """Take both project namespace table locks in the one fixed order (R3-001)."""
     if callable(getattr(session, "execute", None)):
         session.execute(text("LOCK TABLE projects IN SHARE ROW EXCLUSIVE MODE"))
-
-
-def lock_project_aliases_for_write(session: Session) -> None:
-    if callable(getattr(session, "execute", None)):
         session.execute(text("LOCK TABLE project_aliases IN SHARE ROW EXCLUSIVE MODE"))
+
+
+def embed_purpose(purpose: str) -> list[float]:
+    embeddings, _ = kb.embed_texts([purpose])
+    return embeddings[0]
 
 
 def list(session: Session, owner_id: int | None = None) -> list[models.Project]:
@@ -285,6 +290,7 @@ def create(
     *,
     owner_id: int | None = None,
     _approval: _ApprovedProjectDecision | None = None,
+    purpose_embedding: list[float] | None = None,
 ) -> models.Project | ProjectResult:
     """Create a project only when no exact or semantic purpose candidate exists."""
     decision = _create_decision(_approval)
@@ -300,8 +306,11 @@ def create(
         if not create_now:
             return resolved
 
-    embedding, _ = kb.embed_texts([purpose])
-    semantic_result = _semantic_candidates(session, embedding[0], owner_id)
+    if purpose_embedding is None and _approval is not None:
+        purpose_embedding = _approval.purpose_embedding
+    if purpose_embedding is None:
+        purpose_embedding = embed_purpose(purpose)
+    semantic_result = _semantic_candidates(session, purpose_embedding, owner_id)
     if semantic_result.requires_approval:
         resolved, create_now = _resolve_create_conflict(
             session, decision, semantic_result.candidates, owner_id
@@ -313,7 +322,7 @@ def create(
         slug=normalized_slug,
         name=name.strip(),
         purpose=purpose.strip(),
-        purpose_embedding=embedding[0],
+        purpose_embedding=purpose_embedding,
         owner_id=owner_id,
     )
     session.add(project)
