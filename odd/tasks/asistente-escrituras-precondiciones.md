@@ -120,7 +120,7 @@ T0 | S0-S5 | abrir ficha con diagnóstico (providers existentes: 10 claves; 14 e
 T1 | S0, S1, S4, S5 | `customers.*` (6 escrituras): providers, snapshot aprobado, revalidación bajo lock, tests unit/integración/concurrencia | 605e78918, 4fe13ff35
 T2 | S0, S2, S4, S5 | `kb.propose_document`, `settings.update`, `settings.revert`: providers, revalidación pre-estado, tests | a624e8bf6, 683b9dbce
 T3 | S0, S3, S4, S5 | `project.create/rename/archive/merge`, `automation.create_rule`: providers, snapshot de resolución/conflictos, tests | b50906cf1, c4e1d8a0c
-T4 | S4, S5 | docs, verify independiente, quick+shape+full sobre árbol combinado, native review RDD y cierre | pendiente
+T4 | S4, S5 | docs, verify independiente, quick+shape+full sobre árbol combinado, native review RDD y cierre | en curso: bloqueado en escalada de C2 (ver L10) — handoff
 
 ## Log
 
@@ -273,3 +273,51 @@ de KB/projects/automation cubren revalidación/embedding (resiliencia); (5) cobe
 stale-at-consume directo solo para `customers.update` entre los 6 de customers, el resto depende de
 `approve_plan` compartido + determinismo de providers; probes de lock-wait eran scratch
 (`/tmp/vfy-esc-KJ4lRh`) — el padre delega su incorporación durable como tests del repo.
+
+L9: Correcciones nativas sobre T3 y reescritura de la cola de la rama:
+- `081f28249` (R3-001 + R4-001, 198 líneas diff): `lock_project_namespace_for_write` en
+  `app/services/projects.py` toma `LOCK TABLE projects IN SHARE ROW EXCLUSIVE MODE` y luego
+  `LOCK TABLE project_aliases IN SHARE ROW EXCLUSIVE MODE`, usado en create/rename/archive/merge
+  antes de locks de fila; `embed_purpose` calcula el embedding de `project.create` antes de
+  cualquier table lock y `_ApprovedProjectDecision.purpose_embedding` lo pasa a `projects.create`.
+- `7618f4193` (R1-001, 131 líneas diff): `merge_preconditions_snapshot(..., lock=False)` relee
+  `Memory` con `populate_existing=True` y orden `ORDER BY memories.id`; el handler `_project_merge`
+  pasa `lock=True` (FOR UPDATE) después de namespace y fila.
+- Sucesora `review-f1fd96f0a081ebeb` (`6df64ac22`..`7618f4193`): approved + authority burned tras
+  targeted validation (1 run, R1-001). El plan de corrección de R1-001 se capturó por la ruta
+  nativa (`gentle-ai sync` tras `managed_assets_outdated` + `gentle-ai review
+  capture-correction-plan` con los argumentTokens exactos; Pi `gentle_review_capture` rechazaba
+  con "collectBinding belongs to a different registered route" por un hint local retenido).
+- Rebase de la cola con `--rebase-merges` sobre `7618f4193`:
+  - `b94504aea` — tests T3: suite completa de `c4e1d8a0c` fusionada con los tests de las
+    correcciones (helpers renombrados `_corr_*`, import `projects` agregado); 34 passed en los dos
+    archivos de integración de project/automation.
+  - `3f0d5912e` — merge de `origin/main` `d09fb8ae6` (PR #988) preservado como merge real.
+  - `ff0f1455c` (docs ficha T3+merge), `7538775f8` (docs verify), `772b8444f` (probes durables).
+  SHAs antiguos `c4e1d8a0c`, `0172a5bae`, `b4b2c9674`, `f3c36b39f`, `35e3fbcee` quedaron
+  reescritos; A/B (`be24e1c0c`..`6df64ac22`) conservan SHA.
+
+L10: Reviews nativas encadenadas (RDD) y bloqueo:
+- A `be24e1c0c..21042a4c7` (customers.*): approved + burned, lineage `review-ab11b52ea4f5668c`.
+- B `21042a4c7..6df64ac22` (kb+settings): approved + burned, lineage `review-e438e4d625eb0852`.
+- C1 `6df64ac22..7618f4193` (T3 + correcciones): correction_required (`review-78875672be590c72`,
+  R3-001/R4-001) → fix `081f28249` → recover nativo `scope_changed` (aprobado por UI) → sucesora
+  `review-f1fd96f0a081ebeb` → correction_required R1-001 → fix `7618f4193` → targeted validation →
+  approved + burned.
+- C2 `7618f4193..b94504aea` (tests T3): lineage `review-8bd4b506eb2332a6` terminó en STOP
+  (`native_stop_required`), estado `escalated`, causa `unknown_causality`, finding R3-001
+  (reliability CRITICAL en `tests/integration/test_assistant_project_approval_decision.py:389`,
+  luego `downgraded` por `unverified_location`) y R3-002 `inconclusive` ("probe unavailable on
+  pi"). El claim de R3-001 ("deterministically fails") no se reproduce: en `b94504aea`
+  `test_assistant_project_approval_decision.py` + `test_assistant_tools.py` +
+  `test_assistant_tool_owner_isolation.py` dan 15 passed. Advisories no bloqueantes C2: R2-001..003,
+  R4-001..002 (informativos). Sin continuación ofrecida por el proveedor; decisión del owner.
+- Decisión del owner (19-12-2026): "Frenar acá y dejar handoff" — no correr más reviews ni suites.
+- Pendiente al reanudar: (1) resolver la escalada de C2 — mantener/crear candidato nuevo y
+  re-revisar, o invocar `gentle-ai review mode disable --scope clone` con autorización explícita;
+  (2) candidato D = `3f0d5912e..772b8444f` (docs + probes, 819 líneas) sin review RDD; (3) `full`
+  sin correr: falló al instante por `Missing infra/.env` — primero
+  `cp ../lumat-agent/infra/.env infra/.env`, luego `eval "$(../lumat-agent/infra/test-db.sh env)" &&
+  bash scripts/test.sh full` en background; (4) `git fetch` y verificar `origin/main` (`d09fb8ae6` al
+  frenar); (5) push/PR/merge requieren autorización explícita (forma de entrega a decidir: probable
+  PRs encadenados por dominio o candidato único); (6) registrar evidencia de cierre en la ficha.
