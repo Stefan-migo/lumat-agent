@@ -58,10 +58,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime, timezone
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
-from sqlalchemy import update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.chat.nodes.capture import capture
@@ -84,10 +85,12 @@ from app.chat.nodes.receive import (
 )
 from app.chat.nodes.respond import respond
 from app.chat.nodes.summary import summary
-from app.chat.state import ConversationState
+from app.chat.state import INACTIVITY_RESET, ConversationState
 from app.chat.subgraphs.research_triage import build_research_triage_subgraph
 from app.models import (
     Conversation,
+    ConversationEvent,
+    ConversationState as ConvState,
     Customer,
     InternalChatThread,
     Message,
@@ -430,6 +433,58 @@ def persist_replies(session: Session, state: ConversationState, replies: list[st
     session.flush()
 
 
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _reset_inactive_flow(session: Session, message: Message) -> bool:
+    """F6b/S3: reset the bot flow after >=24 h of conversation inactivity.
+
+    Measured on conversation activity (the latest earlier message row of any
+    direction in this conversation), never on the WhatsApp reply window. Only
+    `bot` conversations reset; history, customer row and memories stay intact.
+    """
+    conversation = session.get(Conversation, message.conversation_id)
+    if conversation is None or conversation.state != ConvState.BOT:
+        return False
+    current = message.created_at
+    if current is None:
+        session.flush()
+        session.refresh(message)
+        current = message.created_at
+    if current is None:
+        return False
+    previous_activity = session.scalar(
+        select(func.max(Message.created_at)).where(
+            Message.conversation_id == message.conversation_id,
+            Message.id < message.id,
+        )
+    )
+    if previous_activity is None:
+        return False
+    gap = _as_utc(current) - _as_utc(previous_activity)
+    if gap < INACTIVITY_RESET:
+        return False
+    conversation.turn_count = 0
+    captured = conversation.captured_data
+    if isinstance(captured, dict) and "_pending" in captured:
+        updated = dict(captured)
+        updated.pop("_pending", None)
+        conversation.captured_data = updated
+    session.add(
+        ConversationEvent(
+            conversation_id=conversation.id,
+            event="inactivity_reset",
+            cause=f"inactivity: gap {gap} >= {INACTIVITY_RESET}",
+            actor="rule",
+        )
+    )
+    session.flush()
+    return True
+
+
 def run_conversation(session: Session, message: Message) -> list[str]:
     """Run the graph for one persisted inbound message; returns bot replies.
 
@@ -439,6 +494,7 @@ def run_conversation(session: Session, message: Message) -> list[str]:
     single message (CM-1), so the customer never receives a greeting and an
     answer as two separate messages.
     """
+    _reset_inactive_flow(session, message)
     state = ConversationState.from_db(
         session, message.conversation_id, through_message_id=message.id
     )
