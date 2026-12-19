@@ -342,6 +342,75 @@ def _finalize_delivery(
         return row
 
 
+def deliver_template_message(
+    message_id: int, *, phone: str, params: list[str], template_name: str
+) -> Message:
+    """Deliver one persisted operator template row and record its outcome.
+
+    The caller commits the pending row before this runs. The claim transaction
+    releases the row lock before the provider I/O; success and failure are
+    finalized in their own short transactions with the template audit cause.
+    """
+    with session_scope() as session:
+        message = _locked_message(session, message_id)
+        if message is None:
+            raise ValueError("message not found")
+        if message.delivery_status == DeliveryStatus.SENT:
+            return message
+        if message.delivery_status in (DeliveryStatus.SENDING, DeliveryStatus.UNKNOWN):
+            return message
+        message.delivery_status = DeliveryStatus.SENDING
+        message.delivery_attempts += 1
+        message.last_attempt_at = datetime.now(timezone.utc)
+        attempt = message.delivery_attempts
+    try:
+        from app.services import notify
+
+        wamid = notify.send_template(phone, params, template_name=template_name)
+    except Exception as exc:
+        error = str(exc)[:2000]
+        with session_scope() as session:
+            row = _locked_message(session, message_id)
+            if (
+                row is None
+                or row.delivery_status != DeliveryStatus.SENDING
+                or row.delivery_attempts != attempt
+            ):
+                return row
+            row.delivery_status = DeliveryStatus.FAILED
+            row.delivery_error = error
+            row.last_attempt_at = datetime.now(timezone.utc)
+            _record_delivery_outcome_audit(
+                session,
+                row,
+                DeliveryStatus.FAILED,
+                error,
+                cause="template",
+            )
+            return row
+    with session_scope() as session:
+        row = _locked_message(session, message_id)
+        if (
+            row is not None
+            and row.delivery_status == DeliveryStatus.SENDING
+            and row.delivery_attempts == attempt
+        ):
+            row.delivery_status = DeliveryStatus.SENT
+            row.wamid = wamid
+            row.delivery_error = None
+            row.delivered_at = datetime.now(timezone.utc)
+            row.last_attempt_at = datetime.now(timezone.utc)
+            _record_delivery_outcome_audit(
+                session,
+                row,
+                DeliveryStatus.SENT,
+                None,
+                cause="template",
+            )
+            return row
+        return row
+
+
 def meta_message_cost(session) -> float:
     """Service-message unit cost from settings (SS-4), default reference.
 

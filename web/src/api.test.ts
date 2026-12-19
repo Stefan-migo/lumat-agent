@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { apiFetch, ApiError, postJson, deleteKbDocument, deleteUser, archiveCase, unarchiveCase, getClientFicha, listConversations, sendMessage, sendMedia, acknowledgeCase, takeConversation, listChatThreads, fetchClients, createCustomer, updateCustomerProfile, updateCustomerConsent, archiveCustomer, unarchiveCustomer, createChatThread, createProject, fetchMe, updateMe, changePassword, getAdminUser, updateAdminUser, unlockUser, listProjectFiles, uploadProjectFile, downloadProjectFile, downloadAssistantArtifact, deleteProjectFile, moveProjectFile, listProjectFolders, createProjectFolder, renameProjectFolder, deleteProjectFolder, listGlobalSkills, listAutomationRecipes, listAutomationInstallations, createAutomationInstallation, updateAutomationInstallation, enableAutomationInstallation, disableAutomationInstallation, listMetaTemplates, syncMetaTemplates, registerLocalMetaTemplate, listProjectAgents, setChatThreadProject, attachProjectFileToThread, deleteThreadAttachment, threadAttachmentContentUrl, getTechnicianSchedule, saveTechnicianSchedule, getModelApiKeyStatus, saveModelApiKey, deleteModelApiKey } from './api';
+import { apiFetch, ApiError, postJson, deleteKbDocument, deleteUser, archiveCase, unarchiveCase, getClientFicha, listConversations, sendMessage, sendMedia, listConversationTemplates, sendTemplateMessage, acknowledgeCase, takeConversation, listChatThreads, fetchClients, createCustomer, updateCustomerProfile, updateCustomerConsent, archiveCustomer, unarchiveCustomer, createChatThread, createProject, fetchMe, updateMe, changePassword, getAdminUser, updateAdminUser, unlockUser, listProjectFiles, uploadProjectFile, downloadProjectFile, downloadAssistantArtifact, deleteProjectFile, moveProjectFile, listProjectFolders, createProjectFolder, renameProjectFolder, deleteProjectFolder, listGlobalSkills, listAutomationRecipes, listAutomationInstallations, createAutomationInstallation, updateAutomationInstallation, enableAutomationInstallation, disableAutomationInstallation, listMetaTemplates, syncMetaTemplates, registerLocalMetaTemplate, listProjectAgents, setChatThreadProject, attachProjectFileToThread, deleteThreadAttachment, threadAttachmentContentUrl, getTechnicianSchedule, saveTechnicianSchedule, getModelApiKeyStatus, saveModelApiKey, deleteModelApiKey } from './api';
 import * as apiModule from './api';
 import type { User } from './types';
 
@@ -374,6 +374,42 @@ describe('conversation API contracts', () => {
     await expect(sendMessage(9, { text: 'Hola', request_id: 'req-2' })).rejects.toMatchObject({ status: 409, detail: 'stale' });
     vi.mocked(globalThis.fetch).mockResolvedValue(new Response(JSON.stringify({ detail: 'window closed' }), { status: 422 }));
     await expect(sendMessage(9, { text: 'Hola', request_id: 'req-3' })).rejects.toMatchObject({ status: 422, detail: 'window closed' });
+  });
+
+  it('lists the approved templates available for a conversation', async () => {
+    const payload = {
+      ok: true,
+      templates: [{
+        event: 'appointment_confirmation',
+        name: 'confirmacion_visita',
+        language: 'es',
+        parameters: ['nombre', 'fecha'],
+        content: 'Hola {nombre}, tu visita es el {fecha}.',
+      }],
+    };
+    vi.mocked(globalThis.fetch).mockResolvedValue(new Response(JSON.stringify(payload), { status: 200 }));
+    await expect(listConversationTemplates(9)).resolves.toEqual(payload);
+    expect(globalThis.fetch).toHaveBeenLastCalledWith('/panel/api/conversations/9/templates', expect.objectContaining({ credentials: 'include' }));
+  });
+
+  it('posts a conversation template with event, variables and a request id', async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValue(new Response(JSON.stringify({ ok: true, message: { id: 5 } }), { status: 200 }));
+    await sendTemplateMessage(9, { event: 'appointment_confirmation', variables: { nombre: 'Ana', fecha: '20 de agosto' } });
+    const [, init] = vi.mocked(globalThis.fetch).mock.calls[0];
+    expect(globalThis.fetch).toHaveBeenLastCalledWith('/panel/api/conversations/9/messages/template', expect.objectContaining({ method: 'POST' }));
+    const body = JSON.parse(String(init?.body)) as { event: string; variables: Record<string, string>; request_id: string };
+    expect(body).toMatchObject({ event: 'appointment_confirmation', variables: { nombre: 'Ana', fecha: '20 de agosto' } });
+    expect(typeof body.request_id).toBe('string');
+    expect(body.request_id.trim().length).toBeGreaterThan(0);
+
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, message: { id: 6 } }), { status: 200 }));
+    await sendTemplateMessage(9, { event: 'visit_rescheduled', variables: { nombre: 'Ana' }, request_id: 'tpl-req-1' });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith('/panel/api/conversations/9/messages/template', expect.objectContaining({ method: 'POST', body: JSON.stringify({ event: 'visit_rescheduled', variables: { nombre: 'Ana' }, request_id: 'tpl-req-1' }) }));
+  });
+
+  it('keeps template delivery errors typed for callers', async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValue(new Response(JSON.stringify({ detail: 'missing template variable: fecha' }), { status: 422 }));
+    await expect(sendTemplateMessage(9, { event: 'appointment_confirmation', variables: { nombre: 'Ana' } })).rejects.toMatchObject({ status: 422, detail: 'missing template variable: fecha' });
   });
 });
 

@@ -1,14 +1,15 @@
 import { useStickToBottom } from "../domain/useStickToBottom";
 import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowLeft, Bot, CheckCheck, CircleCheck, Clock, Copy, Info, Lock, Paperclip, SendHorizonal, ShieldAlert, UserRound, UserRoundPlus, WifiOff, Mic, Square, X } from "lucide-react";
-import { ApiError, acknowledgeCase, changeConversationState, getConversation, listActiveConversations, listConversations, retryMessage, sendMedia, sendMessage } from "../../api";
+import { ApiError, acknowledgeCase, changeConversationState, getConversation, listActiveConversations, listConversations, listConversationTemplates, retryMessage, sendMedia, sendMessage, sendTemplateMessage } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
-import type { ConversationThread as ThreadData, Message } from "../../types";
+import type { ConversationTemplate, ConversationThread as ThreadData, Message } from "../../types";
 import { Avatar } from "../primitives/Avatar";
 import { Badge } from "../primitives/Badge";
 import { Button } from "../primitives/Button";
 import { Dialog } from "../primitives/Dialog";
 import { Icon } from "../primitives/Icon";
+import { Input } from "../primitives/Input";
 import { Menu, type MenuItem } from "../primitives/Menu";
 import { StatusBadge } from "../primitives/StatusBadge";
 import { Textarea } from "../primitives/Textarea";
@@ -124,6 +125,97 @@ function activityText(activity: { event: string; cause?: string | null }) {
   return base;
 }
 const MESSAGE_PREVIEW = 10;
+function errorDetail(error: unknown, fallback: string) {
+  if (error instanceof ApiError) return error.detail;
+  return error && typeof error === "object" && "detail" in error ? String((error as { detail: unknown }).detail) : fallback;
+}
+
+/** F6a: when the 24h window is closed the free-text/media composer is replaced by
+ *  the operator's approved WhatsApp templates. The dialog loads the list each time
+ *  it opens, keeps the operator's input on failure and reports the backend detail. */
+function TemplatePicker({ conversationId, open, onClose, onSent }: { conversationId: number; open: boolean; onClose: () => void; onSent: (templateName: string) => void }) {
+  const [loadState, setLoadState] = useState<"loading" | "ready" | "denied" | "error">("loading");
+  const [templates, setTemplates] = useState<ConversationTemplate[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [selectedEvent, setSelectedEvent] = useState<string | null>(null);
+  const [valuesByEvent, setValuesByEvent] = useState<Record<string, Record<string, string>>>({});
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    setLoadState("loading");
+    setLoadError(null);
+    setSendError(null);
+    setSelectedEvent(null);
+    setValuesByEvent({});
+    listConversationTemplates(conversationId).then(
+      (response) => {
+        if (!active) return;
+        const list = response.templates ?? [];
+        setTemplates(list);
+        setSelectedEvent(list[0]?.event ?? null);
+        setLoadState("ready");
+      },
+      (error: unknown) => {
+        if (!active) return;
+        if (error instanceof ApiError && error.status === 403) { setLoadState("denied"); return; }
+        setLoadError(errorDetail(error, "No pudimos cargar las plantillas."));
+        setLoadState("error");
+      },
+    );
+    return () => { active = false; };
+  }, [conversationId, open, attempt]);
+  const selectedTemplate = templates.find((template) => template.event === selectedEvent) ?? null;
+  const currentValues = selectedTemplate ? valuesByEvent[selectedTemplate.event] ?? {} : {};
+  const hasBlankParameter = selectedTemplate ? selectedTemplate.parameters.some((parameter) => !(currentValues[parameter] ?? "").trim()) : true;
+  const canSubmit = selectedTemplate !== null && !sending && !hasBlankParameter;
+  const submit = async () => {
+    if (!selectedTemplate || !canSubmit) return;
+    setSending(true);
+    setSendError(null);
+    try {
+      const variables: Record<string, string> = {};
+      for (const parameter of selectedTemplate.parameters) variables[parameter] = (currentValues[parameter] ?? "").trim();
+      await sendTemplateMessage(conversationId, { event: selectedTemplate.event, variables });
+      onSent(selectedTemplate.name);
+    } catch (error) {
+      setSendError(errorDetail(error, "No pudimos enviar la plantilla."));
+    } finally {
+      setSending(false);
+    }
+  };
+  const selectedValues = selectedTemplate ? valuesByEvent[selectedTemplate.event] ?? {} : {};
+  return <Dialog open={open} onClose={onClose} title="Enviar plantilla" description="Elige una plantilla aprobada para reabrir la conversación con el cliente." variant="sheet">
+    <div className="conversation-template-picker">
+      {loadState === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando plantillas" /> : null}
+      {loadState === "denied" ? <StateMessage tone="danger" role="alert" title="No tienes permiso para ver las plantillas" detail="Tu cuenta no tiene permiso para enviar plantillas desde esta conversación." /> : null}
+      {loadState === "error" ? <><StateMessage tone="danger" role="alert" title="No pudimos cargar las plantillas" detail={loadError ?? undefined} /><div className="conversation-template-picker__actions"><Button variant="secondary" onClick={() => setAttempt((value) => value + 1)}>Reintentar</Button></div></> : null}
+      {loadState === "ready" && templates.length === 0 ? <EmptyState title="No hay plantillas aprobadas disponibles" description="Cuando una plantilla de WhatsApp quede aprobada, podrás enviarla desde aquí." /> : null}
+      {loadState === "ready" && templates.length > 0 ? <form className="conversation-template-picker__form" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
+        <fieldset className="conversation-template-picker__options">
+          <legend className="conversation-template-picker__legend">Plantillas aprobadas</legend>
+          {templates.map((template) => <label key={template.event} className={`conversation-template-picker__option${selectedEvent === template.event ? " conversation-template-picker__option--selected" : ""}`}>
+            <input className="conversation-template-picker__radio" type="radio" name="conversation-template" value={template.event} checked={selectedEvent === template.event} disabled={sending} onChange={() => { setSelectedEvent(template.event); setSendError(null); }} />
+            <span className="conversation-template-picker__option-body">
+              <span className="conversation-template-picker__name">{template.name}</span>
+              <span className="conversation-template-picker__preview">{template.content}</span>
+            </span>
+          </label>)}
+        </fieldset>
+        {selectedTemplate ? <div className="conversation-template-picker__variables">
+          {selectedTemplate.parameters.length > 0 ? selectedTemplate.parameters.map((parameter) => <Input key={parameter} label={parameter} value={selectedValues[parameter] ?? ""} disabled={sending} onChange={(event) => setValuesByEvent((current) => ({ ...current, [selectedTemplate.event]: { ...(current[selectedTemplate.event] ?? {}), [parameter]: event.target.value } }))} />) : <p className="conversation-template-picker__no-vars">Esta plantilla no requiere variables.</p>}
+        </div> : null}
+        {sendError ? <StateMessage tone="danger" role="alert" title="No pudimos enviar la plantilla" detail={sendError} /> : null}
+        <div className="conversation-template-picker__actions">
+          <Button variant="secondary" onClick={onClose} disabled={sending}>Cancelar</Button>
+          <Button type="submit" disabled={!canSubmit}>{sending ? "Enviando…" : "Enviar plantilla al cliente"}</Button>
+        </div>
+      </form> : null}
+    </div>
+  </Dialog>;
+}
 /** Day separator label, e.g. "9 de octubre de 2026", the shape the mockup uses above each day. */
 const formatDay = (isoDay: string) => new Intl.DateTimeFormat("es-CL", { dateStyle: "long" }).format(new Date(`${isoDay}T12:00:00`));
 // The state chip carries the full label while the split pane can host it and this compact one
@@ -189,6 +281,8 @@ export function ConversationThread({ conversationId, data: controlledData, state
   // are one click away. Narrow screens hide the overlay entirely (ConversationThread.css) and use
   // the "Información del chat" sheet from the conversation menu instead.
   const [detailOpen, setDetailOpen] = useState(false);
+  const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
+  const [templateFeedback, setTemplateFeedback] = useState<string | null>(null);
   // Tier gates for the header band and its single overflow menu (S9). The CSS handles the layout;
   // these decide which actions live inside the menu at each tier.
   const wideThread = useMediaMatch(WIDE_QUERY);
@@ -311,8 +405,8 @@ export function ConversationThread({ conversationId, data: controlledData, state
   const displayName = conversation ? (conversation.customer?.name ?? customerName?.(conversation.customer_id) ?? `Cliente #${conversation.customer_id}`) : undefined;
   const phone = conversation?.customer?.phone_e164 ?? conversation?.wa_phone ?? null;
   // Opening another conversation is a fresh start: the details collapse again instead of staying
-  // open from the previous customer.
-  useEffect(() => { setDetailOpen(false); }, [conversationId]);
+  // open from the previous customer, and a pending template dialog/feedback never carries over.
+  useEffect(() => { setDetailOpen(false); setTemplatePickerOpen(false); setTemplateFeedback(null); }, [conversationId]);
   return <PageFrame className="conversations-page conversation-thread-page" title="" state={state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando conversación" /> : state === "error" ? <><StateMessage tone="danger" role="alert" title={loadTitle} /><Button variant="secondary" onClick={refresh}>Reintentar</Button></> : state === "stale" ? <StateMessage tone="warning" role="status" title="Datos posiblemente desactualizados" detail="Mostramos la información disponible." /> : null}>
       <header className="conversation-thread__header">
         {onBack ? <Button variant="tertiary" className="conversation-thread__back" aria-label="Volver a conversaciones" onClick={onBack}><ArrowLeft aria-hidden="true" /></Button> : null}
@@ -359,22 +453,25 @@ export function ConversationThread({ conversationId, data: controlledData, state
          </div>
          {interactive ? <div className="ai-agent-grammar__composer-zone">
            {messages.filter((m) => m.delivery_status === "failed").map((m) => <Button key={m.id} variant="secondary" disabled={busy} onClick={() => void mutate(() => retryMessage(m.conversation_id, m.id))}>Reintentar entrega #{m.id}</Button>)}
-           {conversation?.state === "human" ? <form className={`ai-agent-grammar__composer${windowOpen ? "" : " ai-agent-grammar__composer--locked"}`} aria-label="Responder a la conversación" onSubmit={(e) => { e.preventDefault(); if (conversationId && text.trim()) void mutate(() => sendMessage(conversationId, { text: text.trim() })); }}>
-             {!windowOpen ? <p className="conversation-thread__window-note" role="status" aria-label="Fuera de la ventana de 24 horas"><Icon icon={Clock} aria-hidden="true" /> Fuera de la ventana de 24 horas · el envío no está disponible.</p> : null}
-             <div className="ai-agent-grammar__composer-row"><div className="ai-agent-grammar__composer-field">{!windowOpen ? <Icon icon={Lock} aria-hidden="true" className="ai-agent-grammar__composer-lock" /> : null}<Textarea label="Respuesta" rows={windowOpen ? undefined : 1} placeholder={windowOpen ? "Escribe un mensaje" : "Respuesta no disponible"} value={text} disabled={!windowOpen || busy} onChange={(e) => setText(e.target.value)} /></div>
+           {conversation?.state === "human" ? (windowOpen ? <form className="ai-agent-grammar__composer" aria-label="Responder a la conversación" onSubmit={(e) => { e.preventDefault(); if (conversationId && text.trim()) void mutate(() => sendMessage(conversationId, { text: text.trim() })); }}>
+             <div className="ai-agent-grammar__composer-row"><div className="ai-agent-grammar__composer-field"><Textarea label="Respuesta" placeholder="Escribe un mensaje" value={text} disabled={busy} onChange={(e) => setText(e.target.value)} /></div>
              <div className="conversation-thread__media-tools">
-               <input ref={inputRef} className="conversation-thread__file-input" type="file" aria-label="Adjuntar archivo" accept="image/*,video/*,audio/*,application/pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv" disabled={!windowOpen || busy} onChange={(event) => { setSelectedFile(event.target.files?.[0] ?? null); setCaption(""); event.currentTarget.value = ""; }} />
-               <Button className="conversation-thread__icon-button" variant="secondary" aria-label="Adjuntar archivo" title="Adjuntar archivo" disabled={!windowOpen || busy} onClick={() => inputRef.current?.click()}><Paperclip aria-hidden="true" /></Button>
-               {recording ? <><span role="timer" aria-label="Tiempo de grabación">{Math.floor(recordingSeconds / 60)}:{String(recordingSeconds % 60).padStart(2, "0")}</span><Button variant="secondary" aria-label="Cancelar grabación" disabled={busy} onClick={() => stopRecording(true)}>Cancelar</Button><Button aria-label="Detener y enviar audio" disabled={busy} onClick={() => stopRecording(false)}><Square aria-hidden="true" />Detener y enviar</Button></> : <Button className="conversation-thread__icon-button" variant="secondary" aria-label="Grabar audio" disabled={!windowOpen || busy || !supportedRecordingMime} title={!supportedRecordingMime ? "La grabación de audio no está disponible en este navegador." : "Grabar audio"} onClick={() => void startRecording()}><Mic aria-hidden="true" /></Button>}
+               <input ref={inputRef} className="conversation-thread__file-input" type="file" aria-label="Adjuntar archivo" accept="image/*,video/*,audio/*,application/pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv" disabled={busy} onChange={(event) => { setSelectedFile(event.target.files?.[0] ?? null); setCaption(""); event.currentTarget.value = ""; }} />
+               <Button className="conversation-thread__icon-button" variant="secondary" aria-label="Adjuntar archivo" title="Adjuntar archivo" disabled={busy} onClick={() => inputRef.current?.click()}><Paperclip aria-hidden="true" /></Button>
+               {recording ? <><span role="timer" aria-label="Tiempo de grabación">{Math.floor(recordingSeconds / 60)}:{String(recordingSeconds % 60).padStart(2, "0")}</span><Button variant="secondary" aria-label="Cancelar grabación" disabled={busy} onClick={() => stopRecording(true)}>Cancelar</Button><Button aria-label="Detener y enviar audio" disabled={busy} onClick={() => stopRecording(false)}><Square aria-hidden="true" />Detener y enviar</Button></> : <Button className="conversation-thread__icon-button" variant="secondary" aria-label="Grabar audio" disabled={busy || !supportedRecordingMime} title={!supportedRecordingMime ? "La grabación de audio no está disponible en este navegador." : "Grabar audio"} onClick={() => void startRecording()}><Mic aria-hidden="true" /></Button>}
                {!supportedRecordingMime ? <span className="conversation-thread__recording-help">La grabación de audio no está disponible en este navegador.</span> : null}
              </div>
-               <Button className="conversation-thread__icon-button" type="submit" aria-label="Enviar respuesta" title="Enviar respuesta" disabled={!windowOpen || busy || !text.trim()}><SendHorizonal aria-hidden="true" /></Button>
+               <Button className="conversation-thread__icon-button" type="submit" aria-label="Enviar respuesta" title="Enviar respuesta" disabled={busy || !text.trim()}><SendHorizonal aria-hidden="true" /></Button>
              </div>
-             {selectedFile ? <div className="conversation-thread__selected-file"><span>{selectedFile.name} · {(selectedFile.size / 1024).toFixed(1)} KB</span><Textarea label="Texto del archivo (opcional)" rows={2} value={caption} disabled={busy} onChange={(event) => setCaption(event.target.value)} /><Button disabled={!windowOpen || busy} onClick={() => sendSelectedFile(selectedFile, caption)}>Enviar archivo</Button></div> : null}
-                        </form> : <div className="ai-agent-grammar__composer ai-agent-grammar__composer--locked">
+             {selectedFile ? <div className="conversation-thread__selected-file"><span>{selectedFile.name} · {(selectedFile.size / 1024).toFixed(1)} KB</span><Textarea label="Texto del archivo (opcional)" rows={2} value={caption} disabled={busy} onChange={(event) => setCaption(event.target.value)} /><Button disabled={busy} onClick={() => sendSelectedFile(selectedFile, caption)}>Enviar archivo</Button></div> : null}
+           </form> : <div className="ai-agent-grammar__composer conversation-template-composer">
+             <p className="conversation-thread__window-note" role="status" aria-label="Fuera de la ventana de 24 horas"><Icon icon={Clock} aria-hidden="true" /> Fuera de la ventana de 24 horas · el envío libre no está disponible; envía una plantilla aprobada.</p>
+             <div className="conversation-template-composer__actions"><Button type="button" aria-label="Enviar plantilla" onClick={() => { setTemplateFeedback(null); setTemplatePickerOpen(true); }} disabled={busy}><Icon icon={SendHorizonal} aria-hidden="true" />Enviar plantilla</Button></div>
+           </div>) : <div className="ai-agent-grammar__composer ai-agent-grammar__composer--locked">
              <p className="conversation-thread__window-note" role="status" aria-label={lockedComposerReason}><Icon icon={Lock} aria-hidden="true" /> {lockedComposerReason}</p>
              <div className="ai-agent-grammar__composer-row"><div className="ai-agent-grammar__composer-field"><Icon icon={Lock} aria-hidden="true" className="ai-agent-grammar__composer-lock" /><Textarea label="Respuesta" rows={1} placeholder="Respuesta no disponible" value="" disabled onChange={() => {}} /></div><Button className="conversation-thread__icon-button" aria-label="Enviar respuesta" title="Enviar respuesta" disabled><SendHorizonal aria-hidden="true" /></Button></div>
            </div>}
+           {templateFeedback ? <p className="conversation-thread__template-feedback" role="status">{templateFeedback}</p> : null}
            {mutationError && <p role="alert">La entrega falló: {mutationError}</p>}
          </div> : null}
            </main>{conversation ? <>
@@ -384,5 +481,6 @@ export function ConversationThread({ conversationId, data: controlledData, state
              </div> : null}
            </> : null}</div>}
       {interactive && conversation && infoOpen ? <Dialog open onClose={() => setInfoOpen(false)} title="Información del chat" variant="sheet"><ConversationContext conversation={conversation} /></Dialog> : null}
+      {interactive && conversation && conversation.state === "human" && !windowOpen ? <TemplatePicker conversationId={conversation.id} open={templatePickerOpen} onClose={() => setTemplatePickerOpen(false)} onSent={(templateName) => { setTemplatePickerOpen(false); setTemplateFeedback(`Plantilla enviada: ${templateName}.`); onMutate?.(); refresh(); }} /> : null}
     </PageFrame>;
 }

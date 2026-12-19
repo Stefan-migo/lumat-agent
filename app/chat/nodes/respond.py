@@ -238,6 +238,24 @@ _SLOT_SOURCES = {
 }
 
 
+def _conversation_context(state: ConversationState) -> str:
+    """Prompt context: linked closed-thread history, summary and current transcript.
+
+    F6b/T4 adds the closed thread this conversation continues; F6b/T5 exposes
+    the conversation summary (handoff/operator period) when present. When both
+    are absent this is byte-identical to `conversation_transcript`.
+    """
+    parts: list[str] = []
+    previous_context = getattr(state, "previous_context", None)
+    if previous_context:
+        parts.append(previous_context)
+    summary = getattr(state, "summary", None)
+    if summary:
+        parts.append(f"Resumen del caso: {summary}")
+    parts.append(conversation_transcript(state.window))
+    return "\n\n".join(parts)
+
+
 def _slot_values(state: ConversationState, slots: set[str]) -> dict[str, str]:
     """Fill the template's declared slots from captured/booking (D8/D13)."""
     captured = state.captured or {}
@@ -1038,7 +1056,7 @@ def respond(state: ConversationState) -> dict:
         brief=state.cost_mode == "conservative",
         memory_context=state.memory_context,
         ficha=ficha,
-        conversation=conversation_transcript(state.window),
+        conversation=_conversation_context(state),
         booking=_booking_context(state.booking),
     )
     model_answer = answer

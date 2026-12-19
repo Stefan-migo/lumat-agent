@@ -523,6 +523,10 @@ def to_template_dict(template: NotificationTemplateVersion) -> dict:
 
 
 def to_notification_dict(operation: NotificationOperation) -> dict:
+    attempts = sorted(
+        operation.attempts_log,
+        key=lambda attempt: (attempt.attempt_number, attempt.id or 0),
+    )
     return {
         "id": operation.id,
         "recipient": operation.recipient,
@@ -537,7 +541,24 @@ def to_notification_dict(operation: NotificationOperation) -> dict:
         "delivered_at": _iso(operation.delivered_at),
         "provider_status": operation.provider_status,
         "provider_error": operation.provider_error,
-        "action": "retry" if operation.status in {"retryable", "failed", "permanently_failed"} else None,
+        "created_at": _iso(operation.created_at),
+        "content": operation.content,
+        "max_attempts": operation.max_attempts,
+        "provider_status_at": _iso(operation.provider_status_at),
+        "attempts_log": [
+            {
+                "attempt_number": attempt.attempt_number,
+                "status": attempt.status,
+                "error": attempt.error,
+                "external_id": attempt.external_id,
+                "provider_status": attempt.provider_status,
+                "provider_error": attempt.provider_error,
+                "provider_status_at": _iso(attempt.provider_status_at),
+                "created_at": _iso(attempt.created_at),
+            }
+            for attempt in attempts
+        ],
+        "action": "retry" if operation.status in {"retryable", "failed"} else None,
     }
 
 

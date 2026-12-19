@@ -128,6 +128,48 @@ export interface RegisteredLocalTemplate {
 }
 export interface RegisterLocalMetaTemplateResponse { ok: true; template: RegisteredLocalTemplate; }
 
+export type NotificationOperationChannel = 'whatsapp' | 'email' | 'push' | 'panel';
+export type NotificationOperationStatus = 'pending' | 'sending' | 'sent' | 'retryable' | 'failed' | 'permanently_failed' | 'cancelled';
+
+export interface NotificationOperationAttempt {
+  attempt_number: number;
+  status: string;
+  error: string | null;
+  external_id: string | null;
+  provider_status: string | null;
+  provider_error: string | null;
+  provider_status_at: string | null;
+  created_at: string | null;
+}
+
+/** Mirror of `to_notification_dict`: the operation's own state machine plus the
+ *  provider delivery axis (F4 S2) and its ordered attempt log (F5 S2). */
+export interface NotificationOperation {
+  id: number;
+  recipient: string;
+  channel: string;
+  source_entity: string;
+  source_id: string;
+  status: string;
+  attempts: number;
+  error: string | null;
+  next_attempt_at: string | null;
+  last_attempt_at: string | null;
+  delivered_at: string | null;
+  provider_status: string | null;
+  provider_error: string | null;
+  action: 'retry' | null;
+  created_at: string | null;
+  content: string;
+  max_attempts: number;
+  provider_status_at: string | null;
+  attempts_log: NotificationOperationAttempt[];
+}
+
+export interface NotificationOperationsResponse { operations: NotificationOperation[]; }
+export interface NotificationOperationResponse { ok: true; operation: NotificationOperation; }
+export interface SendTestNotificationRequest { channel: 'whatsapp' | 'email'; recipient: string; message: string; }
+
 export interface LoginResponse {
   ok: true;
   id: number;
@@ -487,6 +529,22 @@ export interface ConversationThread {
   conversation: Conversation;
   messages: Message[];
   messages_total: number;
+}
+
+/** One approved WhatsApp template the operator may send from a conversation.
+ *  Mirrors `GET /panel/api/conversations/{id}/templates` (F6a): `content` is
+ *  the local registry copy with `{param}` placeholders. */
+export interface ConversationTemplate {
+  event: string;
+  name: string;
+  language: string;
+  parameters: string[];
+  content: string;
+}
+
+export interface ConversationTemplatesResponse {
+  ok: true;
+  templates: ConversationTemplate[];
 }
 
 export interface UserRef {

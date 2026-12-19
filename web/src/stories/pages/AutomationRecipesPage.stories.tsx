@@ -1,7 +1,7 @@
 import type { Meta, StoryObj } from '@storybook/react';
 import { ApiError } from '../../api';
 import { AutomationRecipesPage } from '../../components/pages/AutomationRecipesPage';
-import type { AutomationInstallation, AutomationRecipe, MetaTemplateEntry, MetaTemplatesResponse } from '../../types';
+import type { AutomationInstallation, AutomationRecipe, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationAttempt } from '../../types';
 
 const descriptions = [
   'Envía un mensaje automático al confirmar una reserva.',
@@ -80,6 +80,116 @@ const syncedTemplates: MetaTemplatesResponse = {
     metaTemplate({ id: 7, name: 'hello_world', language: 'en_US', category: 'MARKETING', meta_template_id: '999', event: null, setting_key: null, consumer: null, parameters: [], renderer: false, extra: true, variable_count: 0 }),
   ],
 };
+const notificationAttempt = (overrides: Partial<NotificationOperationAttempt> = {}): NotificationOperationAttempt => ({
+  attempt_number: 1,
+  status: 'sent',
+  error: null,
+  external_id: 'wamid.HBgLNTY5MTIzNDU2NzgVAgARGBI5QTdFQjM0QzEyMzQ1',
+  provider_status: 'delivered',
+  provider_error: null,
+  provider_status_at: '2026-12-18T10:00:05Z',
+  created_at: '2026-12-18T10:00:00Z',
+  ...overrides,
+});
+const notificationOperation = (overrides: Partial<NotificationOperation> = {}): NotificationOperation => ({
+  id: 1,
+  recipient: '+56912345678',
+  channel: 'whatsapp',
+  source_entity: 'test',
+  source_id: 'test',
+  status: 'sent',
+  attempts: 1,
+  error: null,
+  next_attempt_at: '2026-12-18T10:00:00Z',
+  last_attempt_at: '2026-12-18T10:00:00Z',
+  delivered_at: '2026-12-18T10:00:05Z',
+  provider_status: 'delivered',
+  provider_error: null,
+  action: null,
+  created_at: '2026-12-18T10:00:00Z',
+  content: 'Prueba de notificación desde el panel',
+  max_attempts: 3,
+  provider_status_at: '2026-12-18T10:00:05Z',
+  attempts_log: [notificationAttempt()],
+  ...overrides,
+});
+const operations: NotificationOperation[] = [
+  notificationOperation(),
+  notificationOperation({
+    id: 2,
+    recipient: 'ops@lumat.cl',
+    channel: 'email',
+    source_entity: 'appointment',
+    source_id: '77',
+    status: 'retryable',
+    attempts: 2,
+    error: 'smtp timeout',
+    delivered_at: null,
+    provider_status: 'failed',
+    provider_error: 'Meta rechazó el mensaje fuera de la ventana de 24 horas',
+    action: 'retry',
+    created_at: '2026-12-18T09:40:00Z',
+    attempts_log: [
+      notificationAttempt({ status: 'failed', external_id: null, provider_status: 'failed', provider_error: 'Meta rechazó el mensaje fuera de la ventana de 24 horas', error: 'smtp timeout', created_at: '2026-12-18T09:40:00Z' }),
+      notificationAttempt({ attempt_number: 2, status: 'failed', external_id: null, provider_status: null, provider_error: null, error: 'smtp timeout', created_at: '2026-12-18T09:45:00Z' }),
+    ],
+  }),
+  notificationOperation({
+    id: 3,
+    recipient: 'admin@lumat.cl',
+    channel: 'panel',
+    source_entity: 'notification_failure',
+    source_id: '9',
+    status: 'permanently_failed',
+    attempts: 3,
+    error: 'no destination for panel user',
+    delivered_at: null,
+    provider_status: null,
+    provider_error: null,
+    provider_status_at: null,
+    action: null,
+    created_at: '2026-12-17T18:10:00Z',
+    attempts_log: [],
+  }),
+  notificationOperation({
+    id: 4,
+    recipient: '+56987654321',
+    channel: 'push',
+    source_entity: 'case',
+    source_id: '310',
+    status: 'pending',
+    attempts: 0,
+    error: null,
+    delivered_at: null,
+    provider_status: null,
+    provider_error: null,
+    provider_status_at: null,
+    action: null,
+    created_at: '2026-12-17T17:00:00Z',
+    attempts_log: [],
+  }),
+  notificationOperation({
+    id: 5,
+    recipient: '+56900000000',
+    channel: 'whatsapp',
+    source_entity: 'visit_actions',
+    source_id: '3',
+    status: 'cancelled',
+    attempts: 0,
+    error: null,
+    delivered_at: null,
+    provider_status: null,
+    provider_error: null,
+    provider_status_at: null,
+    action: null,
+    created_at: '2026-12-17T16:30:00Z',
+    attempts_log: [],
+  }),
+];
+const loadOperations = async () => ({ operations });
+const loadEmptyOperations = async () => ({ operations: [] });
+const loadForbiddenOperations = async (): Promise<{ operations: NotificationOperation[] }> => { throw new ApiError(403, 'Forbidden'); };
+
 const emptyTemplates: MetaTemplatesResponse = { templates: [], last_synced_at: null };
 const staleTemplates: MetaTemplatesResponse = { ...syncedTemplates, last_synced_at: '2020-01-01T12:00:00Z' };
 const loadRecipes = async () => ({ recipes });
@@ -119,4 +229,13 @@ export const TemplatesForbidden: Story = {
 };
 export const TemplatesError: Story = {
   args: { initialTab: 'templates', loadRecipes, loadInstallations, loadMetaTemplates: loadBrokenTemplates },
+};
+export const Operations: Story = {
+  args: { initialTab: 'operations', loadRecipes, loadInstallations, loadMetaTemplates: loadSyncedTemplates, loadNotificationOperations: loadOperations },
+};
+export const OperationsEmpty: Story = {
+  args: { initialTab: 'operations', loadRecipes, loadInstallations, loadMetaTemplates: loadSyncedTemplates, loadNotificationOperations: loadEmptyOperations },
+};
+export const OperationsDenied: Story = {
+  args: { initialTab: 'operations', loadRecipes, loadInstallations, loadMetaTemplates: loadSyncedTemplates, loadNotificationOperations: loadForbiddenOperations },
 };

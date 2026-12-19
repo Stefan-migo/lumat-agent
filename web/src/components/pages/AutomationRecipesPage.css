@@ -388,13 +388,129 @@
   text-align: left;
 }
 
+.automation-recipes__operation-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.automation-recipes__operations .empty-state {
+  margin: 0 var(--space-6) var(--space-4);
+}
+
+.automation-recipes__operations-table {
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+}
+
+.automation-recipes__operations-table .table th,
+.automation-recipes__operations-table .table td {
+  vertical-align: top;
+}
+
+.automation-recipes__operation-recipient {
+  color: var(--text);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.automation-recipes__operation-provider {
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+
+.automation-recipes__operation-provider-error {
+  color: var(--danger);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.automation-recipes__operation-actions {
+  display: grid;
+  justify-items: end;
+  gap: var(--space-2);
+}
+
+.automation-recipes__operation-cards {
+  padding: var(--space-4);
+}
+
+.automation-recipes__operation-card {
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-3);
+}
+
+.automation-recipes__operation-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.automation-recipes__operation-card .automation-recipes__operation-actions {
+  justify-items: start;
+}
+
+.automation-recipes__operation-card .automation-recipes__template-action-error {
+  max-width: none;
+  text-align: left;
+}
+
+.automation-recipes__attempt-list {
+  display: grid;
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.automation-recipes__attempt {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+}
+
+.automation-recipes__attempt-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.automation-recipes__attempt-title {
+  color: var(--text);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+
+.automation-recipes__message-field {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.automation-recipes__message-counter {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
 @media (max-width: 48rem) {
   .automation-recipes__templates-header,
   .automation-recipes__templates-alert {
     padding-inline: var(--space-4);
   }
 
-  .automation-recipes__templates .empty-state {
+  .automation-recipes__templates .empty-state,
+  .automation-recipes__operations .empty-state {
     margin-inline: var(--space-4);
   }
 

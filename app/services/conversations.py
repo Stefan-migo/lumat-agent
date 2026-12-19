@@ -16,11 +16,14 @@ from sqlalchemy.orm import Session
 
 from app.chat.state import set_conversation_state
 from app.config import get_settings
-from app.models import AuditLog, Conversation, ConversationEvent, ConversationState, Customer, DeliveryStatus, Message, MessageDirection, MessageStatus, MessageType, User
+from app.models import AuditLog, Conversation, ConversationEvent, ConversationState, Customer, DeliveryStatus, Message, MessageDirection, MessageStatus, MessageType, NotificationTemplateVersion, User
 from app.services.audit import record_audit
 from app.services.commitments import record_from_message
 from app.services.audio_format import AUDIO_SUFFIXES, normalize_audio
-from app.services.send import deliver_message
+from app.services.meta_templates import META_TEMPLATE_CATALOG, MetaTemplateBinding
+from app.services.send import deliver_message, deliver_template_message
+from app.services.settings import get_setting
+from app.services.templates import MissingTemplateVariable, TemplatePolicyError, render_content
 from app.webhook.ingest import _safe_filename
 
 logger = logging.getLogger(__name__)
@@ -28,6 +31,7 @@ logger = logging.getLogger(__name__)
 # The Meta reply window the panel already enforces for operator sends/retries: a
 # conversation can only be answered within 24 hours of the customer's latest inbound.
 ASSISTANT_REPLY_WINDOW = timedelta(hours=24)
+TEMPLATE_LANGUAGE = "es"
 
 
 def _to_conversation_dict(conversation: Conversation) -> dict:
@@ -475,6 +479,239 @@ def reply_eligibility_detail(session: Session, conversation: Conversation, *, no
     if inbound is None or inbound.created_at is None:
         return reply_window_rejection(None, now=now)
     return reply_window_rejection(inbound.created_at, now=now)
+
+
+def _operator_template_binding(event: str) -> MetaTemplateBinding | None:
+    """The sendable catalog binding for one local template event, if any."""
+    for binding in META_TEMPLATE_CATALOG.values():
+        if binding.renderer and binding.event == event:
+            return binding
+    return None
+
+
+def _latest_local_template(session: Session, event: str) -> NotificationTemplateVersion | None:
+    return session.scalar(
+        select(NotificationTemplateVersion)
+        .where(
+            NotificationTemplateVersion.event == event,
+            NotificationTemplateVersion.channel == "whatsapp",
+            NotificationTemplateVersion.locale == TEMPLATE_LANGUAGE,
+        )
+        .order_by(
+            NotificationTemplateVersion.version.desc(),
+            NotificationTemplateVersion.id.desc(),
+        )
+        .limit(1)
+    )
+
+
+def _template_effective_name(session: Session, binding: MetaTemplateBinding) -> str:
+    if binding.setting_key:
+        return get_setting(session, binding.setting_key, default=binding.meta_name)
+    return binding.meta_name
+
+
+def validate_template_variables(binding: MetaTemplateBinding, variables: dict) -> list[str]:
+    """Validate operator variables and return them in positional Meta order."""
+    allowed = set(binding.parameters)
+    unknown = sorted(set(variables) - allowed)
+    if unknown:
+        raise ConversationValidationError(f"unknown template variable: {unknown[0]}")
+    params: list[str] = []
+    for name in binding.parameters:
+        value = variables.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise ConversationValidationError(f"missing template variable: {name}")
+        params.append(value)
+    return params
+
+
+def list_operator_templates(session: Session) -> list[dict]:
+    """Approved local WhatsApp templates the operator can send, in catalog order."""
+    templates: list[dict] = []
+    for binding in META_TEMPLATE_CATALOG.values():
+        if not binding.renderer or binding.event is None:
+            continue
+        template = _latest_local_template(session, binding.event)
+        if template is None or not template.approved:
+            continue
+        templates.append(
+            {
+                "event": binding.event,
+                "name": _template_effective_name(session, binding),
+                "language": TEMPLATE_LANGUAGE,
+                "parameters": list(binding.parameters),
+                "content": template.content,
+            }
+        )
+    return templates
+
+
+def send_operator_template(
+    session: Session,
+    conversation_id: int,
+    actor: User,
+    event: str,
+    variables: dict,
+    request_id: str,
+    *,
+    commit: bool = True,
+) -> Message:
+    """Persist and deliver one operator-approved WhatsApp template message.
+
+    Templates are the business-initiated path that reopens the conversation, so
+    eligibility checks the human state but never the 24 h WhatsApp window.
+    """
+    variables = dict(variables or {})
+    conversation = _lock_conversation(session, conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    payload = {"template": {"event": event, "variables": variables}}
+    existing = session.scalar(
+        select(Message).where(
+            Message.request_id == request_id,
+            Message.direction == MessageDirection.OUTBOUND,
+        )
+    )
+    if existing is not None:
+        existing_payload = existing.payload if isinstance(existing.payload, dict) else {}
+        existing_template = existing_payload.get("template")
+        if not isinstance(existing_template, dict):
+            existing_template = {}
+        if (
+            existing.conversation_id != conversation_id
+            or existing_template.get("event") != event
+            or existing_template.get("variables") != variables
+        ):
+            _reject(
+                session,
+                conversation,
+                actor,
+                "message.send_rejected",
+                request_id,
+                "request_id already used for another message",
+                payload,
+                409,
+                commit=commit,
+            )
+        if existing.delivery_status == DeliveryStatus.SENT:
+            return existing
+        if existing.delivery_status in (DeliveryStatus.PENDING, DeliveryStatus.SENDING):
+            raise HTTPException(status_code=409, detail="message delivery in progress")
+        raise HTTPException(status_code=502, detail="message delivery failed")
+    if conversation.state != ConversationState.HUMAN:
+        _reject(
+            session,
+            conversation,
+            actor,
+            "message.send_rejected",
+            request_id,
+            "operator messages require human conversation",
+            payload,
+            422,
+            commit=commit,
+        )
+    binding = _operator_template_binding(event)
+    if binding is None:
+        _reject(
+            session,
+            conversation,
+            actor,
+            "message.send_rejected",
+            request_id,
+            "unknown template",
+            payload,
+            422,
+            commit=commit,
+        )
+    from app.services import notifications
+
+    try:
+        template = notifications._require_approved_whatsapp_template(session, event)
+    except TemplatePolicyError as exc:
+        _reject(
+            session,
+            conversation,
+            actor,
+            "message.send_rejected",
+            request_id,
+            str(exc),
+            payload,
+            422,
+            commit=commit,
+        )
+    template_name = _template_effective_name(session, binding)
+    try:
+        params = validate_template_variables(binding, variables)
+        rendered = render_content(template.content, variables)
+    except ConversationValidationError as exc:
+        _reject(
+            session,
+            conversation,
+            actor,
+            "message.send_rejected",
+            request_id,
+            exc.detail,
+            payload,
+            422,
+            commit=commit,
+        )
+    except MissingTemplateVariable as exc:
+        _reject(
+            session,
+            conversation,
+            actor,
+            "message.send_rejected",
+            request_id,
+            str(exc),
+            payload,
+            422,
+            commit=commit,
+        )
+    message_payload = {
+        "template": {
+            "event": event,
+            "name": template_name,
+            "language": TEMPLATE_LANGUAGE,
+            "variables": variables,
+        }
+    }
+    message = Message(
+        conversation_id=conversation_id,
+        author_id=actor.id,
+        request_id=request_id,
+        direction=MessageDirection.OUTBOUND,
+        msg_type=MessageType.TEXT,
+        text=rendered,
+        status=MessageStatus.PROCESSED,
+        delivery_status=DeliveryStatus.PENDING,
+        payload=message_payload,
+    )
+    session.add(message)
+    session.flush()
+    conversation.last_message_at = datetime.now(timezone.utc)
+    record_audit(
+        session,
+        actor=actor.username,
+        action="message.send_requested",
+        entity="message",
+        entity_id=str(message.id),
+        after={
+            "request_id": request_id,
+            "conversation_id": conversation_id,
+            **message_payload,
+        },
+    )
+    if not commit:
+        session.flush()
+        return message
+    session.commit()
+    return deliver_template_message(
+        message.id,
+        phone=conversation.wa_phone,
+        params=params,
+        template_name=template_name,
+    )
 
 
 @dataclass(frozen=True)
