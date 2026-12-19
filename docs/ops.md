@@ -864,6 +864,217 @@ unchanged; only a fresh customer inbound reopens the 24 h window.
   transitions never change the derived window, and window expiry/reopening
   never changes state.
 
+### 2.8.10 Pase a producción de Automatizaciones (F0–F6)
+
+Checklist ejecutable por el owner para llevar F0–F6 a producción. **Nada de lo
+que sigue se ha ejecutado:** al escribir esta sección no se creó ningún tag, no
+se hizo push/PR/merge, no se desplegó, no se aplicó ninguna migración real, no se
+tocó crontab y no se ejecutó ninguna acción en Meta. Cada bloque que toca el VPS,
+Meta o el panel requiere **autorización explícita del owner**; lo observado se
+registra después en §2.9. Las mecánicas generales son las de §2.1 (deploy),
+§2.1.2 (smoke del panel), §2.2 (rollback) y §2.6 (settings); acá van solo los
+pasos propios de Automatizaciones. El contrato de cada superficie está en
+§2.8.6–§2.8.9.
+
+**Prerrequisitos (antes de tocar el VPS).**
+
+- [ ] **Autorización del owner** para tag, push/PR/merge, deploy, crons y las
+      acciones en Meta (crear/aprobar plantillas).
+- [ ] **Env `META_WABA_ID` y `META_TEMPLATES_ACCESS_TOKEN`** (read-only, nunca en
+      el repo ni en el chat; §1.2). Ya están cargadas en `/opt/lumat/infra/.env`
+      (F3), pero **hueco observado en el compose**: ni `infra/docker-compose.yml`
+      ni `infra/docker-compose.prod.yml` las reenvían al contenedor `api` (hoy el
+      `environment:` de `api` pasa `META_ACCESS_TOKEN` y `META_PHONE_NUMBER_ID`,
+      no estas dos). Sin el reenvío la tab «Plantillas» responde `503` con
+      `META_WABA_ID and META_TEMPLATES_ACCESS_TOKEN are required to read Meta
+      templates`. Prerrequisito a resolver antes del deploy: agregar ambos nombres
+      al `environment:` de `api` en `infra/docker-compose.yml` (los dos compose se
+      combinan; el override prod hereda) y recrear solo `api`:
+      ```bash
+      cd /opt/lumat && GIT_SHA=$(git rev-parse --short HEAD) docker compose --project-name lumat \
+        -f infra/docker-compose.yml -f infra/docker-compose.prod.yml up -d api
+      docker exec lumat-api-1 sh -lc 'printenv | cut -d= -f1 | grep -E "META_WABA_ID|META_TEMPLATES_ACCESS_TOKEN"'
+      # esperado: los dos nombres, ningún valor
+      ```
+- [ ] **Settings `notify.*`** (defaults en `app/services/settings.py`
+      `SETTINGS_DEFAULTS`; `db/seed.sh` inserta solo las claves ausentes y no pisa
+      las existentes): `notify.owner_email` (`emergencias@lumat.cl`),
+      `notify.owner_whatsapp` (**vacío por defecto** — el aviso de emergencia por
+      WhatsApp no tiene destinatario hasta que el owner lo fije), y los nombres Meta
+      de cada plantilla (`notify.reminder_template_name`,
+      `notify.confirmation_template_name`, `notify.cancellation_template_name`,
+      `notify.no_show_template_name`, `notify.review_request_template_name`,
+      `notify.maintenance_template_name`, `notify.followup_template_name`,
+      `notify.followup_no_show_template_name`,
+      `notify.case_new_request_template_name`, `notify.en_route_template_name`,
+      `notify.arrived_template_name`), cuyos defaults coinciden con los nombres
+      aprobados en Meta; solo se cambian si una plantilla se crea con otro nombre.
+- [ ] **`notify.smtp_*` + secreto `smtp_password`.** El correo de
+      `notify.send_email` lee la configuración de la tabla `settings`
+      (`notify.smtp_host`, `notify.smtp_port`, `notify.smtp_from`,
+      `notify.smtp_user`, `notify.smtp_tls`) y la contraseña del `PanelSecret`
+      cifrado `smtp_password` (`app/services/smtp.py`) — **no** de las variables
+      `SMTP_*` del compose. Se configura desde el panel (Configuración → Correo; la
+      contraseña es una ruta write-only). En producción ya rige el relay Resend
+      (§3, 2026-10-30): `smtp.resend.com`, puerto `587`, `starttls`, usuario
+      `resend`, `from=notificaciones@lumat.cl`, API key en el secreto. Verificar sin
+      exponer nada:
+      ```bash
+      docker exec lumat-db-1 psql -U lumat -d lumat -Atc \
+        "SELECT key, value FROM settings WHERE key LIKE 'notify.smtp%' ORDER BY key;"
+      docker exec lumat-db-1 psql -U lumat -d lumat -Atc \
+        "SELECT key, length(ciphertext) > 0 FROM panel_secrets WHERE key='smtp_password';"
+      ```
+- [ ] **Plantillas Meta aprobadas** (`docs/meta-templates.md`, matriz verificada
+      contra Meta el 2026-12-17): las 11 existentes están `APPROVED`, idioma `es`.
+      `case_new_request` y `emergency_alert` **siguen pendientes: no existen en el
+      WABA** y las crea el owner en Meta con el texto y las variables exactas de
+      `docs/meta-templates.md`. Hasta entonces `case_new_request` falla cerrado
+      (`TemplatePolicyError`, sin fallback free-form) y `emergency_alert` cae a
+      email. Cuando Meta apruebe: panel → Automatizaciones → «Plantillas» →
+      **«Actualizar estado»** (`POST /panel/api/meta-templates/sync`, audita
+      `meta_templates.synced`) y, por cada fila aprobada, **«Registrar local»**
+      (`POST /panel/api/meta-templates/{name}/register-local`, publica la fila
+      `NotificationTemplateVersion` con `approved: true`). Nunca registrar local
+      antes de la aprobación real de Meta.
+- [ ] **Pendientes F4-Resend (fuera de este pase, no bloquean).**
+      `odd/tasks/automatizaciones-entrega.md` S6/L11 y
+      `odd/tasks/automatizaciones-panel.md` L8/L11 dejaron el canal email en
+      `smtplib` y esperan insumos del owner: decisión Resend SMTP vs API HTTP, logs
+      de Resend de `emergencias@lumat.cl` y verificación de buzón/dominio. El envío
+      de prueba de email de este rollout sale por el SMTP configurado (Resend SMTP)
+      y no depende de esa evaluación.
+- [ ] **Automatizaciones es opt-in.** El código despliega el catálogo de recetas,
+      no una activación: las recetas se instalan en la tab «Instaladas», y
+      `followup.idle_enabled` (default `false`) y `transcription.enabled` (default
+      `false`) siguen apagados hasta que el owner los encienda (§2.6).
+
+**Migraciones 084/085/086.** Se aplican solas en el arranque de `api` (la cadena
+`command` del compose corre `db/migrate.sh` antes de `uvicorn`; idempotente por
+`schema_migrations`) y se pueden re-ejecutar a mano (§2.1). Las tres son aditivas
+y ninguna se revierte en producción (§2.2).
+
+| Archivo | Qué agrega | Rollback SQL (del propio archivo) |
+| --- | --- | --- |
+| `084_meta_templates.sql` | tabla `meta_templates` (snapshot read-only de Meta, re-construible; grants SELECT/INSERT/UPDATE/**DELETE** a `app` porque el sync borra las ausentes) | `DROP TABLE meta_templates;` |
+| `085_notification_provider_status.sql` | columnas nullable `provider_status`, `provider_error`, `provider_status_at` en `notification_operations` y `notification_attempts`, más el índice parcial `idx_notification_attempts_external_id` sobre `external_id` | `DROP INDEX idx_notification_attempts_external_id;` y `DROP COLUMN` de las tres columnas en ambas tablas |
+| `086_conversation_previous.sql` | columna nullable `conversations.previous_conversation_id` FK a `conversations(id)` (enlace al hilo cerrado que continúa) | `ALTER TABLE conversations DROP COLUMN previous_conversation_id;` |
+
+```bash
+# 1. El arranque de api las aplica; reejecutar prueba la idempotencia (§2.1):
+cd /opt/lumat && GIT_SHA=$(git rev-parse --short HEAD) \
+  docker compose --project-name lumat -f infra/docker-compose.yml -f infra/docker-compose.prod.yml \
+  exec -T api sh -c 'DATABASE_URL=postgresql://lumat:$POSTGRES_PASSWORD@db:5432/lumat db/migrate.sh' </dev/null
+# esperado: skip 084/085/086 (already applied) y "migrations up to date"
+# 2. Verificar el registro y la forma por efecto:
+docker exec lumat-db-1 psql -U lumat -d lumat -Atc \
+  "SELECT max(version) FROM schema_migrations;"
+docker exec lumat-db-1 psql -U lumat -d lumat -Atc \
+  "SELECT to_regclass('public.meta_templates') IS NOT NULL;"
+docker exec lumat-db-1 psql -U lumat -d lumat -Atc \
+  "SELECT count(*) FROM information_schema.columns WHERE table_name IN ('notification_operations','notification_attempts') AND column_name IN ('provider_status','provider_error','provider_status_at');"
+docker exec lumat-db-1 psql -U lumat -d lumat -Atc \
+  "SELECT count(*) FROM information_schema.columns WHERE table_name='conversations' AND column_name='previous_conversation_id';"
+# esperado: 086_conversation_previous | t | 6 | 1
+```
+
+- [ ] `max(version)` = `086_conversation_previous` y las formas nuevas presentes.
+- [ ] `db/seed.sh` (§2.1) inserta solo las claves `notify.*` ausentes y no pisa el
+      SMTP ya configurado.
+
+**Deploy por tag.** Los pasos son los de §2.1 — tag anotado sobre el commit cuyo
+`pyproject.toml` lleva la versión, `GIT_SHA` en todo `docker compose`, `up -d
+--build`, comparación del image id de `nginx` con `lumat-nginx:prod`, `nginx -t`
+dentro del contenedor nuevo y dump previo — y el smoke general es §2.1.2. Propio
+de esta release:
+
+- [ ] Tag y commit anotados en §2.9 antes de desplegar; referencias de rollback
+      guardadas (`lumat-api:rollback-<tag>` y el image id de `nginx`; §3,
+      2026-12-04: no confiar en un id suelto de `lumat-api:prod`).
+- [ ] Si el reenvío de env del prerrequisito se aplicó en el mismo cambio, el
+      `api` recreado lleva el `environment:` nuevo; confirmarlo con el `printenv`
+      de arriba.
+
+**Crons.** Bajo `deploy`, append-only; nunca `docker compose … exec` en cron
+(§2.8.1) ni reemplazar el crontab a mano (§2.8.2):
+
+```bash
+# sweep + worker + transcribe, idempotente (no duplica; preserva el resto):
+sudo -u deploy /opt/lumat/infra/cron/install-lumat-crons.sh
+crontab -l
+# followup va aparte (§2.8.5) y es decisión del owner:
+( crontab -l 2>/dev/null; echo '*/5 * * * * /usr/bin/docker exec lumat-api-1 python -m app.ops.followup >> /home/deploy/lumat-followup.log 2>&1' ) | crontab -
+```
+
+- [ ] `crontab -l` muestra `sweep`, `worker` y `transcribe`; una segunda corrida
+      del script dice `no changes`.
+- [ ] `followup` solo se instala si el owner lo quiere: con
+      `followup.idle_enabled=false` detecta y escribe `conversation_events`, pero no
+      manda nada (§2.8.5).
+
+**Smoke post-deploy.** Sobre `https://panel.lumat.cl` con la cuenta del panel
+(admin donde se indica) y los logs del host:
+
+- [ ] **Automatizaciones → «Catálogo» (recetas)** carga las 11 recetas vigentes
+      (sin `appointment_rescheduled`, retirada en F3).
+- [ ] **«Instaladas»**: lista y detalle operativos; instalar/desinstalar sigue
+      funcionando.
+- [ ] **«Plantillas»**: con el env ya reenviado, «Actualizar estado» pinta las 11
+      `APPROVED` y las dos faltantes esperadas (`case_new_request`,
+      `emergency_alert`) y audita `meta_templates.synced`; «Registrar local» sobre
+      una aprobada publica la fila local (idempotente).
+- [ ] **«Envíos» (admin)**: historial con estado propio,
+      `provider_status`/`provider_error`, `Ver intentos` y `Reintentar`
+      (`retryable`/`failed`).
+- [ ] **Envío de prueba admin** (§2.8.7): «Enviar prueba» de email → operación
+      `test` visible en la tab, `status=sent`, auditorías
+      `notification.test_send_requested` y `notification.operation_sent`; un fallo
+      del proveedor queda honesto (`retryable`/`permanently_failed`) en la respuesta
+      200, no un `500`. WhatsApp libre solo entrega dentro de la ventana de 24 h.
+- [ ] **Heartbeats de worker y sweep** (tabla `ops_heartbeats`, migración 082):
+      ```bash
+      # en el panel admin: GET /panel/api/ops/health  (worker/sweep, stale, counts)
+      docker exec lumat-db-1 psql -U lumat -d lumat -c \
+        "SELECT process, last_ok_at, last_error, last_detail FROM ops_heartbeats ORDER BY process;"
+      tail -n 5 /home/deploy/lumat-sweep.log /home/deploy/lumat-worker.log
+      ```
+      Esperado: `worker` y `sweep` con `last_ok_at` fresco (< 900 s, el umbral por
+      defecto), `stale: false`, `Delivered N notification operation(s)` y
+      `worker cycle: processed=… pending=… failed=… leased=…`.
+- [ ] **Auditorías del camino** (`audit_log.action`):
+      ```bash
+      docker exec lumat-db-1 psql -U lumat -d lumat -c \
+        "SELECT action, count(*) FROM audit_log WHERE created_at > now() - interval '1 hour' AND action IN ('automation.evaluated','automation.skipped','notification.operation_sent','notification.attempt_failed','notification.exhausted','notification.provider_status','meta_templates.synced') GROUP BY 1 ORDER BY 1;"
+      ```
+- [ ] **Callback de estado de proveedor** (§2.8.6): tras un envío real, el callback
+      de Meta actualiza `provider_status`/`provider_status_at` en
+      `notification_attempts` y `notification_operations`, audita
+      `notification.provider_status` solo en transiciones aceptadas y **no**
+      reescribe `notification_operations.status`; un duplicado o un tardío no cambia
+      nada.
+- [ ] **F6a/F6b** (§2.8.8, §2.8.9): un operador envía una plantilla aprobada fuera de
+      la ventana de 24 h y un inbound posterior la reabre; una inactividad ≥24 h
+      reinicia el flujo conservando datos e historial.
+
+**Rollback.** Tag anterior + restart de compose (§2.2). Es rollback **solo de
+código**: las migraciones `084`/`085`/`086` ya aplicadas **no se revierten** — son
+aditivas (tabla cache, columnas nullable, índice parcial) y el código anterior no
+las lee, así que la versión previa convive con ellas. No correr el SQL de rollback
+de la tabla salvo decisión explícita del owner y con dump previo. El
+`environment:` nuevo del compose es inocuo para el código previo (variables
+ignoradas) y puede quedarse. Registrar el incidente en §3.
+
+**Evidencia a registrar en §2.9.** Una fila con: tag y commit; operador y
+autorización; `/health` con versión y commit; `max(schema_migrations.version)` =
+`086_conversation_previous` y el re-run idempotente de `db/migrate.sh`; salida de
+`db/seed.sh`; resultado de la tab «Plantillas» (cuántas `APPROVED`, si se
+registraron local); id y estado de la operación de envío de prueba;
+`last_ok_at` de `worker`/`sweep` y líneas de log; auditorías observadas; estado
+del callback de proveedor; resultado del smoke §2.1.2; tag de rollback y
+referencias de imagen; y qué quedó **no ejecutado** (p. ej.
+`case_new_request`/`emergency_alert` en Meta, `monitor.sh` como `deploy`, los
+ítems autenticados del browser).
+
 ### 2.9 Release record
 
 One row per deploy; it is the evidence that the tagged release is in production.
