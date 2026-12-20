@@ -1,0 +1,31 @@
+# Backlog de producción — Automatizaciones (separado de F8)
+
+- **Fecha**: 2026-12-20
+- **Origen**: F8 `odd/tasks/automatizaciones-f8.md` S20 y `docs/ops.md` §2.8.10.
+- **Estado**: **no ejecutado**. Este documento es sólo el backlog separado de producción; ninguna de estas acciones se corrió durante F0–F8 local. Requiere autorización explícita del owner antes de ejecutar cualquier ítem.
+- **Runbook base**: `docs/ops.md` §2.8.10 (checklist del pase a producción F0–F6, actualmente sin ejecutar).
+- **Últimos arreglos locales ya mergeados en `main`**: #992 (`238eea58f`) reenvía `META_WABA_ID`/`META_TEMPLATES_ACCESS_TOKEN` al servicio `api` y usa `sin nombre` como fallback de nombre de cliente en plantillas; #993 L8 (`d05bf2782`) y #994 (`9ce529de9`) no son de Automatizaciones.
+
+## Checklist exclusivo de producción
+
+- [ ] **Deploy por tag**: definir y crear el tag de release, construir imágenes por el proyecto compose de producción, desplegar y verificar `/health`/versión/commit. Sin ejecutar desde F8.
+- [ ] **Migraciones 084/085/086**: aplicar en producción las migraciones de templates Meta (`084`), estado de proveedor (`085`) y vínculo de conversación previa (`086`) con el procedimiento y rollback documentados en §2.8.10; verificar `schema_migrations`, grants y columnas por efecto.
+- [ ] **Configuración y verificación de crons**: instalar/verificar los crons de `sweep`, `worker`, `transcribe` y `followup` según el runbook y comprobar ejecución/heartbeats sin tocar el crontab durante F8.
+- [ ] **Aprobación y registro de `case_new_request` y `emergency_alert`**: crear/aprobar en Meta las plantillas pendientes y registrarlas localmente; hasta entonces esos flujos fallan cerrados. Decidir también recategorización opcional de `appointment_reminder_24h`/`appointment_cancellation` y confirmar el borrado de `hello_world`.
+- [ ] **Configuración de `notify.*` y SMTP**: revisar destinatarios/configuración de notificaciones, credenciales SMTP y verificación de envío real según el runbook, sin usar secretos en el chat ni commitearlos.
+- [ ] **Decisión de Resend SMTP vs API HTTP**: el owner debe elegir el transporte de email definitivo y registrar la decisión; F8 no cambió el proveedor de email.
+- [ ] **Verificación de buzón y dominio**: comprobar dominio remitente, buzón y logs de entrega del proveedor elegido.
+- [ ] **Smoke tests reales**: ejecutar el smoke post-deploy del runbook (panel Automatizaciones: Recetas/Instaladas/Plantillas/Envíos, envío de prueba con allowlist configurada, heartbeats/worker, callbacks Meta y flujos F6) con autorización y ventana de producción.
+- [ ] **Rollback**: dejar preparado y probado el rollback del tag/migraciones/plantillas según §2.8.10 antes de habilitar tráfico real.
+
+## Decisiones funcionales/de producto pendientes del owner (no bloquean F8 local)
+
+- Fuente definitiva de `notify.*`, SMTP y proveedor de email (Resend SMTP vs API HTTP).
+- Alta y aprobación en Meta de `case_new_request` y `emergency_alert` (más decisiones opcionales de recategorización/`hello_world`).
+- Aceptación explícita de la deuda técnica residual no bloqueante listada en `odd/acceptance/automatizaciones-f0-f6.md` («Resoluciones F8 — Deuda técnica residual no bloqueante»), si el owner decide no convertirla en trabajo local posterior.
+
+## Límites de este backlog
+
+- No acceder al VPS, Meta, Resend ni realizar envíos reales.
+- No modificar producción ni utilizar credenciales sin autorización explícita.
+- No hacer push, PR, merge, deploy, migraciones, crons, aprobaciones Meta ni limpieza sin autorización explícita del owner.

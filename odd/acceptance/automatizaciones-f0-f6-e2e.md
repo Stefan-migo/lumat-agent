@@ -110,3 +110,10 @@ Salida real (exit code `0`, 0 warnings):
 - **F5 frontend**: se valida la API admin de operaciones y envío de prueba; la UI de la tab `Envíos` no se navega en este test Python (cubierta por la suite frontend).
 - **Observación de datos**: al crear el cliente por webhook sin nombre capturado, el envío de plantilla `case_new_request` mandó como primer parámetro `null` (nombre del cliente) en el body Meta mockeado. El test afirma el payload real observado; **resuelto en el follow-up previo al pase**: los renderers de plantilla usan el fallback `sin nombre` (`app/services/notify.py::customer_display_name`) y el test afirma `["sin nombre", "+56977770001"]`.
 - `tests/integration/README.md` no existe en el worktree, por lo que no se modificó trazabilidad alguna allí.
+
+## Actualización F8 (2026-12-20)
+
+- **Base y worktree**: F8 `odd/automatizaciones-f8` en `../lumat-agent-odd-automatizaciones-f8`, desde `origin/main` `9ce529de9`; el acta anterior se conserva como evidencia histórica de la corrida F7 sobre `f80480297`.
+- **Allowlist de envío de prueba (F2 S19, F8 T1/T2)**: el test E2E ahora configura `PUT /panel/api/notification-operations/authorized-recipients` (admin) con el destinatario `+56 9 5555 0000` normalizado a `+56955550000` antes de `POST /panel/api/notification-operations/test`; sin allowlist el endpoint bloquea con 422 por diseño. La UI del panel ofrece desplegable filtrado por canal y gestión admin de la lista (`web/DESIGN_SYSTEM.md` y `docs/ops.md` §2.8.7 actualizados).
+- **Observación histórica del `null`**: se conserva el registro original de la corrida F7; el fallback `customer_display_name` → `"sin nombre"` ya fue resuelto por #992 (`238eea58f`) y el test E2E afirma `["sin nombre", "+56977770001"]`. El compose actual reenvía `META_WABA_ID` y `META_TEMPLATES_ACCESS_TOKEN` opcionales (`infra/docker-compose.yml:99-105`), por lo que el hueco anotado en §2.8.10 quedó cerrado.
+- **Re-ejecución F8**: registrar aquí el resultado real de la repetición del E2E con proveedores mockeados al cierre de T10.
