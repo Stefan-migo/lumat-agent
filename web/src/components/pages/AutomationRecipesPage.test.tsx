@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { ApiError } from '../../api';
 import { AutomationRecipesPage } from './AutomationRecipesPage';
 import { ToastProvider } from '../primitives/Toast';
-import type { AutomationInstallation, AutomationRecipe, AuthorizedRecipientsResponse, AuthorizedTestRecipient, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationAttempt, NotificationOperationsResponse } from '../../types';
+import type { AutomationInstallation, AutomationRecipe, AuthorizedRecipientsResponse, AuthorizedTestRecipient, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationAttempt, NotificationOperationChannel, NotificationOperationsResponse, NotificationOperationStatus } from '../../types';
 
 const recipes: AutomationRecipe[] = [
   { recipe_id: 'appointment_confirmation', name: 'Confirmación de reserva', description: 'Envía un mensaje automático al confirmar una reserva.', category: 'reservas', trigger_kind: 'event', event_type: 'appointment.booked', channel_allowed: ['whatsapp'], recipient_target: 'customer', content: 'Tu visita quedó registrada.', cooldown_seconds: 0, parameters: [{ key: 'channel', label: 'Canal', type: 'channel', required: true, default: 'whatsapp' }] },
@@ -790,6 +790,43 @@ describe('AutomationRecipesPage — Envíos', () => {
     expect(within(retryableCard as HTMLElement).getByText('Ver intentos')).toBeInTheDocument();
   });
 
+  it('types notification operation channel and status with the declared unions', () => {
+    const status: NotificationOperationStatus = sentOperation.status;
+    const channel: NotificationOperationChannel = sentOperation.channel;
+    expect(status).toBe('sent');
+    expect(channel).toBe('whatsapp');
+  });
+
+  it('uses action, not status, to decide Reintentar when the two disagree', async () => {
+    const statusRetryableBlocked = notificationOperation({
+      id: 21,
+      recipient: 'retryable-sin-action@example.com',
+      status: 'retryable',
+      action: null,
+      attempts_log: [],
+    });
+    const statusFailedBlocked = notificationOperation({
+      id: 22,
+      recipient: 'failed-sin-action@example.com',
+      status: 'failed',
+      action: null,
+      attempts_log: [],
+    });
+    const actionRetryAllowed = notificationOperation({
+      id: 23,
+      recipient: 'action-retry@example.com',
+      status: 'sent',
+      action: 'retry',
+      attempts_log: [],
+    });
+    renderOperations(async () => ({ operations: [statusRetryableBlocked, statusFailedBlocked, actionRetryAllowed] }));
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+
+    expect(within(operationsRow('retryable-sin-action@example.com')).queryByRole('button', { name: 'Reintentar' })).not.toBeInTheDocument();
+    expect(within(operationsRow('failed-sin-action@example.com')).queryByRole('button', { name: 'Reintentar' })).not.toBeInTheDocument();
+    expect(within(operationsRow('action-retry@example.com')).getByRole('button', { name: 'Reintentar' })).toBeEnabled();
+  });
+
   it('offers Reintentar only for retryable and failed operations, disables it in flight, calls the retry endpoint and refreshes', async () => {
     const failedOperation = notificationOperation({
       id: 8,
@@ -816,7 +853,7 @@ describe('AutomationRecipesPage — Envíos', () => {
       return {
         operations: loads === 1
           ? [retryableOperation, failedOperation, sentOperation, permanentlyFailedOperation]
-          : [{ ...retryableOperation, status: 'pending', error: null }, failedOperation, sentOperation, permanentlyFailedOperation],
+          : [{ ...retryableOperation, status: 'pending', error: null, action: null }, failedOperation, sentOperation, permanentlyFailedOperation],
       };
     });
     renderOperations(loadOperations);
@@ -831,7 +868,7 @@ describe('AutomationRecipesPage — Envíos', () => {
     const busy = within(operationsRow('ops@example.com')).getByRole('button', { name: 'Reintentando…' });
     expect(busy).toBeDisabled();
 
-    finishRetry(json({ ok: true, operation: { ...retryableOperation, status: 'pending' } }));
+    finishRetry(json({ ok: true, operation: { ...retryableOperation, status: 'pending', action: null } }));
     expect(await screen.findByText('Reintento solicitado.', { selector: '.toast__message' })).toBeInTheDocument();
     await waitFor(() => expect(loadOperations).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(within(operationsRow('ops@example.com')).getByText('Pendiente')).toBeInTheDocument());
@@ -1041,6 +1078,36 @@ describe('AutomationRecipesPage — Envíos', () => {
     expect(loadOperations).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole('button', { name: 'Actualizar' }));
     await waitFor(() => expect(loadOperations).toHaveBeenCalledTimes(2));
+  });
+
+  it('keeps the Envíos table visible without a skeleton while Actualizar is in flight and updates the data when it resolves', async () => {
+    let finishRefresh!: (value: NotificationOperationsResponse) => void;
+    const refreshed = notificationOperation({
+      id: 50,
+      recipient: 'actualizado@example.com',
+      channel: 'email',
+      status: 'sent',
+      attempts: 1,
+    });
+    let loads = 0;
+    const loadOperations = vi.fn(async (): Promise<NotificationOperationsResponse> => {
+      loads += 1;
+      if (loads === 1) return { operations: [sentOperation] };
+      return new Promise<NotificationOperationsResponse>((resolve) => { finishRefresh = resolve; });
+    });
+    renderOperations(loadOperations);
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+    expect(within(operationsRow('+56912345678')).getByText('Enviada')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actualizar' }));
+    await waitFor(() => expect(loadOperations).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('status', { name: 'Cargando los envíos' })).not.toBeInTheDocument();
+    expect(operationsTable()).toBeInTheDocument();
+    expect(within(operationsRow('+56912345678')).getByText('Enviada')).toBeInTheDocument();
+
+    finishRefresh({ operations: [refreshed] });
+    await waitFor(() => expect(within(operationsTable()).queryByText('+56912345678')).not.toBeInTheDocument());
+    expect(within(operationsRow('actualizado@example.com')).getByText('Enviada')).toBeInTheDocument();
   });
 
   it('manages authorized recipients with add, edit, remove, save and keeps the send dropdown in sync', async () => {

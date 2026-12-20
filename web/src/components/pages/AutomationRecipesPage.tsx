@@ -159,7 +159,7 @@ function operationOriginLabel(operation: NotificationOperation): string {
 }
 
 function isRetryableOperation(operation: NotificationOperation): boolean {
-  return operation.status === 'retryable' || operation.status === 'failed';
+  return operation.action === 'retry';
 }
 
 const defaultLoadNotificationOperations = () => listNotificationOperations();
@@ -366,7 +366,7 @@ export function AutomationRecipesPage({
   const recipes = useAsyncData(loadRecipes);
   const installations = useAsyncData(loadInstallations, true, refresh);
   const metaTemplates = useAsyncData(loadMetaTemplates);
-  const notificationOperations = useAsyncData(loadOperations, true, operationsRefresh);
+  const notificationOperations = useAsyncData(loadOperations, true, operationsRefresh, { keepData: true });
   const authorizedRecipients = useAsyncData(loadAuthorized, activeTab === 'operations');
   const operationsState = operationsDenied ? 'denied' : notificationOperations.state;
   const operationList = notificationOperations.data?.operations ?? [];
@@ -772,7 +772,7 @@ export function AutomationRecipesPage({
               {operationList.map(renderOperationCard)}
             </ul>
           </>}
-          <p className="automation-recipes__footer"><Icon icon={Info} size="sm" />El historial muestra los últimos 50 envíos. Reintentar solo está disponible para envíos reintentables o fallidos.</p>
+          <p className="automation-recipes__footer"><Icon icon={Info} size="sm" />El historial muestra los últimos 50 envíos. Reintentar solo está disponible para envíos habilitados para reintento.</p>
         </section> : null}
       </>}
     </Tabs>

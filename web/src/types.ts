@@ -147,10 +147,10 @@ export interface NotificationOperationAttempt {
 export interface NotificationOperation {
   id: number;
   recipient: string;
-  channel: string;
+  channel: NotificationOperationChannel;
   source_entity: string;
   source_id: string;
-  status: string;
+  status: NotificationOperationStatus;
   attempts: number;
   error: string | null;
   next_attempt_at: string | null;
