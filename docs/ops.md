@@ -791,6 +791,12 @@ The provider axis is stored next to the operation's own state machine
   own provider state transitions: a lower state accepted on another attempt
   records on that attempt without auditing, and replaying the attempt's current
   state still repairs a lagging operation mirror.
+- `provider_error` has one canonical one-line format shared by `_delivery_error`
+  and `_error_code_from_message`: entries join with `"; "`, code/title with
+  `": "`, and reason with `" — "`. Titles/reasons escape those separator
+  tokens with `\` so text such as `bad; 132000: ...` cannot be mistaken for a
+  code. The audit `error_code` lists only numeric codes; missing-code entries
+  and legacy plain strings do not invent codes.
 
 ### 2.8.7 Panel test-send endpoint and authorized recipients (F5 / F2 S19)
 

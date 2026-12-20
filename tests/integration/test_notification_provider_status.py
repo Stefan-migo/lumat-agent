@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import threading
+import time
 from datetime import datetime, timezone
 
 import psycopg
@@ -30,7 +31,7 @@ from app.models import (
     NotificationAttempt,
     NotificationOperation,
 )
-from app.webhook.ingest import apply_delivery_statuses
+from app.webhook.ingest import _delivery_error, apply_delivery_statuses
 from _testdb import admin_database_url
 
 WEBHOOK_URL = "/webhook/whatsapp"
@@ -305,6 +306,95 @@ def test_failed_status_records_error_once_and_is_terminal(client, monkeypatch):
     assert _audit_count() == audits_before
 
 
+def test_failed_status_records_all_codes_with_separator_text(client, monkeypatch):
+    from app.webhook import router as router_module
+
+    monkeypatch.setattr(router_module, "sweep_received", lambda limit=50: 0)
+    operation_id, attempt_id = _operation_with_attempt("wamid.op-multi-code")
+    failed = {
+        "id": "wamid.op-multi-code",
+        "status": "failed",
+        "timestamp": "1723000000",
+        "errors": [
+            {
+                "code": 131053,
+                "title": "Media: upload — error",
+                "error_data": {"details": "bad file; 132000: not a code — literal"},
+            },
+            {
+                "code": 132000,
+                "title": "Second",
+                "message": "also failed; 999: text",
+            },
+        ],
+    }
+    assert _post(client, _statuses_payload([failed])).status_code == 200
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        attempt = session.get(NotificationAttempt, attempt_id)
+        assert attempt.provider_status == "failed"
+        assert operation.provider_status == "failed"
+        assert attempt.provider_error == operation.provider_error
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "notification.provider_status")
+        ).all()
+        assert len(audits) == 1
+        assert audits[0].after["error_code"] == "131053,132000"
+
+
+def test_failed_attempt_replay_recovers_all_codes_from_stored_provider_error(
+    client, monkeypatch
+):
+    from app.webhook import router as router_module
+
+    monkeypatch.setattr(router_module, "sweep_received", lambda limit=50: 0)
+    operation_id, attempt_id = _operation_with_attempt("wamid.op-lag-multi-code")
+    stored_error, stored_code = _delivery_error({
+        "errors": [
+            {
+                "code": 131053,
+                "title": "Media: upload — error",
+                "error_data": {"details": "bad file; 132000: not a code — literal"},
+            },
+            {"code": 132000, "title": "Second", "message": "also failed; 999: text"},
+        ]
+    })
+    assert stored_code == "131053,132000"
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        attempt = session.get(NotificationAttempt, attempt_id)
+        attempt.provider_status = "failed"
+        attempt.provider_error = stored_error
+        attempt.provider_status_at = datetime.fromtimestamp(1723000060, timezone.utc)
+        operation.provider_status = "sent"
+        session.commit()
+
+    assert _post(
+        client,
+        _statuses_payload(
+            [
+                {
+                    "id": "wamid.op-lag-multi-code",
+                    "status": "delivered",
+                    "timestamp": "1723000100",
+                }
+            ]
+        ),
+    ).status_code == 200
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        attempt = session.get(NotificationAttempt, attempt_id)
+        assert attempt.provider_status == "failed"
+        assert operation.provider_status == "failed"
+        assert operation.provider_error == stored_error
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "notification.provider_status")
+        ).all()
+        assert len(audits) == 1
+        assert audits[0].after["status"] == "failed"
+        assert audits[0].after["error_code"] == "131053,132000"
+
+
 def test_unknown_wamid_and_unknown_status_leave_notifications_untouched(client, monkeypatch):
     from app.webhook import router as router_module
 
@@ -562,6 +652,7 @@ def test_concurrent_callbacks_serialize_on_the_operation_lock(client, monkeypatc
     )
     locked = threading.Event()
     release = threading.Event()
+    callback_done = threading.Event()
     errors: list[BaseException] = []
 
     def holder() -> None:
@@ -580,6 +671,7 @@ def test_concurrent_callbacks_serialize_on_the_operation_lock(client, monkeypatc
                 session.commit()
         except BaseException as exc:  # pragma: no cover - surfaced below
             errors.append(exc)
+        finally:
             locked.set()
 
     def callback() -> None:
@@ -589,21 +681,43 @@ def test_concurrent_callbacks_serialize_on_the_operation_lock(client, monkeypatc
             )
         except BaseException as exc:  # pragma: no cover - surfaced below
             errors.append(exc)
+        finally:
+            callback_done.set()
 
     hold_thread = threading.Thread(target=holder)
     hold_thread.start()
-    assert locked.wait(timeout=5)
+    assert locked.wait(timeout=10)
+    assert not errors, errors
     callback_thread = threading.Thread(target=callback)
     callback_thread.start()
+    observed_lock_wait = False
     try:
-        callback_thread.join(timeout=1.0)
-        blocked_while_locked = callback_thread.is_alive()
+        with psycopg.connect(ADMIN_DB_URL, autocommit=True) as conn:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not callback_done.is_set():
+                row = conn.execute(
+                    """
+                    SELECT count(*) FROM pg_stat_activity
+                    WHERE datname = current_database()
+                      AND pid <> pg_backend_pid()
+                      AND state = 'active'
+                      AND wait_event_type = 'Lock'
+                      AND query ILIKE '%notification_operations%'
+                      AND query ILIKE '%FOR UPDATE%'
+                    """
+                ).fetchone()
+                if row and row[0] > 0:
+                    observed_lock_wait = True
+                    break
+                time.sleep(0.02)
+        assert observed_lock_wait, "callback never blocked waiting on the operation row lock"
+        assert not callback_done.is_set()
     finally:
         release.set()
         hold_thread.join(timeout=10)
         callback_thread.join(timeout=10)
-    assert not errors
-    assert blocked_while_locked
+    assert not errors, errors
+    assert not hold_thread.is_alive()
     assert not callback_thread.is_alive()
     with SessionLocal() as session:
         operation = session.get(NotificationOperation, operation_id)

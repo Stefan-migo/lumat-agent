@@ -183,6 +183,123 @@ def _message_error_131051(raw: dict) -> bool:
     )
 
 
+# Canonical `provider_error` format shared by the writer (`_delivery_error`) and
+# the reader (`_error_code_from_message`). Field text escapes separator tokens so
+# titles/reasons containing "; ", ": " or " — " cannot be mistaken for an
+# entry/code boundary; ordinary text is formatted exactly as before.
+_PROVIDER_ERROR_ENTRY_SEPARATOR = "; "
+_PROVIDER_ERROR_CODE_TITLE_SEPARATOR = ": "
+_PROVIDER_ERROR_REASON_SEPARATOR = " — "
+_PROVIDER_ERROR_FALLBACK = "Meta no informó el motivo"
+_PROVIDER_ERROR_MAX_LENGTH = 2000
+
+
+def _escape_provider_error_text(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace(_PROVIDER_ERROR_ENTRY_SEPARATOR, "\\" + _PROVIDER_ERROR_ENTRY_SEPARATOR)
+        .replace(_PROVIDER_ERROR_REASON_SEPARATOR, "\\" + _PROVIDER_ERROR_REASON_SEPARATOR)
+        .replace(
+            _PROVIDER_ERROR_CODE_TITLE_SEPARATOR,
+            "\\" + _PROVIDER_ERROR_CODE_TITLE_SEPARATOR,
+        )
+    )
+
+
+def _unescape_provider_error_text(value: str) -> str:
+    chars: list[str] = []
+    index = 0
+    while index < len(value):
+        if value[index] == "\\" and index + 1 < len(value):
+            chars.append(value[index + 1])
+            index += 2
+        else:
+            chars.append(value[index])
+            index += 1
+    return "".join(chars)
+
+
+def _split_unescaped(value: str, separator: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    index = 0
+    while index < len(value):
+        if value[index] == "\\" and index + 1 < len(value):
+            index += 2
+            continue
+        if value.startswith(separator, index):
+            parts.append(value[start:index])
+            index += len(separator)
+            start = index
+            continue
+        index += 1
+    parts.append(value[start:])
+    return parts
+
+
+def _partition_unescaped(value: str, separator: str) -> tuple[str, bool, str]:
+    index = 0
+    while index < len(value):
+        if value[index] == "\\" and index + 1 < len(value):
+            index += 2
+            continue
+        if value.startswith(separator, index):
+            return value[:index], True, value[index + len(separator):]
+        index += 1
+    return value, False, ""
+
+
+def _format_delivery_error_entry(
+    code: str | None, title: str | None, reason: str | None
+) -> str:
+    code_text = _escape_provider_error_text(code) if code is not None else None
+    title_text = _escape_provider_error_text(title) if title is not None else None
+    reason_text = _escape_provider_error_text(reason) if reason else None
+    head = _PROVIDER_ERROR_CODE_TITLE_SEPARATOR.join(
+        part for part in (code_text, title_text) if part is not None
+    )
+    if reason_text:
+        head = (
+            f"{head}{_PROVIDER_ERROR_REASON_SEPARATOR}{reason_text}"
+            if head
+            else reason_text
+        )
+    return head
+
+
+def _parse_provider_error(
+    value: str | None,
+) -> list[tuple[str | None, str | None, str | None]]:
+    """Parse a stored `provider_error` into `(code, title, reason)` entries."""
+    if not value:
+        return []
+    entries: list[tuple[str | None, str | None, str | None]] = []
+    for raw_entry in _split_unescaped(value, _PROVIDER_ERROR_ENTRY_SEPARATOR):
+        if not raw_entry:
+            continue
+        raw_head, has_reason, raw_reason = _partition_unescaped(
+            raw_entry, _PROVIDER_ERROR_REASON_SEPARATOR
+        )
+        reason = _unescape_provider_error_text(raw_reason) if has_reason else None
+        raw_code, has_title, raw_title = _partition_unescaped(
+            raw_head, _PROVIDER_ERROR_CODE_TITLE_SEPARATOR
+        )
+        if has_title:
+            code = _unescape_provider_error_text(raw_code)
+            title = _unescape_provider_error_text(raw_title)
+        else:
+            bare_head = _unescape_provider_error_text(raw_head)
+            # Legacy/code-only entries ("131053 — reason") keep the code in the head.
+            if bare_head.isdigit():
+                code = bare_head
+                title = None
+            else:
+                code = None
+                title = bare_head or None
+        entries.append((code or None, title, reason))
+    return entries
+
+
 def _delivery_error(status: dict) -> tuple[str, str | None]:
     """Format Meta's status errors into the operator-facing one-line reason.
 
@@ -207,12 +324,15 @@ def _delivery_error(status: dict) -> tuple[str, str | None]:
         reason = detail_text or error.get("message")
         if code is not None:
             codes.append(str(code))
-        head = ": ".join(str(part) for part in (code, title) if part is not None)
-        if reason:
-            head = f"{head} — {reason}" if head else str(reason)
-        if head:
-            parts.append(head)
-    return ("; ".join(parts) or "Meta no informó el motivo")[:2000], ",".join(codes) or None
+        entry = _format_delivery_error_entry(
+            str(code) if code is not None else None,
+            str(title) if title is not None else None,
+            str(reason) if reason else None,
+        )
+        if entry:
+            parts.append(entry)
+    text = _PROVIDER_ERROR_ENTRY_SEPARATOR.join(parts) or _PROVIDER_ERROR_FALLBACK
+    return text[:_PROVIDER_ERROR_MAX_LENGTH], ",".join(codes) or None
 
 
 # Meta's provider delivery axis for notification operations/attempts (F4 S3).
@@ -293,13 +413,11 @@ def _apply_message_delivery_status(
 
 def _error_code_from_message(error: str | None) -> str | None:
     """Recover Meta's error codes from a stored `provider_error` (see `_delivery_error`)."""
-    if not error:
-        return None
-    codes: list[str] = []
-    for part in error.split("; "):
-        head = part.split(" — ", 1)[0].split(": ", 1)[0]
-        if head.isdigit():
-            codes.append(head)
+    codes = [
+        code
+        for code, _title, _reason in _parse_provider_error(error)
+        if code is not None and code.isdigit()
+    ]
     return ",".join(codes) or None
 
 
