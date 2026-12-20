@@ -4,7 +4,7 @@ import json
 from types import SimpleNamespace
 from uuid import uuid4
 
-from app.chat.assistant.approval import issue_approval
+from app.chat.assistant.approval import execution_context_inputs, issue_approval
 from app.chat.assistant.nodes import MAX_ASSISTANT_TOOL_STEPS, tool_loop_head
 from app.db import SessionLocal
 from app.models import InternalChatMessage, InternalChatThread, User
@@ -71,7 +71,7 @@ def _second():
 
 def _park_on_second(session, monkeypatch, run_id):
     c = _client(monkeypatch, [json.dumps(_second())])
-    a1 = issue_approval(_first())
+    a1 = _issue(session, _first())
     user, thread = _thread(session, plan=_first(), approval=a1, run_id=run_id)
     msg = approve_plan(session, thread, user, run_id, a1["token"])
     session.commit()
@@ -103,7 +103,7 @@ def test_s2_tampered_plan_after_approval_is_refused(migrated_db, monkeypatch):
     run_id = f"p-{uuid4().hex[:10]}"
     with SessionLocal() as session:
         before = get_setting(session, "messages.farewell")
-        a1 = issue_approval(_first())
+        a1 = _issue(session, _first())
         user, thread = _thread(session, plan=_first(), approval=a1, run_id=run_id)
         thread.current_plan = {**_first(), "arguments": {"key": "messages.farewell", "value": "TAMPERED"}}
         session.flush()
@@ -162,7 +162,7 @@ def test_s7_cap_bounds_chain_across_pause(migrated_db, monkeypatch):
     steps = _first()  # a class-A write that asks for another step every time
     c = _client(monkeypatch, [json.dumps(steps) for _ in range(MAX_ASSISTANT_TOOL_STEPS)])
     with SessionLocal() as session:
-        approval = issue_approval(steps)
+        approval = _issue(session, steps)
         user, thread = _thread(session, plan=steps, approval=approval, run_id=run_id)
         message = None
         for executed in range(1, MAX_ASSISTANT_TOOL_STEPS + 1):
@@ -202,3 +202,17 @@ def test_t1_advisory_resume_with_no_approval_parks_without_crash(migrated_db, mo
         assert resume_thread(session, thread, user) is True
         session.commit()
         assert get_setting(session, "messages.farewell") == before and c.stream_calls == 0
+
+SCOPE = {"thread_id": None, "proyecto": "default"}
+
+
+def _issue(session, plan):
+    context = execution_context_inputs(
+        session,
+        plan.get("tool"),
+        plan.get("arguments") or {},
+        actor=None,
+        actor_role="admin",
+        scope=SCOPE,
+    )
+    return issue_approval(plan, context=context)

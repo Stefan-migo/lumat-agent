@@ -9,7 +9,11 @@ that consequence instead of the storage shape.
 import pytest
 from sqlalchemy import select
 
-from app.chat.assistant.approval import consume_approval, issue_approval
+from app.chat.assistant.approval import (
+    consume_approval,
+    execution_context_inputs,
+    issue_approval,
+)
 from app.chat.assistant.tools.registry import ToolValidationError, execute_tool
 from app.db import SessionLocal
 from app.models import AuditLog, KbDocument, KbVisibility
@@ -18,20 +22,24 @@ from app.services.prompts import load_assistant_config
 
 TOOL = "kb.propose_document"
 PHRASE = "calefont en departamento revisar piso ventilacion seguridad"
+SCOPE = {"thread_id": None, "proyecto": "default"}
 
 
 def _whitelist() -> set[str]:
     return set(load_assistant_config().tools_whitelist)
 
 
-def _approval(arguments: dict) -> dict:
+def _approval(session, arguments: dict) -> dict:
     from app.chat.assistant.tools.registry import get_tool
 
     # Mirror the planner: it issues the approval over the arguments the boundary will
     # digest, so a tool with a defaulted field would otherwise never match.
     normalized = get_tool(TOOL).args_model.model_validate(arguments).model_dump()
+    context = execution_context_inputs(
+        session, TOOL, normalized, actor=None, actor_role="admin", scope=SCOPE,
+    )
     plan = {"tool": TOOL, "arguments": normalized}
-    approval = issue_approval(plan)
+    approval = issue_approval(plan, context=context)
     assert consume_approval(approval, approval["token"]) is True
     return approval
 
@@ -43,7 +51,7 @@ def test_kb_propose_document_ingests_an_approved_customer_document(fake_embedder
             session,
             TOOL,
             arguments,
-            approval=_approval(arguments),
+            approval=_approval(session, arguments),
             whitelist=_whitelist(),
             role="admin",
         )
@@ -100,7 +108,7 @@ def test_kb_propose_document_internal_document_stays_out_of_the_customer_audienc
             session,
             TOOL,
             arguments,
-            approval=_approval(arguments),
+            approval=_approval(session, arguments),
             whitelist=_whitelist(),
             role="admin",
         )
@@ -126,7 +134,7 @@ def test_kb_propose_document_refuses_a_duplicate_title(fake_embedder):
             session,
             TOOL,
             arguments,
-            approval=_approval(arguments),
+            approval=_approval(session, arguments),
             whitelist=_whitelist(),
             role="admin",
         )
@@ -138,7 +146,7 @@ def test_kb_propose_document_refuses_a_duplicate_title(fake_embedder):
                 session,
                 TOOL,
                 arguments,
-                approval=_approval(arguments),
+                approval=_approval(session, arguments),
                 whitelist=_whitelist(),
                 role="admin",
             )

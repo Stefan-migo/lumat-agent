@@ -9,7 +9,11 @@ from uuid import uuid4
 
 from sqlalchemy import func, select, text
 
-from app.chat.assistant.approval import issue_approval, validate_execution
+from app.chat.assistant.approval import (
+    execution_context_inputs,
+    issue_approval,
+    validate_execution,
+)
 from app.db import SessionLocal
 from app.models import AuditLog, InternalChatMessage, InternalChatThread, User
 from app.services.agent_chat import approve_plan, reap_orphaned_runs, reap_stale_run, resume_thread
@@ -97,7 +101,7 @@ def test_reject_step_two_chain_is_terminal_and_survives_fresh_read(migrated_db, 
                         lambda: SimpleNamespace(chat=SimpleNamespace(completions=client)))
 
     with SessionLocal() as session:
-        approval = issue_approval(first)
+        approval = _issue(session, first)
         user, thread = _pending_write_thread(session, plan=first, approval=approval, run_id=run_id)
         thread_id = thread.id
         approve_plan(session, thread, user, run_id, approval["token"])
@@ -153,7 +157,7 @@ def test_reject_single_write_is_terminal_and_audited(migrated_db):
     }
     with SessionLocal() as session:
         before = get_setting(session, "messages.farewell")
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         user, thread = _pending_write_thread(session, plan=plan, approval=approval, run_id=run_id)
         thread_id = thread.id
         rejected = approve_plan(session, thread, user, run_id, approval["token"], reject=True)
@@ -183,7 +187,7 @@ def test_second_reject_over_http_is_409(migrated_db, client):
         "summary": "s", "requires_approval": True, "follow_up": False,
     }
     with SessionLocal() as session:
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         user, thread = _pending_write_thread(session, plan=plan, approval=approval, run_id=run_id)
         thread_id, username, token = thread.id, user.username, approval["token"]
 
@@ -217,7 +221,7 @@ def test_control_approving_the_same_pending_write_executes(migrated_db, monkeypa
         "summary": "s", "requires_approval": True, "follow_up": False,
     }
     with SessionLocal() as session:
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         user, thread = _pending_write_thread(session, plan=plan, approval=approval, run_id=run_id)
         message = approve_plan(session, thread, user, run_id, approval["token"])
         session.commit()
@@ -235,10 +239,24 @@ def test_second_approve_after_reject_is_refused(migrated_db):
     }
     with SessionLocal() as session:
         before = get_setting(session, "messages.farewell")
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         user, thread = _pending_write_thread(session, plan=plan, approval=approval, run_id=run_id)
         assert approve_plan(session, thread, user, run_id, approval["token"], reject=True) is not None
         session.commit()
         assert approve_plan(session, thread, user, run_id, approval["token"]) is None
         session.commit()
         assert get_setting(session, "messages.farewell") == before
+
+SCOPE = {"thread_id": None, "proyecto": "default"}
+
+
+def _issue(session, plan):
+    context = execution_context_inputs(
+        session,
+        plan.get("tool"),
+        plan.get("arguments") or {},
+        actor=None,
+        actor_role="admin",
+        scope=SCOPE,
+    )
+    return issue_approval(plan, context=context)

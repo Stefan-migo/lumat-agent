@@ -4,7 +4,12 @@ from sqlalchemy import select
 import pytest
 
 from app.db import SessionLocal
-from app.chat.assistant.approval import consume_approval, issue_approval, validate_execution
+from app.chat.assistant.approval import (
+    consume_approval,
+    execution_context_inputs,
+    issue_approval,
+    validate_execution,
+)
 from app.models import InternalChatThread, Project, User
 from app.services import agent_chat
 from app.chat.assistant.tools.registry import ToolValidationError, execute_tool
@@ -26,22 +31,30 @@ def test_approved_project_creation_is_bound_to_thread_owner():
             "decision": {"create_distinct": True},
         },
     }
-    approval = issue_approval(plan)
-    assert consume_approval(approval, approval["token"])
-    assert validate_execution(plan, approval)
-
     with SessionLocal() as session:
-        user = User(username="owner-a", password_hash="test", role="admin")
+        user = User(username=f"owner-a-{__import__('uuid').uuid4().hex[:8]}", password_hash="test", role="admin")
         session.add(user)
         session.flush()
         thread = InternalChatThread(user_id=user.id, current_plan=plan)
-        thread.assistant_state = {"approval": approval, "actor_role": "admin"}
         session.add(thread)
+        session.flush()
+        context = execution_context_inputs(
+            session,
+            "project.create",
+            arguments,
+            actor=user,
+            actor_role="admin",
+            scope={"thread_id": thread.id, "proyecto": "default"},
+        )
+        approval = issue_approval(plan, context=context)
+        assert consume_approval(approval, approval["token"])
+        assert validate_execution(plan, approval)
+        thread.assistant_state = {"approval": approval, "actor_role": "admin"}
         session.flush()
 
         result = execute_tool(
             session, "project.create", arguments, approval=approval,
-            owner_id=thread.user_id, role="admin",
+            owner_id=thread.user_id, role="admin", trusted_thread_id=thread.id,
         )
         project = session.scalar(select(Project).where(Project.slug == "field-ops"))
 

@@ -228,6 +228,75 @@ def create_customer(
 # ---------------------------------------------------------------------------
 
 
+def customer_unresolved_work(session: Session, customer_id: int) -> dict[str, bool]:
+    """Server facts about open work that blocks closing a customer."""
+    from app.services.cases import case_is_open_expr
+
+    has_open_case = session.scalar(
+        select(Case.id).where(Case.customer_id == customer_id, case_is_open_expr()).limit(1)
+    ) is not None
+    has_booked_visit = session.scalar(
+        select(Appointment.id).where(
+            Appointment.customer_id == customer_id,
+            Appointment.status == AppointmentStatus.BOOKED,
+        ).limit(1)
+    ) is not None
+    return {"open_cases": has_open_case, "booked_visits": has_booked_visit}
+
+
+def customer_has_unresolved_work(session: Session, customer_id: int) -> bool:
+    return any(customer_unresolved_work(session, customer_id).values())
+
+
+def _customer_has_unresolved_work(session: Session, customer_id: int) -> bool:
+    return customer_has_unresolved_work(session, customer_id)
+
+
+def validate_customer_transition(
+    session: Session,
+    customer: Customer,
+    new_state: CustomerState,
+    *,
+    reason: str | None = None,
+) -> CustomerState:
+    """Validate one CR-3 transition, including unresolved work for closing states."""
+    if new_state not in CUSTOMER_STATE_TRANSITIONS[customer.state]:
+        raise InvalidStateTransition(
+            f"invalid customer transition {customer.state.value} -> {new_state.value}"
+            + (f" ({reason})" if reason else "")
+        )
+    if new_state in CLOSED_CUSTOMER_STATES and customer_has_unresolved_work(session, customer.id):
+        raise InvalidStateTransition(
+            "No se puede cerrar el cliente mientras existan casos abiertos o visitas reservadas sin resolver."
+        )
+    return new_state
+
+
+def lock_customer(session: Session, customer_id: int) -> Customer | None:
+    """Lock one customer row and reload it from the database."""
+    return session.scalar(
+        select(Customer)
+        .where(Customer.id == customer_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+def lock_customers(session: Session, customer_ids) -> dict[int, Customer]:
+    """Lock customer rows in ascending id order (the global merge order)."""
+    ordered = sorted(set(customer_ids))
+    if not ordered:
+        return {}
+    rows = session.scalars(
+        select(Customer)
+        .where(Customer.id.in_(ordered))
+        .order_by(Customer.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    return {row.id: row for row in rows}
+
+
 def set_customer_state(
     session: Session,
     customer: Customer,
@@ -241,17 +310,7 @@ def set_customer_state(
     Records who changed it and when (audit_log before/after snapshot). The
     caller commits.
     """
-    if new_state not in CUSTOMER_STATE_TRANSITIONS[customer.state]:
-        raise InvalidStateTransition(
-            f"invalid customer transition {customer.state.value} -> {new_state.value}"
-            + (f" ({reason})" if reason else "")
-        )
-    if new_state in CLOSED_CUSTOMER_STATES:
-        open_work = _customer_has_unresolved_work(session, customer.id)
-        if open_work:
-            raise InvalidStateTransition(
-                "No se puede cerrar el cliente mientras existan casos abiertos o visitas reservadas sin resolver."
-            )
+    validate_customer_transition(session, customer, new_state, reason=reason)
     before = {"state": customer.state.value}
     customer.state = new_state
     record_audit(
@@ -264,21 +323,6 @@ def set_customer_state(
         after={"state": new_state.value, **({"reason": reason} if reason else {})},
     )
     return customer
-
-
-def _customer_has_unresolved_work(session: Session, customer_id: int) -> bool:
-    from app.services.cases import case_is_open_expr
-
-    has_open_case = session.scalar(
-        select(Case.id).where(Case.customer_id == customer_id, case_is_open_expr()).limit(1)
-    ) is not None
-    has_booked_visit = session.scalar(
-        select(Appointment.id).where(
-            Appointment.customer_id == customer_id,
-            Appointment.status == AppointmentStatus.BOOKED,
-        ).limit(1)
-    ) is not None
-    return has_open_case or has_booked_visit
 
 
 def recalculate_customer_state(
@@ -337,9 +381,9 @@ def recalculate_customer_state(
     return result
 
 
-def _resolve_customer_merge(session: Session, first: Customer, second: Customer):
+def _customer_activity_counts(session: Session, first: Customer, second: Customer) -> dict:
     activity_models = (Conversation, Case, Appointment, CustomerNote)
-    counts = {
+    return {
         customer.id: {
             model.__tablename__: session.scalar(
                 select(func.count()).select_from(model).where(model.customer_id == customer.id)
@@ -348,6 +392,10 @@ def _resolve_customer_merge(session: Session, first: Customer, second: Customer)
         }
         for customer in (first, second)
     }
+
+
+def resolve_customer_merge(session: Session, first: Customer, second: Customer):
+    counts = _customer_activity_counts(session, first, second)
     if (first.archived_at is None) != (second.archived_at is None):
         survivor, loser = (first, second) if first.archived_at is None else (second, first)
     else:
@@ -358,12 +406,16 @@ def _resolve_customer_merge(session: Session, first: Customer, second: Customer)
     return survivor, loser, counts
 
 
+def _resolve_customer_merge(session: Session, first: Customer, second: Customer):
+    return resolve_customer_merge(session, first, second)
+
+
 def preview_customer_merge(session: Session, first: Customer, second: Customer) -> dict:
     if first.id == second.id:
         raise ValueError("cannot merge a customer into itself")
     if first.merged_into_customer_id is not None or second.merged_into_customer_id is not None:
         raise ValueError("cannot merge a customer tombstone")
-    survivor, loser, _ = _resolve_customer_merge(session, first, second)
+    survivor, loser, _ = resolve_customer_merge(session, first, second)
     moved = {
         model.__tablename__: session.scalar(
             select(func.count()).select_from(model).where(model.customer_id == loser.id)
@@ -398,14 +450,24 @@ def preview_customer_merge(session: Session, first: Customer, second: Customer) 
 
 
 def merge_customers(
-    session: Session, first: Customer, second: Customer, *, actor: str
+    session: Session,
+    first: Customer,
+    second: Customer,
+    *,
+    actor: str,
+    expected_survivor_id: int | None = None,
 ) -> Customer:
-    """Merge two customer records into the activity-selected survivor; caller commits."""
+    """Merge two customer records into the activity-selected survivor; caller commits.
+
+    When the caller holds an approved resolution, `expected_survivor_id` makes the write
+    use that resolution instead of recomputing it from live activity.
+    """
     if first.id == second.id:
         raise ValueError("cannot merge a customer into itself")
     rows = session.scalars(
         select(Customer).where(Customer.id.in_((first.id, second.id)))
         .order_by(Customer.id).with_for_update()
+        .execution_options(populate_existing=True)
     ).all()
     locked = {row.id: row for row in rows}
     if len(locked) != 2:
@@ -414,7 +476,14 @@ def merge_customers(
     if first.merged_into_customer_id is not None or second.merged_into_customer_id is not None:
         raise ValueError("cannot merge a customer tombstone")
 
-    survivor, loser, counts = _resolve_customer_merge(session, first, second)
+    if expected_survivor_id is None:
+        survivor, loser, counts = resolve_customer_merge(session, first, second)
+    else:
+        if expected_survivor_id not in locked:
+            raise ValueError("merge survivor must be one of the merged customers")
+        survivor = locked[expected_survivor_id]
+        loser = locked[second.id if survivor.id == first.id else first.id]
+        counts = _customer_activity_counts(session, first, second)
     if survivor.merged_into_customer_id is not None:
         raise ValueError("cannot merge into a customer tombstone")
 

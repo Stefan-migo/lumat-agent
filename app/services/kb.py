@@ -23,7 +23,7 @@ from decimal import Decimal
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, text
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -223,6 +223,26 @@ def ingest_document(
         },
     )
     return doc
+
+
+def active_document_id_by_title_key(session: Session, title_key: str) -> int | None:
+    """Id of the active document whose folded title matches, if any.
+
+    Title uniqueness is a Python-side fold (case + whitespace runs), which SQL
+    does not express, so callers that need serialization take a table lock first.
+    """
+    for doc_id, title in session.execute(
+        select(KbDocument.id, KbDocument.title).where(KbDocument.active.is_(True))
+    ):
+        if " ".join(title.split()).casefold() == title_key:
+            return doc_id
+    return None
+
+
+def lock_document_titles_for_write(session: Session) -> None:
+    """Serialize document inserts so the folded-title check cannot race an insert."""
+    if callable(getattr(session, "execute", None)):
+        session.execute(text("LOCK TABLE kb_documents IN SHARE ROW EXCLUSIVE MODE"))
 
 
 def _routing_meta(source_meta: dict | None) -> dict:
