@@ -7,6 +7,7 @@ export interface AsyncData<T> {
   data: T | null;
   state: AsyncDataState;
   retry: () => void;
+  mutate: (next: T) => void;
   error: unknown;
 }
 
@@ -32,6 +33,12 @@ export function useAsyncData<T>(fetcher: () => Promise<T>, enabled = true, refre
   keepDataRef.current = options.keepData;
   const loadedRef = useRef(false);
   const retry = useCallback(() => setAttempt((current) => current + 1), []);
+  const mutate = useCallback((next: T) => {
+    loadedRef.current = true;
+    setData(next);
+    setState(isEmpty(next) ? "empty" : "ready");
+    setError(null);
+  }, []);
 
   useEffect(() => {
     if (!enabled) return;
@@ -56,5 +63,5 @@ export function useAsyncData<T>(fetcher: () => Promise<T>, enabled = true, refre
     };
   }, [attempt, enabled, refreshKey]);
 
-  return { data, state, retry, error };
+  return { data, state, retry, mutate, error };
 }

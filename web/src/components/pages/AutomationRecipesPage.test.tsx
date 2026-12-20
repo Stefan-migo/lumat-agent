@@ -1170,6 +1170,54 @@ describe('AutomationRecipesPage — Envíos', () => {
     expect(within(email).getByRole('option', { name: 'Respaldos — respaldo@example.com' })).toBeInTheDocument();
   });
 
+  it('does not keep a stale authorized override after saving and reloading from the server', async () => {
+    let server: AuthorizedTestRecipient[] = [
+      { name: 'Guardia', channel: 'whatsapp', recipient: '+56912345678' },
+    ];
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input) === '/panel/api/notification-operations/authorized-recipients') {
+        if (init?.method === 'PUT') {
+          server = (JSON.parse(String(init.body)) as { recipients: AuthorizedTestRecipient[] }).recipients;
+          return json({ recipients: server });
+        }
+        return json({ recipients: server });
+      }
+      throw new Error(`unexpected fetch ${String(input)}`);
+    });
+    render(<ToastProvider><AutomationRecipesPage
+      initialTab="operations"
+      loadRecipes={async () => ({ recipes })}
+      loadInstallations={async () => ({ installations: [] })}
+      loadMetaTemplates={loadNoTemplates}
+      loadNotificationOperations={async () => ({ operations: [sentOperation] })}
+    /></ToastProvider>);
+    const user = userEvent.setup();
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Destinatarios autorizados/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Destinatarios autorizados' });
+    fireEvent.change(await within(dialog).findByLabelText('Nombre 1'), { target: { value: 'Guardia editada' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Guardar cambios' }));
+    expect(await screen.findByText('Destinatarios autorizados guardados.', { selector: '.toast__message' })).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    server = [{ name: 'Externo', channel: 'whatsapp', recipient: '+56977770000' }];
+    await user.click(screen.getByRole('tab', { name: /Catálogo/ }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: /Catálogo/ })).toHaveAttribute('aria-selected', 'true'));
+    await user.click(screen.getByRole('tab', { name: 'Envíos' }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Envíos' })).toHaveAttribute('aria-selected', 'true'));
+    await waitFor(() => {
+      const reads = fetchMock.mock.calls.filter(([input, init]) => String(input) === '/panel/api/notification-operations/authorized-recipients' && init?.method !== 'PUT');
+      expect(reads.length).toBeGreaterThanOrEqual(2);
+    });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Enviar prueba' }));
+    const sendDialog = await screen.findByRole('dialog', { name: 'Envío de prueba' });
+    const select = await within(sendDialog).findByLabelText('Destinatario');
+    expect(within(select).getByRole('option', { name: 'Externo — +56977770000' })).toBeInTheDocument();
+    expect(within(select).queryByRole('option', { name: /Guardia editada/ })).not.toBeInTheDocument();
+  });
+
   it('blocks test sends when the authorized list is empty and opens management from the empty states', async () => {
     const loadAuthorized = vi.fn(async (): Promise<AuthorizedRecipientsResponse> => ({ recipients: [] }));
     renderOperations(async () => ({ operations: [sentOperation] }), { loadAuthorizedRecipients: loadAuthorized });

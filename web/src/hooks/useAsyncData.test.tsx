@@ -28,4 +28,19 @@ describe("useAsyncData", () => {
     const failed = renderHook(() => useAsyncData(() => Promise.reject(new Error("offline"))));
     await waitFor(() => expect(failed.result.current.state).toBe("error"));
   });
+
+  it("mutates canonical data without masking a later reload", async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce({ value: 1 })
+      .mockResolvedValueOnce({ value: 3 });
+    const { result } = renderHook(() => useAsyncData(fetcher));
+    await waitFor(() => expect(result.current.data).toEqual({ value: 1 }));
+
+    act(() => result.current.mutate({ value: 2 }));
+    expect(result.current.data).toEqual({ value: 2 });
+    expect(result.current.state).toBe("ready");
+
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.data).toEqual({ value: 3 }));
+  });
 });

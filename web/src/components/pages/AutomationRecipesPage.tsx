@@ -354,7 +354,6 @@ export function AutomationRecipesPage({
   const [sendingTest, setSendingTest] = useState(false);
   const [sendTestError, setSendTestError] = useState('');
   const [authorizedDialogOpen, setAuthorizedDialogOpen] = useState(false);
-  const [authorizedOverride, setAuthorizedOverride] = useState<AuthorizedRecipientsResponse | null>(null);
   const [authorizedDraft, setAuthorizedDraft] = useState<AuthorizedTestRecipient[]>([]);
   const [authorizedError, setAuthorizedError] = useState('');
   const [savingAuthorized, setSavingAuthorized] = useState(false);
@@ -371,7 +370,7 @@ export function AutomationRecipesPage({
   const operationsState = operationsDenied ? 'denied' : notificationOperations.state;
   const operationList = notificationOperations.data?.operations ?? [];
   const authorizedState = authorizedRecipients.state;
-  const authorizedData = authorizedOverride ?? authorizedRecipients.data;
+  const authorizedData = authorizedRecipients.data;
   const authorizedList = authorizedData?.recipients ?? [];
   const filteredSendRecipients = authorizedList.filter((entry) => entry.channel === sendChannel);
   const selectedSendRecipient = filteredSendRecipients.some((entry) => entry.recipient === sendRecipient) ? sendRecipient : '';
@@ -514,7 +513,7 @@ export function AutomationRecipesPage({
     setAuthorizedError('');
     try {
       const result = await requestSaveAuthorizedRecipients(authorizedDraft);
-      setAuthorizedOverride(result);
+      authorizedRecipients.mutate(result);
       setAuthorizedDialogOpen(false);
       toast.show('Destinatarios autorizados guardados.');
     } catch (error) {
