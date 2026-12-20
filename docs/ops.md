@@ -803,7 +803,11 @@ The provider axis is stored next to the operation's own state machine
   `": "`, and reason with `" — "`. Titles/reasons escape those separator
   tokens with `\` so text such as `bad; 132000: ...` cannot be mistaken for a
   code. The audit `error_code` lists only numeric codes; missing-code entries
-  and legacy plain strings do not invent codes.
+  and legacy plain strings do not invent codes. A code-less entry whose text
+  would otherwise read as a legacy bare numeric code (`404`, or a numeric-only
+  reason) is written with the explicit prefix `sin código: ` so persistence,
+  replay, history and audit keep returning no code. Historical bare numeric
+  heads (`131053 — reason`, `500`) are still parsed as codes for stored records.
 
 ### 2.8.7 Panel test-send endpoint and authorized recipients (F5 / F2 S19)
 
@@ -824,12 +828,16 @@ admin-only (`401` without a session, `403` for non-admin roles):
   it. A successful save audits `settings.change` on entity `settings`,
   `entity_id=notify.test_authorized_recipients`.
 
-`POST /panel/api/notification-operations/test` is admin-only. Body: `channel`
-(`whatsapp` or `email`), `recipient` and `message` (trimmed, 1–1000
-characters). Validation failures return `422` with `invalid channel`,
-`invalid recipient` or `message must be between 1 and 1000 characters`. After
-validation the normalized `(channel, recipient)` must be in the authorized
-list: an empty list returns `422 no authorized test recipients configured`, and
+`POST /panel/api/notification-operations/test` is admin-only. Its request body
+is the typed `TestNotificationBody` schema exposed in OpenAPI (`channel` enum
+`whatsapp`/`email`, `recipient` and `message`, all required); one model
+validator normalizes `recipient`/`message` and keeps the exact `422` details
+below. Body: `channel` (`whatsapp` or `email`), `recipient` and `message`
+(trimmed, 1–1000 characters). Validation failures return `422` with
+`invalid channel`, `invalid recipient` or
+`message must be between 1 and 1000 characters` (plus `invalid request body`
+for a non-object JSON body). After validation the normalized
+`(channel, recipient)` must be in the authorized list: an empty list returns `422 no authorized test recipients configured`, and
 any other non-member returns `422 recipient is not authorized`; neither case
 creates an operation, sends anything or audits. Authorized WhatsApp recipients
 are sent as free text via `send_text` (deliverable only inside Meta's 24 h
@@ -848,7 +856,9 @@ channel-filtered `Destinatario` dropdown in the test-send dialog (no free-text
 recipient).
 
 The endpoint creates a real `notification_operations` row (`source_entity` /
-`source_id` = `test`, unique `idempotency_key` `test-send:<uuid4 hex>`), audits
+`source_id` = the shared `TEST_SEND_SOURCE_ENTITY` marker, value `test`, unique
+`idempotency_key` `test-send:<uuid4 hex>`; the producer and the retry/sweep and
+fixed-subject consumers all read that one constant), audits
 `notification.test_send_requested`, processes it immediately in the request
 with `process_operation` (audits `notification.operation_sent` or
 `notification.attempt_failed`), commits and returns `200`
