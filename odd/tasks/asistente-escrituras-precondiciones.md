@@ -321,3 +321,39 @@ L10: Reviews nativas encadenadas (RDD) y bloqueo:
   bash scripts/test.sh full` en background; (4) `git fetch` y verificar `origin/main` (`d09fb8ae6` al
   frenar); (5) push/PR/merge requieren autorización explícita (forma de entrega a decidir: probable
   PRs encadenados por dominio o candidato único); (6) registrar evidencia de cierre en la ficha.
+
+L11: Cierre de la escalada C2, merge de `origin/main` y gates de T4 (19-12-2026):
+- Investigación de C2 (`review-8bd4b506eb2332a6`, rango `7618f4193..b94504aea`). Ninguno de los
+  dos CRITICAL de reliability reproduce su claim: `tests/integration/test_assistant_project_approval_decision.py`
+  da 11 passed en `b94504aea`. La colisión posterior a la emisión se rechaza en la captura de
+  contexto que `execute_tool` rehace al ejecutar (`_project_create_context` lanza
+  `ToolValidationError("project slug 'e2e-temporal' already exists")`; `_project_merge_context`
+  lanza `project alias 'source-old' already exists`), así que el handler nunca llega a
+  `projects.create`/`projects.merge` y el mensaje legible es el de dominio, no el stale. R3-001 y
+  R3-002 quedan como hallazgos no reproducidos (origen del `escalated`/`unknown_causality`).
+- Hallazgos reales de C2 corregidos (R4-001, R4-002, R2-001, R2-002, R2-003) en `5e87fea87`:
+  el test de savepoint vuelve a ejecutar un INSERT fallido real dentro del savepoint del handler
+  (el lambda anterior no escribía nada y dejaba `failing_create` muerto), pinea el rechazo stale
+  sin texto de driver, el test HTTP afirma el detalle legible del 409 (`e2e-temporal` /
+  `already exists`, sin `psycopg`/`uq_projects`) y se limpian imports duplicados y nombres
+  `_corr_*`. RED observado: quitando ambos savepoints (`_project_create` y `execute_tool`) el
+  test falla con `PendingRollbackError` por la UniqueViolation; revertido → GREEN.
+- Probe durable roto por el rename de `081f28249`: `test_assistant_precondition_verifier_probes.py`
+  llamaba `projects.lock_projects_for_write` (hoy `lock_project_namespace_for_write`) → `5e0d8d50d`;
+  28 probes passed.
+- `origin/main` avanzó a `cc0715094` (PR #989 y #991 del workstream Automatizaciones; 21 commits,
+  sin solape con los archivos de esta rama). Integrado.
+- Cola no revisada re-apilada para dejar un candidato limpio: `622686436` = merge de `7618f4193`
+  + `cc0715094`; encima los commits propios con el mismo árbol (diff vacío contra el HEAD
+  anterior): `25ae205d2` (tests T3), `8d35ef3e0` y `de7286c6a` (docs ficha), `71d7a3031` (probes
+  durables), `8033a56e6` (handoff docs), `5e87fea87` (fix C2), `5e0d8d50d` (fix probe). A/B/C1
+  conservan SHA (`be24e1c0c`..`7618f4193`). Candidato de review = `622686436..HEAD`.
+- Entorno de test aislado del worktree (`lumat-test-lumat-agent-odd-asistente-escrituras-precondiciones`,
+  puerto 6091, contenedor db-test propio): el archivo de entorno de infraestructura no se copió
+  porque el harness bloquea leer esa ruta sensible; la DB se creó con la contraseña por defecto
+  de compose y el env exportado desde `tests/_testdb.py`. Sin tocar la DB del worktree de
+  Automatizaciones.
+- Gates: focalizados DB 171 passed (customers/kb+settings/project+automation writes, concurrency,
+  approval_decision, tools, owner_isolation, probes, write_chain); unit focal 327 passed;
+  `tests/unit/test_assistant_*.py` 1256 passed; `bash scripts/test.sh quick` exit 0;
+  `bash scripts/test.sh shape origin/main` exit 0. `full` en curso.
