@@ -619,6 +619,27 @@ def process_operation(
         return False
     if operation.next_attempt_at and operation.next_attempt_at > now:
         return False
+    if operation.source_entity == TEST_SEND_SOURCE_ENTITY:
+        from app.services.settings import test_send_block_reason
+
+        reason = test_send_block_reason(session, operation.channel, operation.recipient)
+        if reason is not None:
+            operation.status = "cancelled"
+            operation.error = reason
+            record_audit(
+                session,
+                actor="system",
+                action="notification.test_send_blocked",
+                entity="notification_operation",
+                entity_id=str(operation.id),
+                after={
+                    "channel": operation.channel,
+                    "recipient": operation.recipient,
+                    "reason": reason,
+                },
+            )
+            session.flush()
+            return False
     if installation is not None and (installation.removed_at is not None or not installation.enabled):
         operation.status = "cancelled"
         operation.error = "Automation is no longer active"

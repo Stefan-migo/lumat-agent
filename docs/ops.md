@@ -825,7 +825,15 @@ any other non-member returns `422 recipient is not authorized`; neither case
 creates an operation, sends anything or audits. Authorized WhatsApp recipients
 are sent as free text via `send_text` (deliverable only inside Meta's 24 h
 window); authorized email recipients are sent via `notify.send_email` with the
-fixed subject `Prueba de notificación — Lumat`. In the panel, admins manage the
+fixed subject `Prueba de notificación — Lumat`. Retries
+(`POST /panel/api/notification-operations/{id}/retry`) and the delivery sweep
+revalidate the current allowlist for every `source_entity=test` operation: if
+the list is empty or the normalized `(channel, recipient)` is no longer a
+member, retry returns `409` (`notification_not_retryable`, message `no
+authorized test recipients configured` or `recipient is not authorized`) and
+leaves the operation unchanged, while the sweep cancels the operation with that
+error and audits `notification.test_send_blocked` without calling the provider
+or creating an attempt. Non-test operations are unaffected. In the panel, admins manage the
 list from `Destinatarios autorizados` and choose the recipient from the
 channel-filtered `Destinatario` dropdown in the test-send dialog (no free-text
 recipient).

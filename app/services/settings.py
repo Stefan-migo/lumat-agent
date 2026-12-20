@@ -1850,6 +1850,28 @@ def get_test_authorized_recipients(session: Session) -> list[dict[str, str]]:
         return []
 
 
+def test_send_block_reason(session: Session, channel: str, recipient: str) -> str | None:
+    """Return why a test send is blocked, or `None` when the recipient is authorized.
+
+    Single source of truth for the F2 S19 allowlist: used when creating a test
+    operation, when a test operation is retried and when the sweep revalidates
+    a pending/retryable test operation.
+    """
+    authorized = get_test_authorized_recipients(session)
+    if not authorized:
+        return "no authorized test recipients configured"
+    try:
+        normalized = normalize_test_recipient(channel, recipient)
+    except ValueError:
+        return "recipient is not authorized"
+    if not any(
+        entry["channel"] == channel and entry["recipient"] == normalized
+        for entry in authorized
+    ):
+        return "recipient is not authorized"
+    return None
+
+
 def validate_hours_schedule(schedule: Any) -> None:
     if not isinstance(schedule, list):
         raise ValueError("hours.schedule must be a list of objects")

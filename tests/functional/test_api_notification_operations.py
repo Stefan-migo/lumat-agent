@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from app.db import SessionLocal
 from app.models import AuditLog, NotificationAttempt, NotificationOperation, Settings
@@ -829,3 +829,198 @@ def test_test_send_rejects_unauthorized_recipient_and_accepts_authorized_ones(cl
         ("ops@example.com", "Prueba de notificación — Lumat", "Prueba email", None)
     ]
     assert _notification_side_effects() == (2, 2, 4)
+
+
+def test_test_send_sweep_blocks_after_allowlist_cleared(client, make_user, monkeypatch):
+    from app.services import notifications, notify
+
+    calls = []
+
+    def flaky_send_email(session, recipient, subject, body, *, from_name="unset"):
+        calls.append((recipient, subject, body, from_name))
+        if len(calls) == 1:
+            raise RuntimeError("smtp unavailable")
+
+    monkeypatch.setattr(notify, "send_email", flaky_send_email)
+    _login(client, make_user, "sweep-cleared-admin", "sweep-cleared-pass", "admin")
+    _authorize(client, {"name": "Operaciones", "channel": "email", "recipient": "ops@example.com"})
+    response = client.post(
+        TEST_SEND_URL,
+        json={"channel": "email", "recipient": "ops@example.com", "message": "Correo de prueba"},
+    )
+    assert response.status_code == 200, response.text
+    operation = response.json()["operation"]
+    assert operation["status"] == "retryable"
+    assert len(calls) == 1
+
+    cleared = client.put(AUTHORIZED_RECIPIENTS_URL, json={"recipients": []})
+    assert cleared.status_code == 200, cleared.text
+
+    future = datetime.now(timezone.utc) + timedelta(minutes=5)
+    assert notifications.sweep_due_operations(limit=10, now=future) == 0
+    assert calls == [
+        ("ops@example.com", "Prueba de notificación — Lumat", "Correo de prueba", None)
+    ]
+    with SessionLocal() as session:
+        stored = session.get(NotificationOperation, operation["id"])
+        assert stored is not None
+        assert stored.status == "cancelled"
+        assert stored.error == "no authorized test recipients configured"
+        assert stored.attempts == 1
+        attempts = session.query(NotificationAttempt).filter_by(operation_id=stored.id).all()
+        assert len(attempts) == 1
+        blocked = session.query(AuditLog).filter_by(action="notification.test_send_blocked").one()
+        assert blocked.entity == "notification_operation"
+        assert blocked.entity_id == str(stored.id)
+        assert blocked.after == {
+            "channel": "email",
+            "recipient": "ops@example.com",
+            "reason": "no authorized test recipients configured",
+        }
+
+
+def test_test_send_retry_route_blocks_after_allowlist_cleared(client, make_user, monkeypatch):
+    from app.services import notify
+
+    calls = []
+
+    def flaky_send_email(session, recipient, subject, body, *, from_name="unset"):
+        calls.append((recipient, subject, body, from_name))
+        if len(calls) == 1:
+            raise RuntimeError("smtp unavailable")
+
+    monkeypatch.setattr(notify, "send_email", flaky_send_email)
+    _login(client, make_user, "retry-cleared-admin", "retry-cleared-pass", "admin")
+    _authorize(client, {"name": "Operaciones", "channel": "email", "recipient": "ops@example.com"})
+    response = client.post(
+        TEST_SEND_URL,
+        json={"channel": "email", "recipient": "ops@example.com", "message": "Correo de prueba"},
+    )
+    assert response.status_code == 200, response.text
+    operation = response.json()["operation"]
+    assert operation["status"] == "retryable"
+
+    cleared = client.put(AUTHORIZED_RECIPIENTS_URL, json={"recipients": []})
+    assert cleared.status_code == 200, cleared.text
+
+    retried = client.post(f"/panel/api/notification-operations/{operation['id']}/retry")
+    assert retried.status_code == 409, retried.text
+    assert retried.json()["detail"] == {
+        "code": "notification_not_retryable",
+        "message": "no authorized test recipients configured",
+    }
+    assert len(calls) == 1
+    with SessionLocal() as session:
+        stored = session.get(NotificationOperation, operation["id"])
+        assert stored is not None
+        assert stored.status == "retryable"
+        assert stored.error == "smtp unavailable"
+        assert stored.attempts == 1
+        attempts = session.query(NotificationAttempt).filter_by(operation_id=stored.id).all()
+        assert len(attempts) == 1
+        retry_audits = session.query(AuditLog).filter_by(action="notification.retry_requested").all()
+        assert retry_audits == []
+
+
+def test_test_send_blocks_after_recipient_removed_from_allowlist(client, make_user, monkeypatch):
+    from app.services import notifications, notify
+
+    calls = []
+
+    def flaky_send_email(session, recipient, subject, body, *, from_name="unset"):
+        calls.append((recipient, subject, body, from_name))
+        if len(calls) == 1:
+            raise RuntimeError("smtp unavailable")
+
+    monkeypatch.setattr(notify, "send_email", flaky_send_email)
+    _login(client, make_user, "retry-removed-admin", "retry-removed-pass", "admin")
+    _authorize(
+        client,
+        {"name": "Operaciones", "channel": "email", "recipient": "ops@example.com"},
+        {"name": "Guardia", "channel": "whatsapp", "recipient": "+56912345678"},
+    )
+    response = client.post(
+        TEST_SEND_URL,
+        json={"channel": "email", "recipient": "ops@example.com", "message": "Correo de prueba"},
+    )
+    assert response.status_code == 200, response.text
+    operation = response.json()["operation"]
+    assert operation["status"] == "retryable"
+
+    remaining = client.put(
+        AUTHORIZED_RECIPIENTS_URL,
+        json={"recipients": [{"name": "Guardia", "channel": "whatsapp", "recipient": "+56912345678"}]},
+    )
+    assert remaining.status_code == 200, remaining.text
+
+    retried = client.post(f"/panel/api/notification-operations/{operation['id']}/retry")
+    assert retried.status_code == 409, retried.text
+    assert retried.json()["detail"] == {
+        "code": "notification_not_retryable",
+        "message": "recipient is not authorized",
+    }
+    assert len(calls) == 1
+
+    future = datetime.now(timezone.utc) + timedelta(minutes=5)
+    assert notifications.sweep_due_operations(limit=10, now=future) == 0
+    assert len(calls) == 1
+    with SessionLocal() as session:
+        stored = session.get(NotificationOperation, operation["id"])
+        assert stored is not None
+        assert stored.status == "cancelled"
+        assert stored.error == "recipient is not authorized"
+        assert stored.attempts == 1
+        attempts = session.query(NotificationAttempt).filter_by(operation_id=stored.id).all()
+        assert len(attempts) == 1
+        blocked = session.query(AuditLog).filter_by(action="notification.test_send_blocked").one()
+        assert blocked.entity_id == str(stored.id)
+        assert blocked.after == {
+            "channel": "email",
+            "recipient": "ops@example.com",
+            "reason": "recipient is not authorized",
+        }
+
+
+def test_non_test_email_operation_retry_and_sweep_ignore_allowlist(client, make_user, monkeypatch):
+    from app.services import notifications, notify
+
+    calls = []
+
+    def fake_send_email(session, recipient, subject, body, *, from_name="unset"):
+        calls.append((recipient, subject, body, from_name))
+
+    monkeypatch.setattr(notify, "send_email", fake_send_email)
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        operation = NotificationOperation(
+            recipient="dest@example.com",
+            channel="email",
+            content="Generic email body",
+            source_entity="appointment",
+            source_id="77",
+            idempotency_key="non-test-email-allowlist",
+            status="retryable",
+            attempts=1,
+            error="smtp unavailable",
+            next_attempt_at=now,
+        )
+        session.add(operation)
+        session.commit()
+        operation_id = operation.id
+
+    _login(client, make_user, "non-test-email-admin", "non-test-email-pass", "admin")
+    cleared = client.put(AUTHORIZED_RECIPIENTS_URL, json={"recipients": []})
+    assert cleared.status_code == 200, cleared.text
+
+    retried = client.post(f"/panel/api/notification-operations/{operation_id}/retry")
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["operation"]["status"] == "pending"
+
+    assert notifications.sweep_due_operations(limit=10, now=datetime.now(timezone.utc) + timedelta(minutes=1)) == 1
+    assert calls == [("dest@example.com", "Notificación Lumat", "Generic email body", None)]
+    with SessionLocal() as session:
+        stored = session.get(NotificationOperation, operation_id)
+        assert stored is not None
+        assert stored.status == "sent"
+        assert stored.attempts == 2
+        assert session.query(AuditLog).filter_by(action="notification.test_send_blocked").count() == 0

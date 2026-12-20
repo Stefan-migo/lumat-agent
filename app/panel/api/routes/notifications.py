@@ -197,17 +197,9 @@ def send_test_notification(
             status_code=422,
             detail="message must be between 1 and 1000 characters",
         )
-    authorized = settings_service.get_test_authorized_recipients(session)
-    if not authorized:
-        raise HTTPException(
-            status_code=422,
-            detail="no authorized test recipients configured",
-        )
-    if not any(
-        entry["channel"] == channel and entry["recipient"] == recipient
-        for entry in authorized
-    ):
-        raise HTTPException(status_code=422, detail="recipient is not authorized")
+    block_reason = settings_service.test_send_block_reason(session, channel, recipient)
+    if block_reason is not None:
+        raise HTTPException(status_code=422, detail=block_reason)
     now = datetime.now(timezone.utc)
     operation = create_operation(
         session,
@@ -249,6 +241,15 @@ def retry_notification_operation(
         raise HTTPException(status_code=404, detail="notification operation not found")
     if operation.status not in {"retryable", "failed"} or (installation is not None and (installation.removed_at is not None or not installation.enabled)):
         raise HTTPException(status_code=409, detail={"code": "notification_not_retryable", "message": "notification is not retryable"})
+    if operation.source_entity == "test":
+        block_reason = settings_service.test_send_block_reason(
+            session, operation.channel, operation.recipient
+        )
+        if block_reason is not None:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "notification_not_retryable", "message": block_reason},
+            )
     operation.status = "pending"
     operation.next_attempt_at = datetime.now(timezone.utc)
     record_audit(session, actor=current.username, action="notification.retry_requested", entity="notification_operation", entity_id=str(operation.id))
