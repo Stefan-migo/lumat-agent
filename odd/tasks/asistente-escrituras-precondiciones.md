@@ -120,7 +120,7 @@ T0 | S0-S5 | abrir ficha con diagnóstico (providers existentes: 10 claves; 14 e
 T1 | S0, S1, S4, S5 | `customers.*` (6 escrituras): providers, snapshot aprobado, revalidación bajo lock, tests unit/integración/concurrencia | 605e78918, 4fe13ff35
 T2 | S0, S2, S4, S5 | `kb.propose_document`, `settings.update`, `settings.revert`: providers, revalidación pre-estado, tests | a624e8bf6, 683b9dbce
 T3 | S0, S3, S4, S5 | `project.create/rename/archive/merge`, `automation.create_rule`: providers, snapshot de resolución/conflictos, tests | b50906cf1, 25ae205d2; fixes 5e87fea87, 5e0d8d50d
-T4 | S4, S5 | docs, verify independiente, quick+shape+full sobre árbol combinado, native review RDD y cierre | en curso: candidato de cierre (ver L12)
+T4 | S4, S5 | docs, verify independiente, quick+shape+full sobre árbol combinado, native review RDD y cierre | cerrado: full 6317 passed; reviews `review-b49998a88e82abff` y `review-167380d644d79ffe` (ver L13)
 
 ## Log
 
@@ -378,3 +378,20 @@ L12: `full`, regresiones corregidas y review nativa del candidato de cola (19-12
 - Nota de ruta: el `acknowledge-approved` exige que el snapshot vivo coincida con el candidato
   revisado; se hizo en detached HEAD sobre `310b489ee` y se volvió a la rama.
 - Candidato de cierre: `310b489ee..HEAD` = `ffb5a099e` + esta ficha. `full` re-ejecutado en curso.
+
+L13: Cierre de T4 (19-12-2026):
+- `full` re-ejecutado sobre el árbol combinado con las cuatro correcciones: **6317 passed, 2
+  warnings, 0 failed** en 17m10s (DB aislada del worktree, puerto 6091).
+- Review nativa del candidato de cierre `310b489ee..397ca32dc` (4 archivos, 71 líneas; lenses
+  readability/reliability): lineage `review-167380d644d79ffe` → **approved + burned**. Advisories
+  no bloqueantes: R2-001 (comentar la anotación entrecomillada de `projects.create` para que un
+  cleanup no la deshaga), R2-002 (`_thread` escribe `assistant_state` dos veces en
+  `test_t6_cross_pause_probes.py`).
+- `assess` del candidato de cierre: riesgo medio, sin verifier independiente requerido; el verify
+  independiente S0–S5 MET de L8 cubre el cuerpo de la feature.
+- Cadena RDD completa: A `review-ab11b52ea4f5668c`, B `review-e438e4d625eb0852`, C1
+  `review-78875672be590c72` → `review-f1fd96f0a081ebeb`, C2 `review-8bd4b506eb2332a6` (escalated,
+  hallazgos no reproducidos), cola `review-b49998a88e82abff`, cierre `review-167380d644d79ffe`.
+  Todas las aprobadas quedaron quemadas; la autoridad escalada de C2 no ofrece continuación y su
+  contenido quedó cubierto por la review de la cola.
+- T4 cerrado. Entrega pendiente de decisión del owner (push/PR/merge requieren autorización).
