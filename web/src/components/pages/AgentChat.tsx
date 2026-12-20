@@ -246,6 +246,9 @@ export function PlanCard({
     completed: "Completado",
   }[plan.status ?? ""] ?? "Propuesto";
   const projectDecision = approval?.project_decision;
+  const newCycleMessage = approval?.effects?.new_cycle === true && typeof approval.effects.new_cycle_message === "string"
+    ? approval.effects.new_cycle_message.trim()
+    : "";
   const decisionOptions = projectDecision ? [
     ...(projectDecision.options?.includes("selected_slug") ? (projectDecision.candidates ?? []).map((candidate) => ({
       key: `candidate:${candidate.slug}`,
@@ -293,6 +296,14 @@ export function PlanCard({
       <Badge tone={pending ? "warning" : plan.status === "rejected" ? "danger" : "success"}>
         {label}
       </Badge>
+      {newCycleMessage ? (
+        <StateMessage
+          tone="warning"
+          role="status"
+          title="Nuevo ciclo de atención"
+          detail={newCycleMessage}
+        />
+      ) : null}
       {hasDecisionPicker ? (
         <div className="assistant-chat__decision">
           <p className="assistant-chat__decision-hint">{decisionHint}</p>

@@ -2462,6 +2462,88 @@ describe("PlanCard approval arguments (S4)", () => {
   });
 });
 
+describe("PlanCard new-cycle effects (F2 S14)", () => {
+  const plan = {
+    tool: "cases.create",
+    arguments: { customer_id: 7, service: "Mantención" },
+    status: "pending",
+  };
+
+  it("renders the server new_cycle_message before the single approval action", () => {
+    const onApprove = vi.fn();
+    render(
+      <PlanCard
+        plan={plan}
+        approval={{
+          token: "token",
+          status: "pending",
+          effects: {
+            entity: "case",
+            operation: "create",
+            new_cycle: true,
+            new_cycle_message: "El cliente está finalizado. Para crear el caso se iniciará un nuevo ciclo de atención.",
+          },
+        }}
+        onApprove={onApprove}
+        onReject={vi.fn()}
+      />,
+    );
+
+    const message = screen.getByText("El cliente está finalizado. Para crear el caso se iniciará un nuevo ciclo de atención.");
+    const approve = screen.getByRole("button", { name: "Aprobar" });
+    expect(screen.getAllByRole("button", { name: /Aprobar/ })).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Rechazar" })).toBeInTheDocument();
+    expect(message.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(approve);
+    expect(onApprove).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides the new-cycle message when effects are absent or new_cycle is false", () => {
+    const { rerender } = render(
+      <PlanCard
+        plan={plan}
+        approval={{ token: "token", status: "pending" }}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText(/nuevo ciclo de atención/i)).not.toBeInTheDocument();
+
+    rerender(
+      <PlanCard
+        plan={plan}
+        approval={{
+          token: "token",
+          status: "pending",
+          effects: { entity: "case", operation: "create", new_cycle: false, new_cycle_message: "No debe mostrarse" },
+        }}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText("No debe mostrarse")).not.toBeInTheDocument();
+  });
+
+  it("never derives the warning from plan arguments when the server omits the effect message", () => {
+    render(
+      <PlanCard
+        plan={{ ...plan, arguments: { ...plan.arguments, new_cycle_message: "Texto generado por el LLM" } }}
+        approval={{
+          token: "token",
+          status: "pending",
+          effects: { entity: "case", operation: "create", new_cycle: true },
+        }}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByText("Nuevo ciclo de atención")).not.toBeInTheDocument();
+    expect(screen.queryByText(/se iniciará un nuevo ciclo de atención/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Aprobar" })).toBeInTheDocument();
+  });
+});
+
 describe("S5 — a deep link into an archived project never creates a thread", () => {
   // A bookmark from when the project was active still opens its URL. Only General is
   // revived, so creating the thread there is a predictable rejection the page can avoid;
