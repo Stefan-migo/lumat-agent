@@ -157,6 +157,9 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
     conversation phone that no longer equals it fails the delivery without calling Meta.
     Without `recipient` the legacy behavior re-reads `Conversation.wa_phone` (panel).
 
+    A message whose payload stores a template is routed to `deliver_template_message`
+    instead of sending its rendered text, so no caller can fall back to free text.
+
     The claim increments `delivery_attempts` inside the locked transaction; every
     finalization is fenced by that attempt generation so a late outcome from an older
     attempt can never overwrite a newer state or audit a stale result.
@@ -165,6 +168,34 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
     finalized outcome (payload recipient rejection, SENT, FAILED or UNKNOWN), so a caller's
     recorded result commits atomically with it and is never missing after a persisted outcome.
     """
+    template_delivery = None
+    with session_scope() as session:
+        earlier = session.get(Message, message_id)
+        if earlier is not None and isinstance(earlier.payload, dict) and "template" in earlier.payload:
+            from app.services import conversations
+
+            try:
+                resolved = conversations.resolve_stored_template_retry(session, earlier)
+            except conversations.ConversationValidationError as exc:
+                raise ValueError(exc.detail) from exc
+            conversation_phone = session.scalar(
+                select(Conversation.wa_phone).where(Conversation.id == earlier.conversation_id)
+            )
+            template_delivery = (
+                recipient if recipient is not None else conversation_phone,
+                resolved.params,
+                resolved.name,
+            )
+    if template_delivery is not None:
+        target_phone, params, template_name = template_delivery
+        return deliver_template_message(
+            message_id,
+            phone=target_phone,
+            params=params,
+            template_name=template_name,
+            recipient=recipient,
+            on_finalized=on_finalized,
+        )
     customer_id = None
     accepted_reply = False
     finalized_message = None
@@ -343,22 +374,57 @@ def _finalize_delivery(
 
 
 def deliver_template_message(
-    message_id: int, *, phone: str, params: list[str], template_name: str
+    message_id: int,
+    *,
+    phone: str,
+    params: list[str],
+    template_name: str,
+    recipient: str | None = None,
+    on_finalized=None,
 ) -> Message:
     """Deliver one persisted operator template row and record its outcome.
 
     The caller commits the pending row before this runs. The claim transaction
     releases the row lock before the provider I/O; success and failure are
     finalized in their own short transactions with the template audit cause.
+    With `recipient` the approved phone is checked against the conversation
+    before Meta is called, mirroring `deliver_message`.
     """
+    finalized_callback_done = False
+
+    def notify_finalized(session, row):
+        nonlocal finalized_callback_done
+        if on_finalized is not None and not finalized_callback_done:
+            on_finalized(session, row)
+            finalized_callback_done = True
+
     with session_scope() as session:
         message = _locked_message(session, message_id)
         if message is None:
             raise ValueError("message not found")
         if message.delivery_status == DeliveryStatus.SENT:
+            notify_finalized(session, message)
             return message
         if message.delivery_status in (DeliveryStatus.SENDING, DeliveryStatus.UNKNOWN):
+            notify_finalized(session, message)
             return message
+        if recipient is not None:
+            conversation_phone = session.scalar(
+                select(Conversation.wa_phone).where(Conversation.id == message.conversation_id)
+            )
+            if conversation_phone != recipient:
+                message.delivery_status = DeliveryStatus.FAILED
+                message.delivery_error = APPROVED_RECIPIENT_CHANGED_ERROR[:2000]
+                _record_delivery_outcome_audit(
+                    session,
+                    message,
+                    DeliveryStatus.FAILED,
+                    message.delivery_error,
+                    cause="Meta rejected delivery",
+                )
+                notify_finalized(session, message)
+                return message
+            phone = recipient
         message.delivery_status = DeliveryStatus.SENDING
         message.delivery_attempts += 1
         message.last_attempt_at = datetime.now(timezone.utc)
@@ -376,6 +442,8 @@ def deliver_template_message(
                 or row.delivery_status != DeliveryStatus.SENDING
                 or row.delivery_attempts != attempt
             ):
+                if row is not None:
+                    notify_finalized(session, row)
                 return row
             row.delivery_status = DeliveryStatus.FAILED
             row.delivery_error = error
@@ -387,6 +455,7 @@ def deliver_template_message(
                 error,
                 cause="template",
             )
+            notify_finalized(session, row)
             return row
     with session_scope() as session:
         row = _locked_message(session, message_id)
@@ -407,7 +476,10 @@ def deliver_template_message(
                 None,
                 cause="template",
             )
+            notify_finalized(session, row)
             return row
+        if row is not None:
+            notify_finalized(session, row)
         return row
 
 

@@ -864,6 +864,27 @@ text route (`request_id` replay returns the sent message, conflicts `409`,
 in-progress `409`, failed `502`). The template send leaves `reply_window_open`
 unchanged; only a fresh customer inbound reopens the 24 h window.
 
+Retrying a failed outbound message (`POST
+/panel/api/conversations/{conversation_id}/messages/{message_id}/retry`) keeps
+the stored message type: a row with `payload.template` is retried through
+`deliver_template_message` / `notify.send_template`, never through
+`deliver_message` / `send_text`. Its stored `event`, `name`, `language: "es"`
+and `variables` are preserved; positional parameters are derived in
+`META_TEMPLATE_CATALOG` binding order, and the stored template name is sent.
+The binding and current local WhatsApp approval policy are validated before
+the retry audit is written: malformed payloads, unknown events, unpublished or
+unapproved templates, and missing, blank or unknown variables return `422`
+with the named detail, leaving the row failed with no provider call and no
+free-text fallback. The panel retry policy allows template retries both inside
+and outside the 24 h reply window (templates are the business-initiated path),
+while state/window policy for text, media and assistant retries is unchanged.
+Success moves the same row to `sent` with a new wamid and audits
+`message.delivery_sent` (`cause=template`); provider failure keeps it `failed`
+with the updated error and a `message.delivery_failed` audit, so a later retry
+with a new `request_id` can succeed. Payload, rendered history text, original
+request id and prior audits are untouched, and replaying the same retry
+`request_id` returns the recorded outcome without another send or audit.
+
 ### 2.8.9 Chat continuity (F6b)
 
 - **Inactivity (24 h, bot state only):** before rebuilding state, a `bot`

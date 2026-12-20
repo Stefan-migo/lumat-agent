@@ -526,6 +526,69 @@ def validate_template_variables(binding: MetaTemplateBinding, variables: dict) -
     return params
 
 
+@dataclass(frozen=True)
+class StoredTemplateRetry:
+    """The stored name and binding-ordered positional params of a failed template."""
+
+    name: str
+    params: list[str]
+
+
+_UNSET = object()
+
+
+def _stored_template_payload(message: Message):
+    payload = message.payload
+    if not isinstance(payload, dict) or "template" not in payload:
+        return _UNSET
+    return payload["template"]
+
+
+def resolve_stored_template_retry(
+    session: Session, message: Message
+) -> StoredTemplateRetry | None:
+    """Resolve a stored template retry or None for a non-template message.
+
+    A row whose payload carries `template` is always a template attempt, so a
+    malformed, unknown or no-longer-approved template fails closed instead of
+    letting the retry fall back to sending its rendered text.
+    """
+    raw = _stored_template_payload(message)
+    if raw is _UNSET:
+        return None
+    if not isinstance(raw, dict):
+        raise ConversationValidationError("stored template message is malformed")
+    event = raw.get("event")
+    name = raw.get("name")
+    language = raw.get("language")
+    variables = raw.get("variables")
+    if (
+        not isinstance(event, str)
+        or not event.strip()
+        or not isinstance(name, str)
+        or not name.strip()
+        or language != TEMPLATE_LANGUAGE
+        or not isinstance(variables, dict)
+        or not all(isinstance(key, str) for key in variables)
+    ):
+        raise ConversationValidationError("stored template message is malformed")
+    binding = _operator_template_binding(event)
+    if binding is None:
+        raise ConversationValidationError("unknown template")
+    from app.services import notifications
+
+    try:
+        template = notifications._require_approved_whatsapp_template(session, event)
+    except TemplatePolicyError as exc:
+        raise ConversationValidationError(str(exc)) from exc
+    params = validate_template_variables(binding, variables)
+    try:
+        render_content(template.content, variables)
+    except (MissingTemplateVariable, ValueError) as exc:
+        raise ConversationValidationError(str(exc)) from exc
+    return StoredTemplateRetry(name=name, params=params)
+
+
 def list_operator_templates(session: Session) -> list[dict]:
     """Approved local WhatsApp templates the operator can send, in catalog order."""
     templates: list[dict] = []
@@ -994,12 +1057,15 @@ def _retry_operator_message(
         raise HTTPException(status_code=409, detail="outcome unknown; manual reconciliation required" if message.delivery_status == DeliveryStatus.UNKNOWN else "only failed messages can be retried")
     if message.delivery_status != DeliveryStatus.FAILED:
         raise HTTPException(status_code=409, detail="only failed messages can be retried")
+    stored_template = _stored_template_payload(message) is not _UNSET
     needs_conversation = (
-        policy.require_human_state
+        stored_template
+        or policy.require_human_state
         or policy.require_open_window
         or policy.text_only
         or precondition_check is not None
     )
+    conversation = None
     if needs_conversation:
         conversation = _lock_conversation(session, conversation_id)
         if conversation is None:
@@ -1018,11 +1084,26 @@ def _retry_operator_message(
         )
         if detail is not None:
             raise HTTPException(status_code=422, detail=detail)
+    template_retry = None
+    template_phone = None
+    if stored_template:
+        try:
+            template_retry = resolve_stored_template_retry(session, message)
+        except ConversationValidationError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail)
+        template_phone = conversation.wa_phone
     record_audit(session, actor=actor.username, action="message.retry_requested", entity="message", entity_id=str(message.id), after={"request_id": request_id, "conversation_id": message.conversation_id})
     if not commit:
         session.flush()
         return message, True
     session.commit()
+    if template_retry is not None:
+        return deliver_template_message(
+            message.id,
+            phone=recipient if recipient is not None else template_phone,
+            params=template_retry.params,
+            template_name=template_retry.name,
+        ), True
     if recipient is None:
         return deliver_message(message.id), True
     return deliver_message(message.id, recipient=recipient), True
