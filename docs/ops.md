@@ -584,7 +584,7 @@ gains one `Delivered N notification operation(s)` line per run.
 The worker tick runs `app.ops.worker.run_cycle`, which evaluates the time-offset
 and calendar-summary automation recipes (`evaluate_time_triggers`), then drains
 the `domain_events` outbox. `app.services.automation.evaluate_event` has exactly
-one caller — `app/ops/worker.py:26` — so **event-driven** recipes are evaluated
+one caller — `app/ops/worker.py:27` — so **event-driven** recipes are evaluated
 by this tick too; the api pipeline does not evaluate them. The real chain is:
 the worker tick evaluates time triggers and drains `domain_events` (enqueuing
 `notification_operations`), and `app.ops.sweep` (§2.8.1) delivers those
@@ -605,6 +605,13 @@ nothing). The runner requires the deployed image to carry both
 `app/ops/worker.py` and `app/services/time_triggers.py` — the latter first shipped
 in `v2026.10.2`, so on `v2026.10.1` and earlier this cron is a no-op for the
 time/calendar recipes.
+
+Admin calendar summaries (`admin_daily_summary`, `admin_weekly_summary`) dedupe
+by local period **and** normalized recipient
+(`schedule:{recipe}:{period}:{recipient}`). A recipient added mid-period
+receives that current period's summary on the next worker tick; recipients that
+already received the period are not duplicated, and periods that already closed
+are never backfilled for later recipients.
 
 **Fresh host: versioned bootstrap.** Do not install the three `deploy` crons by
 hand. The executable, idempotent script `infra/cron/install-lumat-crons.sh`
@@ -809,7 +816,9 @@ admin-only (`401` without a session, `403` for non-admin roles):
 - `PUT /panel/api/notification-operations/authorized-recipients` accepts
   `{"recipients": [...]}` and normalizes each entry: `name` trimmed non-empty,
   `channel` one of `whatsapp` / `email`, and `recipient` normalized with the
-  recipe channel rules (WhatsApp to E.164, email lowercased). Malformed,
+  recipe channel rules (WhatsApp to E.164, email lowercased and validated as an
+  ASCII dot-atom local part plus DNS-style labels with a 2+ letter TLD;
+  malformed addresses such as `a@b..c` are rejected with `422`). Malformed,
   invalid or duplicate normalized `(channel, recipient)` entries return `422`
   without changing the stored list. The list may be empty; saving `[]` clears
   it. A successful save audits `settings.change` on entity `settings`,
@@ -1100,8 +1109,9 @@ crontab -l
         "SELECT process, last_ok_at, last_error, last_detail FROM ops_heartbeats ORDER BY process;"
       tail -n 5 /home/deploy/lumat-sweep.log /home/deploy/lumat-worker.log
       ```
-      Esperado: `worker` y `sweep` con `last_ok_at` fresco (< 900 s, el umbral por
-      defecto), `stale: false`, `Delivered N notification operation(s)` y
+      Esperado: `worker` y `sweep` con `last_ok_at` fresco (por debajo de
+      `LUMAT_OPS_STALE_SECONDS`, default 900 s, umbral configurable leído por
+      `app/services/ops_health.py`), `stale: false`, `Delivered N notification operation(s)` y
       `worker cycle: processed=… pending=… failed=… leased=…`.
 - [ ] **Auditorías del camino** (`audit_log.action`):
       ```bash
