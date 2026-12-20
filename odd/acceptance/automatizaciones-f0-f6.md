@@ -247,6 +247,8 @@ El advisory informativo de native review `R2-AUTHORIZED-OVERRIDE` quedó **resue
 
 **Continuación F8 (2026-12-20)**: F2.1 quedó corregido en `517c773fe` (validador estricto único reutilizado; RED `12 failed / 141 passed` → GREEN focal `153 passed`), F2.3 cubierto y documentado en `68c537695`, drifts y deuda aceptada en `941275ef3`, y probe durable de verificación independiente en `d4d7e76fa` (3 passed). Verificación final: focused `154 passed`; E2E F7 + probes F7 mockeados `6 passed in 34.72s`; frontend `npm run build` exit 0 y `npm test` `130 archivos / 1750 tests` exit 0; `scripts/test.sh quick` exit 0; backend full en base aislada `6419 passed, 2 warnings in 1317.35s (0:21:57)` exit 0; verificación independiente MET sin regresiones (`Risk: none`). Backlog exclusivo de producción sin ejecutar en `odd/backlogs/automatizaciones-produccion.md`.
 
+**Native review T5–T8 (continuación F8, 2026-12-20)**: lineage `review-80c9a72714589edb` **aprobado y cerrado** (rango committedOnly `56597231304f85f6ad6f1cd59f023e363701f0d6..de6deb765723e40ec822fb76265fdfa9f1a3ba08`, 4 lenses, autoridad quemada). Advisories informativos no bloqueantes, pendientes de decisión del owner: `R2-001` (readability WARNING, `app/panel/api/routes/notifications.py:172`, body `Any` vs modelo tipado), `R2-002` (readability SUGGESTION, `app/services/notifications.py:328`, marcador `test` literal vs constante), `R3-001` (reliability WARNING, `app/webhook/ingest.py:291-294`, título/reason puramente numérico en replay). Claims completos en `odd/tasks/automatizaciones-f8.md` L9.
+
 ---
 
 ## Follow-ups
