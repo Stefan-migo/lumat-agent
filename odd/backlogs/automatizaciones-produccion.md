@@ -20,8 +20,8 @@
 
 ## Decisiones funcionales/de producto pendientes del owner (no bloquean F8 local)
 
-- **F2.1 (impacto funcional real local, corrección barata pendiente de decisión)**: `app/services/recipes.py:10` acepta emails malformados (`a@b..c`), que luego fallan como `permanently_failed` en vez de 422 al configurar.
-- **F2.3 (semántica aceptada a documentar/decidir)**: un destinatario agregado a mitad de período recibe el resumen en el tick siguiente; no duplica a existentes ni backfillea períodos cerrados.
+- **F2.1 (resuelto localmente en F8, sin acción de producción)**: la validación de email de `app/services/recipes.py` ahora rechaza direcciones malformadas (`a@b..c`, puntos al borde/consecutivos, labels con guión al borde, TLD de 1 letra) con 422 al configurar, reutilizando el mismo validador en instalaciones de receta y en `notify.test_authorized_recipients`; no reescribe configuraciones ya almacenadas.
+- **F2.3 (semántica aceptada y documentada con tests)**: un destinatario agregado a mitad de período recibe el resumen en el tick siguiente; los existentes no se duplican y los períodos cerrados no se backfillean (`docs/ops.md` §2.8.2, `tests/integration/test_automation_f2_fanout.py`).
 - **F2.5/F4.1 (dependencia operativa de producción)**: con `notify.owner_whatsapp=""`, las emergencias van solo por email; SMTP/Resend debe estar configurado y verificado.
 - Fuente definitiva de `notify.*`, SMTP y proveedor de email (Resend SMTP vs API HTTP).
 - Alta y aprobación en Meta de `case_new_request` y `emergency_alert` (más decisiones opcionales de recategorización/`hello_world`).
