@@ -138,6 +138,11 @@ def test_status_and_priority_together_keep_both_partial_updates(service_calls, o
             "responsible_id": cases_route._UNSET,
             "amount": cases_route._UNSET,
             "actor": "operador",
+            "actor_id": 1,
+            "operation": "panel.cases.update",
+            "request_id": None,
+            "confirm_new_cycle": False,
+            "request_args": {"priority": "media"},
         }
     ]
     assert case.priority == "media"

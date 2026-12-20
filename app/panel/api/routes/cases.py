@@ -20,7 +20,7 @@ for a missing case. No redirects, no CORS (D1).
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -29,6 +29,7 @@ from app.panel.api.deps import require_operator_json
 from app.panel.api.serializers import to_case_dict, to_customer_dict, to_user_dict
 from app.panel.deps import get_db
 from app.services import cases as cases_service
+from app.services import customers as customers_service
 from app.services.notify import acknowledge_case
 
 router = APIRouter(tags=["panel-api-cases"])
@@ -45,12 +46,93 @@ class CaseUpdateBody(BaseModel):
     responsible_id: int | None | object = _UNSET
     amount: float | None | object = _UNSET
     priority: str | None | object = _UNSET
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
+    confirm_new_cycle: bool = False
+
+    @field_validator("request_id")
+    @classmethod
+    def _request_id_not_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("request_id must not be empty")
+        return value
 
 
 class ManualCaseBody(BaseModel):
     customer_id: int
     service: str
     summary: str | None = None
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
+    confirm_new_cycle: bool = False
+
+    @field_validator("request_id")
+    @classmethod
+    def _request_id_not_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("request_id must not be empty")
+        return value
+
+
+def _state_value(state) -> str | None:
+    return state.value if hasattr(state, "value") else state
+
+
+def _archived_detail(operation: str) -> dict:
+    action = {
+        "panel.cases.create": "crear un caso nuevo",
+        "panel.cases.update": "reabrir el caso",
+        "panel.appointments.create": "agendar una nueva visita",
+        "panel.customers.merge": "fusionar clientes",
+    }.get(operation, "iniciar trabajo nuevo")
+    return {
+        "code": "customer_archived",
+        "message": f"Este cliente está archivado. Desarchívalo explícitamente antes de {action}.",
+    }
+
+
+def _new_cycle_detail(operation: str, exc) -> dict:
+    state = _state_value(exc.state) or "cerrado"
+    action = {
+        "panel.cases.create": "crear un nuevo caso",
+        "panel.cases.update": "reabrir este caso",
+        "panel.appointments.create": "agendar una nueva visita",
+        "panel.customers.merge": "completar la fusión",
+    }.get(operation, "realizar la operación")
+    if getattr(exc, "stale", False):
+        message = (
+            "La situación del cliente cambió desde que se mostró la confirmación. "
+            f"Para {action} se iniciará un nuevo ciclo de atención sobre su estado actual "
+            f"({state}). ¿Desea continuar?"
+        )
+    elif operation == "panel.customers.merge":
+        message = (
+            f"El cliente superviviente tiene su ciclo de atención {state} y recibirá "
+            f"trabajo abierto. Para {action} se iniciará un nuevo ciclo de atención. "
+            "¿Desea continuar?"
+        )
+    elif operation == "panel.cases.update":
+        message = (
+            f"Este caso pertenece a un cliente {state}. Al reabrirlo, el cliente volverá "
+            "a tener atención activa. Se conservará el historial del caso."
+        )
+    else:
+        message = (
+            f"Este cliente tiene su ciclo de atención {state}. Para {action} se iniciará "
+            "un nuevo ciclo de atención. ¿Desea continuar?"
+        )
+    detail = {"code": "new_cycle_confirmation_required", "message": message}
+    if state:
+        detail["customer_state"] = state
+    return detail
+
+
+def _request_id_reused_detail() -> dict:
+    return {
+        "code": "request_id_reused",
+        "message": (
+            "Ya se procesó una solicitud con este identificador pero con datos distintos. "
+            "Actualiza los datos e inténtalo nuevamente."
+        ),
+    }
 
 
 def _case_or_404(session: Session, case_id: int) -> cases_service.Case:
@@ -86,9 +168,40 @@ def case_create(
     """Create an open case entered directly by the operator."""
     if session.get(Customer, body.customer_id) is None:
         raise HTTPException(status_code=404, detail="customer not found")
-    case = cases_service.create_manual_case(
-        session, body.customer_id, body.service, summary=body.summary
-    )
+    operation = "panel.cases.create"
+    try:
+        case = cases_service.create_manual_case(
+            session,
+            body.customer_id,
+            body.service,
+            summary=body.summary,
+            actor=current.username,
+            actor_id=current.id,
+            operation=operation,
+            request_id=body.request_id,
+            confirm_new_cycle=body.confirm_new_cycle,
+        )
+    except customers_service.CustomerArchivedError as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=_archived_detail(operation)) from exc
+    except customers_service.NewCycleConfirmationRequired as exc:
+        session.commit()
+        raise HTTPException(
+            status_code=409, detail=_new_cycle_detail(operation, exc)
+        ) from exc
+    except customers_service.RequestIdReusedError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=409, detail=_request_id_reused_detail()
+        ) from exc
+    except cases_service.CaseValidationError as exc:
+        session.rollback()
+        if str(exc) == "customer not found":
+            raise HTTPException(status_code=404, detail="customer not found") from exc
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "invalid_case", "message": "No se pudo crear el caso con los datos ingresados."},
+        ) from exc
     session.commit()
     return {"ok": True, "case": to_case_dict(case)}
 
@@ -112,20 +225,44 @@ def case_update(
     has_case_fields = (
         body.status is not None or body.responsible_id is not _UNSET or body.amount is not _UNSET
     )
+    operation = "panel.cases.update"
     # AP-5: a request with no field at all still records the operator's action, which is why the
-    # status/responsible/amount service keeps running for it. A priority-only request is audited by
-    # the priority writer itself, so calling that service there would add a second, empty entry.
-    if has_case_fields or body.priority is _UNSET:
-        cases_service.update_case(
-            session,
-            case,
-            status=body.status,
-            responsible_id=body.responsible_id,
-            amount=body.amount,
-            actor=current.username,
-        )
-    if body.priority is not _UNSET:
-        cases_service.set_case_priority(session, case, body.priority, actor=current.username)
+    # status/responsible/amount service keeps running for it. A priority-only request without a
+    # request_id is audited by the priority writer itself, so calling that service there would add a
+    # second, empty entry. A request_id still has to reach the transactional idempotency gate (S13):
+    # replays must not duplicate audits and incompatible reuse must fail with 409 request_id_reused.
+    try:
+        if has_case_fields or body.priority is _UNSET or body.request_id is not None:
+            cases_service.update_case(
+                session,
+                case,
+                status=body.status,
+                responsible_id=body.responsible_id,
+                amount=body.amount,
+                actor=current.username,
+                actor_id=current.id,
+                operation=operation,
+                request_id=body.request_id,
+                confirm_new_cycle=body.confirm_new_cycle,
+                request_args={
+                    "priority": "unchanged" if body.priority is _UNSET else body.priority
+                },
+            )
+        if body.priority is not _UNSET:
+            cases_service.set_case_priority(session, case, body.priority, actor=current.username)
+    except customers_service.CustomerArchivedError as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=_archived_detail(operation)) from exc
+    except customers_service.NewCycleConfirmationRequired as exc:
+        session.commit()
+        raise HTTPException(
+            status_code=409, detail=_new_cycle_detail(operation, exc)
+        ) from exc
+    except customers_service.RequestIdReusedError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=409, detail=_request_id_reused_detail()
+        ) from exc
     session.commit()
     return {"ok": True, "case": to_case_dict(case)}
 
