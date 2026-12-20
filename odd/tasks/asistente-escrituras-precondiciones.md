@@ -119,8 +119,8 @@ handler ni a un efecto parcial.
 T0 | S0-S5 | abrir ficha con diagnóstico (providers existentes: 10 claves; 14 escrituras sin provider) y consentimiento de worktree | be24e1c0c
 T1 | S0, S1, S4, S5 | `customers.*` (6 escrituras): providers, snapshot aprobado, revalidación bajo lock, tests unit/integración/concurrencia | 605e78918, 4fe13ff35
 T2 | S0, S2, S4, S5 | `kb.propose_document`, `settings.update`, `settings.revert`: providers, revalidación pre-estado, tests | a624e8bf6, 683b9dbce
-T3 | S0, S3, S4, S5 | `project.create/rename/archive/merge`, `automation.create_rule`: providers, snapshot de resolución/conflictos, tests | b50906cf1, c4e1d8a0c
-T4 | S4, S5 | docs, verify independiente, quick+shape+full sobre árbol combinado, native review RDD y cierre | en curso: bloqueado en escalada de C2 (ver L10) — handoff
+T3 | S0, S3, S4, S5 | `project.create/rename/archive/merge`, `automation.create_rule`: providers, snapshot de resolución/conflictos, tests | b50906cf1, 25ae205d2; fixes 5e87fea87, 5e0d8d50d
+T4 | S4, S5 | docs, verify independiente, quick+shape+full sobre árbol combinado, native review RDD y cierre | en curso: candidato de cierre (ver L12)
 
 ## Log
 
@@ -357,3 +357,24 @@ L11: Cierre de la escalada C2, merge de `origin/main` y gates de T4 (19-12-2026)
   approval_decision, tools, owner_isolation, probes, write_chain); unit focal 327 passed;
   `tests/unit/test_assistant_*.py` 1256 passed; `bash scripts/test.sh quick` exit 0;
   `bash scripts/test.sh shape origin/main` exit 0. `full` en curso.
+
+L12: `full`, regresiones corregidas y review nativa del candidato de cola (19-12-2026):
+- `full` sobre el árbol combinado (DB aislada del worktree): 6313 passed, 4 failed en 16m45s.
+  Fallas: (a) `tests/spec/test_projects_spec.py::test_create_has_no_ambiguity_bypass_parameter`:
+  `inspect.signature(projects.create)` resuelve la anotación `list[float] | None` (PEP 649) contra
+  el helper `def list(...)` que sombrea el builtin en `app/services/projects.py` →
+  `TypeError: 'function' object is not subscriptable`; (b)
+  `tests/integration/test_automation_activation.py::test_assistant_tool_creates_inactive_installation`
+  emitía la aprobación de `automation.create_rule` sin contexto de ejecución → stale; (c) dos
+  probes de `tests/integration/test_t6_cross_pause_probes.py` (F6, mergeado de origin/main) emitían
+  la aprobación de `settings.update` sin contexto → stale.
+- Corregidas en `ffb5a099e`: anotación entrecomillada en `projects.create` y emisión con
+  `execution_context_inputs` en las dos suites legacy. Revalidado: 26 passed en los tres archivos.
+- Review nativa del candidato de cola `622686436..310b489ee` (7 archivos, 2501 líneas; lenses
+  resilience/readability/reliability, escalate item 4): lineage `review-b49998a88e82abff` →
+  **approved + burned**. Advisories no bloqueantes: R2-001 (tabla de Tasks con SHAs viejos,
+  corregido en este commit), R2-002 (`_approve_with_scope` vs `_approve`), R2-003 (`STALE` sin uso
+  en los probes), R2-004 (test parametrizado con tres ramas por tool).
+- Nota de ruta: el `acknowledge-approved` exige que el snapshot vivo coincida con el candidato
+  revisado; se hizo en detached HEAD sobre `310b489ee` y se volvió a la rama.
+- Candidato de cierre: `310b489ee..HEAD` = `ffb5a099e` + esta ficha. `full` re-ejecutado en curso.
