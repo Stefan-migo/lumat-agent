@@ -219,6 +219,31 @@ def test_due_reminder_is_idempotent_and_sweep_is_bounded(migrated_db, monkeypatc
         assert pending.status == "sent"
 
 
+def test_generic_email_operation_sweep_keeps_default_subject(migrated_db, monkeypatch):
+    calls = []
+
+    def fake_send_email(session, recipient, subject, body, *, from_name="unset"):
+        calls.append((recipient, subject, body, from_name))
+
+    monkeypatch.setattr(notify, "send_email", fake_send_email)
+    now = datetime.now(timezone.utc)
+    operation_id = _operation(
+        recipient="dest@example.com",
+        channel="email",
+        content="Generic email body",
+        source_entity="appointment",
+        source_id="99",
+        idempotency_key="generic-email-default-subject",
+        next_attempt_at=now - timedelta(seconds=1),
+    )
+
+    assert notifications.sweep_due_operations(limit=10, now=now) == 1
+    assert calls == [("dest@example.com", "Notificación Lumat", "Generic email body", None)]
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        assert operation is not None and operation.status == "sent"
+
+
 def test_appointment_reminder_is_appointment_keyed_and_due_in_utc(migrated_db):
     now = datetime.now(timezone.utc)
     with SessionLocal() as session:

@@ -308,6 +308,109 @@ def test_test_send_email_happy_path_uses_fixed_subject(client, make_user, monkey
         assert sent.entity_id == str(operation["id"])
 
 
+def test_test_send_email_fixed_subject_survives_retry_and_sweep(client, make_user, monkeypatch):
+    from app.services import notifications, notify
+
+    calls = []
+
+    def flaky_send_email(session, recipient, subject, body, *, from_name="unset"):
+        calls.append((recipient, subject, body, from_name))
+        if len(calls) == 1:
+            raise RuntimeError("smtp unavailable")
+
+    monkeypatch.setattr(notify, "send_email", flaky_send_email)
+    _login(client, make_user, "test-send-sweep-admin", "test-send-sweep-pass", "admin")
+    _authorize(client, {"name": "Operaciones", "channel": "email", "recipient": "ops@example.com"})
+
+    response = client.post(
+        TEST_SEND_URL,
+        json={"channel": "email", "recipient": "ops@example.com", "message": "Correo de prueba"},
+    )
+    assert response.status_code == 200, response.text
+    operation = response.json()["operation"]
+    assert operation["status"] == "retryable"
+    assert operation["attempts"] == 1
+    assert operation["action"] == "retry"
+
+    retried = client.post(f"/panel/api/notification-operations/{operation['id']}/retry")
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["operation"]["status"] == "pending"
+
+    assert notifications.sweep_due_operations(limit=10) == 1
+    assert calls == [
+        ("ops@example.com", "Prueba de notificación — Lumat", "Correo de prueba", None),
+        ("ops@example.com", "Prueba de notificación — Lumat", "Correo de prueba", None),
+    ]
+    with SessionLocal() as session:
+        stored = session.get(NotificationOperation, operation["id"])
+        assert stored is not None
+        assert stored.status == "sent"
+        assert stored.attempts == 2
+        attempts = session.query(NotificationAttempt).filter_by(
+            operation_id=stored.id
+        ).order_by(NotificationAttempt.attempt_number).all()
+        assert [(attempt.attempt_number, attempt.status) for attempt in attempts] == [
+            (1, "failed"),
+            (2, "sent"),
+        ]
+
+
+def test_notification_operations_list_eager_loads_attempts_log_without_n_plus_one(client, make_user):
+    from sqlalchemy import event as sqlalchemy_event
+
+    from app.db import engine
+
+    with SessionLocal() as session:
+        for index in range(5):
+            operation = NotificationOperation(
+                recipient="+56911112222",
+                channel="whatsapp",
+                content=f"Operation {index}",
+                source_entity="appointment",
+                source_id=str(index),
+                idempotency_key=f"n-plus-one:{index}",
+                status="sent",
+                next_attempt_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            )
+            session.add(operation)
+            session.flush()
+            for attempt_number in (1, 2):
+                session.add(
+                    NotificationAttempt(
+                        operation_id=operation.id,
+                        attempt_number=attempt_number,
+                        status="failed" if attempt_number == 1 else "sent",
+                    )
+                )
+        session.commit()
+
+    _login(client, make_user, "n-plus-one-admin", "n-plus-one-pass", "admin")
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    sqlalchemy_event.listen(engine, "before_cursor_execute", capture)
+    try:
+        response = client.get("/panel/api/notification-operations")
+    finally:
+        sqlalchemy_event.remove(engine, "before_cursor_execute", capture)
+
+    assert response.status_code == 200, response.text
+    operations = response.json()["operations"]
+    assert len(operations) == 5
+    assert all(
+        [attempt["attempt_number"] for attempt in operation["attempts_log"]] == [1, 2]
+        for operation in operations
+    )
+    attempt_selects = [
+        statement
+        for statement in statements
+        if "notification_attempts" in statement and statement.lstrip().upper().startswith("SELECT")
+    ]
+    assert len(attempt_selects) == 1, attempt_selects
+
+
 def test_test_send_provider_failure_returns_200_honest_state_and_is_retryable(client, make_user, monkeypatch):
     from app.services import notifications
 
@@ -361,11 +464,27 @@ def test_test_send_validation_errors_are_exact_and_leave_no_rows(client, make_us
             "invalid channel",
         ),
         (
+            {"channel": 123, "recipient": "+56911112222", "message": "Hola"},
+            "invalid channel",
+        ),
+        (
+            {"recipient": "+56911112222", "message": "Hola"},
+            "invalid channel",
+        ),
+        (
             {"channel": "whatsapp", "recipient": "abc", "message": "Hola"},
             "invalid recipient",
         ),
         (
             {"channel": "email", "recipient": "not-an-email", "message": "Hola"},
+            "invalid recipient",
+        ),
+        (
+            {"channel": "email", "recipient": 123, "message": "Hola"},
+            "invalid recipient",
+        ),
+        (
+            {"channel": "email", "message": "Hola"},
             "invalid recipient",
         ),
         (
@@ -378,6 +497,14 @@ def test_test_send_validation_errors_are_exact_and_leave_no_rows(client, make_us
         ),
         (
             {"channel": "email", "recipient": "ops@example.com", "message": "x" * 1001},
+            "message must be between 1 and 1000 characters",
+        ),
+        (
+            {"channel": "email", "recipient": "ops@example.com", "message": 123},
+            "message must be between 1 and 1000 characters",
+        ),
+        (
+            {"channel": "email", "recipient": "ops@example.com"},
             "message must be between 1 and 1000 characters",
         ),
     ]

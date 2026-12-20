@@ -17,6 +17,8 @@ from app.services.realtime import stage_event
 
 SWEEP_LOCK_KEY = 832731
 DEFAULT_BATCH_SIZE = 50
+TEST_SEND_SOURCE_ENTITY = "test"
+TEST_SEND_EMAIL_SUBJECT = "Prueba de notificación — Lumat"
 
 NOTIFICATION_EVENTS = {
     "visits.booked": ("visits", "Reservas"),
@@ -319,6 +321,21 @@ def send_email(session: Session, recipient: str, content: str) -> None:
 
     # from_name=None keeps this path's pre-WU-E bare From header.
     notify.send_email(session, recipient, "Notificación Lumat", content, from_name=None)
+
+
+def _send_operation_email(session: Session, operation: NotificationOperation) -> str | None:
+    """Deliver an email operation, preserving the test-send fixed subject."""
+    if operation.source_entity == TEST_SEND_SOURCE_ENTITY:
+        from app.services import notify
+
+        return notify.send_email(
+            session,
+            operation.recipient,
+            TEST_SEND_EMAIL_SUBJECT,
+            operation.content,
+            from_name=None,
+        )
+    return send_email(session, operation.recipient, operation.content)
 
 
 def create_operation(session: Session, **values) -> NotificationOperation:
@@ -636,7 +653,7 @@ def process_operation(
         elif operation.channel == "whatsapp":
             external_id = send_whatsapp(operation.recipient, operation.content)
         else:
-            external_id = send_email(session, operation.recipient, operation.content)
+            external_id = _send_operation_email(session, operation)
     except Exception as exc:
         error = str(exc)[:2000]
         if isinstance(exc, MissingReminderEmail):

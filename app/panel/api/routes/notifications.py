@@ -4,10 +4,10 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.models import AutomationExecution, AutomationInstallation, AutomationRule, NotificationOperation, NotificationPreference, PanelNotification, PushSubscription, User
 from app.panel.api.deps import require_admin_json, require_user_json
@@ -54,6 +54,7 @@ def list_notification_operations(
 ) -> dict:
     rows = session.scalars(
         select(NotificationOperation)
+        .options(selectinload(NotificationOperation.attempts_log))
         .order_by(NotificationOperation.created_at.desc(), NotificationOperation.id.desc())
         .limit(limit)
         .offset(offset)
@@ -168,17 +169,29 @@ def save_authorized_test_recipients(
 
 @router.post("/notification-operations/test")
 def send_test_notification(
-    body: TestNotificationBody,
+    body: Any = Body(...),
     session: Session = Depends(get_db),
     current: User = Depends(require_admin_json),
 ) -> dict:
-    if body.channel not in {"whatsapp", "email"}:
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="invalid request body")
+    channel = body.get("channel")
+    if not isinstance(channel, str) or channel not in {"whatsapp", "email"}:
         raise HTTPException(status_code=422, detail="invalid channel")
+    raw_recipient = body.get("recipient")
+    if not isinstance(raw_recipient, str):
+        raise HTTPException(status_code=422, detail="invalid recipient")
     try:
-        recipient = settings_service.normalize_test_recipient(body.channel, body.recipient)
+        recipient = settings_service.normalize_test_recipient(channel, raw_recipient)
     except ValueError:
         raise HTTPException(status_code=422, detail="invalid recipient")
-    message = body.message.strip()
+    raw_message = body.get("message")
+    if not isinstance(raw_message, str):
+        raise HTTPException(
+            status_code=422,
+            detail="message must be between 1 and 1000 characters",
+        )
+    message = raw_message.strip()
     if not 1 <= len(message) <= 1000:
         raise HTTPException(
             status_code=422,
@@ -191,7 +204,7 @@ def send_test_notification(
             detail="no authorized test recipients configured",
         )
     if not any(
-        entry["channel"] == body.channel and entry["recipient"] == recipient
+        entry["channel"] == channel and entry["recipient"] == recipient
         for entry in authorized
     ):
         raise HTTPException(status_code=422, detail="recipient is not authorized")
@@ -199,7 +212,7 @@ def send_test_notification(
     operation = create_operation(
         session,
         recipient=recipient,
-        channel=body.channel,
+        channel=channel,
         content=message,
         source_entity="test",
         source_id="test",
@@ -213,23 +226,9 @@ def send_test_notification(
         action="notification.test_send_requested",
         entity="notification_operation",
         entity_id=str(operation.id),
-        after={"channel": body.channel, "recipient": recipient},
+        after={"channel": channel, "recipient": recipient},
     )
-    if body.channel == "email":
-        from app.services import notify
-
-        def deliver(recipient_value: str, content: str):
-            return notify.send_email(
-                session,
-                recipient_value,
-                "Prueba de notificación — Lumat",
-                content,
-                from_name=None,
-            )
-
-        process_operation(session, operation.id, now=now, deliver=deliver)
-    else:
-        process_operation(session, operation.id, now=now)
+    process_operation(session, operation.id, now=now)
     session.commit()
     session.refresh(operation)
     return {"ok": True, "operation": to_notification_dict(operation)}
