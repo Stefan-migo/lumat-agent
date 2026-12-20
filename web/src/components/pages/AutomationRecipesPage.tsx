@@ -1,9 +1,9 @@
-import { useCallback, useMemo, useState } from 'react';
-import { CalendarCheck, CalendarClock, CalendarDays, CalendarX, FileText, Info, Mail, MessageCircle, Plus, RefreshCw, Send, Star, Timer, Trash2, UserX, Wrench } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { CalendarCheck, CalendarClock, CalendarDays, CalendarX, FileText, Info, Mail, MessageCircle, Plus, RefreshCw, Send, Star, Timer, Trash2, UserX, Users, Wrench } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import { ApiError, createAutomationInstallation, deleteAutomationInstallation, disableAutomationInstallation, enableAutomationInstallation, getAutomationInstallationImpact, listAutomationInstallations, listAutomationRecipes, listMetaTemplates, listNotificationOperations, registerLocalMetaTemplate, retryNotificationOperation, sendTestNotification, syncMetaTemplates, updateAutomationInstallation } from '../../api';
+import { ApiError, createAutomationInstallation, deleteAutomationInstallation, disableAutomationInstallation, enableAutomationInstallation, getAutomationInstallationImpact, listAuthorizedTestRecipients, listAutomationInstallations, listAutomationRecipes, listMetaTemplates, listNotificationOperations, registerLocalMetaTemplate, retryNotificationOperation, saveAuthorizedTestRecipients, sendTestNotification, syncMetaTemplates, updateAutomationInstallation } from '../../api';
 import { useAsyncData } from '../../hooks/useAsyncData';
-import type { AutomationInstallation, AutomationRecipe, AutomationRecipeParameter, AutomationInstallationsResponse, AutomationRecipesResponse, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationResponse, NotificationOperationsResponse, RegisterLocalMetaTemplateResponse, SendTestNotificationRequest } from '../../types';
+import type { AutomationInstallation, AutomationRecipe, AutomationRecipeParameter, AutomationInstallationsResponse, AutomationRecipesResponse, AuthorizedRecipientsResponse, AuthorizedTestRecipient, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationResponse, NotificationOperationsResponse, RegisterLocalMetaTemplateResponse, SendTestNotificationRequest } from '../../types';
 import { Badge } from '../primitives/Badge';
 import { Button } from '../primitives/Button';
 import { useToast } from '../primitives/Toast';
@@ -30,6 +30,8 @@ export interface AutomationRecipesPageProps {
   loadNotificationOperations?: () => Promise<NotificationOperationsResponse>;
   retryNotificationOperation?: (id: number) => Promise<NotificationOperationResponse>;
   sendTestNotification?: (body: SendTestNotificationRequest) => Promise<NotificationOperationResponse>;
+  loadAuthorizedRecipients?: () => Promise<AuthorizedRecipientsResponse>;
+  saveAuthorizedRecipients?: (recipients: AuthorizedTestRecipient[]) => Promise<AuthorizedRecipientsResponse>;
   initialTab?: string;
 }
 
@@ -319,6 +321,8 @@ export function AutomationRecipesPage({
   loadNotificationOperations: fetchNotificationOperations = defaultLoadNotificationOperations,
   retryNotificationOperation: requestRetryOperation = retryNotificationOperation,
   sendTestNotification: requestSendTest = sendTestNotification,
+  loadAuthorizedRecipients: fetchAuthorizedRecipients = listAuthorizedTestRecipients,
+  saveAuthorizedRecipients: requestSaveAuthorizedRecipients = saveAuthorizedTestRecipients,
   initialTab = 'catalog',
 }: AutomationRecipesPageProps) {
   const toast = useToast();
@@ -349,16 +353,32 @@ export function AutomationRecipesPage({
   const [sendMessage, setSendMessage] = useState('');
   const [sendingTest, setSendingTest] = useState(false);
   const [sendTestError, setSendTestError] = useState('');
+  const [authorizedDialogOpen, setAuthorizedDialogOpen] = useState(false);
+  const [authorizedOverride, setAuthorizedOverride] = useState<AuthorizedRecipientsResponse | null>(null);
+  const [authorizedDraft, setAuthorizedDraft] = useState<AuthorizedTestRecipient[]>([]);
+  const [authorizedError, setAuthorizedError] = useState('');
+  const [savingAuthorized, setSavingAuthorized] = useState(false);
   const loadRecipes = useCallback(() => fetchRecipes(), [fetchRecipes]);
   const loadInstallations = useCallback(() => fetchInstallations(), [fetchInstallations]);
   const loadMetaTemplates = useCallback(() => fetchMetaTemplates(), [fetchMetaTemplates]);
   const loadOperations = useCallback(() => fetchNotificationOperations(), [fetchNotificationOperations]);
+  const loadAuthorized = useCallback(() => fetchAuthorizedRecipients(), [fetchAuthorizedRecipients]);
   const recipes = useAsyncData(loadRecipes);
   const installations = useAsyncData(loadInstallations, true, refresh);
   const metaTemplates = useAsyncData(loadMetaTemplates);
   const notificationOperations = useAsyncData(loadOperations, true, operationsRefresh);
+  const authorizedRecipients = useAsyncData(loadAuthorized, activeTab === 'operations');
   const operationsState = operationsDenied ? 'denied' : notificationOperations.state;
   const operationList = notificationOperations.data?.operations ?? [];
+  const authorizedState = authorizedRecipients.state;
+  const authorizedData = authorizedOverride ?? authorizedRecipients.data;
+  const authorizedList = authorizedData?.recipients ?? [];
+  const filteredSendRecipients = authorizedList.filter((entry) => entry.channel === sendChannel);
+  const selectedSendRecipient = filteredSendRecipients.some((entry) => entry.recipient === sendRecipient) ? sendRecipient : '';
+  useEffect(() => {
+    if (!authorizedDialogOpen || authorizedState !== 'ready') return;
+    setAuthorizedDraft((authorizedData?.recipients ?? []).map((entry) => ({ ...entry })));
+  }, [authorizedDialogOpen, authorizedState, authorizedData]);
   const recipeList = recipes.data?.recipes ?? [];
   const installationList = installations.data?.installations ?? [];
   const metaTemplatesData = metaOverride ?? metaTemplates.data;
@@ -476,13 +496,52 @@ export function AutomationRecipesPage({
     setSendTestError('');
     setSendDialogOpen(true);
   };
+  const openAuthorizedDialog = () => {
+    setAuthorizedError('');
+    setAuthorizedDialogOpen(true);
+  };
+  const openAuthorizedDialogFromSend = () => {
+    setSendDialogOpen(false);
+    openAuthorizedDialog();
+  };
+  const updateAuthorizedDraft = (index: number, patch: Partial<AuthorizedTestRecipient>) => {
+    setAuthorizedDraft((current) => current.map((entry, entryIndex) => entryIndex === index ? { ...entry, ...patch } : entry));
+  };
+  const submitAuthorizedRecipients = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (savingAuthorized) return;
+    setSavingAuthorized(true);
+    setAuthorizedError('');
+    try {
+      const result = await requestSaveAuthorizedRecipients(authorizedDraft);
+      setAuthorizedOverride(result);
+      setAuthorizedDialogOpen(false);
+      toast.show('Destinatarios autorizados guardados.');
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 403) {
+        setAuthorizedDialogOpen(false);
+        setOperationsDenied(true);
+        return;
+      }
+      setAuthorizedError(honestErrorDetail(error, 'No pudimos guardar los destinatarios autorizados.'));
+    } finally {
+      setSavingAuthorized(false);
+    }
+  };
+  const changeSendChannel = (value: string) => {
+    const nextChannel: 'whatsapp' | 'email' = value === 'email' ? 'email' : 'whatsapp';
+    setSendChannel(nextChannel);
+    if (!authorizedList.some((entry) => entry.channel === nextChannel && entry.recipient === sendRecipient)) {
+      setSendRecipient('');
+    }
+  };
   const submitTestNotification = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (sendingTest || sendMessage.trim().length === 0) return;
+    if (sendingTest || sendMessage.trim().length === 0 || !selectedSendRecipient) return;
     setSendingTest(true);
     setSendTestError('');
     try {
-      const result = await requestSendTest({ channel: sendChannel, recipient: sendRecipient.trim(), message: sendMessage.trim() });
+      const result = await requestSendTest({ channel: sendChannel, recipient: selectedSendRecipient, message: sendMessage.trim() });
       setSendDialogOpen(false);
       setOperationsRefresh((value) => value + 1);
       const operation = result.operation;
@@ -685,9 +744,16 @@ export function AutomationRecipesPage({
             </div>
             <div className="automation-recipes__operation-toolbar">
               <Button variant="secondary" onClick={() => setOperationsRefresh((value) => value + 1)}><Icon icon={RefreshCw} size="sm" />Actualizar</Button>
+              <Button variant="secondary" onClick={openAuthorizedDialog}><Icon icon={Users} size="sm" />Destinatarios autorizados<span className="automation-recipes__count">{authorizedList.length}</span></Button>
               <Button onClick={openSendTestDialog}><Icon icon={Send} size="sm" />Enviar prueba</Button>
             </div>
           </div>
+          {authorizedState === 'ready' && authorizedList.length === 0 ? <div className="automation-recipes__authorized-alert">
+            <div className="automation-recipes__authorized-blocked">
+              <StateMessage tone="warning" role="status" title="Los envíos de prueba están bloqueados" detail="No hay destinatarios autorizados configurados. Agrega al menos un número de WhatsApp o correo electrónico para habilitar el envío de prueba." />
+              <Button variant="secondary" onClick={openAuthorizedDialog}>Configurar destinatarios autorizados</Button>
+            </div>
+          </div> : null}
           {operationList.length === 0 ? <EmptyState
             title="Aún no hay envíos registrados"
             description="Envía una prueba para ver la primera operación en el historial."
@@ -767,21 +833,67 @@ export function AutomationRecipesPage({
           </ol>}
       </div> : null}
     </Dialog>
-    <Dialog open={sendDialogOpen} onClose={() => { if (!sendingTest) setSendDialogOpen(false); }} title="Envío de prueba" description="Envía un mensaje de prueba real por el canal elegido. La operación queda registrada en el historial." icon={Send} variant="sheet">
+    <Dialog open={sendDialogOpen} onClose={() => { if (!sendingTest) setSendDialogOpen(false); }} title="Envío de prueba" description="Envía un mensaje de prueba real solo a destinatarios autorizados. La operación queda registrada en el historial." icon={Send} variant="sheet">
       {sendDialogOpen ? <form className="automation-recipes__form" onSubmit={submitTestNotification}>
         {sendTestError ? <StateMessage tone="danger" role="alert" title="No pudimos enviar la prueba" detail={sendTestError} /> : null}
-        <Select label="Canal" value={sendChannel} disabled={sendingTest} onChange={(event) => setSendChannel(event.target.value === 'email' ? 'email' : 'whatsapp')} options={[{ value: 'whatsapp', label: 'WhatsApp' }, { value: 'email', label: 'Email' }]} />
-        <Input label={sendChannel === 'whatsapp' ? 'Número de WhatsApp' : 'Correo electrónico'} type={sendChannel === 'whatsapp' ? 'tel' : 'email'} value={sendRecipient} placeholder={sendChannel === 'whatsapp' ? '+56 9 1234 5678' : 'nombre@dominio.cl'} disabled={sendingTest} onChange={(event) => setSendRecipient(event.target.value)} />
-        <div className="automation-recipes__message-field">
-          <Textarea label="Mensaje" rows={4} value={sendMessage} maxLength={SEND_MESSAGE_MAX_LENGTH} disabled={sendingTest} error={sendMessage.length > SEND_MESSAGE_MAX_LENGTH ? 'El mensaje admite hasta 1000 caracteres.' : undefined} onChange={(event) => setSendMessage(event.target.value)} />
-          <p className="automation-recipes__message-counter">{sendMessage.length}/{SEND_MESSAGE_MAX_LENGTH}</p>
-        </div>
-        <p className="automation-recipes__recipients-help">El WhatsApp de texto libre solo llega si el destinatario está dentro de la ventana de 24 horas; si Meta lo rechaza, el error queda en el historial.</p>
+        <Select label="Canal" value={sendChannel} disabled={sendingTest} onChange={(event) => changeSendChannel(event.target.value)} options={[{ value: 'whatsapp', label: 'WhatsApp' }, { value: 'email', label: 'Email' }]} />
+        {authorizedState === 'loading' ? <StateMessage tone="info" role="status" title="Cargando los destinatarios autorizados…" spinner /> : null}
+        {authorizedState === 'denied' ? <StateMessage tone="warning" role="alert" title="No tienes permiso para enviar pruebas" detail="Esta sección es solo para administradores." /> : null}
+        {authorizedState === 'error' ? <div className="automation-recipes__load-error">
+          <StateMessage tone="danger" role="alert" title="No pudimos cargar los destinatarios autorizados" detail={authorizedRecipients.error instanceof ApiError ? authorizedRecipients.error.detail : undefined} />
+          <Button variant="secondary" onClick={authorizedRecipients.retry}>Reintentar</Button>
+        </div> : null}
+        {authorizedState === 'ready' && authorizedList.length === 0 ? <div className="automation-recipes__authorized-blocked">
+          <StateMessage tone="warning" role="status" title="No hay destinatarios autorizados configurados" detail="Configura al menos un destinatario autorizado antes de enviar una prueba." />
+          <Button variant="secondary" onClick={openAuthorizedDialogFromSend}>Configurar destinatarios autorizados</Button>
+        </div> : null}
+        {authorizedState === 'ready' && authorizedList.length > 0 && filteredSendRecipients.length === 0 ? <div className="automation-recipes__authorized-blocked">
+          <StateMessage tone="warning" role="status" title={`No hay destinatarios autorizados para ${channelLabel[sendChannel]}`} detail="Agrega un destinatario de este canal en Destinatarios autorizados o cambia el canal." />
+          <Button variant="secondary" onClick={openAuthorizedDialogFromSend}>Configurar destinatarios autorizados</Button>
+        </div> : null}
+        {authorizedState === 'ready' && filteredSendRecipients.length > 0 ? <>
+          <Select label="Destinatario" value={selectedSendRecipient} disabled={sendingTest} onChange={(event) => setSendRecipient(event.target.value)} options={[{ value: '', label: 'Selecciona un destinatario' }, ...filteredSendRecipients.map((entry) => ({ value: entry.recipient, label: `${entry.name} — ${entry.recipient}` }))]} />
+          <div className="automation-recipes__message-field">
+            <Textarea label="Mensaje" rows={4} value={sendMessage} maxLength={SEND_MESSAGE_MAX_LENGTH} disabled={sendingTest} error={sendMessage.length > SEND_MESSAGE_MAX_LENGTH ? 'El mensaje admite hasta 1000 caracteres.' : undefined} onChange={(event) => setSendMessage(event.target.value)} />
+            <p className="automation-recipes__message-counter">{sendMessage.length}/{SEND_MESSAGE_MAX_LENGTH}</p>
+          </div>
+          <p className="automation-recipes__recipients-help">El WhatsApp de texto libre solo llega si el destinatario está dentro de la ventana de 24 horas; si Meta lo rechaza, el error queda en el historial.</p>
+        </> : null}
         <div className="automation-recipes__dialog-actions">
-          <Button type="submit" disabled={sendingTest || sendMessage.trim().length === 0}>{sendingTest ? 'Enviando…' : 'Enviar prueba'}</Button>
+          <Button type="submit" disabled={sendingTest || !selectedSendRecipient || sendMessage.trim().length === 0}>{sendingTest ? 'Enviando…' : 'Enviar prueba'}</Button>
           <Button type="button" variant="secondary" disabled={sendingTest} onClick={() => setSendDialogOpen(false)}>Cancelar</Button>
         </div>
       </form> : null}
+    </Dialog>
+    <Dialog open={authorizedDialogOpen} onClose={() => { if (!savingAuthorized) setAuthorizedDialogOpen(false); }} title="Destinatarios autorizados" description="Define quiénes pueden recibir envíos de prueba. Los envíos se bloquean si la lista está vacía." icon={Users} variant="sheet">
+      {authorizedDialogOpen ? <>
+        {authorizedState === 'loading' ? <StateMessage tone="info" role="status" title="Cargando los destinatarios autorizados…" spinner /> : null}
+        {authorizedState === 'denied' ? <StateMessage tone="warning" role="alert" title="No tienes permiso para configurar los destinatarios autorizados" detail="Esta sección es solo para administradores." /> : null}
+        {authorizedState === 'error' ? <div className="automation-recipes__load-error">
+          <StateMessage tone="danger" role="alert" title="No pudimos cargar los destinatarios autorizados" detail={authorizedRecipients.error instanceof ApiError ? authorizedRecipients.error.detail : undefined} />
+          <Button variant="secondary" onClick={authorizedRecipients.retry}>Reintentar</Button>
+        </div> : null}
+        {authorizedState === 'ready' ? <form className="automation-recipes__form" onSubmit={submitAuthorizedRecipients}>
+          {authorizedError ? <StateMessage tone="danger" role="alert" title="No pudimos guardar los destinatarios autorizados" detail={authorizedError} /> : null}
+          {authorizedDraft.length === 0
+            ? <StateMessage tone="warning" role="status" title="No hay destinatarios autorizados" detail="Agrega al menos un número de WhatsApp o correo electrónico para habilitar el envío de prueba." />
+            : <ul className="automation-recipes__authorized-list" aria-label="Destinatarios autorizados">
+              {authorizedDraft.map((entry, index) => <li className="automation-recipes__authorized-row" key={index}>
+                <div className="automation-recipes__authorized-fields">
+                  <Input label={`Nombre ${index + 1}`} value={entry.name} placeholder="Guardia" disabled={savingAuthorized} onChange={(event) => updateAuthorizedDraft(index, { name: event.target.value })} />
+                  <Select label={`Canal ${index + 1}`} value={entry.channel} disabled={savingAuthorized} onChange={(event) => updateAuthorizedDraft(index, { channel: event.target.value === 'email' ? 'email' : 'whatsapp' })} options={[{ value: 'whatsapp', label: 'WhatsApp' }, { value: 'email', label: 'Email' }]} />
+                  <Input label={entry.channel === 'whatsapp' ? `Número de WhatsApp ${index + 1}` : `Correo electrónico ${index + 1}`} type={entry.channel === 'whatsapp' ? 'tel' : 'email'} value={entry.recipient} placeholder={entry.channel === 'whatsapp' ? '+56 9 1234 5678' : 'nombre@dominio.cl'} disabled={savingAuthorized} onChange={(event) => updateAuthorizedDraft(index, { recipient: event.target.value })} />
+                  <Button variant="secondary" aria-label={`Quitar destinatario ${index + 1}`} disabled={savingAuthorized} onClick={() => setAuthorizedDraft((current) => current.filter((_, entryIndex) => entryIndex !== index))}>Quitar</Button>
+                </div>
+              </li>)}
+            </ul>}
+          <Button variant="secondary" disabled={savingAuthorized} onClick={() => setAuthorizedDraft((current) => [...current, { name: '', channel: 'whatsapp', recipient: '' }])}><Icon icon={Plus} size="sm" />Agregar destinatario</Button>
+          <div className="automation-recipes__dialog-actions">
+            <Button type="submit" disabled={savingAuthorized}>{savingAuthorized ? 'Guardando…' : 'Guardar cambios'}</Button>
+            <Button type="button" variant="secondary" disabled={savingAuthorized} onClick={() => setAuthorizedDialogOpen(false)}>Cancelar</Button>
+          </div>
+        </form> : null}
+      </> : null}
     </Dialog>
   </PageFrame>;
 }

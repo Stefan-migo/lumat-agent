@@ -169,6 +169,8 @@ export interface NotificationOperation {
 export interface NotificationOperationsResponse { operations: NotificationOperation[]; }
 export interface NotificationOperationResponse { ok: true; operation: NotificationOperation; }
 export interface SendTestNotificationRequest { channel: 'whatsapp' | 'email'; recipient: string; message: string; }
+export interface AuthorizedTestRecipient { name: string; channel: 'whatsapp' | 'email'; recipient: string; }
+export interface AuthorizedRecipientsResponse { recipients: AuthorizedTestRecipient[]; }
 
 export interface LoginResponse {
   ok: true;

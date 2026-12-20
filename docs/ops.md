@@ -792,16 +792,37 @@ The provider axis is stored next to the operation's own state machine
   records on that attempt without auditing, and replaying the attempt's current
   state still repairs a lagging operation mirror.
 
-### 2.8.7 Panel test-send endpoint (F5)
+### 2.8.7 Panel test-send endpoint and authorized recipients (F5 / F2 S19)
 
-`POST /panel/api/notification-operations/test` is admin-only (`401` without a
-session, `403` for non-admin roles). Body: `channel` (`whatsapp` or `email`),
-`recipient` and `message` (trimmed, 1–1000 characters). Validation failures
-return `422` with `invalid channel`, `invalid recipient` or
-`message must be between 1 and 1000 characters`. WhatsApp recipients are
-normalized to E.164 and sent as free text via `send_text` (deliverable only
-inside Meta's 24 h window); email is sent via `notify.send_email` with the
-fixed subject `Prueba de notificación — Lumat`.
+The dedicated test-send allowlist lives in the `notify.test_authorized_recipients`
+setting as a list of `{name, channel, recipient}` entries. Both routes are
+admin-only (`401` without a session, `403` for non-admin roles):
+
+- `GET /panel/api/notification-operations/authorized-recipients` returns
+  `{"recipients": [...]}`.
+- `PUT /panel/api/notification-operations/authorized-recipients` accepts
+  `{"recipients": [...]}` and normalizes each entry: `name` trimmed non-empty,
+  `channel` one of `whatsapp` / `email`, and `recipient` normalized with the
+  recipe channel rules (WhatsApp to E.164, email lowercased). Malformed,
+  invalid or duplicate normalized `(channel, recipient)` entries return `422`
+  without changing the stored list. The list may be empty; saving `[]` clears
+  it. A successful save audits `settings.change` on entity `settings`,
+  `entity_id=notify.test_authorized_recipients`.
+
+`POST /panel/api/notification-operations/test` is admin-only. Body: `channel`
+(`whatsapp` or `email`), `recipient` and `message` (trimmed, 1–1000
+characters). Validation failures return `422` with `invalid channel`,
+`invalid recipient` or `message must be between 1 and 1000 characters`. After
+validation the normalized `(channel, recipient)` must be in the authorized
+list: an empty list returns `422 no authorized test recipients configured`, and
+any other non-member returns `422 recipient is not authorized`; neither case
+creates an operation, sends anything or audits. Authorized WhatsApp recipients
+are sent as free text via `send_text` (deliverable only inside Meta's 24 h
+window); authorized email recipients are sent via `notify.send_email` with the
+fixed subject `Prueba de notificación — Lumat`. In the panel, admins manage the
+list from `Destinatarios autorizados` and choose the recipient from the
+channel-filtered `Destinatario` dropdown in the test-send dialog (no free-text
+recipient).
 
 The endpoint creates a real `notification_operations` row (`source_entity` /
 `source_id` = `test`, unique `idempotency_key` `test-send:<uuid4 hex>`), audits
@@ -1027,11 +1048,14 @@ crontab -l
 - [ ] **«Envíos» (admin)**: historial con estado propio,
       `provider_status`/`provider_error`, `Ver intentos` y `Reintentar`
       (`retryable`/`failed`).
-- [ ] **Envío de prueba admin** (§2.8.7): «Enviar prueba» de email → operación
-      `test` visible en la tab, `status=sent`, auditorías
+- [ ] **Envío de prueba admin** (§2.8.7): configurar un destinatario autorizado en
+      «Destinatarios autorizados», elegirlo en el desplegable `Destinatario` y
+      «Enviar prueba» de email → operación `test` visible en la tab, `status=sent`,
+      auditorías `settings.change` (al guardar la lista),
       `notification.test_send_requested` y `notification.operation_sent`; un fallo
       del proveedor queda honesto (`retryable`/`permanently_failed`) en la respuesta
-      200, no un `500`. WhatsApp libre solo entrega dentro de la ventana de 24 h.
+      200, no un `500`. Lista vacía o destinatario no autorizado devuelve `422` y no
+      crea operación. WhatsApp libre solo entrega dentro de la ventana de 24 h.
 - [ ] **Heartbeats de worker y sweep** (tabla `ops_heartbeats`, migración 082):
       ```bash
       # en el panel admin: GET /panel/api/ops/health  (worker/sweep, stale, counts)
