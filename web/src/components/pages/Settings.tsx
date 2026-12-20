@@ -196,7 +196,7 @@ const REPLY_TEXT_LABELS: Record<string, string> = {
 type HoursData = SettingsData["hours"];
 type Drafts = {
   scope: string; keywords: string; tone: string; messages: SettingsData["messages"]; templates: SettingsData["templates"]; hours: HoursData; tarifa: SettingsData["tarifa"]; coverage: string;
-  conversationLimit: string; dailyLimit: string; metaCost: string; leadHours: string;
+  conversationLimit: string; dailyLimit: string; metaCost: string; leadHours: string; burstIdleSeconds: string;
   persona: { orchestrator: string; orchestrator_brief: string };
   emergencyProtocol: { safety_instructions: string; contacts: string; notify_message: string };
   conduct: { orden: string[]; redaccion: string; max_preguntas_por_mensaje: number; derivaciones: string[] };
@@ -215,7 +215,7 @@ function draftsFrom(data?: SettingsData | null): Drafts {
     hours: data?.hours ?? { timezone: "America/Santiago", schedule: [] },
     tarifa: data?.tarifa ?? EMPTY_TARIFA,
     coverage: (data?.coverage ?? []).join("\n"),
-    conversationLimit: String(data?.conversation_limit ?? ""), dailyLimit: String(data?.daily_limit ?? ""), metaCost: String(data?.meta_cost ?? ""), leadHours: String(data?.booking?.lead_hours ?? 2),
+    conversationLimit: String(data?.conversation_limit ?? ""), dailyLimit: String(data?.daily_limit ?? ""), metaCost: String(data?.meta_cost ?? ""), leadHours: String(data?.booking?.lead_hours ?? 2), burstIdleSeconds: String(data?.chat?.burst_idle_seconds ?? 5),
     persona: { orchestrator: data?.persona?.orchestrator ?? "", orchestrator_brief: data?.persona?.orchestrator_brief ?? "" },
     emergencyProtocol: {
       safety_instructions: (data?.emergency?.safety_instructions ?? []).join("\n"),
@@ -298,7 +298,7 @@ function sameValue(left: unknown, right: unknown) {
 
 const SECTION_DRAFT_KEYS: Record<string, DraftKey[]> = {
   agent: ["scope", "keywords", "emergencyProtocol"], persona: ["persona"],
-  conduct: ["conduct", "captureQuestions", "replyTexts"], messages: ["tone", "messages", "templates"],
+  conduct: ["conduct", "captureQuestions", "replyTexts", "burstIdleSeconds"], messages: ["tone", "messages", "templates"],
   schedule: ["leadHours", "hours", "serviceDurations"], tarifa: ["tarifa"], coverage: ["coverage"],
   costs: ["conversationLimit", "dailyLimit", "metaCost"], capabilities: [], "model-api-key": [], email: [],
 };
@@ -748,6 +748,11 @@ export function Settings({ data: controlledData, state: controlledState, onRetry
     if (!Number.isInteger(hours) || hours < 1 || hours > 48) { setSaveState("validation"); return; }
     await save("leadHours", "/panel/api/settings/booking-lead", { hours }, draft.leadHours);
   };
+  const saveBurstWindow = async () => {
+    const seconds = Number(draft.burstIdleSeconds);
+    if (draft.burstIdleSeconds.trim() === "" || !Number.isFinite(seconds) || seconds < 0 || seconds > 15) { setSaveState("validation"); return; }
+    await save("burstIdleSeconds", "/panel/api/settings/burst-window", { seconds }, draft.burstIdleSeconds);
+  };
   const saveDurations = async () => {
     if (!isDurationListValid(draft.serviceDurations)) { setSaveState("validation"); return; }
     const map: Record<string, number> = {};
@@ -766,6 +771,7 @@ export function Settings({ data: controlledData, state: controlledState, onRetry
       if (key === "captureQuestions") return Boolean(Object.values(draft.captureQuestions).length && Object.values(draft.captureQuestions).every((value) => value.trim() && !value.includes("{{") && !value.includes("}}")));
       if (key === "replyTexts") return replyTextsValid;
       if (key === "leadHours") return Number.isInteger(Number(draft.leadHours)) && Number(draft.leadHours) >= 1 && Number(draft.leadHours) <= 48;
+      if (key === "burstIdleSeconds") return draft.burstIdleSeconds.trim() !== "" && Number.isFinite(Number(draft.burstIdleSeconds)) && Number(draft.burstIdleSeconds) >= 0 && Number(draft.burstIdleSeconds) <= 15;
       if (key === "hours") return isValidHours(draft.hours);
       if (key === "serviceDurations") return isDurationListValid(draft.serviceDurations);
       if (key === "tarifa") return isTarifaValid(draft.tarifa, settingsOptions(data! as SettingsData).tarifa_labels);
@@ -792,6 +798,7 @@ export function Settings({ data: controlledData, state: controlledState, onRetry
       else if (key === "messages") await save("messages", "/panel/api/settings/messages", draft.messages, draft.messages);
       else if (key === "templates") await save("templates", "/panel/api/settings/message-templates", { templates: draft.templates }, draft.templates);
       else if (key === "leadHours") await saveLeadHours();
+      else if (key === "burstIdleSeconds") await saveBurstWindow();
       else if (key === "hours") await save("hours", "/panel/api/settings/hours", draft.hours, draft.hours);
       else if (key === "serviceDurations") await saveDurations();
       else if (key === "tarifa") await save("tarifa", "/panel/api/settings/tarifa", { precios: draft.tarifa }, draft.tarifa);
@@ -923,6 +930,9 @@ export function Settings({ data: controlledData, state: controlledState, onRetry
                 <Button variant="tertiary" aria-label="Aumentar preguntas por mensaje" disabled={draft.conduct.max_preguntas_por_mensaje >= Math.max(...data.conduct.options.max_preguntas_por_mensaje)} onClick={() => update("conduct", { ...draft.conduct, max_preguntas_por_mensaje: Math.min(Math.max(...data.conduct.options.max_preguntas_por_mensaje), draft.conduct.max_preguntas_por_mensaje + 1) })}>+</Button>
               </div>
               <span className="settings-conduct__helper">Los textos se envían tal como están escritos.</span>
+            </div>
+            <div className="settings-conduct__row">
+              <Input label="Espera antes de responder" type="number" min={0} max={15} step={0.5} suffix="s" value={draft.burstIdleSeconds} onChange={(event) => update("burstIdleSeconds", event.target.value)} helper="Agrupa mensajes seguidos del cliente antes de contestar; 0 desactiva la espera y subirlo retrasa todas las respuestas." />
             </div>
             <div className="settings-conduct__row">
               <span className="settings-conduct__row-label">Redacción de las preguntas</span>

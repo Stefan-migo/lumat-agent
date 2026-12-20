@@ -114,8 +114,9 @@ class Settings(BaseSettings):
 
     # chat-rafagas S1: seconds of silence the webhook pipeline waits for before it
     # answers, so "Hola" + the real question sent a few hundred ms apart arrive as
-    # ONE turn and receive ONE reply. 0 disables the wait (tests, replay).
-    burst_idle_seconds: float = 3.0
+    # ONE turn and receive ONE reply. 0 disables the wait (tests, replay). This is
+    # the fallback when the panel setting `chat.burst_idle_seconds` is unset.
+    burst_idle_seconds: float = 5.0
 
     # Panel (design D7; AP-1): secret used to SIGN the Starlette session
     # cookie. Required at boot — an unsigned session cookie would be

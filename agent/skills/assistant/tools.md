@@ -139,6 +139,7 @@ use the exact argument shape the catalog gives you.
   cannot overwrite a newer attempt's state.
 - `settings.update` changes a live DB-backed chatbot setting. Its assistant-writable keys
   include `tone.style`, `messages.*`, `hours.*`, `scope_rules`, `chat.conduct`,
+  `chat.burst_idle_seconds`,
   `capture.questions`, `messages.templates`, `reply.texts`, `persona.texts`,
   `emergency.keywords`, `emergency.protocol`, `coverage.communes`,
   `booking.service_durations`, `booking.lead_minutes`, `tarifa.precios`,

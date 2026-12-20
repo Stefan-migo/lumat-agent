@@ -669,6 +669,7 @@ unfinished surface, not a minimal one.
 - The `Notificaciones` section groups one labelled per-event toggle under Visitas, Emergencias, Costos, and Fallos de entrega. It controls only internal panel notifications; it never configures push, email, WhatsApp, or automation recipes.
 - Explain effects in plain Spanish before the input, especially escalation and cost-stop behavior.
 - Use one save action per independently persisted group.
+- `Chatbot → Conducta` exposes `Espera antes de responder` (0–15 s, default 5): consecutive customer messages inside that silence window become one turn; 0 disables the wait and raising it delays every reply, so the helper text states both consequences.
 - Show saved, saving, validation, server-error, and stale-value states.
 - Keep advanced machine syntax (`category=mode`, keyword lists) visually separated from ordinary controls and validate it before saving.
 - In `Cuenta → Dispositivos`, the operator sees only their own devices. Revoking a device cuts off its access immediately; identify the current device in the list rather than hiding it.

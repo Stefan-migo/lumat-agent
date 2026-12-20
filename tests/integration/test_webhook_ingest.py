@@ -1370,6 +1370,63 @@ def test_first_contact_survives_a_burst(
     assert outbound[0].text.startswith("Hola, Max.")
 
 
+def test_burst_idle_seconds_reads_the_panel_setting_over_env(migrated_db, monkeypatch):
+    from app.services.settings import set_setting
+
+    monkeypatch.setattr(
+        ingest, "get_settings", lambda: SimpleNamespace(burst_idle_seconds=3.0)
+    )
+    assert ingest._burst_idle_seconds() == 3.0
+    with SessionLocal() as session:
+        set_setting(session, "chat.burst_idle_seconds", 7.5)
+        session.commit()
+    assert ingest._burst_idle_seconds() == 7.5
+
+
+def test_burst_idle_seconds_ignores_out_of_range_stored_value(migrated_db, monkeypatch):
+    from app.services.settings import set_setting
+
+    monkeypatch.setattr(
+        ingest, "get_settings", lambda: SimpleNamespace(burst_idle_seconds=4.0)
+    )
+    with SessionLocal() as session:
+        set_setting(session, "chat.burst_idle_seconds", 99)
+        session.commit()
+    assert ingest._burst_idle_seconds() == 4.0
+
+
+def test_wait_for_burst_to_settle_uses_the_stored_setting(migrated_db, monkeypatch):
+    from app.services.settings import set_setting
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(ingest.time, "sleep", lambda seconds: sleeps.append(seconds))
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56912349999", name="Max")
+        session.add(customer)
+        session.flush()
+        conv = Conversation(customer_id=customer.id, wa_phone="+56912349999")
+        session.add(conv)
+        session.flush()
+        session.add(
+            Message(
+                wamid="wamid.wait-setting",
+                conversation_id=conv.id,
+                direction=MessageDirection.INBOUND,
+                msg_type=MessageType.TEXT,
+                text="Hola",
+                status=MessageStatus.RECEIVED,
+            )
+        )
+        set_setting(session, "chat.burst_idle_seconds", 2.0)
+        session.commit()
+        conversation_id = conv.id
+
+    ingest._wait_for_burst_to_settle(conversation_id)
+
+    assert len(sleeps) == 1
+    assert 1.0 < sleeps[0] <= 2.0
+
+
 def test_burst_window_merges_a_message_that_arrives_during_the_wait(
     migrated_db, mock_openai_chat, mock_meta_send, monkeypatch
 ):
