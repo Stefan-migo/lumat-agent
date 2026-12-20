@@ -158,7 +158,7 @@ def _send_state_template(
     if technician is None:
         raise VisitNotificationFailed("appointment has no technician")
     params = [
-        customer.name,
+        notify.customer_display_name(customer),
         technician.name or technician.username,
         appointment.local_start.strftime("%d/%m/%Y"),
         appointment.local_start.strftime("%H:%M"),

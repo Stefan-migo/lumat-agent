@@ -29,7 +29,7 @@ from app.models import (
     UserRole,
 )
 from app.ops import worker
-from app.services import automation_installations, automation_preview, notifications, visit_actions
+from app.services import automation_installations, automation_preview, notifications, notify, visit_actions
 from app.services.automation import create_rule, evaluate_event, set_rule_enabled
 from app.services.automation_installations import install, set_enabled, uninstall
 from app.services.events import publish_event
@@ -953,6 +953,34 @@ def test_daily_and_weekly_summaries_enqueue_once_per_period(migrated_db, monkeyp
         assert all(operation.content.startswith("Resumen") for operation in operations)
         assert worker.run_cycle(owner="t4-summaries-again") == 0
         assert _counts(session)["operations"] == 2
+
+
+def test_technician_visit_alert_uses_name_fallback_for_nameless_customer(migrated_db, monkeypatch):
+    """A webhook customer with no captured name sends the placeholder, not null."""
+    calls = []
+    monkeypatch.setattr(
+        notify, "send_template",
+        lambda phone, params, *, template_name="":
+            calls.append((phone, params, template_name)) or "wamid.visit-noname",
+    )
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        customer = _customer(session)
+        assert customer.name is None
+        appointment = _appointment(
+            session, customer,
+            starts_at=now + timedelta(minutes=30),
+            ends_at=now + timedelta(minutes=90),
+            status=AppointmentStatus.BOOKED,
+            created_at=now - timedelta(days=1),
+        )
+        visit_actions.notify_customer(
+            session, appointment, state=TechnicianVisitState.EN_ROUTE, actor="tech", now=now,
+        )
+        session.commit()
+    assert len(calls) == 1
+    assert calls[0][1][0] == "sin nombre"
+    assert all(isinstance(param, str) and param.strip() for param in calls[0][1])
 
 
 def test_technician_visit_alert_en_route_creates_single_operation(migrated_db, mock_meta_send):

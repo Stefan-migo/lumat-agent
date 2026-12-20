@@ -44,10 +44,10 @@ def clean_automation_db(migrated_db):
     yield
 
 
-def _reminder_appointment(session, *, starts_at, created_at, status=AppointmentStatus.BOOKED):
+def _reminder_appointment(session, *, starts_at, created_at, status=AppointmentStatus.BOOKED, name="Cliente Recordatorio"):
     suffix = uuid4().hex[:10]
     technician = User(username=f"rem-tech-{suffix}", password_hash="unused")
-    customer = Customer(phone_e164=f"+56947{suffix[:6]}", name="Cliente Recordatorio")
+    customer = Customer(phone_e164=f"+56947{suffix[:6]}", name=name)
     session.add_all([technician, customer])
     session.flush()
     conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
@@ -732,6 +732,75 @@ def test_case_new_request_renderer_falls_back_to_event_payload_customer(
         _approved_template(session, "case.new_request")
         notifications._TEMPLATE_RENDERERS["case.new_request"](session, operation)
         assert calls == [("+56900000999", ["Bea", "+56945333444"], "case_new_request")]
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        "case.new_request",
+        "customer.maintenance",
+        "appointment.no_show",
+        "appointment.review_request",
+        "appointment.followup.completed",
+        "appointment.followup.no_show",
+    ],
+)
+def test_template_renderers_use_name_fallback_for_nameless_customer(
+    migrated_db, monkeypatch, event,
+):
+    """A customer created by webhook without a captured name must not send null.
+
+    `Customer.name` is nullable and Meta template parameters are text, so every
+    renderer that embeds the customer name falls back to the same placeholder
+    emergency_alert already uses instead of handing `None` to the provider.
+    """
+    calls = []
+    monkeypatch.setattr(
+        notify, "send_template",
+        lambda phone, params, *, template_name=None:
+            calls.append((phone, params, template_name)) or "wamid-noname",
+    )
+    with SessionLocal() as session:
+        if event == "case.new_request":
+            case, customer, _ = _case_and_customer(session, name=None)
+            operation = notifications.create_operation(
+                session, recipient="+56900000999", channel="whatsapp", content="x",
+                source_entity="case", source_id=str(case.id),
+                idempotency_key=f"noname:case:{customer.id}",
+            )
+        elif event == "customer.maintenance":
+            customer = Customer(phone_e164=f"+56946{uuid4().int % 10**6:06d}", name=None)
+            session.add(customer)
+            session.flush()
+            operation = notifications.create_operation(
+                session, recipient=customer.phone_e164, channel="whatsapp", content="x",
+                source_entity="customer", source_id=str(customer.id),
+                idempotency_key=f"noname:customer:{customer.id}",
+            )
+        else:
+            status = (
+                AppointmentStatus.BOOKED if event == "appointment.review_request"
+                else AppointmentStatus.COMPLETED if event == "appointment.followup.completed"
+                else AppointmentStatus.NO_SHOW
+            )
+            appointment, customer = _reminder_appointment(
+                session,
+                starts_at=datetime(2030, 1, 3, 14, 35, tzinfo=timezone.utc),
+                created_at=datetime(2030, 1, 1, tzinfo=timezone.utc),
+                status=status,
+                name=None,
+            )
+            operation = notifications.create_operation(
+                session, recipient=customer.phone_e164, channel="whatsapp", content="x",
+                source_entity="appointment", source_id=str(appointment.id),
+                idempotency_key=f"noname:appointment:{appointment.id}",
+            )
+        _approved_template(session, event)
+        notifications._TEMPLATE_RENDERERS[event](session, operation)
+        assert len(calls) == 1
+        params = calls[0][1]
+        assert params[0] == "sin nombre"
+        assert all(isinstance(param, str) and param.strip() for param in params)
 
 
 def test_emergency_alert_contract_sends_fixed_four_positional_params(migrated_db, monkeypatch):
