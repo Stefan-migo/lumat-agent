@@ -192,6 +192,7 @@ _PROVIDER_ERROR_CODE_TITLE_SEPARATOR = ": "
 _PROVIDER_ERROR_REASON_SEPARATOR = " — "
 _PROVIDER_ERROR_FALLBACK = "Meta no informó el motivo"
 _PROVIDER_ERROR_MAX_LENGTH = 2000
+_PROVIDER_ERROR_NO_CODE_MARKER = "sin código"
 
 
 def _escape_provider_error_text(value: str) -> str:
@@ -264,7 +265,15 @@ def _format_delivery_error_entry(
             if head
             else reason_text
         )
+    if code is None and head and _provider_error_head_is_numeric(head):
+        return f"{_PROVIDER_ERROR_NO_CODE_MARKER}{_PROVIDER_ERROR_CODE_TITLE_SEPARATOR}{head}"
     return head
+
+
+def _provider_error_head_is_numeric(head: str) -> bool:
+    """True when a code-less head would read as a legacy numeric code."""
+    head_part = _split_unescaped(head, _PROVIDER_ERROR_REASON_SEPARATOR)[0]
+    return _unescape_provider_error_text(head_part).isdigit()
 
 
 def _parse_provider_error(
@@ -286,6 +295,8 @@ def _parse_provider_error(
         )
         if has_title:
             code = _unescape_provider_error_text(raw_code)
+            if code == _PROVIDER_ERROR_NO_CODE_MARKER:
+                code = None
             title = _unescape_provider_error_text(raw_title)
         else:
             bare_head = _unescape_provider_error_text(raw_head)

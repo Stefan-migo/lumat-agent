@@ -834,6 +834,63 @@ def test_failed_attempt_repairs_lagging_mirror_with_stored_error(client, monkeyp
         assert audits[0].after["error_code"] == "131053"
 
 
+def test_failed_without_code_numeric_text_never_invents_code_initial_or_replay(
+    client, monkeypatch
+):
+    from app.webhook import router as router_module
+
+    monkeypatch.setattr(router_module, "sweep_received", lambda limit=50: 0)
+    operation_id, attempt_id = _operation_with_attempt("wamid.op-numeric-text")
+    failed = {
+        "id": "wamid.op-numeric-text",
+        "status": "failed",
+        "timestamp": "1723000000",
+        "errors": [{"title": "404", "message": "500"}],
+    }
+    assert _post(client, _statuses_payload([failed])).status_code == 200
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        attempt = session.get(NotificationAttempt, attempt_id)
+        stored_error = attempt.provider_error
+        assert attempt.provider_status == "failed"
+        assert operation.provider_status == "failed"
+        assert operation.provider_error == stored_error
+        assert stored_error is not None and "404" in stored_error and "500" in stored_error
+        audits = session.scalars(
+            select(AuditLog)
+            .where(AuditLog.action == "notification.provider_status")
+            .order_by(AuditLog.id)
+        ).all()
+        assert len(audits) == 1
+        assert audits[0].after["error_code"] is None
+
+    # A replay against a lagging mirror recovers the stored failed state; it
+    # must not invent a code from the text-only error either.
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        operation.provider_status = "sent"
+        session.commit()
+    assert _post(
+        client,
+        _statuses_payload(
+            [{"id": "wamid.op-numeric-text", "status": "delivered", "timestamp": "1723000100"}]
+        ),
+    ).status_code == 200
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        attempt = session.get(NotificationAttempt, attempt_id)
+        assert attempt.provider_status == "failed"
+        assert operation.provider_status == "failed"
+        assert operation.provider_error == stored_error
+        audits = session.scalars(
+            select(AuditLog)
+            .where(AuditLog.action == "notification.provider_status")
+            .order_by(AuditLog.id)
+        ).all()
+        assert len(audits) == 2
+        assert audits[1].after["error_code"] is None
+
+
 def test_replayed_failed_repairs_lagging_mirror_from_attempt_error(client, monkeypatch):
     from app.webhook import router as router_module
 
