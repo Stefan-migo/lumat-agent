@@ -56,6 +56,27 @@ def test_admin_recipe_normalizes_and_dedupes_email_recipients():
     }
 
 
+def test_admin_recipe_accepts_valid_email_forms_and_normalizes():
+    recipe = recipes.get_recipe("case_new_request")
+    parameters = recipe.validate_parameters({
+        "channel": "email",
+        "recipient_emails": [
+            " Ops@Example.COM ",
+            "ops@example.com",
+            "ops+alerts@sub.example.com",
+            "Team@my-team.example.com",
+        ],
+    })
+    assert parameters == {
+        "channel": "email",
+        "recipient_emails": [
+            "ops@example.com",
+            "ops+alerts@sub.example.com",
+            "team@my-team.example.com",
+        ],
+    }
+
+
 @pytest.mark.parametrize("value", ["abc", "+56 9 123", "+569123456789", "5691234567"])
 def test_admin_recipe_rejects_invalid_phone_numbers(value):
     recipe = recipes.get_recipe("case_new_request")
@@ -63,11 +84,31 @@ def test_admin_recipe_rejects_invalid_phone_numbers(value):
         recipe.validate_parameters({"channel": "whatsapp", "recipient_whatsapps": [value]})
 
 
-@pytest.mark.parametrize("value", ["nope", "a@", "a b@example.com", "@example.com"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "nope",
+        "a@",
+        "a b@example.com",
+        "@example.com",
+        "a@b..c",
+        ".a@example.com",
+        "a.@example.com",
+        "a@.example.com",
+        "a@example.com.",
+        "a@-example.com",
+        "a@example-.com",
+        "a@b.c",
+        "a@b",
+    ],
+)
 def test_admin_recipe_rejects_invalid_emails(value):
     recipe = recipes.get_recipe("case_new_request")
-    with pytest.raises(ValueError, match="recipient_emails"):
+    with pytest.raises(ValueError) as exc_info:
         recipe.validate_parameters({"channel": "email", "recipient_emails": [value]})
+    assert str(exc_info.value) == (
+        "parameter recipient_emails[0] is not a valid email address"
+    )
 
 
 def test_admin_recipe_rejects_empty_and_mismatched_channel_lists():

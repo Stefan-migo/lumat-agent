@@ -267,9 +267,11 @@ def test_validate_test_authorized_recipients_normalizes_name_channel_and_recipie
     assert validate_test_authorized_recipients([
         {"name": "  Guardia  ", "channel": "whatsapp", "recipient": " +56 9 1234 5678 "},
         {"name": "Operaciones", "channel": "email", "recipient": " Ops@Example.COM "},
+        {"name": "Alertas", "channel": "email", "recipient": " Ops+Alerts@Sub.Example.COM "},
     ]) == [
         {"name": "Guardia", "channel": "whatsapp", "recipient": "+56912345678"},
         {"name": "Operaciones", "channel": "email", "recipient": "ops@example.com"},
+        {"name": "Alertas", "channel": "email", "recipient": "ops+alerts@sub.example.com"},
     ]
 
 
@@ -290,6 +292,7 @@ def test_validate_test_authorized_recipients_accepts_empty_list():
         [{"name": "A", "channel": "sms", "recipient": "+56912345678"}],
         [{"name": "A", "channel": "whatsapp", "recipient": "abc"}],
         [{"name": "A", "channel": "email", "recipient": "not-an-email"}],
+        [{"name": "A", "channel": "email", "recipient": "a@b..c"}],
         [
             {"name": "A", "channel": "whatsapp", "recipient": "+56912345678"},
             {"name": "B", "channel": "whatsapp", "recipient": "+56 9 1234 5678"},

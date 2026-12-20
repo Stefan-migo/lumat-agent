@@ -717,6 +717,7 @@ def test_authorized_recipients_config_rejects_invalid_and_duplicate_without_savi
         {"recipients": [{"name": "A", "channel": "sms", "recipient": "+56912345678"}]},
         {"recipients": [{"name": "A", "channel": "whatsapp", "recipient": "abc"}]},
         {"recipients": [{"name": "A", "channel": "email", "recipient": "not-an-email"}]},
+        {"recipients": [{"name": "A", "channel": "email", "recipient": "a@b..c"}]},
         {
             "recipients": [
                 {"name": "A", "channel": "whatsapp", "recipient": "+56912345678"},
@@ -744,6 +745,47 @@ def test_authorized_recipients_config_rejects_invalid_and_duplicate_without_savi
             entity_id="notify.test_authorized_recipients",
         ).all()
         assert len(audits) == 1
+
+
+def test_authorized_recipients_get_fails_closed_without_rewriting_legacy_malformed_row(
+    client, make_user
+):
+    legacy = [{"name": "Legacy", "channel": "email", "recipient": "a@b..c"}]
+    with SessionLocal() as session:
+        session.add(Settings(key="notify.test_authorized_recipients", value=legacy))
+        session.commit()
+        row = session.get(Settings, "notify.test_authorized_recipients")
+        stored_before = row.value
+        updated_at_before = row.updated_at
+
+    _login(client, make_user, "legacy-row-admin", "legacy-row-pass", "admin")
+    listed = client.get(AUTHORIZED_RECIPIENTS_URL)
+    assert listed.status_code == 200, listed.text
+    assert listed.json() == {"recipients": []}
+
+    with SessionLocal() as session:
+        row = session.get(Settings, "notify.test_authorized_recipients")
+        assert row.value == stored_before == legacy
+        assert row.updated_at == updated_at_before
+        assert session.query(AuditLog).filter_by(
+            action="settings.change",
+            entity="settings",
+            entity_id="notify.test_authorized_recipients",
+        ).count() == 0
+
+    valid = [{"name": "Operaciones", "channel": "email", "recipient": "ops@example.com"}]
+    saved = client.put(AUTHORIZED_RECIPIENTS_URL, json={"recipients": valid})
+    assert saved.status_code == 200, saved.text
+    assert saved.json() == {"recipients": valid}
+    assert client.get(AUTHORIZED_RECIPIENTS_URL).json() == {"recipients": valid}
+    with SessionLocal() as session:
+        row = session.get(Settings, "notify.test_authorized_recipients")
+        assert row.value == valid
+        assert session.query(AuditLog).filter_by(
+            action="settings.change",
+            entity="settings",
+            entity_id="notify.test_authorized_recipients",
+        ).count() == 1
 
 
 def test_test_send_blocks_when_authorized_list_is_empty(client, make_user, monkeypatch):
