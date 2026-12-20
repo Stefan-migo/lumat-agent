@@ -314,20 +314,135 @@ con mensajes convencionales y sin atribución de IA."
 
 Mantener actualizado Engram durante todo el proceso."
 
+### S12 — Contratos HTTP del panel (A)
+
+> "Aprobado incorporar en la creación de casos y visitas:
+- confirm_new_cycle: bool = False
+- request_id: str | None = None
+Aprobados los siguientes comportamientos:
+- Cliente activo: comportamiento normal.
+- Cliente archivado: HTTP 409 customer_archived.
+- Cliente cerrado sin confirmación: HTTP 409 new_cycle_confirmation_required.
+- Cliente cerrado con confirmación válida: reapertura y creación de trabajo en una única transacción.
+- Cliente archivado y cerrado: primero desarchivo explícito y posteriormente confirmación del nuevo ciclo.
+- Resolver trabajo preexistente seguirá permitido cuando corresponda según las reglas de negocio.
+Preservar los contratos de éxito existentes."
+
+> "La confirmación debe estar vinculada al cliente, al estado observado y a la operación concreta presentada al operador. No aceptar confirm_new_cycle=True como autorización genérica para cualquier estado o cualquier operación posterior. Si cambia una precondición relevante entre la presentación del diálogo y la ejecución, invalidar la confirmación y solicitar una nueva cuando corresponda."
+
+> "Utilizar el sistema de diseño y componentes existentes. Mostrar confirmación contextual y comprensible. Conservar todos los datos del formulario al cancelar. No generar efectos secundarios al cancelar. Evitar dobles envíos. Diferenciar claramente desarchivo e inicio de nuevo ciclo. No exponer mensajes técnicos internos al operador."
+
+### S13 — Idempotencia (B)
+
+> "Aprobado request_id opcional en el backend para mantener compatibilidad con consumidores antiguos. El panel actualizado deberá enviarlo siempre.
+Garantías:
+- Misma identidad de actor + operación + request_id y mismos argumentos: recuperar el resultado original sin duplicar trabajo, reaperturas ni auditorías.
+- Mismo request_id dentro de ese ámbito con argumentos incompatibles: HTTP 409 request_id_reused.
+- Solicitudes simultáneas con la misma identidad de operación no pueden producir duplicados.
+- Los consumidores antiguos sin request_id mantienen compatibilidad, documentando que no disponen de esta garantía adicional.
+- Un rechazo inicial por necesidad de confirmación no debe impedir completar posteriormente la operación confirmada.
+- Definir explícitamente el ciclo de vida del request_id entre solicitud inicial, confirmación, cancelación, reintento y modificación de datos.
+- Un replay exitoso no debe volver a ejecutar la operación ni iniciar un nuevo ciclo adicional.
+La deduplicación debe ser transaccional y demostrable mediante pruebas concurrentes reales. No considerar suficiente una consulta previa a audit_log o domain_events seguida de una inserción sin protección frente a operaciones simultáneas. Verificar que las estructuras existentes permiten garantizar la idempotencia, incluyendo su política de retención. Si no es posible garantizarla correctamente sin migraciones, presentar la limitación y la propuesta técnica antes de introducir una migración."
+
+### S14 — Asistente Lumat (C)
+
+> "Aprobada la opción A propuesta: utilizar precondiciones, efectos y aprobación humana existentes. No agregar argumentos de confirmación controlados por el LLM.
+Para cases.create:
+- Capturar identidad, estado y archivado del cliente.
+- Determinar en servidor si se requiere un nuevo ciclo.
+- Incluir esa consecuencia en los efectos aprobados.
+- Mostrarla explícitamente en PlanCard antes de aprobar.
+- Permitir una única aprobación humana que autorice ambas acciones.
+- Vincular la aprobación al cliente, estado, operación y argumentos exactos.
+- Revalidar bajo lock antes de ejecutar.
+- Si cambia el contexto relevante, rechazar como stale sin consumir indebidamente la aprobación ni ejecutar.
+Para customers.merge:
+- Aplicar las mismas garantías.
+- Capturar el superviviente aprobado.
+- Capturar el trabajo abierto relevante que recibe.
+- Mostrar explícitamente si la fusión inicia un nuevo ciclo.
+- Preservar expected_survivor_id y las garantías de L8.
+Para clientes archivados:
+- Requerir desarchivo explícito mediante la capacidad existente y una nueva propuesta cuando corresponda.
+- No combinar silenciosamente el desarchivo con la creación de trabajo.
+Apruebo que las aprobaciones anteriores incompatibles con las nuevas precondiciones queden obsoletas y deban emitirse nuevamente, sin ejecución ni consumo indebido.
+No agregar herramientas nuevas. No ampliar las capacidades del asistente. No modificar el catálogo MCP de solo lectura."
+
+### S15 — Fusión de clientes en el panel (D)
+
+> "Aprobado incorporar confirm_new_cycle al contrato de merge.
+- Si el superviviente está cerrado y recibe trabajo abierto, exigir confirmación explícita.
+- Sin confirmación, rechazar sin efectos parciales.
+- Con confirmación válida, realizar la fusión y la reapertura atómicamente.
+- Revalidar bajo lock la identidad del superviviente, su estado y el trabajo que recibe.
+- Si cambia la resolución presentada al operador, invalidar la confirmación.
+- Preservar los casos, visitas, relaciones e historial.
+- Auditar correctamente el cambio de estado y su causa.
+- Evitar duplicaciones ante reintentos.
+- No reabrir clientes cuando la fusión no lo requiera.
+Verificar también las combinaciones con clientes archivados. No introducir desarchivos implícitos como efecto secundario de una fusión sin una decisión de producto explícita."
+
+### S16 — Cancelación de visitas y reschedule
+
+> "Aprobado mantener la semántica actual de cancelación. Cancelar una visita no equivale automáticamente a finalizar el ciclo de atención.
+Mantener:
+- Caso abierto sin otra visita vigente: PENDIENTE, cuando corresponda según la derivación del dominio.
+- Otras visitas vigentes: derivar el estado correspondiente.
+- Último caso explícitamente cerrado y sin trabajo abierto: FINALIZADO cuando corresponda.
+- Sin evidencia de cierre: mantener la derivación existente.
+No introducir estados, columnas ni marcas nuevas de reagendamiento en esta iniciativa.
+Registrar scheduling.reschedule como hallazgo independiente y verificar si puede romper los invariantes de F2. Si produce una inconsistencia directamente relacionada con F2, presentar evidencia y propuesta antes de ampliar alcance."
+
+### S17 — Política de flujos automáticos de WhatsApp
+
+> "Recibir un mensaje no constituye por sí mismo autorización para iniciar un nuevo ciclo de atención. La creación legítima de trabajo operativo puede justificar una reapertura automática, siempre que exista una causa de dominio identificable, validada y auditada."
+
+> "6.1 Contacto entrante simple ... Mantener el desarchivo automático existente. No reabrir automáticamente el ciclo. No crear trabajo nuevo sin una intención que lo justifique."
+
+> "6.2 Nueva necesidad confirmada ... Permitir iniciar un nuevo ciclo automáticamente. Crear el trabajo correspondiente. Recalcular el estado. Ejecutar estos efectos de manera atómica. Registrar el origen y motivo de la reapertura. Preservar la clasificación existente cuando sea compatible con estas reglas."
+
+> "6.3 Intención ambigua ... No iniciar automáticamente un nuevo ciclo. Mantener possible_new_cycle o el mecanismo vigente. Solicitar aclaración o derivar a revisión según corresponda. No fabricar una intención comercial."
+
+> "6.4 Emergencias ... La protección de consistencia de datos no debe retrasar ni impedir las acciones críticas de seguridad. ... Preservar íntegramente el flujo de seguridad existente. Preservar alertas, instrucciones y escalamiento. Si se crea trabajo abierto sobre un cliente cerrado, permitir la reapertura automática correspondiente. Registrar una causa específica de emergencia. Evitar casos duplicados ante reintentos. No interpretar automáticamente la emergencia como una nueva oportunidad comercial."
+
+> "6.5 Handoff a operador ... La transferencia de conversación por sí sola no debe iniciar un nuevo ciclo. Si el flujo necesita crear un caso abierto para gestionar el handoff, permitir una reapertura automática auditada por esa causa operativa. Reutilizar trabajo existente cuando corresponda. No generar casos adicionales innecesarios. No considerar automáticamente el handoff como una nueva oportunidad comercial."
+
+> "6.6 Agendamiento del chatbot ... Cuando el cliente confirma efectivamente una nueva visita mediante el flujo vigente: Permitir la reapertura automática si estaba cerrado. Crear la visita y actualizar el ciclo atómicamente. No reabrir por una simple consulta de disponibilidad. No reabrir si el agendamiento falla. Evitar duplicados ante reintentos o mensajes repetidos. Conservar todas las validaciones de agenda existentes."
+
+### S18 — Postventa, garantía y continuidad de servicio
+
+> "Antes de modificar las reglas automáticas relacionadas, realizar una investigación específica de este escenario: 'Vinieron ayer a reparar la caldera y sigue perdiendo agua'. Determinar cómo distingue actualmente Lumat entre: una nueva solicitud comercial; una continuación de un servicio anterior; un reclamo; una garantía; una atención de postventa; una emergencia relacionada con un servicio anterior. Revisar: Estado POSTVENTA y sus transiciones; clasificación de intención; creación y reutilización de casos; relaciones entre clientes, conversaciones, casos y visitas; historial del servicio anterior; auditoría; métricas comerciales y operativas; comportamiento actual del chatbot y del operador. Principios que deben preservarse: no perder la trazabilidad del servicio anterior; no transformar automáticamente una garantía en una nueva venta; no duplicar oportunidades comerciales injustificadamente; no impedir la atención de una reclamación o emergencia; diferenciar reapertura operativa de nueva oportunidad comercial cuando el modelo actual lo permita. Presentar un diagnóstico y una recomendación fundamentada. Si el modelo existente no permite distinguir estos conceptos sin cambios de producto, registrar la limitación y consultarme antes de introducir nuevos estados, relaciones, migraciones, clasificadores o políticas comerciales. No convertir F2 en un rediseño del sistema de garantías."
+
+### S19 — Auditoría, trazabilidad, verificación y autorización
+
+> "Toda reapertura debe poder identificar: cliente afectado; estado anterior y posterior; operación que motivó la reapertura; actor responsable; canal de origen; motivo; relación con el caso, visita o fusión cuando corresponda. Distinguir como mínimo: operador desde el panel; aprobación humana mediante el asistente; clasificación automática de nueva necesidad; emergencia; handoff; reserva confirmada desde el chatbot. Utilizar las estructuras existentes cuando sean suficientes. No introducir auditorías duplicadas ni registrar éxito sobre operaciones revertidas."
+
+> "Completar las reproducciones y pruebas de F2: resolver los RED correspondientes a reglas aprobadas; conservar los casos que ya pasan como regresiones; mantener las pruebas de concurrencia con PostgreSQL real; probar ambos órdenes de ejecución; probar solicitudes simultáneas con el mismo request_id; verificar rollback ante fallos intermedios; verificar aprobaciones obsoletas; verificar que el servidor determina los efectos aprobados; verificar la presentación de confirmaciones en el panel; probar emergencias, handoffs, reservas y contactos ambiguos; comprobar que la recepción automática de WhatsApp no produce regresiones; verificar las garantías de L8; verificar que MCP permanece sin cambios de capacidades."
+
+> "Ejecutar los gates establecidos en AGENTS.md: tests focalizados RED → GREEN; bash scripts/test.sh quick; bash scripts/test.sh shape; bash scripts/test.sh full en los límites establecidos; npm ci, npm run build y npm test si se modifica web/; verificación visual de los flujos modificados; verificación independiente por riesgos de concurrencia, seguridad y contratos; revisión nativa RDD cuando corresponda. No rebajar criterios de aceptación para conseguir tests verdes. Si una reproducción inicial necesita adaptarse porque la decisión de producto cambió, documentar la diferencia y preservar la cobertura del riesgo original."
+
+> "Autorizo continuar la implementación local de F2 dentro del worktree existente, incluyendo cambios de backend y frontend necesarios, contratos A–D, correcciones de concurrencia, flujos automáticos según la política aprobada, pruebas, documentación y commits locales, actualización de la ficha ODD y Engram. ... No intervenir en Automatizaciones F8. No comenzar F1 ni las demás fases. No agregar herramientas al asistente o MCP. No relajar permisos ni aprobaciones. No introducir migraciones o dependencias sin autorización. No modificar datos históricos. No acceder a producción. No efectuar envíos externos reales. No ejecutar operaciones remotas. No realizar push, PR ni merge. No desactivar RDD. Si aparece una decisión nueva de producto, presentar la evidencia, la recomendación y sus consecuencias, sin detener el trabajo independiente autorizado."
+
 ## Tasks
 
-T0 | S1-S11 | preparación: worktree, ficha, mirror Engram, Graph Check, superficies compartidas F8, riesgos, unidades | bc940fcfd
-T1 | S7 | reproducciones RED con PostgreSQL real, sesiones independientes y sincronización determinista; secuenciales y carreras, ambos órdenes; registrar reproducidas/no reproducidas | TBD
-T2 | S1,S2,S6,S8 | dominio: definición canónica de estados de cierre y recálculo de update_case; confirmación explícita de nuevo ciclo; bloqueo de archivados; desarchivo independiente; auditoría | TBD
-T3 | S6,S7 | concurrencia y locks en caminos afectados (panel, asistente, chat/flujos automáticos, merge): orden Customer → Case → User, revalidación, rollback, idempotencia | TBD
-T4 | S5,S9 | asistente: confirmación única en la propuesta/aprobación existente con precondiciones y efectos exactos; stale por cambio de estado; sin herramientas nuevas; presentar contrato antes de cambiar | TBD
-T5 | S4 | panel: confirmación contextual de nuevo ciclo y bloqueo de archivados; componentes existentes; tests frontend y verificación visual | TBD
-T6 | S9 | contratos HTTP/herramientas/aprobaciones: análisis, propuesta y compatibilidad; solicitudes antiguas, aprobaciones pendientes, reintentos e idempotencia | TBD
-T7 | S8 | fusión de clientes: validar estado y trabajo abierto del superviviente; autorización y auditoría de nuevo ciclo; preservar resolución y precondiciones L8 | TBD
-T8 | S8 | cancelación de última visita: documentar regla vigente y recomendación de producto; no cambiar semántica hasta aprobación | TBD
-T9 | S10,S11 | verificación integral F2, quick+shape+full, verificación independiente, revisión nativa RDD y reporte final | TBD
+T0 | S1-S19 | preparación: worktree, ficha, mirror Engram, Graph Check, superficies compartidas F8, riesgos, unidades | bc940fcfd, cebb58c2f
+T1 | S1,S2,S4-S8 | reproducciones RED con PostgreSQL real, sesiones independientes y sincronización determinista; secuenciales y carreras, ambos órdenes; registrar reproducidas/no reproducidas | tests en tests/integration/test_customer_consistency_f2.py y tests/functional/test_customer_consistency_f2.py (37: 34 RED / 3 PASS antes de correcciones; se ajustan al contrato final y se commitean con las correcciones)
+T2 | S1,S2,S6,S8,S12,S14,S15,S19 | dominio: estados de cierre canónicos y update_case; nuevo ciclo explícito vinculado a cliente/estado/operación; bloqueo de archivados con desarchivo explícito independiente; invariantes de merge; auditoría de reapertura con actor/canal/motivo/relación | TBD
+T3 | S6,S7,S13 | concurrencia, locks e idempotencia: orden Customer → Case → User; revalidación bajo transacción; request_id transaccional con pruebas concurrentes reales; rollback/efectos parciales; sin duplicados ni auditorías falsas | TBD
+T4 | S12,S13,S15 | backend panel: contratos A y D (confirm_new_cycle, request_id, 409 customer_archived/new_cycle_confirmation_required/request_id_reused), merge con confirmación y revalidación de resolución, compatibilidad con clientes activos y solicitudes antiguas | TBD
+T5 | S14 | asistente: precondiciones/efectos de cases.create y customers.merge, autorización única por aprobación humana, stale por cambio de contexto, PlanCard con mensaje/efecto generado por servidor, sin nuevas tools/argumentos LLM, preservar expected_survivor_id/L8 | TBD
+T6 | S4,S12,S13 | frontend panel: diálogos contextuales, conservar formulario al cancelar, evitar doble envío, request_id lifecycle, bloqueo de archivados con orientación de desarchivo, tests frontend y verificación visual/DESIGN_SYSTEM | TBD
+T7 | S17,S19 | flujos automáticos WhatsApp/chat: contacto simple, nueva necesidad, ambigua, emergencia, handoff, reserva confirmada; atomicidad, dedupe, causas y auditoría; pruebas pinneadas y nuevas | TBD
+T8 | S16 | cancelación: mantener semántica aprobada sin cambios; verificar scheduling.reschedule como hallazgo independiente y presentar evidencia/propuesta si rompe invariantes F2 | TBD
+T9 | S18 | postventa/garantía/continuidad: investigación de "Vinieron ayer a reparar la caldera y sigue perdiendo agua", diagnóstico y recomendación; sin rediseño ni estados/migraciones sin aprobación | TBD
+T10 | S19 | verificación integral: focalizados RED→GREEN, quick, shape, full en límites, frontend gates, evidencia de concurrencia/idempotencia/rollback/stale/L8/MCP, verificación independiente, RDD y reporte final | TBD
 
 ## Log
+
+L3: Reproducción F2 (21-12-2026) con PostgreSQL real aislado (puerto 6371, project lumat-test-lumat-agent-odd-asistente-consistencia-f2): 37 tests nuevos en tests/integration/test_customer_consistency_f2.py y tests/functional/test_customer_consistency_f2.py; comando DATABASE_URL=postgresql+psycopg://app:app@localhost:6371/lumat TEST_ADMIN_DB_URL=postgresql://lumat:lumat@localhost:6371/lumat .venv/bin/python -m pytest ... -q; resultado real 34 failed / 3 passed (exit 1), log /tmp/f2-run.log. Secuenciales reproducidos: panel booking sobre finalizado/postventa/cancelado devuelve 200 y deja cliente cerrado con visita BOOKED; caso manual de panel sobre cerrado devuelve 200 y reabre silenciosamente a pendiente; archivado permite caso/visita en panel y cases.create del asistente sobre archivado; update_case con finalizado/cancelado no recalcula ni audita; merge de superviviente cerrado hereda caso abierto/visita BOOKED; emergencia/handoff sobre cerrado dejan FINALIZADO con caso escalado abierto; chat booking sobre cerrado deja FINALIZADO con visita BOOKED; cases.create del asistente sobre cerrado sin confirmación ejecuta y reabre. Evidencia pinneada que pasa: contacto entrante auto-desarchiva sin cambiar FINALIZADO; nueva necesidad clasificada en ciclo cerrado crea caso nuevo y reabre a pendiente. Carreras reproducidas con dos sesiones: caso manual→cierre, cierre→caso manual, booking→cierre, cierre→booking, cierre asistente→caso panel, handoff automático→cierre y cierre→handoff, archivado→creación de caso/booking; todas terminan en cerrado+abierto o archivado+abierto. Carrera NO reproducida: caso panel primero→cierre asistente (el FK KEY SHARE bloquea lock_customer del asistente; tras commit el asistente revalida trabajo abierto y rechaza; test queda como guardia de regresión). Aprobación obsoleta reproducida: aprobación cases.create emitida con cliente pendiente, cliente finalizado antes de aprobar, approve_plan recomputa contexto {id, archived} idéntico, consume y ejecuta, crea caso y reabre. Decisiones de contrato pendientes de aprobación del owner; tests sin commit.
+
+L4: Corrección no contractual aprobada S8 aplicada: update_case ahora recalcula con CLOSING_CASE_STATUSES y customers.recalculate_customer_state reutiliza la misma definición canónica en lugar de listas literales duplicadas (app/services/cases.py y app/services/customers.py). 4 tests focalizados de update_case (integración y funcional, finalizado/cancelado) pasan GREEN. Resto de F2 (nuevo ciclo/archivado/merge/aprobaciones/carreras) espera aprobación de propuesta de contratos y de semántica de cancelación; sin cambios en HTTP, tools, MCP ni web todavía.
 
 L2: Preparación F2 (21-12-2026): base main local f6e90c5f1; worktree sibling ../lumat-agent-odd-asistente-consistencia-f2 creado con rapso worktree create asistente-consistencia-f2 --yes, rama odd/asistente-consistencia-f2; commit inicial de ficha bc940fcfd; mirror Engram odd/asistente-consistencia-f2/tasks (obs 7527). Graph Check ejecutado con graphify query sobre recalculate_customer_state/create_manual_case/book/Customer/lock y customer.state_derived/aprobación (nodos consultados: recalculate_customer_state, create_manual_case, book, record_audit, CustomerStateDerivation, issue_approval, consume_approval, registry.py, agent_chat.py, chat.py, conversations.py). Superficies compartidas con Automatizaciones F8 (rama odd/automatizaciones-f8 en ../lumat-agent-odd-automatizaciones-f8, HEAD 7f00cb760): app/services/cases.py (diff de 10 líneas en create_handoff_case que sincroniza Conversation.summary), app/chat/state.py, app/webhook/ingest.py, web/DESIGN_SYSTEM.md; no tocar F8, coordinar al integrar (especialmente create_handoff_case/cases.py y DESIGN_SYSTEM.md si se edita). Riesgos registrados: concurrencia y deadlocks (orden Customer → Case → User, caminos de panel/chat sin lock); aprobaciones del asistente (una sola aprobación debe cubrir nuevo ciclo + operación sin crear tools ni relajar esquema); contratos HTTP/panel (nuevo campo/estado/códigos requieren propuesta y aprobación previa); compatibilidad (solicitudes antiguas, aprobaciones pendientes, reintentos/idempotencia); datos históricos inconsistentes sin reparación masiva; superficies F8. RDD activo (global on). DB de test aislada del worktree en puerto 6371 (proyecto lumat-test-lumat-agent-odd-asistente-consistencia-f2) levantada con variables locales dummy sin leer infra/.env; .venv enlazado al de main. Unidades T0–T9 registradas.
 
@@ -665,3 +780,5 @@ Mantener actualizado Engram durante todo el proceso.
 Comenzá por la preparación de F2 y la reproducción de los
 defectos identificados. No vuelvas a solicitar aprobación
 sobre decisiones que ya están explícitamente resueltas.
+
+L5: Aprobaciones del owner (21-12-2026) para implementación local de F2: aprobadas propuestas A–D con condiciones de binding de confirmación a cliente/estado/operación, request_id opcional con garantías transaccionales y 409 request_id_reused, opción A para asistente con precondiciones/efectos y PlanCard, merge con confirm_new_cycle y revalidación de resolución, semántica actual de cancelación sin cambios y registro de reschedule como hallazgo independiente, política de flujos automáticos WhatsApp (simple no reabre, nueva necesidad/emergencia/handoff/reserva confirmada reabren con causa auditada, ambigua no), investigación obligatoria de postventa/garantía antes de cambiar reglas automáticas relacionadas, auditoría completa de reapertura por actor/canal/motivo/relación y verificación obligatoria. No migraciones/dependencias/producción/envíos reales/remotos/push/PR/merge; RDD activo.
