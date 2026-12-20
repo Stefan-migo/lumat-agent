@@ -13,7 +13,11 @@ from uuid import uuid4
 import pytest
 
 from app.chat.assistant import nodes as assistant_nodes
-from app.chat.assistant.approval import consume_approval, issue_approval
+from app.chat.assistant.approval import (
+    consume_approval,
+    execution_context_inputs,
+    issue_approval,
+)
 from app.chat.assistant.recovery import claim_execution
 from app.db import SessionLocal
 from app.models import InternalChatMessage, InternalChatThread, User
@@ -113,7 +117,7 @@ def test_resume_reclaims_an_interrupted_chain_step_exactly_once(migrated_db, mon
         session.commit()
         value = f"recovered-{uuid4().hex[:6]}"
         plan = _write_plan(value)
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         assert consume_approval(approval, approval["token"]) is True
         step_one = {"tool": "customers.search", "status": "completed", "result": {"count": 1}}
         user, thread = _seed(
@@ -144,7 +148,7 @@ def test_recovery_never_resumes_a_chain_that_still_awaits_approval(migrated_db, 
 
     with SessionLocal() as session:
         before = get_setting(session, "messages.farewell")
-        approval = issue_approval(_write_plan("no-debe-correr"))  # pending, NOT consumed
+        approval = _issue(session, _write_plan("no-debe-correr"))  # pending, NOT consumed
         user, thread = _seed(
             session, plan=_write_plan("no-debe-correr"), approval=approval,
             stage="approval_pending", execution_status="pending", message_status="approval_pending",
@@ -171,7 +175,7 @@ def test_a_claimed_execution_is_never_reclaimed_and_is_failed_closed(migrated_db
     with SessionLocal() as session:
         before = get_setting(session, "messages.farewell")
         plan = _write_plan("no-debe-correr")
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         assert consume_approval(approval, approval["token"]) is True
         user, thread = _seed(
             session, plan=plan, approval=approval,
@@ -189,3 +193,17 @@ def test_a_claimed_execution_is_never_reclaimed_and_is_failed_closed(migrated_db
         session.refresh(thread)
         assert thread.assistant_state["stage"] == "failed"
         assert get_setting(session, "messages.farewell") == before  # the write never re-ran
+
+SCOPE = {"thread_id": None, "proyecto": "default"}
+
+
+def _issue(session, plan):
+    context = execution_context_inputs(
+        session,
+        plan.get("tool"),
+        plan.get("arguments") or {},
+        actor=None,
+        actor_role="admin",
+        scope=SCOPE,
+    )
+    return issue_approval(plan, context=context)

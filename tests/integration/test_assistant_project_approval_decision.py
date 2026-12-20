@@ -13,9 +13,14 @@ import pytest
 from sqlalchemy import func, select
 
 from app.chat.assistant import nodes as assistant_nodes
-from app.chat.assistant.approval import ApprovalDecisionError, consume_approval, issue_approval
+from app.chat.assistant.approval import (
+    ApprovalDecisionError,
+    consume_approval,
+    execution_context_inputs,
+    issue_approval,
+)
+from app.chat.assistant.tools.registry import ToolValidationError, execute_tool
 from app.db import SessionLocal
-from app.chat.assistant.tools.registry import execute_tool
 from app.models import InternalChatMessage, InternalChatThread, Project, ProjectAlias, ProjectAudit, User
 from app.services import projects
 from app.services.agent_chat import approve_plan
@@ -105,6 +110,17 @@ def _create_plan(slug="e2e-temporal", purpose=PURPOSE):
     }
 
 
+def _issue_context(session, plan, user, proyecto="default"):
+    return execution_context_inputs(
+        session,
+        plan["tool"],
+        plan.get("arguments") or {},
+        actor=user,
+        actor_role="admin",
+        scope={"thread_id": None, "proyecto": proyecto},
+    )
+
+
 def _approve(thread_id, token, **kwargs):
     """Approve and commit in its own session, exactly as the panel endpoint does.
 
@@ -138,15 +154,18 @@ def test_answered_create_approval_creates_the_project(migrated_db, monkeypatch):
     _mount_client(monkeypatch)
     _fixed_embedding(monkeypatch)
     plan = _create_plan()
-    approval = issue_approval(plan)
     with SessionLocal() as session:
-        user, thread = _seed(session, plan=plan, approval=approval)
+        owner = _owner(session)
+        session.flush()
+        approval = issue_approval(plan, context=_issue_context(session, plan, owner))
+        user, thread = _seed(session, plan=plan, approval=approval, user=owner)
+        user_id = user.id
         thread_id, token, run_id = thread.id, approval["token"], thread.active_run_id
 
     assert _approve(thread_id, token, decision={"create_distinct": True}) == "processed"
     with SessionLocal() as session:
         project = session.scalar(
-            select(Project).where(Project.slug == "e2e-temporal", Project.owner_id == user.id)
+            select(Project).where(Project.slug == "e2e-temporal", Project.owner_id == user_id)
         )
         assert project is not None
         assert project.purpose == PURPOSE
@@ -162,9 +181,12 @@ def test_unanswered_create_approval_consumes_nothing(migrated_db, monkeypatch):
     _mount_client(monkeypatch)
     _fixed_embedding(monkeypatch)
     plan = _create_plan()
-    approval = issue_approval(plan)
     with SessionLocal() as session:
-        user, thread = _seed(session, plan=plan, approval=approval)
+        owner = _owner(session)
+        session.flush()
+        approval = issue_approval(plan, context=_issue_context(session, plan, owner))
+        user, thread = _seed(session, plan=plan, approval=approval, user=owner)
+        user_id = user.id
         thread_id, token = thread.id, approval["token"]
 
     with pytest.raises(ApprovalDecisionError, match="project decision required"):
@@ -175,7 +197,7 @@ def test_unanswered_create_approval_consumes_nothing(migrated_db, monkeypatch):
         assert stored["approval"]["status"] == "pending"
         assert stored["execution_status"] == "pending"
         assert session.scalar(
-            select(Project).where(Project.slug == "e2e-temporal", Project.owner_id == user.id)
+            select(Project).where(Project.slug == "e2e-temporal", Project.owner_id == user_id)
         ) is None
         # The unanswered approval is still answerable: nothing was burned.
         assert stored["approval"]["project_decision"]["options"] == ["create_distinct"]
@@ -186,9 +208,12 @@ def test_created_project_is_not_duplicated_by_a_second_approval(migrated_db, mon
     _mount_client(monkeypatch)
     _fixed_embedding(monkeypatch)
     plan = _create_plan()
-    approval = issue_approval(plan)
     with SessionLocal() as session:
-        user, thread = _seed(session, plan=plan, approval=approval)
+        owner = _owner(session)
+        session.flush()
+        approval = issue_approval(plan, context=_issue_context(session, plan, owner))
+        user, thread = _seed(session, plan=plan, approval=approval, user=owner)
+        user_id = user.id
         thread_id, token = thread.id, approval["token"]
 
     first = _approve(thread_id, token, decision={"create_distinct": True})
@@ -199,7 +224,7 @@ def test_created_project_is_not_duplicated_by_a_second_approval(migrated_db, mon
     with SessionLocal() as session:
         assert len(
             session.scalars(
-                select(Project).where(Project.slug == "e2e-temporal", Project.owner_id == user.id)
+                select(Project).where(Project.slug == "e2e-temporal", Project.owner_id == user_id)
             ).all()
         ) == 1
 
@@ -208,18 +233,16 @@ def test_duplicate_purpose_raises_the_informed_gate(migrated_db, monkeypatch):
     """S4: consent is not consent to duplicate -- the owner sees the conflict first."""
     _mount_client(monkeypatch)
     _fixed_embedding(monkeypatch)
+    plan = _create_plan(purpose=f"  {PURPOSE} ")
     with SessionLocal() as session:
         owner = _owner(session)
         session.add(
             Project(slug="gasfiteria", name="Gasfitería", purpose=PURPOSE, purpose_embedding=[1.0] + [0.0] * 383, owner_id=owner.id)
         )
-        session.commit()
-        user_id = owner.id
-
-    plan = _create_plan(purpose=f"  {PURPOSE} ")
-    approval = issue_approval(plan)
-    with SessionLocal() as session:
-        user, thread = _seed(session, plan=plan, approval=approval, user=session.get(User, user_id))
+        session.flush()
+        approval = issue_approval(plan, context=_issue_context(session, plan, owner))
+        user, thread = _seed(session, plan=plan, approval=approval, user=owner)
+        user_id = user.id
         thread_id, token = thread.id, approval["token"]
 
     assert _approve(thread_id, token, decision={"create_distinct": True}) == "approval_pending"
@@ -239,18 +262,16 @@ def test_informed_gate_can_choose_the_existing_project(migrated_db, monkeypatch)
     """S4: the second answer either reuses the conflicting project or creates deliberately."""
     _mount_client(monkeypatch)
     _fixed_embedding(monkeypatch)
+    plan = _create_plan(purpose=PURPOSE)
     with SessionLocal() as session:
         owner = _owner(session)
         session.add(
             Project(slug="gasfiteria", name="Gasfitería", purpose=PURPOSE, purpose_embedding=[1.0] + [0.0] * 383, owner_id=owner.id)
         )
-        session.commit()
-        user_id = owner.id
-
-    plan = _create_plan(purpose=PURPOSE)
-    first = issue_approval(plan)
-    with SessionLocal() as session:
-        user, thread = _seed(session, plan=plan, approval=first, user=session.get(User, user_id))
+        session.flush()
+        first = issue_approval(plan, context=_issue_context(session, plan, owner))
+        user, thread = _seed(session, plan=plan, approval=first, user=owner)
+        user_id = user.id
         thread_id, token = thread.id, first["token"]
 
     assert _approve(thread_id, token, decision={"create_distinct": True}) is not None
@@ -276,18 +297,16 @@ def test_informed_gate_can_create_a_deliberate_duplicate(migrated_db, monkeypatc
     """S4: `create_anyway` is the owner saying, with the conflict on screen, create it."""
     _mount_client(monkeypatch)
     _fixed_embedding(monkeypatch)
+    plan = _create_plan(purpose=PURPOSE)
     with SessionLocal() as session:
         owner = _owner(session)
         session.add(
             Project(slug="gasfiteria", name="Gasfitería", purpose=PURPOSE, purpose_embedding=[1.0] + [0.0] * 383, owner_id=owner.id)
         )
-        session.commit()
-        user_id = owner.id
-
-    plan = _create_plan(purpose=PURPOSE)
-    first = issue_approval(plan)
-    with SessionLocal() as session:
-        user, thread = _seed(session, plan=plan, approval=first, user=session.get(User, user_id))
+        session.flush()
+        first = issue_approval(plan, context=_issue_context(session, plan, owner))
+        user, thread = _seed(session, plan=plan, approval=first, user=owner)
+        user_id = user.id
         thread_id, token = thread.id, first["token"]
 
     assert _approve(thread_id, token, decision={"create_distinct": True}) is not None
@@ -309,9 +328,12 @@ def test_a_decision_the_approval_did_not_offer_cannot_be_forced(migrated_db, mon
     _mount_client(monkeypatch)
     _fixed_embedding(monkeypatch)
     plan = _create_plan()
-    approval = issue_approval(plan)
     with SessionLocal() as session:
-        user, thread = _seed(session, plan=plan, approval=approval)
+        owner = _owner(session)
+        session.flush()
+        approval = issue_approval(plan, context=_issue_context(session, plan, owner))
+        user, thread = _seed(session, plan=plan, approval=approval, user=owner)
+        user_id = user.id
         thread_id, token = thread.id, approval["token"]
 
     with pytest.raises(ApprovalDecisionError, match="not offered"):
@@ -321,11 +343,11 @@ def test_a_decision_the_approval_did_not_offer_cannot_be_forced(migrated_db, mon
         stored = session.get(InternalChatThread, thread_id).assistant_state
         assert stored["approval"]["status"] == "pending"
         assert session.scalar(
-            select(Project).where(Project.slug == "e2e-temporal", Project.owner_id == user.id)
+            select(Project).where(Project.slug == "e2e-temporal", Project.owner_id == user_id)
         ) is None
 
 
-def _consume_project_approval(tool, arguments, decision=None):
+def _consume_project_approval(session, actor, tool, arguments, decision=None):
     plan = {"tool": tool, "arguments": arguments}
     if tool == "project.create":
         plan["project_payload"] = {
@@ -333,16 +355,27 @@ def _consume_project_approval(tool, arguments, decision=None):
             "arguments": arguments,
             "decision": decision,
         }
-    approval = issue_approval(plan)
+    context = _issue_context(session, plan, actor)
+    approval = issue_approval(plan, context=context)
     assert consume_approval(approval, approval["token"])
     return approval
 
 
 def test_duplicate_slug_create_returns_readable_error_and_session_stays_usable(migrated_db, monkeypatch):
-    """S1/S3: a normalized slug collision is a readable tool error, not a poisoned session."""
+    """S0/S3: a slug that collided after issuance is refused readably before the handler writes.
+
+    The collision appears between issuance and execution, so the execution-context capture that
+    `execute_tool` re-runs refuses it with the readable domain message and the handler never
+    reaches `projects.create`.
+    """
     _fixed_embedding(monkeypatch)
     with SessionLocal() as session:
         owner = _owner(session)
+        session.flush()
+        arguments = {"slug": "  E2E Temporal ", "name": "Duplicate", "purpose": "Una finalidad distinta"}
+        approval = _consume_project_approval(
+            session, owner, "project.create", arguments, {"create_distinct": True}
+        )
         existing = Project(
             slug="e2e-temporal",
             name="E2E temporal",
@@ -354,19 +387,15 @@ def test_duplicate_slug_create_returns_readable_error_and_session_stays_usable(m
         session.flush()
         existing_id = existing.id
 
-        arguments = {"slug": "  E2E Temporal ", "name": "Duplicate", "purpose": "Una finalidad distinta"}
-        approval = _consume_project_approval("project.create", arguments, {"create_distinct": True})
-        result = execute_tool(
-            session, "project.create", arguments, approval=approval, owner_id=owner.id, role="admin"
-        )
+        with pytest.raises(ToolValidationError, match="already exists") as refused:
+            execute_tool(
+                session, "project.create", arguments, approval=approval, owner_id=owner.id, role="admin"
+            )
 
-        assert result["status"] == "error"
-        assert "e2e-temporal" in result["error"]
-        assert "already exists" in result["error"]
-        assert "psycopg" not in result["error"].lower()
-        assert "uq_projects" not in result["error"]
-        assert result["evidence"]["status"] == "error"
-        assert result["evidence"]["reason"] == result["error"]
+        error = str(refused.value)
+        assert "e2e-temporal" in error
+        assert "psycopg" not in error.lower()
+        assert "uq_projects" not in error
         assert session.scalar(
             select(func.count()).select_from(Project).where(Project.owner_id == owner.id)
         ) == 1
@@ -377,7 +406,7 @@ def test_duplicate_slug_create_returns_readable_error_and_session_stays_usable(m
 
 
 def test_merge_alias_conflict_returns_readable_error_without_partial_writes(migrated_db):
-    """S2/S3: an alias collision is readable and leaves every row exactly as it was."""
+    """S2/S3: an alias collision is refused readably and leaves every row exactly as it was."""
     with SessionLocal() as session:
         owner = _owner(session)
         source = Project(
@@ -396,21 +425,21 @@ def test_merge_alias_conflict_returns_readable_error_without_partial_writes(migr
         )
         session.add_all((source, target))
         session.flush()
+        arguments = {"source": "source-old", "target": "target-new"}
+        approval = _consume_project_approval(session, owner, "project.merge", arguments)
         session.add(ProjectAlias(project_id=target.id, owner_id=owner.id, alias="source-old"))
         session.flush()
         source_id, target_id = source.id, target.id
 
-        arguments = {"source": "source-old", "target": "target-new"}
-        approval = _consume_project_approval("project.merge", arguments)
-        result = execute_tool(
-            session, "project.merge", arguments, approval=approval, owner_id=owner.id, role="admin"
-        )
+        with pytest.raises(ToolValidationError, match="already exists") as refused:
+            execute_tool(
+                session, "project.merge", arguments, approval=approval, owner_id=owner.id, role="admin"
+            )
 
-        assert result["status"] == "error"
-        assert "source-old" in result["error"]
-        assert "already exists" in result["error"]
-        assert "psycopg" not in result["error"].lower()
-        assert "project_aliases" not in result["error"]
+        error = str(refused.value)
+        assert "source-old" in error
+        assert "psycopg" not in error.lower()
+        assert "project_aliases" not in error
         assert session.get(Project, source_id).status == "active"
         assert session.get(Project, target_id).status == "active"
         assert session.query(ProjectAlias).filter_by(owner_id=owner.id, alias="source-old").count() == 1
@@ -422,7 +451,12 @@ def test_merge_alias_conflict_returns_readable_error_without_partial_writes(migr
 
 
 def test_handler_database_error_rolls_back_savepoint_and_hides_driver_output(migrated_db, monkeypatch):
-    """S3: a handler-level DB failure rolls back only its savepoint; the session stays usable."""
+    """S0/S3: a write-time INSERT failure rolls back its savepoint and leaves no partial row.
+
+    The failing INSERT runs inside the handler's savepoint, so a regression that kept the
+    partial row or poisoned the session would fail here. The expected race error reaches the
+    caller through the stale path with no driver text.
+    """
     with SessionLocal() as session:
         owner = _owner(session)
         session.add(
@@ -435,6 +469,10 @@ def test_handler_database_error_rolls_back_savepoint_and_hides_driver_output(mig
             )
         )
         session.flush()
+        arguments = {"slug": "new-slug", "name": "New", "purpose": "New purpose"}
+        approval = _consume_project_approval(
+            session, owner, "project.create", arguments, {"create_distinct": True}
+        )
 
         def failing_create(session, slug, name, purpose, *, owner_id=None, _approval=None):
             session.add(
@@ -449,16 +487,13 @@ def test_handler_database_error_rolls_back_savepoint_and_hides_driver_output(mig
             session.flush()
 
         monkeypatch.setattr("app.chat.assistant.tools.registry.projects.create", failing_create)
-        arguments = {"slug": "new-slug", "name": "New", "purpose": "New purpose"}
-        approval = _consume_project_approval("project.create", arguments, {"create_distinct": True})
-        result = execute_tool(
-            session, "project.create", arguments, approval=approval, owner_id=owner.id, role="admin"
-        )
+        with pytest.raises(ToolValidationError, match="preconditions are no longer satisfied") as refused:
+            execute_tool(
+                session, "project.create", arguments, approval=approval, owner_id=owner.id, role="admin"
+            )
 
-        assert result["status"] == "error"
-        assert result["error"] == "database operation failed; no changes were applied"
-        assert "psycopg" not in result["error"].lower()
-        assert "uq_projects" not in result["error"]
+        assert "psycopg" not in str(refused.value).lower()
+        assert "uq_projects" not in str(refused.value)
         assert session.scalar(
             select(func.count()).select_from(Project).where(Project.owner_id == owner.id)
         ) == 1
@@ -472,16 +507,17 @@ def test_handler_database_error_rolls_back_savepoint_and_hides_driver_output(mig
         session.rollback()
 
 
-def test_http_approval_of_colliding_create_returns_200_with_tool_error_evidence(
+def test_http_approval_of_colliding_create_is_refused_stale_without_duplicate(
     client, migrated_db, monkeypatch
 ):
-    """S1: the HTTP approval flow surfaces the collision as 200 + tool error, never 500."""
+    """S0/S1: a collision that appeared after issuance is stale at approval, never a 500 or duplicate."""
     _mount_client(monkeypatch)
     _fixed_embedding(monkeypatch)
     plan = _create_plan()
-    approval = issue_approval(plan)
     with SessionLocal() as session:
         owner = _owner(session)
+        session.flush()
+        approval = issue_approval(plan, context=_issue_context(session, plan, owner))
         session.add(
             Project(
                 slug="e2e-temporal",
@@ -491,9 +527,11 @@ def test_http_approval_of_colliding_create_returns_200_with_tool_error_evidence(
                 owner_id=owner.id,
             )
         )
-        session.commit()
-        user, thread = _seed(session, plan=plan, approval=approval, user=session.get(User, owner.id))
-        username, thread_id, token, run_id = user.username, thread.id, approval["token"], thread.active_run_id
+        session.flush()
+        user, thread = _seed(session, plan=plan, approval=approval, user=owner)
+        username, user_id, thread_id, token, run_id = (
+            user.username, user.id, thread.id, approval["token"], thread.active_run_id
+        )
 
     assert client.post("/panel/api/login", json={"username": username, "password": "pass"}).status_code == 200
     response = client.post(
@@ -501,25 +539,17 @@ def test_http_approval_of_colliding_create_returns_200_with_tool_error_evidence(
         json={"run_id": run_id, "token": token, "decision": {"create_distinct": True}},
     )
 
-    assert response.status_code == 200, response.text
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert "e2e-temporal" in detail
+    assert "already exists" in detail
+    assert "psycopg" not in detail.lower()
+    assert "uq_projects" not in detail
     with SessionLocal() as session:
         state = session.get(InternalChatThread, thread_id).assistant_state
-        evidence = [
-            entry
-            for event in state.get("events") or []
-            if event.get("type") == "evidence"
-            for entry in event.get("evidence") or []
-        ]
-        errors = [entry for entry in evidence if entry.get("status") == "error"]
-        assert errors
-        detail = errors[-1]["detail"]
-        assert "e2e-temporal" in detail
-        assert "already exists" in detail
-        assert "psycopg" not in detail.lower()
-        assert "uq_projects" not in detail
+        assert state["approval"]["status"] == "pending"
         assert session.scalar(
             select(func.count()).select_from(Project).where(
-                Project.owner_id == user.id, Project.slug == "e2e-temporal"
+                Project.owner_id == user_id, Project.slug == "e2e-temporal"
             )
         ) == 1
-

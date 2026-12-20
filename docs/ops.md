@@ -883,14 +883,13 @@ pasos propios de Automatizaciones. El contrato de cada superficie está en
       acciones en Meta (crear/aprobar plantillas).
 - [ ] **Env `META_WABA_ID` y `META_TEMPLATES_ACCESS_TOKEN`** (read-only, nunca en
       el repo ni en el chat; §1.2). Ya están cargadas en `/opt/lumat/infra/.env`
-      (F3), pero **hueco observado en el compose**: ni `infra/docker-compose.yml`
-      ni `infra/docker-compose.prod.yml` las reenvían al contenedor `api` (hoy el
-      `environment:` de `api` pasa `META_ACCESS_TOKEN` y `META_PHONE_NUMBER_ID`,
-      no estas dos). Sin el reenvío la tab «Plantillas» responde `503` con
+      (F3). El `environment:` de `api` en `infra/docker-compose.yml` ya reenvía
+      ambos nombres como opcionales (`${META_WABA_ID:-}` y
+      `${META_TEMPLATES_ACCESS_TOKEN:-}`; el override prod hereda porque los dos
+      compose se combinan): sin ese reenvío la tab «Plantillas» responde `503` con
       `META_WABA_ID and META_TEMPLATES_ACCESS_TOKEN are required to read Meta
-      templates`. Prerrequisito a resolver antes del deploy: agregar ambos nombres
-      al `environment:` de `api` en `infra/docker-compose.yml` (los dos compose se
-      combinan; el override prod hereda) y recrear solo `api`:
+      templates`. En el VPS el reenvío llega al recrear `api` con el código nuevo;
+      verificar después del deploy que el proceso los recibe (sin imprimir valores):
       ```bash
       cd /opt/lumat && GIT_SHA=$(git rev-parse --short HEAD) docker compose --project-name lumat \
         -f infra/docker-compose.yml -f infra/docker-compose.prod.yml up -d api

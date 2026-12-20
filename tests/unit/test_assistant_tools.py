@@ -31,12 +31,103 @@ from app.chat.assistant.tools.registry import (
     tool_schemas,
 )
 from app.services.prompts import load_assistant_config
-from app.chat.assistant.approval import consume_approval, issue_approval, validate_execution
+from app.chat.assistant.approval import (
+    EXECUTION_CONTEXT_PROVIDERS,
+    consume_approval,
+    execution_context_inputs,
+    issue_approval,
+    validate_execution,
+)
+from app.chat.assistant.tools import registry as registry_module
 from app.services.projects import ProjectCandidate, ProjectResult
 from app.services import tukulpan as memory
 from app.chat.assistant.tools.search import BraveSearch, DuckDuckGoSearch, SearchFailure
 import httpx
 import respx
+
+
+def _unit_t3_preconditions(tool, arguments):
+    if tool == "project.create":
+        return {
+            "slug": registry_module.projects.normalize_slug(arguments["slug"]),
+            "name": arguments["name"].strip(),
+            "purpose": registry_module.projects.normalize(arguments["purpose"]),
+            "slug_conflict": None,
+            "purpose_conflict": None,
+            "semantic_candidates": [],
+        }
+    if tool == "project.rename":
+        return {
+            "project": {
+                "id": 1,
+                "slug": registry_module.projects.normalize_slug(arguments["project"]),
+                "name": "Gas",
+                "status": "active",
+            },
+            "target_alias": registry_module.projects.normalize(arguments["name"].strip()),
+            "project_conflict": None,
+            "alias_conflict": None,
+        }
+    if tool == "project.archive":
+        return {
+            "project": {
+                "id": 1,
+                "slug": registry_module.projects.normalize_slug(arguments["project"]),
+                "name": "Gas",
+                "status": "active",
+            }
+        }
+    if tool == "project.merge":
+        source = registry_module.projects.normalize_slug(arguments["source"])
+        target = registry_module.projects.normalize_slug(arguments["target"])
+        return {
+            "source": {"id": 1, "slug": source, "name": "Source", "status": "active"},
+            "target": {"id": 2, "slug": target, "name": "Target", "status": "active"},
+            "aliases": {"source": [], "target": []},
+            "alias_conflict": None,
+            "memory_conflicts": [],
+            "memory_collisions": [],
+            "resolution": {
+                "source_slug": source,
+                "target_slug": target,
+                "source_status": "archived",
+                "target_alias": source,
+            },
+        }
+    if tool == "automation.create_rule":
+        recipe = registry_module.recipes.get_recipe(arguments["recipe_id"])
+        if recipe is None:
+            raise ToolValidationError("unknown recipe")
+        return {
+            "recipe_id": arguments["recipe_id"],
+            "parameters": recipe.validate_parameters(arguments.get("parameters") or {}),
+            "active_installation_id": None,
+            "latest_installation_id": None,
+        }
+    raise AssertionError(tool)
+
+
+def _install_unit_t3_provider(monkeypatch, tool):
+    def provider(_session, arguments, *, actor=None, scope=None):
+        return {
+            "preconditions": _unit_t3_preconditions(tool, arguments),
+            "effects": {"entity": "unit"},
+            "recipient": None,
+        }
+
+    monkeypatch.setitem(EXECUTION_CONTEXT_PROVIDERS, tool, provider)
+
+
+def _unit_context(monkeypatch, tool, arguments):
+    _install_unit_t3_provider(monkeypatch, tool)
+    return execution_context_inputs(
+        SimpleNamespace(), tool, arguments, actor_role="admin", scope={}
+    )
+
+
+def _issue_unit_approval(monkeypatch, plan):
+    context = _unit_context(monkeypatch, plan["tool"], plan["arguments"])
+    return issue_approval(plan, context=context)
 
 
 def test_registry_exposes_typed_bounded_tools():
@@ -804,6 +895,8 @@ def test_customer_update_args_require_customer_id_and_a_profile_field():
 
 
 def test_customer_update_handler_writes_only_provided_fields_and_audits_changes(monkeypatch):
+    from app.chat.assistant.tools import registry
+
     customer = SimpleNamespace(
         id=7,
         name="Ana",
@@ -814,6 +907,7 @@ def test_customer_update_handler_writes_only_provided_fields_and_audits_changes(
         state="nuevo",
         consent_status=False,
         archived_at=None,
+        merged_into_customer_id=None,
     )
 
     class Session:
@@ -847,7 +941,13 @@ def test_customer_update_handler_writes_only_provided_fields_and_audits_changes(
     parsed = tool.args_model.model_validate(
         {"customer_id": 7, "name": "Ana Nueva", "comuna": None}
     )
-    result = tool.handler(Session(), parsed)
+    result = tool.handler(
+        Session(),
+        parsed,
+        execution_context={
+            "preconditions": {"customer": registry._customer_write_snapshot(customer)}
+        },
+    )
 
     assert updates == [{"name": "Ana Nueva", "comuna": None}]
     assert audits == [{
@@ -880,9 +980,18 @@ def test_customer_create_handler_maps_duplicate_phone_to_a_readable_error(monkey
     monkeypatch.setattr("app.chat.assistant.tools.registry.customers.create_customer", duplicate)
 
     with pytest.raises(ToolValidationError) as refused:
-        tool.handler(SimpleNamespace(), tool.args_model.model_validate({"phone": "+56911112222"}))
+        tool.handler(
+            SimpleNamespace(),
+            tool.args_model.model_validate({"phone": "+56911112222"}),
+            execution_context={
+                "preconditions": {
+                    "phone_e164": "+56911112222",
+                    "existing_customer_id": None,
+                }
+            },
+        )
 
-    assert "42" in str(refused.value)
+    assert str(refused.value) == "preconditions are no longer satisfied"
 
 
 @pytest.mark.parametrize(
@@ -923,9 +1032,12 @@ def test_customer_lifecycle_args_are_strict_and_bounded():
 
 
 def test_customer_set_state_handler_delegates_and_returns_resulting_state(monkeypatch):
+    from app.chat.assistant.tools import registry
     from app.models import CustomerState
 
-    customer = SimpleNamespace(id=7, state="nuevo")
+    customer = SimpleNamespace(
+        id=7, state="nuevo", archived_at=None, merged_into_customer_id=None,
+    )
     calls = []
 
     class Session:
@@ -949,7 +1061,16 @@ def test_customer_set_state_handler_delegates_and_returns_resulting_state(monkey
     parsed = tool.args_model.model_validate(
         {"customer_id": 7, "state": "contactado", "reason": "llamada"}
     )
-    result = tool.handler(Session(), parsed)
+    result = tool.handler(
+        Session(),
+        parsed,
+        execution_context={
+            "preconditions": {
+                "customer": registry._customer_state_snapshot(customer),
+                "unresolved_work": {"open_cases": False, "booked_visits": False},
+            }
+        },
+    )
 
     assert calls == [(7, CustomerState.CONTACTADO, "assistant", "llamada")]
     assert result == {"customer_id": 7, "state": "contactado"}
@@ -963,7 +1084,11 @@ def test_customer_set_state_handler_delegates_and_returns_resulting_state(monkey
     ],
 )
 def test_customer_set_state_handler_preserves_service_error_message(monkeypatch, error):
-    customer = SimpleNamespace(id=7, state="nuevo")
+    from app.chat.assistant.tools import registry
+
+    customer = SimpleNamespace(
+        id=7, state="nuevo", archived_at=None, merged_into_customer_id=None,
+    )
     session = SimpleNamespace(get=lambda _model, _key: customer)
     service_customers = __import__("app.services.customers", fromlist=["InvalidStateTransition"])
     raised = (
@@ -983,7 +1108,16 @@ def test_customer_set_state_handler_preserves_service_error_message(monkeypatch,
         refuse,
     )
     with pytest.raises(ToolValidationError) as refused:
-        tool.handler(session, tool.args_model.model_validate({"customer_id": 7, "state": "finalizado"}))
+        tool.handler(
+            session,
+            tool.args_model.model_validate({"customer_id": 7, "state": "finalizado"}),
+            execution_context={
+                "preconditions": {
+                    "customer": registry._customer_state_snapshot(customer),
+                    "unresolved_work": {"open_cases": False, "booked_visits": False},
+                }
+            },
+        )
 
     assert str(refused.value) == str(raised)
 
@@ -1025,27 +1159,86 @@ def test_customer_archive_and_unarchive_handlers_delegate_and_return_archived_at
     monkeypatch.setattr("app.chat.assistant.tools.registry.customers.unarchive_customer", fake_unarchive)
 
     archive = get_tool("customers.archive")
-    archived = archive.handler(Session(), archive.args_model.model_validate({"customer_id": 7}))
+    archived = archive.handler(
+        Session(),
+        archive.args_model.model_validate({"customer_id": 7}),
+        execution_context={"preconditions": {"customer": {"id": 7, "archived_at": None}}},
+    )
     assert archived == {"customer_id": 7, "archived_at": archived_at.isoformat()}
 
     unarchive = get_tool("customers.unarchive")
-    restored = unarchive.handler(Session(), unarchive.args_model.model_validate({"customer_id": 7}))
+    restored = unarchive.handler(
+        Session(),
+        unarchive.args_model.model_validate({"customer_id": 7}),
+        execution_context={
+            "preconditions": {
+                "customer": {"id": 7, "archived_at": archived_at.isoformat()}
+            }
+        },
+    )
     assert restored == {"customer_id": 7, "archived_at": None}
     assert calls == [("archive", "assistant"), ("unarchive", "assistant")]
 
 
 def test_customer_lifecycle_handlers_report_missing_customer(monkeypatch):
     session = SimpleNamespace(get=lambda _model, _key: None)
-    for tool_name, payload in (
-        ("customers.set_state", {"customer_id": 999, "state": "contactado"}),
-        ("customers.archive", {"customer_id": 999}),
-        ("customers.unarchive", {"customer_id": 999}),
-        ("customers.merge_preview", {"customer_id": 999, "other_customer_id": 1000}),
-        ("customers.merge", {"customer_id": 999, "other_customer_id": 1000}),
+    preview_tool = get_tool("customers.merge_preview")
+    with pytest.raises(ToolValidationError, match="^customer not found$"):
+        preview_tool.handler(
+            session,
+            preview_tool.args_model.model_validate(
+                {"customer_id": 999, "other_customer_id": 1000}
+            ),
+        )
+
+    def write_snapshot(customer_id):
+        return {
+            "id": customer_id,
+            "phone_e164": f"+5690000000{customer_id}",
+            "name": "Nadie",
+            "email": None,
+            "comuna": None,
+            "address": None,
+            "state": "nuevo",
+            "archived_at": None,
+            "merged_into_customer_id": None,
+        }
+
+    for tool_name, payload, context in (
+        (
+            "customers.set_state",
+            {"customer_id": 999, "state": "contactado"},
+            {"preconditions": {
+                "customer": {
+                    "id": 999, "state": "nuevo", "archived_at": None,
+                    "merged_into_customer_id": None,
+                },
+                "unresolved_work": {"open_cases": False, "booked_visits": False},
+            }},
+        ),
+        (
+            "customers.archive",
+            {"customer_id": 999},
+            {"preconditions": {"customer": {"id": 999, "archived_at": None}}},
+        ),
+        (
+            "customers.unarchive",
+            {"customer_id": 999},
+            {"preconditions": {"customer": {"id": 999, "archived_at": None}}},
+        ),
+        (
+            "customers.merge",
+            {"customer_id": 999, "other_customer_id": 1000},
+            {"preconditions": {
+                "first": write_snapshot(999),
+                "second": write_snapshot(1000),
+                "resolution": {"survivor_id": 999, "loser_id": 1000},
+            }},
+        ),
     ):
         tool = get_tool(tool_name)
-        with pytest.raises(ToolValidationError, match="^customer not found$"):
-            tool.handler(session, tool.args_model.model_validate(payload))
+        with pytest.raises(ToolValidationError, match="^preconditions are no longer satisfied$"):
+            tool.handler(session, tool.args_model.model_validate(payload), execution_context=context)
 
 
 def test_customer_archive_handlers_preserve_service_errors(monkeypatch):
@@ -1062,7 +1255,13 @@ def test_customer_archive_handlers_preserve_service_errors(monkeypatch):
 
         monkeypatch.setattr(f"app.chat.assistant.tools.registry.customers.{attr}", refuse)
         with pytest.raises(ToolValidationError, match="^service refused$"):
-            tool.handler(session, tool.args_model.model_validate({"customer_id": 7}))
+            tool.handler(
+                session,
+                tool.args_model.model_validate({"customer_id": 7}),
+                execution_context={
+                    "preconditions": {"customer": {"id": 7, "archived_at": None}}
+                },
+            )
 
 
 def test_customer_merge_preview_is_typed_read_only_default_tool():
@@ -1142,8 +1341,16 @@ def test_customer_merge_preview_handler_delegates_and_returns_service_dict(monke
 
 
 def test_customer_merge_handler_previews_then_merges_and_returns_projection_and_moved(monkeypatch):
-    first = SimpleNamespace(id=7)
-    second = SimpleNamespace(id=8)
+    from app.chat.assistant.tools import registry
+
+    first = SimpleNamespace(
+        id=7, phone_e164="+56911111111", name="Ana", email=None, comuna=None,
+        address=None, state="nuevo", archived_at=None, merged_into_customer_id=None,
+    )
+    second = SimpleNamespace(
+        id=8, phone_e164="+56922222222", name="Otra", email=None, comuna=None,
+        address=None, state="nuevo", archived_at=None, merged_into_customer_id=None,
+    )
     survivor = SimpleNamespace(
         id=7,
         name="Ana",
@@ -1178,8 +1385,8 @@ def test_customer_merge_handler_previews_then_merges_and_returns_projection_and_
             "scalar_conflicts": [],
         }
 
-    def fake_merge(_session, a, b, *, actor):
-        calls.append(("merge", a, b, actor))
+    def fake_merge(_session, a, b, *, actor, expected_survivor_id=None):
+        calls.append(("merge", a, b, actor, expected_survivor_id))
         return survivor
 
     monkeypatch.setattr(
@@ -1190,10 +1397,21 @@ def test_customer_merge_handler_previews_then_merges_and_returns_projection_and_
     )
     tool = get_tool("customers.merge")
     result = tool.handler(
-        session, tool.args_model.model_validate({"customer_id": 7, "other_customer_id": 8})
+        session,
+        tool.args_model.model_validate({"customer_id": 7, "other_customer_id": 8}),
+        execution_context={
+            "preconditions": {
+                "first": registry._customer_write_snapshot(first),
+                "second": registry._customer_write_snapshot(second),
+                "resolution": {"survivor_id": 7, "loser_id": 8},
+            }
+        },
     )
 
-    assert calls == [("preview", first, second), ("merge", first, second, "assistant")]
+    assert calls == [
+        ("preview", first, second),
+        ("merge", first, second, "assistant", 7),
+    ]
     assert result == {
         "survivor": {
             "id": 7,
@@ -1211,8 +1429,16 @@ def test_customer_merge_handler_previews_then_merges_and_returns_projection_and_
 
 
 def test_customer_merge_handlers_preserve_service_error_message(monkeypatch):
-    first = SimpleNamespace(id=7)
-    second = SimpleNamespace(id=8)
+    from app.chat.assistant.tools import registry
+
+    first = SimpleNamespace(
+        id=7, phone_e164="+56911111111", name="Ana", email=None, comuna=None,
+        address=None, state="nuevo", archived_at=None, merged_into_customer_id=None,
+    )
+    second = SimpleNamespace(
+        id=8, phone_e164="+56922222222", name="Otra", email=None, comuna=None,
+        address=None, state="nuevo", archived_at=None, merged_into_customer_id=None,
+    )
     session = SimpleNamespace(get=lambda _model, key: first if key == 7 else second)
 
     preview_tool = get_tool("customers.merge_preview")
@@ -1252,6 +1478,13 @@ def test_customer_merge_handlers_preserve_service_error_message(monkeypatch):
         merge_tool.handler(
             session,
             merge_tool.args_model.model_validate({"customer_id": 7, "other_customer_id": 8}),
+            execution_context={
+                "preconditions": {
+                    "first": registry._customer_write_snapshot(first),
+                    "second": registry._customer_write_snapshot(second),
+                    "resolution": {"survivor_id": 7, "loser_id": 8},
+                }
+            },
         )
 
 
@@ -1634,7 +1867,7 @@ def test_approved_project_create_reuses_candidate(monkeypatch):
         {"slug": "gas-new", "name": "Gas", "purpose": "gas service"},
         {"selected_slug": "gas"},
     )
-    approval = issue_approval(plan)
+    approval = _issue_unit_approval(monkeypatch, plan)
     assert consume_approval(approval, approval["token"]) is True
 
     result = execute_tool(SimpleNamespace(), "project.create", plan["arguments"], approval=approval, owner_id=1, role="admin")
@@ -1656,7 +1889,7 @@ def test_approved_project_create_creates_distinct_project(monkeypatch):
         {"slug": "gas-new", "name": "Gas New", "purpose": "gas service"},
         {"create_distinct": True},
     )
-    approval = issue_approval(plan)
+    approval = _issue_unit_approval(monkeypatch, plan)
     assert consume_approval(approval, approval["token"]) is True
 
     result = execute_tool(SimpleNamespace(), "project.create", plan["arguments"], approval=approval, owner_id=1, role="admin")
@@ -1704,7 +1937,7 @@ def test_project_mutation_requires_consumed_exact_non_expired_approval(monkeypat
     )
     arguments = {"project": "gas", "name": "Gas Service"}
     plan = {"tool": "project.rename", "arguments": arguments}
-    approval = issue_approval(plan)
+    approval = _issue_unit_approval(monkeypatch, plan)
 
     with pytest.raises(ToolValidationError):
         execute_tool(SimpleNamespace(), "project.rename", arguments, approval=approval, owner_id=1, role="admin")
@@ -1747,13 +1980,13 @@ def test_write_requires_consumed_exact_approval(monkeypatch):
     assert called == []
 
 
-def _approved_project(tool, arguments, decision=None):
+def _approved_project(monkeypatch, tool, arguments, decision=None):
     plan = {"tool": tool, "arguments": arguments}
     if tool == "project.create":
         plan["project_payload"] = {
             "operation": "create", "arguments": arguments, "decision": decision,
         }
-    approval = issue_approval(plan)
+    approval = _issue_unit_approval(monkeypatch, plan)
     assert consume_approval(approval, approval["token"]) is True
     assert validate_execution(plan, approval) is True
     return approval
@@ -1767,7 +2000,7 @@ def test_project_create_uses_approved_decision_and_real_execute_path(monkeypatch
         lambda *args, **kwargs: called.append(kwargs.get("_approval")) or created,
     )
     arguments = {"slug": "gas-new", "name": "Gas New", "purpose": "gas service"}
-    approval = _approved_project("project.create", arguments, {"create_distinct": True})
+    approval = _approved_project(monkeypatch, "project.create", arguments, {"create_distinct": True})
 
     result = execute_tool(
         SimpleNamespace(), "project.create", arguments, approval=approval, owner_id=1, role="admin"
@@ -1787,7 +2020,7 @@ def test_project_create_rejects_missing_or_invalid_approved_decision_without_mut
         lambda *args, **kwargs: called.append(True),
     )
     arguments = {"slug": "gas-new", "name": "Gas New", "purpose": "gas service"}
-    approval = _approved_project("project.create", arguments, decision)
+    approval = _approved_project(monkeypatch, "project.create", arguments, decision)
 
     with pytest.raises(ToolValidationError, match="decision"):
         execute_tool(SimpleNamespace(), "project.create", arguments, approval=approval, owner_id=1, role="admin")
@@ -1808,7 +2041,7 @@ def test_approved_project_mutations_use_real_execute_path(monkeypatch, tool, arg
         f"app.chat.assistant.tools.registry.projects.{tool.removeprefix('project.')}",
         lambda *args, **kwargs: called.append(True) or SimpleNamespace(slug="gas"),
     )
-    approval = _approved_project(tool, arguments)
+    approval = _approved_project(monkeypatch, tool, arguments)
 
     result = execute_tool(SimpleNamespace(), tool, arguments, approval=approval, owner_id=1, role="admin")
 
@@ -1824,7 +2057,7 @@ def test_project_approval_tampering_is_rejected_before_mutation(monkeypatch, fie
         lambda *args, **kwargs: called.append(True),
     )
     arguments = {"project": "gas", "name": "Gas Service"}
-    approval = _approved_project("project.rename", arguments)
+    approval = _approved_project(monkeypatch, "project.rename", arguments)
     approval[field] = value
 
     with pytest.raises(ToolValidationError):
@@ -1854,7 +2087,7 @@ def test_project_create_requires_exact_decision_payload(monkeypatch):
         lambda *args, **kwargs: called.append(True),
     )
     args = {"slug": "s", "name": "N", "purpose": "P"}
-    approval = issue_approval({
+    approval = _issue_unit_approval(monkeypatch, {
         "tool": "project.create",
         "arguments": args,
         "project_payload": {"operation": "create", "arguments": args, "decision": {"create_distinct": True}},
@@ -1863,7 +2096,11 @@ def test_project_create_requires_exact_decision_payload(monkeypatch):
     execute_tool(SimpleNamespace(), "project.create", args, approval=approval, owner_id=1, role="admin")
     assert called == [True]
 
-    bad = issue_approval({"tool": "project.create", "arguments": args, "project_payload": {"operation": "create", "arguments": args, "decision": {"unexpected": True}}})
+    bad = _issue_unit_approval(monkeypatch, {
+        "tool": "project.create",
+        "arguments": args,
+        "project_payload": {"operation": "create", "arguments": args, "decision": {"unexpected": True}},
+    })
     assert consume_approval(bad, bad["token"])
     with pytest.raises(ToolValidationError, match="decision"):
         execute_tool(SimpleNamespace(), "project.create", args, approval=bad, owner_id=1, role="admin")
@@ -1876,7 +2113,7 @@ def test_write_handler_failure_is_preserved_as_error_evidence(monkeypatch):
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("database unavailable")),
     )
     args = {"recipe_id": "appointment_confirmation", "parameters": {"channel": "whatsapp"}}
-    approval = issue_approval({"tool": "automation.create_rule", "arguments": args})
+    approval = _issue_unit_approval(monkeypatch, {"tool": "automation.create_rule", "arguments": args})
     assert consume_approval(approval, approval["token"])
     result = execute_tool(SimpleNamespace(), "automation.create_rule", args, approval=approval, role="admin")
     assert result["status"] == "error"
@@ -1884,7 +2121,7 @@ def test_write_handler_failure_is_preserved_as_error_evidence(monkeypatch):
 
 
 def test_handler_database_error_rolls_back_savepoint_and_hides_driver_text(monkeypatch):
-    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.exc import SQLAlchemyError
 
     class Savepoint:
         def __init__(self):
@@ -1903,16 +2140,16 @@ def test_handler_database_error_rolls_back_savepoint_and_hides_driver_text(monke
     monkeypatch.setattr(
         "app.chat.assistant.tools.registry.automation_installations.install",
         lambda *args, **kwargs: (_ for _ in ()).throw(
-            IntegrityError("INSERT INTO projects ...", {}, Exception(driver_text))
+            SQLAlchemyError("INSERT INTO projects ... " + driver_text)
         ),
     )
     args = {"recipe_id": "appointment_confirmation", "parameters": {"channel": "whatsapp"}}
-    approval = issue_approval({"tool": "automation.create_rule", "arguments": args})
+    approval = _issue_unit_approval(monkeypatch, {"tool": "automation.create_rule", "arguments": args})
     assert consume_approval(approval, approval["token"])
 
     result = execute_tool(session, "automation.create_rule", args, approval=approval, role="admin")
 
-    assert savepoint.exited_with is IntegrityError
+    assert savepoint.exited_with is SQLAlchemyError
     assert result["status"] == "error"
     assert result["error"] == "database operation failed; no changes were applied"
     assert result["evidence"]["reason"] == result["error"]
@@ -1933,7 +2170,7 @@ def test_approved_recipe_install_configures_inactive_through_installer(monkeypat
         lambda row: {"id": row.id, "enabled": False, "activated_at": None},
     )
     arguments = {"recipe_id": "appointment_confirmation", "parameters": {"channel": "whatsapp"}}
-    approval = issue_approval({"tool": "automation.create_rule", "arguments": arguments})
+    approval = _issue_unit_approval(monkeypatch, {"tool": "automation.create_rule", "arguments": arguments})
     assert consume_approval(approval, approval["token"])
 
     result = execute_tool(session, "automation.create_rule", arguments, approval=approval, role="admin")
@@ -1944,18 +2181,32 @@ def test_approved_recipe_install_configures_inactive_through_installer(monkeypat
 
 
 def test_unknown_recipe_install_returns_error_evidence(monkeypatch):
+    called = []
     monkeypatch.setattr(
         "app.chat.assistant.tools.registry.automation_installations.install",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("unknown recipe")),
+        lambda *_args, **_kwargs: called.append(True),
     )
     arguments = {"recipe_id": "not-a-recipe", "parameters": {}}
-    approval = issue_approval({"tool": "automation.create_rule", "arguments": arguments})
+    approval = issue_approval(
+        {"tool": "automation.create_rule", "arguments": arguments},
+        context={
+            "preconditions": {
+                "recipe_id": "not-a-recipe",
+                "parameters": {},
+                "active_installation_id": None,
+                "latest_installation_id": None,
+            },
+        },
+    )
     assert consume_approval(approval, approval["token"])
 
-    result = execute_tool(SimpleNamespace(), "automation.create_rule", arguments, approval=approval, role="admin")
-
-    assert result["status"] == "error"
-    assert result["evidence"]["status"] == "error"
+    with pytest.raises(ToolValidationError, match="unknown recipe"):
+        execute_tool(
+            SimpleNamespace(get=lambda *_args: None),
+            "automation.create_rule", arguments,
+            approval=approval, role="admin",
+        )
+    assert called == []
 
 
 @respx.mock

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import re
 from typing import Any
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -54,6 +54,7 @@ class _ApprovedProjectDecision:
 
     operation: str
     decision: dict[str, Any]
+    purpose_embedding: list[float] | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,127 @@ def normalize(value: str) -> str:
 
 def normalize_slug(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", value.strip().lower()).strip("-")
+
+
+def _owner_filter(model, owner_id: int | None):
+    return model.owner_id.is_(None) if owner_id is None else model.owner_id == owner_id
+
+
+def project_snapshot(project: models.Project) -> dict:
+    return {
+        "id": project.id,
+        "slug": project.slug,
+        "name": project.name,
+        "status": _status_value(project.status),
+    }
+
+
+def _candidate_snapshot(candidate: ProjectCandidate) -> dict:
+    return {
+        "slug": candidate.slug,
+        "name": candidate.name,
+        "similarity": float(candidate.similarity),
+    }
+
+
+def _slug_conflict_project(session: Session, normalized_slug: str, owner_id: int | None):
+    return session.scalar(
+        select(models.Project).where(
+            _owner_filter(models.Project, owner_id),
+            func.lower(func.btrim(models.Project.slug)) == normalized_slug,
+        )
+    )
+
+
+def _purpose_duplicate_project(session: Session, normalized_purpose: str, owner_id: int | None):
+    return session.scalar(
+        select(models.Project).where(
+            _owner_filter(models.Project, owner_id),
+            models.Project.slug != GENERAL_SLUG,
+            func.lower(func.regexp_replace(models.Project.purpose, r"\s+", " ", "g"))
+            == normalized_purpose,
+        )
+    )
+
+
+def create_conflict_snapshot(
+    session: Session, slug: str, name: str, purpose: str, *,
+    owner_id: int | None = None, purpose_embedding: list[float] | None = None,
+) -> dict:
+    """Deterministic create preconditions: normalized identity and current conflicts."""
+    normalized_slug = normalize_slug(slug)
+    normalized_purpose = normalize(purpose)
+    slug_conflict = _slug_conflict_project(session, normalized_slug, owner_id)
+    duplicate = _purpose_duplicate_project(session, normalized_purpose, owner_id)
+    purpose_conflict = (
+        _candidate_snapshot(ProjectCandidate(duplicate.slug, duplicate.name, 1.0))
+        if duplicate is not None
+        else None
+    )
+    if purpose_embedding is None:
+        purpose_embedding = embed_purpose(purpose)
+    semantic = _semantic_candidates(session, purpose_embedding, owner_id).candidates
+    return {
+        "slug": normalized_slug,
+        "name": name.strip(),
+        "purpose": normalized_purpose,
+        "slug_conflict": None if slug_conflict is None else project_snapshot(slug_conflict),
+        "purpose_conflict": purpose_conflict,
+        "semantic_candidates": [_candidate_snapshot(candidate) for candidate in semantic],
+    }
+
+
+def project_aliases_snapshot(session: Session, project: models.Project) -> list[str]:
+    return sorted(
+        session.scalars(
+            select(models.ProjectAlias.alias).where(models.ProjectAlias.project_id == project.id)
+        ).all()
+    )
+
+
+def rename_preconditions_snapshot(
+    session: Session, project: models.Project, name: str
+) -> dict:
+    new_name = name.strip()
+    alias = normalize(new_name)
+    slug_conflict = session.scalar(
+        select(models.Project.slug)
+        .where(
+            _owner_filter(models.Project, project.owner_id),
+            func.lower(models.Project.slug) == alias,
+        )
+        .order_by(models.Project.id)
+    )
+    alias_conflict = session.scalar(
+        select(models.ProjectAlias.id)
+        .where(
+            _owner_filter(models.ProjectAlias, project.owner_id),
+            models.ProjectAlias.alias == alias,
+        )
+        .order_by(models.ProjectAlias.id)
+    )
+    return {
+        "project": project_snapshot(project),
+        "target_alias": alias,
+        "project_conflict": slug_conflict,
+        "alias_conflict": alias_conflict,
+    }
+
+
+def archive_preconditions_snapshot(project: models.Project) -> dict:
+    return {"project": project_snapshot(project)}
+
+
+def lock_project_namespace_for_write(session: Session) -> None:
+    """Take both project namespace table locks in the one fixed order (R3-001)."""
+    if callable(getattr(session, "execute", None)):
+        session.execute(text("LOCK TABLE projects IN SHARE ROW EXCLUSIVE MODE"))
+        session.execute(text("LOCK TABLE project_aliases IN SHARE ROW EXCLUSIVE MODE"))
+
+
+def embed_purpose(purpose: str) -> list[float]:
+    embeddings, _ = kb.embed_texts([purpose])
+    return embeddings[0]
 
 
 def list(session: Session, owner_id: int | None = None) -> list[models.Project]:
@@ -118,7 +240,7 @@ def _semantic_candidates(session: Session, vector: list[float], owner_id: int | 
             models.Project.slug != GENERAL_SLUG,
             models.Project.purpose_embedding.cosine_distance(vector) <= 1 - SIMILARITY_THRESHOLD,
         )
-        .order_by(similarity.desc())
+        .order_by(similarity.desc(), models.Project.slug, models.Project.id)
         .limit(MAX_CANDIDATES)
     ).all()
     candidates = [ProjectCandidate(row[0].slug, row[0].name, float(row[1])) for row in rows]
@@ -168,35 +290,27 @@ def create(
     *,
     owner_id: int | None = None,
     _approval: _ApprovedProjectDecision | None = None,
+    purpose_embedding: "list[float] | None" = None,
 ) -> models.Project | ProjectResult:
     """Create a project only when no exact or semantic purpose candidate exists."""
     decision = _create_decision(_approval)
     normalized_slug = normalize_slug(slug)
     owner_filter = models.Project.owner_id.is_(None) if owner_id is None else models.Project.owner_id == owner_id
-    if session.scalar(
-        select(models.Project).where(
-            owner_filter,
-            func.lower(func.btrim(models.Project.slug)) == normalized_slug,
-        )
-    ) is not None:
+    if _slug_conflict_project(session, normalized_slug, owner_id) is not None:
         raise ProjectSlugConflictError(normalized_slug)
     normalized_purpose = normalize(purpose)
-    duplicate = session.scalar(
-        select(models.Project).where(
-            models.Project.owner_id.is_(None) if owner_id is None else models.Project.owner_id == owner_id,
-            models.Project.slug != GENERAL_SLUG,
-            func.lower(func.regexp_replace(models.Project.purpose, r"\s+", " ", "g"))
-            == normalized_purpose
-        )
-    )
+    duplicate = _purpose_duplicate_project(session, normalized_purpose, owner_id)
     if duplicate is not None:
         conflict = [ProjectCandidate(duplicate.slug, duplicate.name, 1.0)]
         resolved, create_now = _resolve_create_conflict(session, decision, conflict, owner_id)
         if not create_now:
             return resolved
 
-    embedding, _ = kb.embed_texts([purpose])
-    semantic_result = _semantic_candidates(session, embedding[0], owner_id)
+    if purpose_embedding is None and _approval is not None:
+        purpose_embedding = _approval.purpose_embedding
+    if purpose_embedding is None:
+        purpose_embedding = embed_purpose(purpose)
+    semantic_result = _semantic_candidates(session, purpose_embedding, owner_id)
     if semantic_result.requires_approval:
         resolved, create_now = _resolve_create_conflict(
             session, decision, semantic_result.candidates, owner_id
@@ -208,7 +322,7 @@ def create(
         slug=normalized_slug,
         name=name.strip(),
         purpose=purpose.strip(),
-        purpose_embedding=embedding[0],
+        purpose_embedding=purpose_embedding,
         owner_id=owner_id,
     )
     session.add(project)
@@ -355,21 +469,34 @@ def _resolve_owner_id(projects: tuple[models.Project | str, ...], owner_id: int 
     return owner_id
 
 
-def _lock_projects(session: Session, *projects: models.Project | str, owner_id: int | None = None) -> dict[str, models.Project]:
+def _lock_projects(
+    session: Session,
+    *projects: models.Project | str,
+    owner_id: int | None = None,
+    refresh: bool = False,
+) -> dict[str, models.Project]:
     slugs = {_project_id(project) for project in projects}
     selected_owner = _resolve_owner_id(projects, owner_id)
     owner_filter = models.Project.owner_id.is_(None) if selected_owner is None else models.Project.owner_id == selected_owner
-    rows = session.scalars(
+    statement = (
         select(models.Project)
         .where(models.Project.slug.in_(slugs), owner_filter)
         .order_by(models.Project.id)
         .with_for_update()
-    ).all()
+    )
+    if refresh:
+        statement = statement.execution_options(populate_existing=True)
+    rows = session.scalars(statement).all()
     locked = {row.slug: row for row in rows}
     if len(locked) != len(slugs):
         missing = sorted(slugs - locked.keys())[0]
         raise ValueError(f"project {missing!r} not found")
     return locked
+
+
+def lock_project_for_write(session: Session, slug: str, *, owner_id: int | None = None) -> models.Project:
+    normalized = normalize_slug(slug)
+    return _lock_projects(session, normalized, owner_id=owner_id, refresh=True)[normalized]
 
 
 def _validate_namespace(session: Session, project: models.Project) -> None:
@@ -405,9 +532,8 @@ def rename(session: Session, project: models.Project | str, name: str, *, owner_
     if not new_name:
         raise ValueError("project name cannot be empty")
     alias = normalize(new_name)
-    owner_filter = models.Project.owner_id.is_(None) if row.owner_id is None else models.Project.owner_id == row.owner_id
-    alias_filter = models.ProjectAlias.owner_id.is_(None) if row.owner_id is None else models.ProjectAlias.owner_id == row.owner_id
-    if session.scalar(select(models.Project).where(owner_filter, func.lower(models.Project.slug) == alias)) or session.scalar(select(models.ProjectAlias).where(alias_filter, models.ProjectAlias.alias == alias)):
+    conflict = rename_preconditions_snapshot(session, row, new_name)
+    if conflict["project_conflict"] is not None or conflict["alias_conflict"] is not None:
         raise ValueError(f"project alias {alias!r} already exists")
     row.name = new_name
     session.add(models.ProjectAlias(project_id=row.id, owner_id=row.owner_id, alias=alias))
@@ -564,6 +690,106 @@ def _memory_equivalent(left: models.Memory, right: models.Memory) -> bool:
         "scope", "entity_id", "topic_key", "tipo", "titulo", "contenido",
         "embedding", "pin", "review_after", "status",
     ))
+
+
+def merge_preconditions_snapshot(
+    session: Session,
+    source: models.Project,
+    target: models.Project,
+    *,
+    lock: bool = False,
+) -> dict:
+    alias_filter = _owner_filter(models.ProjectAlias, source.owner_id)
+    alias_conflict = session.scalar(
+        select(models.ProjectAlias.id)
+        .where(alias_filter, models.ProjectAlias.alias == source.slug)
+        .order_by(models.ProjectAlias.id)
+    )
+    # Always re-read Memory rows from the database: the handler and provider share the
+    # Session, and SQLAlchemy would otherwise serve stale identity-map state after a
+    # concurrent committed memory update.
+    source_statement = (
+        select(models.Memory)
+        .where(
+            models.Memory.proyecto == source.slug,
+            models.Memory.owner_id == source.owner_id,
+        )
+        .order_by(models.Memory.id)
+        .execution_options(populate_existing=True)
+    )
+    target_statement = (
+        select(models.Memory)
+        .where(
+            models.Memory.proyecto == target.slug,
+            models.Memory.owner_id == target.owner_id,
+        )
+        .order_by(models.Memory.id)
+        .execution_options(populate_existing=True)
+    )
+    if lock:
+        source_statement = source_statement.with_for_update()
+        target_statement = target_statement.with_for_update()
+    source_memories = [*session.scalars(source_statement).all()]
+    target_memories = [*session.scalars(target_statement).all()]
+    target_by_key = {(m.scope, m.entity_id, m.topic_key): m for m in target_memories}
+    target_by_hash = {
+        (m.scope, m.entity_id, m.normalized_hash): m
+        for m in target_memories
+        if m.normalized_hash is not None
+    }
+    memory_conflicts: list[dict] = []
+    memory_collisions: list[dict] = []
+    for memory in sorted(
+        source_memories, key=lambda row: (row.scope, row.entity_id, row.topic_key, row.id)
+    ):
+        existing = target_by_key.get((memory.scope, memory.entity_id, memory.topic_key))
+        hash_existing = (
+            target_by_hash.get((memory.scope, memory.entity_id, memory.normalized_hash))
+            if memory.normalized_hash is not None
+            else None
+        )
+        if existing is not None:
+            memory_collisions.append({
+                "kind": "composite",
+                "scope": memory.scope,
+                "entity_id": memory.entity_id,
+                "topic_key": memory.topic_key,
+                "source_id": memory.id,
+                "target_id": existing.id,
+            })
+            if not _memory_equivalent(memory, existing):
+                memory_conflicts.append({
+                    "scope": memory.scope,
+                    "entity_id": memory.entity_id,
+                    "topic_key": memory.topic_key,
+                })
+        elif hash_existing is not None:
+            memory_collisions.append({
+                "kind": "hash",
+                "scope": memory.scope,
+                "entity_id": memory.entity_id,
+                "topic_key": memory.topic_key,
+                "normalized_hash": memory.normalized_hash,
+                "source_id": memory.id,
+                "target_id": hash_existing.id,
+            })
+    return {
+        "source": project_snapshot(source),
+        "target": project_snapshot(target),
+        "aliases": {
+            "source": project_aliases_snapshot(session, source),
+            "target": project_aliases_snapshot(session, target),
+        },
+        "alias_conflict": alias_conflict,
+        "memory_conflicts": memory_conflicts,
+        "memory_collisions": memory_collisions,
+        "resolution": {
+            "source_slug": source.slug,
+            "target_slug": target.slug,
+            "source_status": "archived",
+            "target_alias": source.slug,
+        },
+    }
 
 
 def merge(session: Session, source: models.Project | str, target: models.Project | str, *, owner_id: int | None = None, actor: str = "agent") -> models.Project:

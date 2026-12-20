@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
-from app.chat.assistant.approval import issue_approval
+from app.chat.assistant.approval import execution_context_inputs, issue_approval
 from app.chat.assistant.nodes import MAX_ASSISTANT_TOOL_STEPS, tool_loop_head
 from app.chat.assistant.tools.registry import AUTONOMOUS_WRITE_ALLOWLIST
 from app.db import SessionLocal
@@ -123,7 +123,7 @@ def test_s2_spent_token_cannot_authorize_an_identical_next_write(migrated_db, mo
     second = _write("messages.farewell", "Repetido.", follow_up=False)
     provider = _client(monkeypatch, [json.dumps(second)])
     with SessionLocal() as session:
-        a1 = issue_approval(first)
+        a1 = _issue(session, first)
         user, thread = _thread(session, plan=first, approval=a1, run_id=run_id)
         parked = approve_plan(session, thread, user, run_id, a1["token"])
         session.commit()
@@ -146,7 +146,7 @@ def test_s2_other_plan_token_is_refused(migrated_db, monkeypatch):
     plan = _write("messages.farewell", "Original.", follow_up=False)
     _client(monkeypatch, [])
     with SessionLocal() as session:
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         user, thread = _thread(session, plan=plan, approval=approval, run_id=run_id)
         thread.current_plan = {**plan, "arguments": {"key": "messages.farewell", "value": "Otro."}}
         session.flush()
@@ -190,7 +190,7 @@ def test_s5_reject_is_terminal_audited_and_never_resumable(migrated_db, monkeypa
     second = _write("tone.style", "formal", follow_up=False)
     _client(monkeypatch, [json.dumps(second)])
     with SessionLocal() as session:
-        a1 = issue_approval(first)
+        a1 = _issue(session, first)
         user, thread = _thread(session, plan=first, approval=a1, run_id=run_id)
         approve_plan(session, thread, user, run_id, a1["token"])
         session.commit()
@@ -222,8 +222,8 @@ def test_s5_reject_is_terminal_audited_and_never_resumable(migrated_db, monkeypa
             InternalChatMessage.thread_id == thread_id, InternalChatMessage.author == "agent")) is None
 
 
-def _consumed(plan):
-    approval = issue_approval(plan)
+def _consumed(session, plan):
+    approval = _issue(session, plan)
     approval["status"] = "consumed"
     return approval
 
@@ -233,7 +233,7 @@ def test_s6_resume_requires_executing_stage_and_runs_once(migrated_db, monkeypat
     plan = _write("messages.farewell", "Una vez.", follow_up=False)
     _client(monkeypatch, [])
     with SessionLocal() as session:
-        user, thread = _thread(session, plan=plan, approval=_consumed(plan), run_id=run_id,
+        user, thread = _thread(session, plan=plan, approval=_consumed(session, plan), run_id=run_id,
                                extra={"stage": "executing", "execution_status": "pending",
                                       "tool_results": [], "tool_steps": 0})
         session.scalar(select(InternalChatMessage).where(
@@ -247,7 +247,7 @@ def test_s6_resume_requires_executing_stage_and_runs_once(migrated_db, monkeypat
         assert resume_thread(session, thread, user) is False
         assert thread.assistant_state["tool_steps"] == 1
     with SessionLocal() as session:
-        user, thread = _thread(session, plan=plan, approval=_consumed(plan), run_id=f"{run_id}-parked",
+        user, thread = _thread(session, plan=plan, approval=_consumed(session, plan), run_id=f"{run_id}-parked",
                                extra={"stage": "approval_pending", "execution_status": "pending"})
         assert resume_thread(session, thread, user) is False
         assert get_setting(session, "messages.farewell") == "Una vez."
@@ -273,7 +273,7 @@ def test_s7_cap_bounds_a_write_chain_across_approvals(migrated_db, monkeypatch):
     plan = _write("messages.farewell", "Cadena.", follow_up=True)
     provider = _client(monkeypatch, [json.dumps(plan) for _ in range(MAX_ASSISTANT_TOOL_STEPS)])
     with SessionLocal() as session:
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         user, thread = _thread(session, plan=plan, approval=approval, run_id=run_id)
         for _ in range(MAX_ASSISTANT_TOOL_STEPS + 2):
             message = approve_plan(session, thread, user, run_id, approval["token"])
@@ -339,3 +339,17 @@ def test_t7_timeline_reports_each_executed_step_once_across_pauses(client, monke
     blob = str(stream_calls[0]["messages"])
     evidence_block = blob.split("<tool_evidence>", 1)[1].split("</tool_evidence>", 1)[0]
     assert "Primero." in evidence_block and "formal" in evidence_block
+
+SCOPE = {"thread_id": None, "proyecto": "default"}
+
+
+def _issue(session, plan):
+    context = execution_context_inputs(
+        session,
+        plan.get("tool"),
+        plan.get("arguments") or {},
+        actor=None,
+        actor_role="admin",
+        scope=SCOPE,
+    )
+    return issue_approval(plan, context=context)

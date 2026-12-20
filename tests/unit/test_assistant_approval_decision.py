@@ -5,10 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.chat.assistant import approval as approval_module
 from app.chat.assistant.approval import (
     ApprovalDecisionError,
     approved_project_binding,
     consume_approval,
+    execution_context_inputs,
     issue_approval,
     validate_execution,
     validate_project_decision,
@@ -26,19 +28,40 @@ CANDIDATE = {"slug": "gas", "name": "Gas", "similarity": 0.91}
 CREATE_ARGUMENTS = {"slug": "gas-new", "name": "Gas New", "purpose": "gas service"}
 
 
-def _issued(tool="project.create", arguments=None, candidates=None) -> dict:
-    return issue_approval({"tool": tool, "arguments": arguments or CREATE_ARGUMENTS}, candidates=candidates)
+def _issued(tool="project.create", arguments=None, candidates=None, *, context=None) -> dict:
+    return issue_approval(
+        {"tool": tool, "arguments": arguments or CREATE_ARGUMENTS},
+        candidates=candidates,
+        context=context,
+    )
 
 
-def _bound_consumed(tool="project.create", arguments=None, candidates=None, decision=None) -> dict:
+def _bound_consumed(
+    tool="project.create", arguments=None, candidates=None, decision=None, *, context=None
+) -> dict:
     """A consumed approval exactly as `approve_plan` leaves it after an answered decision."""
     arguments = arguments or CREATE_ARGUMENTS
-    approval = _issued(tool, arguments, candidates)
+    approval = _issued(tool, arguments, candidates, context=context)
     assert consume_approval(approval, approval["token"]) is True
     binding = approved_project_binding(approval, decision)
     approval["project_payload"] = binding["payload"]
     approval["project_sha256"] = binding["sha256"]
     return approval
+
+
+def _project_t3_provider(monkeypatch, tool, preconditions):
+    def provider(_session, arguments, *, actor=None, scope=None):
+        return {
+            "preconditions": preconditions(arguments),
+            "effects": {"entity": "unit"},
+            "recipient": None,
+        }
+
+    monkeypatch.setitem(approval_module.EXECUTION_CONTEXT_PROVIDERS, tool, provider)
+    return execution_context_inputs(
+        SimpleNamespace(), tool, CREATE_ARGUMENTS if tool == "project.create" else {"query": "gas"},
+        actor_role="admin", scope={},
+    )
 
 
 def test_create_approval_offers_only_consent_before_the_tool_ran():
@@ -184,7 +207,28 @@ def test_execute_project_create_uses_the_bound_decision(monkeypatch):
         return SimpleNamespace(slug=slug)
 
     monkeypatch.setattr("app.chat.assistant.tools.registry.projects.create", create)
-    approval = _bound_consumed(decision={"create_distinct": True})
+    from app.chat.assistant.tools import registry as registry_module
+
+    def provider(_session, arguments, *, actor=None, scope=None):
+        return {
+            "preconditions": {
+                "slug": registry_module.projects.normalize_slug(arguments["slug"]),
+                "name": arguments["name"].strip(),
+                "purpose": registry_module.projects.normalize(arguments["purpose"]),
+                "slug_conflict": None,
+                "purpose_conflict": None,
+                "semantic_candidates": [],
+            },
+            "effects": {"entity": "unit"},
+            "recipient": None,
+        }
+
+    monkeypatch.setitem(approval_module.EXECUTION_CONTEXT_PROVIDERS, "project.create", provider)
+    context = execution_context_inputs(
+        SimpleNamespace(), "project.create", CREATE_ARGUMENTS,
+        actor_role="admin", scope={},
+    )
+    approval = _bound_consumed(decision={"create_distinct": True}, context=context)
 
     result = execute_tool(
         SimpleNamespace(), "project.create", CREATE_ARGUMENTS, approval=approval, owner_id=1, role="admin"
@@ -359,6 +403,9 @@ def test_execute_dispatches_a_low_risk_write_the_planner_marked_as_needing_appro
 # ---------------------------------------------------------------------------
 def test_approval_digest_is_computed_over_the_arguments_the_handler_receives(monkeypatch):
     """S1: a default materialized by args_model no longer breaks the granted approval."""
+    from app.chat.assistant.tools import registry as registry_module
+    from app.services.recipes import RecipeDefinition, RecipeParameter
+
     calls = []
     monkeypatch.setattr(
         "app.chat.assistant.tools.registry.automation_installations.install",
@@ -367,6 +414,38 @@ def test_approval_digest_is_computed_over_the_arguments_the_handler_receives(mon
     monkeypatch.setattr(
         "app.chat.assistant.tools.registry.automation_installations.installation_snapshot",
         lambda row: {"id": row.id, "enabled": True},
+    )
+    monkeypatch.setitem(
+        registry_module.recipes.RECIPES,
+        "appointment_confirmation",
+        RecipeDefinition(
+            recipe_id="appointment_confirmation",
+            name="Synthetic",
+            description="",
+            category="reservas",
+            trigger_kind="event",
+            event_type="appointment.booked",
+            channel_allowed=frozenset({"whatsapp"}),
+            parameters=(RecipeParameter("channel", "Canal", "channel", False, "whatsapp"),),
+            recipient_target="customer",
+            content="",
+        ),
+    )
+    def provider(_session, arguments, *, actor=None, scope=None):
+        recipe = registry_module.recipes.get_recipe(arguments["recipe_id"])
+        return {
+            "preconditions": {
+                "recipe_id": arguments["recipe_id"],
+                "parameters": recipe.validate_parameters(arguments.get("parameters") or {}),
+                "active_installation_id": None,
+                "latest_installation_id": None,
+            },
+            "effects": {"entity": "unit"},
+            "recipient": None,
+        }
+
+    monkeypatch.setitem(
+        approval_module.EXECUTION_CONTEXT_PROVIDERS, "automation.create_rule", provider
     )
     monkeypatch.setattr(
         "app.chat.assistant.nodes._effective_tools", lambda _state: {"automation.create_rule"}
@@ -379,7 +458,9 @@ def test_approval_digest_is_computed_over_the_arguments_the_handler_receives(mon
         "summary": "rule",
     }
 
-    pending = guardrails({"thread_id": 7, "plan": plan, "planner": {"valid": True}})
+    pending = guardrails({
+        "thread_id": 7, "plan": plan, "planner": {"valid": True}, "session": SimpleNamespace(),
+    })
     approval = pending["approval"]
 
     assert pending["status"] == "approval_pending"
@@ -400,14 +481,18 @@ def test_approval_digest_accepts_an_argument_the_model_coerces(monkeypatch):
     monkeypatch.setattr("app.services.settings.validate_assistant_setting", lambda *args, **kwargs: "formal")
     monkeypatch.setattr("app.services.settings.set_setting", lambda *args, **kwargs: None)
     plan = {"tool": "settings.revert", "arguments": {"key": "tone.style", "version": "0"}}
+    session = SimpleNamespace(get=lambda *_args, **_kwargs: None)
+    context = execution_context_inputs(
+        session, "settings.revert", plan["arguments"], actor_role="admin",
+    )
 
-    approval = issue_approval(plan)
+    approval = issue_approval(plan, context=context)
 
     assert approval["arguments"] == {"key": "tone.style", "version": 0}
     assert consume_approval(approval, approval["token"]) is True
     assert validate_execution(plan, approval) is True
     result = execute_tool(
-        SimpleNamespace(), "settings.revert", plan["arguments"], approval=approval, role="admin"
+        session, "settings.revert", plan["arguments"], approval=approval, role="admin"
     )
     assert result["status"] == "completed"
     assert result["result"]["version"] == 0

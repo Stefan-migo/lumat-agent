@@ -43,6 +43,11 @@ use the exact argument shape the catalog gives you.
   `{"survivor": <customer projection>, "moved": <moved dict>}` and audits `customer.merged`.
   Refuse the tool if either customer is missing, the pair is the same customer, or one is
   already a tombstone.
+- Approved customer writes capture server-side preconditions at issuance and revalidate them
+  under row locks before any mutation or audit. A missing/malformed snapshot is refused with
+  `approval preconditions are required`; if the customer, phone availability, state or open
+  work, archive state, or approved merge resolution changed in the meantime, the write is
+  refused as stale (`preconditions are no longer satisfied`) with no effects and no audit.
 - `cases.create` creates a manual open case for an existing `customer_id` with a required
   non-empty `service` (max 100) and optional `summary` (max 6000). It has no conversation, records
   the customer's latest prior case as `origin_case_id`, recalculates the customer state and
@@ -148,6 +153,23 @@ use the exact argument shape the catalog gives you.
 - `kb.propose_document` adds one knowledge document after approval. Only
   `visibility: "customer"` changes answers the WhatsApp bot can give; `visibility:
   "internal"` is for assistant-side retrieval only.
+- Approved `settings.update`, `settings.revert` and `kb.propose_document` writes freeze
+  server-side preconditions at issuance and revalidate them under lock before any mutation
+  or audit. A missing/malformed snapshot is refused with `approval preconditions are
+  required`; if the current setting value (the absent-row state included), the audited
+  version content or the active KB title availability changed in the meantime, the write
+  is refused as stale (`preconditions are no longer satisfied`) with no effects and no
+  audit.
+- Approved `project.create`, `project.rename`, `project.archive` and `project.merge` writes
+  freeze server-side preconditions at issuance (normalized identity, conflict snapshot,
+  project/status snapshot, target alias availability, and merge aliases, memory collisions
+  and approved resolution) and revalidate them under lock before any mutation or audit.
+  `project.create` keeps its explicit owner decision binding when a purpose or semantic
+  conflict exists. `automation.create_rule` freezes recipe existence, validated parameters
+  and the recipe's uninstalled state, and revalidates under lock before installing. A
+  missing or malformed snapshot is refused with `approval preconditions are required`; a
+  changed snapshot or a race is refused as stale (`preconditions are no longer satisfied`)
+  with no effects and no audit.
 - `chatbot.simulate` runs supplied turns through the real chatbot brain without sending
   messages. It costs model calls.
 - `chatbot.eval_regression` measures selected corpus scenarios against an existing

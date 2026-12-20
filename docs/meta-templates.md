@@ -351,7 +351,9 @@ separate local policy registry.
 
 Configuration is env-only (`app/config.py`): `META_WABA_ID` and `META_TEMPLATES_ACCESS_TOKEN`
 (read-only system-user token with `whatsapp_business_management`; never committed, never pasted in
-chat). Without them the panel shows a clear 503 detail instead of failing silently.
+chat). `infra/docker-compose.yml` forwards both names to the `api` service as optional, so a value
+only in `infra/.env` reaches the container. Without them the panel shows a clear 503 detail
+instead of failing silently.
 
 Admin endpoints (`require_admin_json`):
 

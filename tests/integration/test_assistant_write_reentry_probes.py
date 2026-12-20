@@ -14,7 +14,11 @@ import pytest
 from sqlalchemy import select
 
 from app.chat.assistant import nodes as assistant_nodes
-from app.chat.assistant.approval import consume_approval, issue_approval
+from app.chat.assistant.approval import (
+    consume_approval,
+    execution_context_inputs,
+    issue_approval,
+)
 from app.db import SessionLocal
 from app.models import AuditLog, InternalChatMessage, InternalChatThread, User
 from app.services.agent_chat import approve_plan, resume_thread
@@ -119,7 +123,7 @@ def test_approved_write_executes_once_and_persists_responder_text(migrated_db, f
                 "arguments": {"key": "messages.farewell", "value": value},
                 "requires_approval": True,
             }
-            approval = issue_approval(plan)
+            approval = _issue(session, plan)
             user, thread, run_id = _seed(session, plan=plan, approval=approval)
 
             assert approve_plan(session, thread, user, run_id, approval["token"]) is not None
@@ -151,7 +155,7 @@ def test_tampered_plan_arguments_are_refused_at_approval(migrated_db):
             "arguments": {"key": "messages.farewell", "value": "bound"},
             "requires_approval": True,
         }
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         user, thread, run_id = _seed(session, plan=plan, approval=approval)
         thread.current_plan = {
             "tool": "settings.update",
@@ -179,7 +183,7 @@ def test_resume_with_pending_approval_refuses_execution(migrated_db, fake_assist
             "arguments": {"key": "messages.farewell", "value": value},
             "requires_approval": True,
         }
-        approval = issue_approval(plan)  # deliberately left unconsumed
+        approval = _issue(session, plan)  # deliberately left unconsumed
         user, thread, run_id = _seed(session, plan=plan, approval=approval, stage="executing", msg_status="processing")
         thread.assistant_state = {**thread.assistant_state, "execution_status": "pending"}
         session.flush()
@@ -207,7 +211,7 @@ def test_resume_responder_failure_degrades_without_rolling_back_the_write(migrat
             "arguments": {"key": "messages.farewell", "value": value},
             "requires_approval": True,
         }
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         user, thread, run_id = _seed(session, plan=plan, approval=approval)
 
         assert approve_plan(session, thread, user, run_id, approval["token"]) is not None
@@ -250,7 +254,7 @@ def test_tool_less_approval_keeps_the_single_node_execution_path(migrated_db, mo
     monkeypatch.setattr(agent_chat, "execute", recording_execute)
     with SessionLocal() as session:
         plan = {"tool": None, "arguments": {}, "summary": "create a rule", "requires_approval": True}
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         user, thread, run_id = _seed(session, plan=plan, approval=approval)
 
         assert approve_plan(session, thread, user, run_id, approval["token"]) is not None
@@ -286,7 +290,7 @@ def test_resume_executes_a_tool_plan_exactly_once(migrated_db, fake_assistant_cl
                 "arguments": {"key": "messages.farewell", "value": value},
                 "requires_approval": True,
             }
-            approval = issue_approval(plan)
+            approval = _issue(session, plan)
             consume_approval(approval, approval["token"])
             user, thread, run_id = _seed(session, plan=plan, approval=approval, stage="executing", msg_status="processing")
             thread.assistant_state = {**thread.assistant_state, "execution_status": "pending"}
@@ -302,3 +306,17 @@ def test_resume_executes_a_tool_plan_exactly_once(migrated_db, fake_assistant_cl
             assert agent is not None and agent.content == "Resumed."
     finally:
         assistant_nodes.execute_tool = real_execute_tool
+
+SCOPE = {"thread_id": None, "proyecto": "default"}
+
+
+def _issue(session, plan):
+    context = execution_context_inputs(
+        session,
+        plan.get("tool"),
+        plan.get("arguments") or {},
+        actor=None,
+        actor_role="admin",
+        scope=SCOPE,
+    )
+    return issue_approval(plan, context=context)

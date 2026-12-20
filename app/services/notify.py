@@ -60,6 +60,17 @@ ACK_WORDS = frozenset({"ok", "listo", "recibido", "gracias"})
 _ACK_PUNCTUATION = " .,!?¿¡;:"
 
 
+# Meta template parameters are text: `Customer.name` is nullable (a webhook
+# customer may never have captured one), and a null parameter is rejected by the
+# provider, so every renderer that embeds the customer name uses this fallback.
+CUSTOMER_NAME_FALLBACK = "sin nombre"
+
+
+def customer_display_name(customer: Customer) -> str:
+    """Return the customer name a WhatsApp template parameter may carry."""
+    return (customer.name or "").strip() or CUSTOMER_NAME_FALLBACK
+
+
 def send_template(phone_e164: str, body_params: list[str], *, template_name: str = EMERGENCY_TEMPLATE_NAME) -> str:
     """Send a WhatsApp utility template; returns the Meta wamid.
 
@@ -214,7 +225,7 @@ def send_emergency_notification(
         return _send_email_fallback(session, case, customer, conversation, context)
     location = _customer_location(conversation) or "sin ubicación"
     unit_cost = meta_message_cost(session)
-    params = [customer.name or "sin nombre", customer.phone_e164, location, context]
+    params = [customer_display_name(customer), customer.phone_e164, location, context]
 
     try:
         operation = create_operation(

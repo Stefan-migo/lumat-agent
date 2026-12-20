@@ -20,13 +20,14 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, RootModel, StrictInt, field_validator, model_validator
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from app.models import AssistantAttachment, Customer, CustomerState, InternalChatThread, KbVisibility, MemoryVisibility, User, UserRole
 from app.chat.assistant.approval import (
     EXECUTION_CONTEXT_PROVIDERS,
     actor_binding,
     approval_operation_id,
     execution_context_inputs,
+    execution_context_mismatch,
     issue_approval,
     validate_execution,
 )
@@ -968,32 +969,237 @@ def _customer_projection(customer) -> dict:
 
 
 _CUSTOMER_PROFILE_FIELDS = ("name", "email", "comuna", "address")
+_CUSTOMER_WRITE_SNAPSHOT_FIELDS = (
+    "id", "phone_e164", "name", "email", "comuna", "address",
+    "state", "archived_at", "merged_into_customer_id",
+)
+_CUSTOMER_STATE_SNAPSHOT_FIELDS = (
+    "id", "state", "archived_at", "merged_into_customer_id",
+)
+_CUSTOMER_ARCHIVE_SNAPSHOT_FIELDS = ("id", "archived_at")
+_CUSTOMER_RESOLUTION_FIELDS = ("survivor_id", "loser_id")
 
 
-def _create_customer(session, args: CustomerCreateArgs):
+def _customer_state_value(customer):
+    state = getattr(customer, "state", None)
+    return state.value if isinstance(state, Enum) else state
+
+
+def _customer_write_snapshot(customer) -> dict:
+    return {
+        "id": customer.id,
+        "phone_e164": customer.phone_e164,
+        "name": customer.name,
+        "email": customer.email,
+        "comuna": customer.comuna,
+        "address": customer.address,
+        "state": _customer_state_value(customer),
+        "archived_at": _iso(customer.archived_at),
+        "merged_into_customer_id": customer.merged_into_customer_id,
+    }
+
+
+def _customer_state_snapshot(customer) -> dict:
+    return {
+        "id": customer.id,
+        "state": _customer_state_value(customer),
+        "archived_at": _iso(customer.archived_at),
+        "merged_into_customer_id": customer.merged_into_customer_id,
+    }
+
+
+def _customer_archive_snapshot(customer) -> dict:
+    return {"id": customer.id, "archived_at": _iso(customer.archived_at)}
+
+
+def _valid_customer_write_snapshot(snapshot) -> bool:
+    if not isinstance(snapshot, dict) or set(snapshot) != set(_CUSTOMER_WRITE_SNAPSHOT_FIELDS):
+        return False
+    if type(snapshot["id"]) is not int or not isinstance(snapshot["phone_e164"], str):
+        return False
+    if not isinstance(snapshot["state"], str):
+        return False
+    for field in _CUSTOMER_PROFILE_FIELDS:
+        if snapshot[field] is not None and not isinstance(snapshot[field], str):
+            return False
+    if snapshot["archived_at"] is not None and not isinstance(snapshot["archived_at"], str):
+        return False
+    merged = snapshot["merged_into_customer_id"]
+    return merged is None or type(merged) is int
+
+
+def _valid_customer_state_snapshot(snapshot) -> bool:
+    if not isinstance(snapshot, dict) or set(snapshot) != set(_CUSTOMER_STATE_SNAPSHOT_FIELDS):
+        return False
+    if type(snapshot["id"]) is not int or not isinstance(snapshot["state"], str):
+        return False
+    if snapshot["archived_at"] is not None and not isinstance(snapshot["archived_at"], str):
+        return False
+    merged = snapshot["merged_into_customer_id"]
+    return merged is None or type(merged) is int
+
+
+def _valid_customer_archive_snapshot(snapshot) -> bool:
+    if not isinstance(snapshot, dict) or set(snapshot) != set(_CUSTOMER_ARCHIVE_SNAPSHOT_FIELDS):
+        return False
+    return type(snapshot["id"]) is int and (
+        snapshot["archived_at"] is None or isinstance(snapshot["archived_at"], str)
+    )
+
+
+def _execution_preconditions(execution_context):
+    if not isinstance(execution_context, dict):
+        return None
+    preconditions = execution_context.get("preconditions")
+    return preconditions if isinstance(preconditions, dict) else None
+
+
+def _approved_customers_create_snapshot(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not isinstance(preconditions, dict) or set(preconditions) != {
+        "phone_e164", "existing_customer_id"
+    }:
+        raise ToolValidationError("approval preconditions are required")
+    phone = preconditions.get("phone_e164")
+    if (
+        not isinstance(phone, str)
+        or not phone.strip()
+        or preconditions.get("existing_customer_id") is not None
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _approved_customers_update_snapshot(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    snapshot = preconditions.get("customer") if isinstance(preconditions, dict) else None
+    if (
+        not isinstance(preconditions, dict)
+        or set(preconditions) != {"customer"}
+        or not _valid_customer_write_snapshot(snapshot)
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return snapshot
+
+
+def _approved_customers_set_state_snapshot(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not isinstance(preconditions, dict) or set(preconditions) != {
+        "customer", "unresolved_work"
+    }:
+        raise ToolValidationError("approval preconditions are required")
+    customer = preconditions.get("customer")
+    work = preconditions.get("unresolved_work")
+    if (
+        not _valid_customer_state_snapshot(customer)
+        or not isinstance(work, dict)
+        or set(work) != {"open_cases", "booked_visits"}
+        or type(work.get("open_cases")) is not bool
+        or type(work.get("booked_visits")) is not bool
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _approved_customers_archive_snapshot(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    snapshot = preconditions.get("customer") if isinstance(preconditions, dict) else None
+    if (
+        not isinstance(preconditions, dict)
+        or set(preconditions) != {"customer"}
+        or not _valid_customer_archive_snapshot(snapshot)
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return snapshot
+
+
+def _approved_customers_merge_snapshot(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not isinstance(preconditions, dict) or set(preconditions) != {
+        "first", "second", "resolution"
+    }:
+        raise ToolValidationError("approval preconditions are required")
+    first = preconditions.get("first")
+    second = preconditions.get("second")
+    resolution = preconditions.get("resolution")
+    if (
+        not _valid_customer_write_snapshot(first)
+        or not _valid_customer_write_snapshot(second)
+        or not isinstance(resolution, dict)
+        or set(resolution) != set(_CUSTOMER_RESOLUTION_FIELDS)
+        or type(resolution.get("survivor_id")) is not int
+        or type(resolution.get("loser_id")) is not int
+        or resolution["survivor_id"] == resolution["loser_id"]
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _lock_customer_for_write(session, customer_id: int):
+    if callable(getattr(session, "scalar", None)):
+        return customers.lock_customer(session, customer_id)
+    return session.get(Customer, customer_id)
+
+
+def _lock_customers_for_write(session, first_id: int, second_id: int):
+    if callable(getattr(session, "scalar", None)):
+        locked = customers.lock_customers(session, (first_id, second_id))
+        return locked.get(first_id), locked.get(second_id)
+    return session.get(Customer, first_id), session.get(Customer, second_id)
+
+
+def _customer_id_by_phone_for_write(session, phone_e164: str):
+    if not callable(getattr(session, "scalar", None)):
+        return None
+    from sqlalchemy import select
+
+    return session.scalar(
+        select(Customer.id)
+        .where(Customer.phone_e164 == phone_e164)
+        .with_for_update()
+    )
+
+
+def _customer_unresolved_work_for_write(session, customer_id: int) -> dict:
+    if not callable(getattr(session, "scalar", None)):
+        return {"open_cases": False, "booked_visits": False}
+    return customers.customer_unresolved_work(session, customer_id)
+
+
+def _create_customer(session, args: CustomerCreateArgs, *, actor=None, execution_context=None):
+    approved = _approved_customers_create_snapshot(execution_context)
+    phone_e164 = customers.normalize_phone_e164(args.phone)
+    if not phone_e164:
+        raise ToolValidationError("phone cannot be normalized to E.164")
+    if phone_e164 != approved["phone_e164"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    if _customer_id_by_phone_for_write(session, phone_e164) is not None:
+        raise ToolValidationError("preconditions are no longer satisfied")
     try:
-        customer = customers.create_customer(
-            session,
-            args.phone,
-            name=args.name,
-            email=args.email,
-            comuna=args.comuna,
-            address=args.address,
-            actor="assistant",
-        )
-    except customers.PhoneAlreadyExists as exc:
-        raise ToolValidationError(f"phone already belongs to customer {exc.customer_id}") from exc
+        with _handler_savepoint(session):
+            customer = customers.create_customer(
+                session,
+                args.phone,
+                name=args.name,
+                email=args.email,
+                comuna=args.comuna,
+                address=args.address,
+                actor="assistant",
+            )
+    except (customers.PhoneAlreadyExists, IntegrityError) as exc:
+        raise ToolValidationError("preconditions are no longer satisfied") from exc
     except ValueError as exc:
         raise ToolValidationError(str(exc)) from exc
     return _customer_projection(customer)
 
 
-def _update_customer(session, args: CustomerUpdateArgs):
+def _update_customer(session, args: CustomerUpdateArgs, *, actor=None, execution_context=None):
     from app.services.audit import record_audit
 
-    customer = session.get(customers.Customer, args.customer_id)
-    if customer is None:
-        raise ToolValidationError("customer not found")
+    approved = _approved_customers_update_snapshot(execution_context)
+    customer = _lock_customer_for_write(session, args.customer_id)
+    if customer is None or _customer_write_snapshot(customer) != approved:
+        raise ToolValidationError("preconditions are no longer satisfied")
     provided = args.model_fields_set
     changes = {
         field: getattr(args, field)
@@ -1032,8 +1238,13 @@ def _customer_or_validation_error(session, customer_id: int):
     return customer
 
 
-def _set_customer_state(session, args: CustomerSetStateArgs):
-    customer = _customer_or_validation_error(session, args.customer_id)
+def _set_customer_state(session, args: CustomerSetStateArgs, *, actor=None, execution_context=None):
+    approved = _approved_customers_set_state_snapshot(execution_context)
+    customer = _lock_customer_for_write(session, args.customer_id)
+    if customer is None or _customer_state_snapshot(customer) != approved["customer"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    if _customer_unresolved_work_for_write(session, customer.id) != approved["unresolved_work"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
     try:
         customers.set_customer_state(
             session,
@@ -1053,8 +1264,11 @@ def _set_customer_state(session, args: CustomerSetStateArgs):
     }
 
 
-def _archive_customer(session, args: CustomerIdArgs):
-    customer = _customer_or_validation_error(session, args.customer_id)
+def _archive_customer(session, args: CustomerIdArgs, *, actor=None, execution_context=None):
+    approved = _approved_customers_archive_snapshot(execution_context)
+    customer = _lock_customer_for_write(session, args.customer_id)
+    if customer is None or _customer_archive_snapshot(customer) != approved:
+        raise ToolValidationError("preconditions are no longer satisfied")
     try:
         customers.archive_customer(session, customer, actor="assistant")
     except ValueError as exc:
@@ -1064,8 +1278,11 @@ def _archive_customer(session, args: CustomerIdArgs):
     return {"customer_id": customer.id, "archived_at": _customer_projection(customer)["archived_at"]}
 
 
-def _unarchive_customer(session, args: CustomerIdArgs):
-    customer = _customer_or_validation_error(session, args.customer_id)
+def _unarchive_customer(session, args: CustomerIdArgs, *, actor=None, execution_context=None):
+    approved = _approved_customers_archive_snapshot(execution_context)
+    customer = _lock_customer_for_write(session, args.customer_id)
+    if customer is None or _customer_archive_snapshot(customer) != approved:
+        raise ToolValidationError("preconditions are no longer satisfied")
     try:
         customers.unarchive_customer(session, customer, actor="assistant")
     except ValueError as exc:
@@ -1084,12 +1301,40 @@ def _merge_preview_customer(session, args: CustomerMergeArgs):
         raise ToolValidationError(str(exc)) from exc
 
 
-def _merge_customer(session, args: CustomerMergeArgs):
-    first = _customer_or_validation_error(session, args.customer_id)
-    second = _customer_or_validation_error(session, args.other_customer_id)
+def _merge_customer(session, args: CustomerMergeArgs, *, actor=None, execution_context=None):
+    approved = _approved_customers_merge_snapshot(execution_context)
+    resolution = approved["resolution"]
+    if (
+        approved["first"]["id"] != args.customer_id
+        or approved["second"]["id"] != args.other_customer_id
+        or {resolution["survivor_id"], resolution["loser_id"]}
+        != {args.customer_id, args.other_customer_id}
+    ):
+        raise ToolValidationError("preconditions are no longer satisfied")
+    first, second = _lock_customers_for_write(session, args.customer_id, args.other_customer_id)
+    if first is None or second is None:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    if (
+        _customer_write_snapshot(first) != approved["first"]
+        or _customer_write_snapshot(second) != approved["second"]
+    ):
+        raise ToolValidationError("preconditions are no longer satisfied")
     try:
         preview = customers.preview_customer_merge(session, first, second)
-        survivor = customers.merge_customers(session, first, second, actor="assistant")
+        if (
+            preview["survivor_id"] != resolution["survivor_id"]
+            or preview["loser_id"] != resolution["loser_id"]
+        ):
+            raise ToolValidationError("preconditions are no longer satisfied")
+        survivor = customers.merge_customers(
+            session,
+            first,
+            second,
+            actor="assistant",
+            expected_survivor_id=resolution["survivor_id"],
+        )
+    except ToolValidationError:
+        raise
     except ValueError as exc:
         raise ToolValidationError(str(exc)) from exc
     if hasattr(session, "flush"):
@@ -2019,6 +2264,371 @@ def _conversations_retry_message_context(session, arguments, *, actor=None, scop
     }
 
 
+def _provider_customer(session, customer_id):
+    if type(customer_id) is not int or customer_id <= 0:
+        raise ToolValidationError("customer not found")
+    customer = session.get(Customer, customer_id)
+    if customer is None:
+        raise ToolValidationError("customer not found")
+    return customer
+
+
+def _customers_create_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    from sqlalchemy import select
+
+    phone_e164 = customers.normalize_phone_e164(arguments.get("phone") or "")
+    if not phone_e164:
+        raise ToolValidationError("phone cannot be normalized to E.164")
+    existing_id = session.scalar(
+        select(Customer.id).where(Customer.phone_e164 == phone_e164)
+    )
+    if existing_id is not None:
+        raise ToolValidationError(f"phone already belongs to customer {existing_id}")
+    return {
+        "preconditions": {"phone_e164": phone_e164, "existing_customer_id": None},
+        "effects": {"entity": "customer", "operation": "create"},
+        "recipient": None,
+    }
+
+
+def _customers_update_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    customer = _provider_customer(session, arguments.get("customer_id"))
+    fields = []
+    for field in _CUSTOMER_PROFILE_FIELDS:
+        value = arguments.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ToolValidationError("profile fields cannot be empty")
+        fields.append(field)
+    return {
+        "preconditions": {"customer": _customer_write_snapshot(customer)},
+        "effects": {
+            "entity": "customer",
+            "operation": "update",
+            "fields": sorted(fields),
+        },
+        "recipient": None,
+    }
+
+
+def _customers_set_state_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    customer = _provider_customer(session, arguments.get("customer_id"))
+    try:
+        target = CustomerState(arguments.get("state"))
+        customers.validate_customer_transition(
+            session, customer, target, reason=arguments.get("reason")
+        )
+    except (customers.InvalidStateTransition, ValueError) as exc:
+        raise ToolValidationError(str(exc)) from exc
+    work = customers.customer_unresolved_work(session, customer.id)
+    return {
+        "preconditions": {
+            "customer": _customer_state_snapshot(customer),
+            "unresolved_work": work,
+        },
+        "effects": {
+            "entity": "customer",
+            "operation": "set_state",
+            "from_state": _customer_state_value(customer),
+            "to_state": target.value,
+        },
+        "recipient": None,
+    }
+
+
+def _customers_archive_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    customer = _provider_customer(session, arguments.get("customer_id"))
+    return {
+        "preconditions": {"customer": _customer_archive_snapshot(customer)},
+        "effects": {"entity": "customer", "operation": "archive"},
+        "recipient": None,
+    }
+
+
+def _customers_unarchive_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    customer = _provider_customer(session, arguments.get("customer_id"))
+    return {
+        "preconditions": {"customer": _customer_archive_snapshot(customer)},
+        "effects": {"entity": "customer", "operation": "unarchive"},
+        "recipient": None,
+    }
+
+
+def _customers_merge_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    first = _provider_customer(session, arguments.get("customer_id"))
+    second = _provider_customer(session, arguments.get("other_customer_id"))
+    try:
+        preview = customers.preview_customer_merge(session, first, second)
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    resolution = {
+        "survivor_id": preview["survivor_id"],
+        "loser_id": preview["loser_id"],
+    }
+    return {
+        "preconditions": {
+            "first": _customer_write_snapshot(first),
+            "second": _customer_write_snapshot(second),
+            "resolution": resolution,
+        },
+        "effects": {
+            "entity": "customer",
+            "operation": "merge",
+            **resolution,
+        },
+        "recipient": None,
+    }
+
+
+def _kb_propose_document_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    title = arguments.get("title")
+    if not isinstance(title, str):
+        raise ToolValidationError("invalid arguments for kb.propose_document")
+    key = _kb_title_key(title)
+    existing_id = kb.active_document_id_by_title_key(session, key)
+    if existing_id is not None:
+        raise ToolValidationError(
+            f"a knowledge document with this title already exists: id {existing_id}"
+        )
+    return {
+        "preconditions": {"title_key": key, "existing_document_id": None},
+        "effects": {
+            "entity": "kb_document",
+            "operation": "propose_document",
+            "visibility": arguments.get("visibility"),
+        },
+        "recipient": None,
+    }
+
+
+def _settings_update_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    from app.services import settings as settings_service
+
+    key = arguments.get("key")
+    if not isinstance(key, str) or key not in ASSISTANT_WRITABLE_SETTINGS:
+        raise ToolValidationError(f"setting key is not assistant-writable: {key!r}")
+    try:
+        settings_service.validate_assistant_setting(key, arguments.get("value"), session=session)
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    return {
+        "preconditions": {
+            "key": key,
+            "before": settings_service.setting_before_snapshot(session, key),
+        },
+        "effects": {"entity": "settings", "operation": "update", "key": key},
+        "recipient": None,
+    }
+
+
+def _settings_revert_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    from app.services import settings as settings_service
+
+    key = arguments.get("key")
+    version = arguments.get("version")
+    if not isinstance(key, str) or key not in ASSISTANT_WRITABLE_SETTINGS:
+        raise ToolValidationError(f"setting key is not assistant-writable: {key!r}")
+    try:
+        target = settings_service.setting_version_content(session, key, version)
+    except KeyError as exc:
+        raise ToolValidationError(
+            f"setting version {version} was not recorded for key {key!r}"
+        ) from exc
+    if target is not None:
+        try:
+            settings_service.validate_assistant_setting(key, target, session=session)
+        except ValueError as exc:
+            raise ToolValidationError(str(exc)) from exc
+    return {
+        "preconditions": {
+            "key": key,
+            "version": version,
+            "target": target,
+            "before": settings_service.setting_before_snapshot(session, key),
+        },
+        "effects": {
+            "entity": "settings",
+            "operation": "revert",
+            "key": key,
+            "version": version,
+        },
+        "recipient": None,
+    }
+
+
+def _project_create_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    slug = arguments.get("slug")
+    name = arguments.get("name")
+    purpose = arguments.get("purpose")
+    if not all(isinstance(value, str) for value in (slug, name, purpose)):
+        raise ToolValidationError("invalid arguments for project.create")
+    owner_id = _provider_actor_id(actor)
+    snapshot = projects.create_conflict_snapshot(
+        session, slug, name, purpose, owner_id=owner_id
+    )
+    if snapshot["slug_conflict"] is not None:
+        raise ToolValidationError(f"project slug {snapshot['slug']!r} already exists")
+    return {
+        "preconditions": snapshot,
+        "effects": {
+            "entity": "project",
+            "operation": "create",
+            "slug": snapshot["slug"],
+        },
+        "recipient": None,
+    }
+
+
+def _project_rename_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    slug = arguments.get("project")
+    name = arguments.get("name")
+    if not isinstance(slug, str) or not isinstance(name, str):
+        raise ToolValidationError("invalid arguments for project.rename")
+    if not name.strip():
+        raise ToolValidationError("project name cannot be empty")
+    owner_id = _provider_actor_id(actor)
+    project = _provider_project_by_slug(session, slug, owner_id)
+    if project is None:
+        raise ToolValidationError(
+            f"project {projects.normalize_slug(slug)!r} not found"
+        )
+    snapshot = projects.rename_preconditions_snapshot(session, project, name)
+    if (
+        snapshot["project_conflict"] is not None
+        or snapshot["alias_conflict"] is not None
+    ):
+        raise ToolValidationError(
+            f"project alias {snapshot['target_alias']!r} already exists"
+        )
+    return {
+        "preconditions": snapshot,
+        "effects": {
+            "entity": "project",
+            "operation": "rename",
+            "slug": snapshot["project"]["slug"],
+            "target_alias": snapshot["target_alias"],
+        },
+        "recipient": None,
+    }
+
+
+def _project_archive_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    slug = arguments.get("project")
+    if not isinstance(slug, str):
+        raise ToolValidationError("invalid arguments for project.archive")
+    owner_id = _provider_actor_id(actor)
+    project = _provider_project_by_slug(session, slug, owner_id)
+    if project is None:
+        raise ToolValidationError(
+            f"project {projects.normalize_slug(slug)!r} not found"
+        )
+    if project.slug == "default":
+        raise ToolValidationError("default project cannot be archived")
+    return {
+        "preconditions": projects.archive_preconditions_snapshot(project),
+        "effects": {
+            "entity": "project",
+            "operation": "archive",
+            "slug": project.slug,
+        },
+        "recipient": None,
+    }
+
+
+def _project_merge_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    source_arg = arguments.get("source")
+    target_arg = arguments.get("target")
+    if not isinstance(source_arg, str) or not isinstance(target_arg, str):
+        raise ToolValidationError("invalid arguments for project.merge")
+    source_slug = projects.normalize_slug(source_arg)
+    target_slug = projects.normalize_slug(target_arg)
+    if source_slug == target_slug:
+        raise ToolValidationError("cannot merge a project into itself")
+    owner_id = _provider_actor_id(actor)
+    source = _provider_project_by_slug(session, source_arg, owner_id)
+    if source is None:
+        raise ToolValidationError(f"project {source_slug!r} not found")
+    target = _provider_project_by_slug(session, target_arg, owner_id)
+    if target is None:
+        raise ToolValidationError(f"project {target_slug!r} not found")
+    if source.slug == "default":
+        raise ToolValidationError("default project cannot be merged away")
+    snapshot = projects.merge_preconditions_snapshot(session, source, target)
+    if snapshot["alias_conflict"] is not None:
+        raise ToolValidationError(f"project alias {source.slug!r} already exists")
+    if snapshot["memory_conflicts"]:
+        raise ToolValidationError("merge conflict: byte-different memory composite key")
+    return {
+        "preconditions": snapshot,
+        "effects": {
+            "entity": "project",
+            "operation": "merge",
+            "source": source.slug,
+            "target": target.slug,
+        },
+        "recipient": None,
+    }
+
+
+def _automation_create_rule_context(session, arguments, *, actor=None, scope=None):
+    if not _provider_session_available(session):
+        return {}
+    recipe_id = arguments.get("recipe_id")
+    parameters = arguments.get("parameters") or {}
+    if not isinstance(recipe_id, str):
+        raise ToolValidationError("invalid arguments for automation.create_rule")
+    recipe = recipes.get_recipe(recipe_id)
+    if recipe is None:
+        raise ToolValidationError("unknown recipe")
+    if not isinstance(parameters, dict):
+        raise ToolValidationError("parameters must be an object")
+    try:
+        validated = recipe.validate_parameters(parameters)
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    snapshot = automation_installations.install_preconditions_snapshot(
+        session, recipe_id, validated
+    )
+    if snapshot["active_installation_id"] is not None:
+        raise ToolValidationError("recipe already installed")
+    return {
+        "preconditions": snapshot,
+        "effects": {
+            "entity": "automation_installation",
+            "operation": "create_rule",
+            "recipe_id": recipe_id,
+        },
+        "recipient": None,
+    }
+
+
 def _reply_conversation_tool(
     session, args, *, actor=None, operation_id=None, request_id=None, execution_context=None
 ):
@@ -2146,37 +2756,346 @@ def _kb_title_key(title: str) -> str:
     return " ".join(title.split()).casefold()
 
 
-def _propose_kb_document(session, args: KbProposeDocumentArgs):
+_SETTING_BEFORE_FIELDS = ("present", "value", "stored")
+
+
+def _is_json_value(value) -> bool:
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return True
+    if isinstance(value, list):
+        return all(_is_json_value(item) for item in value)
+    if isinstance(value, dict):
+        return all(isinstance(key, str) and _is_json_value(item) for key, item in value.items())
+    return False
+
+
+def _valid_setting_before_snapshot(snapshot) -> bool:
+    if not isinstance(snapshot, dict) or set(snapshot) != set(_SETTING_BEFORE_FIELDS):
+        return False
+    if type(snapshot.get("present")) is not bool:
+        return False
+    if not _is_json_value(snapshot.get("value")) or not _is_json_value(snapshot.get("stored")):
+        return False
+    return snapshot["present"] or snapshot["stored"] is None
+
+
+def _approved_kb_preconditions(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not isinstance(preconditions, dict) or set(preconditions) != {
+        "title_key", "existing_document_id"
+    }:
+        raise ToolValidationError("approval preconditions are required")
+    key = preconditions.get("title_key")
+    if (
+        not isinstance(key, str)
+        or not key.strip()
+        or preconditions.get("existing_document_id") is not None
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _approved_settings_update_preconditions(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not isinstance(preconditions, dict) or set(preconditions) != {"key", "before"}:
+        raise ToolValidationError("approval preconditions are required")
+    key = preconditions.get("key")
+    if (
+        not isinstance(key, str)
+        or not key.strip()
+        or not _valid_setting_before_snapshot(preconditions.get("before"))
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _approved_settings_revert_preconditions(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not isinstance(preconditions, dict) or set(preconditions) != {
+        "key", "version", "target", "before"
+    }:
+        raise ToolValidationError("approval preconditions are required")
+    key = preconditions.get("key")
+    version = preconditions.get("version")
+    if (
+        not isinstance(key, str)
+        or not key.strip()
+        or type(version) is not int
+        or version < 0
+        or not _is_json_value(preconditions.get("target"))
+        or not _valid_setting_before_snapshot(preconditions.get("before"))
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _lock_setting_before_for_write(session, key: str) -> dict:
+    from app.services import settings as settings_service
+
+    if callable(getattr(session, "scalar", None)):
+        return settings_service.lock_setting_snapshot(session, key)
+    return settings_service.setting_before_snapshot(session, key)
+
+
+_PROJECT_SNAPSHOT_FIELDS = ("id", "slug", "name", "status")
+_PROJECT_CANDIDATE_FIELDS = ("slug", "name", "similarity")
+_PROJECT_CREATE_PRECONDITION_FIELDS = (
+    "slug", "name", "purpose", "slug_conflict", "purpose_conflict", "semantic_candidates"
+)
+_PROJECT_RENAME_PRECONDITION_FIELDS = (
+    "project", "target_alias", "project_conflict", "alias_conflict"
+)
+_PROJECT_MERGE_PRECONDITION_FIELDS = (
+    "source", "target", "aliases", "alias_conflict",
+    "memory_conflicts", "memory_collisions", "resolution",
+)
+_AUTOMATION_PRECONDITION_FIELDS = (
+    "recipe_id", "parameters", "active_installation_id", "latest_installation_id"
+)
+
+
+def _valid_project_snapshot(snapshot) -> bool:
+    if not isinstance(snapshot, dict) or set(snapshot) != set(_PROJECT_SNAPSHOT_FIELDS):
+        return False
+    return (
+        type(snapshot["id"]) is int
+        and snapshot["id"] > 0
+        and all(isinstance(snapshot[field], str) and snapshot[field] for field in ("slug", "name", "status"))
+    )
+
+
+def _valid_project_candidate(candidate) -> bool:
+    if not isinstance(candidate, dict) or set(candidate) != set(_PROJECT_CANDIDATE_FIELDS):
+        return False
+    similarity = candidate["similarity"]
+    return (
+        isinstance(candidate["slug"], str)
+        and bool(candidate["slug"])
+        and isinstance(candidate["name"], str)
+        and type(similarity) in {int, float}
+    )
+
+
+def _valid_project_create_preconditions(preconditions) -> bool:
+    if (
+        not isinstance(preconditions, dict)
+        or set(preconditions) != set(_PROJECT_CREATE_PRECONDITION_FIELDS)
+    ):
+        return False
+    if not all(
+        isinstance(preconditions[field], str) and preconditions[field].strip()
+        for field in ("slug", "name", "purpose")
+    ):
+        return False
+    if preconditions["slug_conflict"] is not None:
+        return False
+    purpose_conflict = preconditions["purpose_conflict"]
+    if purpose_conflict is not None and not _valid_project_candidate(purpose_conflict):
+        return False
+    candidates = preconditions["semantic_candidates"]
+    return isinstance(candidates, list) and all(
+        _valid_project_candidate(candidate) for candidate in candidates
+    )
+
+
+def _valid_project_rename_preconditions(preconditions) -> bool:
+    if (
+        not isinstance(preconditions, dict)
+        or set(preconditions) != set(_PROJECT_RENAME_PRECONDITION_FIELDS)
+    ):
+        return False
+    return (
+        _valid_project_snapshot(preconditions["project"])
+        and isinstance(preconditions["target_alias"], str)
+        and bool(preconditions["target_alias"].strip())
+        and preconditions["project_conflict"] is None
+        and preconditions["alias_conflict"] is None
+    )
+
+
+def _valid_project_archive_preconditions(preconditions) -> bool:
+    return (
+        isinstance(preconditions, dict)
+        and set(preconditions) == {"project"}
+        and _valid_project_snapshot(preconditions["project"])
+    )
+
+
+def _valid_memory_conflict(entry) -> bool:
+    return (
+        isinstance(entry, dict)
+        and set(entry) == {"scope", "entity_id", "topic_key"}
+        and all(isinstance(value, str) for value in entry.values())
+    )
+
+
+def _valid_memory_collision(entry) -> bool:
+    if not isinstance(entry, dict) or entry.get("kind") not in {"composite", "hash"}:
+        return False
+    if not all(
+        isinstance(entry.get(field), str)
+        for field in ("scope", "entity_id", "topic_key")
+    ):
+        return False
+    if type(entry.get("source_id")) is not int or type(entry.get("target_id")) is not int:
+        return False
+    if "normalized_hash" in entry and not isinstance(entry["normalized_hash"], str):
+        return False
+    return True
+
+
+def _valid_project_merge_preconditions(preconditions) -> bool:
+    if (
+        not isinstance(preconditions, dict)
+        or set(preconditions) != set(_PROJECT_MERGE_PRECONDITION_FIELDS)
+    ):
+        return False
+    source = preconditions["source"]
+    target = preconditions["target"]
+    if not _valid_project_snapshot(source) or not _valid_project_snapshot(target):
+        return False
+    aliases = preconditions["aliases"]
+    if (
+        not isinstance(aliases, dict)
+        or set(aliases) != {"source", "target"}
+        or not all(
+            isinstance(values, list) and all(isinstance(value, str) for value in values)
+            for values in aliases.values()
+        )
+    ):
+        return False
+    if preconditions["alias_conflict"] is not None:
+        return False
+    conflicts = preconditions["memory_conflicts"]
+    if conflicts != [] or not isinstance(conflicts, list):
+        return False
+    collisions = preconditions["memory_collisions"]
+    if not isinstance(collisions, list) or not all(
+        _valid_memory_collision(entry) for entry in collisions
+    ):
+        return False
+    resolution = preconditions["resolution"]
+    if (
+        not isinstance(resolution, dict)
+        or set(resolution) != {"source_slug", "target_slug", "source_status", "target_alias"}
+        or not all(isinstance(value, str) and value for value in resolution.values())
+        or resolution["source_slug"] != source["slug"]
+        or resolution["target_slug"] != target["slug"]
+        or resolution["source_status"] != "archived"
+        or resolution["target_alias"] != source["slug"]
+    ):
+        return False
+    return True
+
+
+def _valid_automation_preconditions(preconditions) -> bool:
+    if (
+        not isinstance(preconditions, dict)
+        or set(preconditions) != set(_AUTOMATION_PRECONDITION_FIELDS)
+    ):
+        return False
+    recipe_id = preconditions["recipe_id"]
+    parameters = preconditions["parameters"]
+    if not isinstance(recipe_id, str) or not recipe_id.strip():
+        return False
+    if not isinstance(parameters, dict) or not _is_json_value(parameters):
+        return False
+    if preconditions["active_installation_id"] is not None:
+        return False
+    latest = preconditions["latest_installation_id"]
+    return latest is None or (type(latest) is int and latest > 0)
+
+
+def _approved_project_create_preconditions(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not _valid_project_create_preconditions(preconditions):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _approved_project_rename_preconditions(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not _valid_project_rename_preconditions(preconditions):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _approved_project_archive_preconditions(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not _valid_project_archive_preconditions(preconditions):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _approved_project_merge_preconditions(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not _valid_project_merge_preconditions(preconditions):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _approved_automation_preconditions(execution_context) -> dict:
+    preconditions = _execution_preconditions(execution_context)
+    if not _valid_automation_preconditions(preconditions):
+        raise ToolValidationError("approval preconditions are required")
+    return preconditions
+
+
+def _provider_actor_id(actor) -> int | None:
+    value = actor.get("id") if isinstance(actor, dict) else getattr(actor, "id", None)
+    return value if type(value) is int and value > 0 else None
+
+
+def _provider_project_by_slug(session, slug, owner_id):
+    from sqlalchemy import select
+    from app.models import Project
+
+    if not isinstance(slug, str) or not slug.strip():
+        return None
+    normalized = projects.normalize_slug(slug)
+    owner_filter = (
+        Project.owner_id.is_(None) if owner_id is None else Project.owner_id == owner_id
+    )
+    return session.scalar(
+        select(Project).where(Project.slug == normalized, owner_filter)
+    )
+
+
+def _handler_owner_id(owner_id, actor) -> int | None:
+    return owner_id if owner_id is not None else _provider_actor_id(actor)
+
+
+def _propose_kb_document(session, args: KbProposeDocumentArgs, *, actor=None, execution_context=None):
     """Ingest one approved knowledge document into the customer corpus (S1).
 
     A duplicate title is refused instead of created: two documents answering the
     same question compete for the same retrieval slot, and the assistant would
     have no way to know which one the bot cited. The check is Python-side because
-    the key folds case and runs of whitespace, which SQL does not.
+    the key folds case and runs of whitespace, which SQL does not, so the write
+    table-locks the document table and revalidates absence under that lock.
     """
     from sqlalchemy import func, select
-    from app.models import DocumentFormat, KbChunk, KbDocument
+    from app.models import DocumentFormat, KbChunk
 
+    approved = _approved_kb_preconditions(execution_context)
     key = _kb_title_key(args.title)
-    existing = {
-        _kb_title_key(title): doc_id
-        for doc_id, title in session.execute(select(KbDocument.id, KbDocument.title).where(KbDocument.active.is_(True)))
-    }
-    if key in existing:
-        raise ToolValidationError(
-            f"a knowledge document with this title already exists: id {existing[key]}"
+    if key != approved["title_key"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    kb.lock_document_titles_for_write(session)
+    if kb.active_document_id_by_title_key(session, key) is not None:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    with _handler_savepoint(session):
+        doc = kb.ingest_document(
+            session,
+            title=" ".join(args.title.split()),
+            fmt=DocumentFormat.MD,
+            content=b"",
+            content_text=args.content,
+            actor="assistant",
+            visibility=KbVisibility(args.visibility),
+            project_id=None,
         )
-    doc = kb.ingest_document(
-        session,
-        title=" ".join(args.title.split()),
-        fmt=DocumentFormat.MD,
-        content=b"",
-        content_text=args.content,
-        actor="assistant",
-        visibility=KbVisibility(args.visibility),
-        project_id=None,
-    )
-    session.flush()
+        session.flush()
     chunks = session.scalar(
         select(func.count())
         .select_from(KbChunk)
@@ -2236,16 +3155,32 @@ def _conversation_transcript(session, args: ConversationTranscriptArgs):
     return conversations.conversation_transcript(session, args.conversation_id, args.limit)
 
 
-def _update_setting(session, args: SettingsUpdateArgs):
+def _update_setting(session, args: SettingsUpdateArgs, *, actor=None, execution_context=None):
     from app.services import settings as settings_service
 
+    approved = _approved_settings_update_preconditions(execution_context)
+    if approved["key"] != args.key:
+        raise ToolValidationError("preconditions are no longer satisfied")
     try:
         value = settings_service.validate_assistant_setting(
             args.key, args.value, session=session
         )
     except ValueError as exc:
         raise ToolValidationError(str(exc)) from exc
-    settings_service.set_setting(session, args.key, value, actor="assistant")
+    current = _lock_setting_before_for_write(session, args.key)
+    if current != approved["before"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    try:
+        with _handler_savepoint(session):
+            settings_service.set_setting(
+                session,
+                args.key,
+                value,
+                actor="assistant",
+                expected_before=approved["before"],
+            )
+    except settings_service.SettingPreconditionError as exc:
+        raise ToolValidationError("preconditions are no longer satisfied") from exc
     return {"key": args.key, "value": value, "updated": True}
 
 
@@ -2284,28 +3219,59 @@ def _read_setting(session, args: SettingsReadArgs):
     return {"count": len(keys), "settings": "\n".join(lines)}
 
 
-def _revert_setting(session, args: SettingsRevertArgs):
+def _revert_setting(session, args: SettingsRevertArgs, *, actor=None, execution_context=None):
     from app.services import settings as settings_service
 
+    approved = _approved_settings_revert_preconditions(execution_context)
+    if approved["key"] != args.key or approved["version"] != args.version:
+        raise ToolValidationError("preconditions are no longer satisfied")
     if args.key not in ASSISTANT_WRITABLE_SETTINGS:
         raise ToolValidationError(f"setting key is not assistant-writable: {args.key!r}")
     try:
-        value = settings_service.setting_version_content(session, args.key, args.version)
+        target = settings_service.setting_version_content(session, args.key, args.version)
     except KeyError as exc:
         raise ToolValidationError(
             f"setting version {args.version} was not recorded for key {args.key!r}"
         ) from exc
+    if target != approved["target"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
 
-    if value is None:
-        settings_service.delete_setting(session, args.key, actor="assistant")
+    value = target
+    if target is None:
+        current = _lock_setting_before_for_write(session, args.key)
+        if current != approved["before"]:
+            raise ToolValidationError("preconditions are no longer satisfied")
+        try:
+            with _handler_savepoint(session):
+                settings_service.delete_setting(
+                    session,
+                    args.key,
+                    actor="assistant",
+                    expected_before=approved["before"],
+                )
+        except settings_service.SettingPreconditionError as exc:
+            raise ToolValidationError("preconditions are no longer satisfied") from exc
     else:
         try:
             value = settings_service.validate_assistant_setting(
-                args.key, value, session=session
+                args.key, target, session=session
             )
         except ValueError as exc:
             raise ToolValidationError(str(exc)) from exc
-        settings_service.set_setting(session, args.key, value, actor="assistant")
+        current = _lock_setting_before_for_write(session, args.key)
+        if current != approved["before"]:
+            raise ToolValidationError("preconditions are no longer satisfied")
+        try:
+            with _handler_savepoint(session):
+                settings_service.set_setting(
+                    session,
+                    args.key,
+                    value,
+                    actor="assistant",
+                    expected_before=approved["before"],
+                )
+        except settings_service.SettingPreconditionError as exc:
+            raise ToolValidationError("preconditions are no longer satisfied") from exc
     return {"key": args.key, "version": args.version, "value": value, "reverted": True}
 
 
@@ -2594,14 +3560,41 @@ def _delete_memory(session, args: MemoryDeleteArgs, *, trusted_thread_id: int, p
         return {"deleted": False, "degraded_reason": "Memory delete unavailable"}
 
 
-def _create_rule(session, args: RecipeArgs):
-    installation = automation_installations.install(
-        session,
-        args.recipe_id,
-        args.parameters,
-        actor="assistant",
-        executor_origin=True,
-    )
+def _create_rule(session, args: RecipeArgs, *, owner_id=None, actor=None, execution_context=None):
+    approved = _approved_automation_preconditions(execution_context)
+    recipe = recipes.get_recipe(args.recipe_id)
+    if recipe is None:
+        raise ToolValidationError("unknown recipe")
+    try:
+        validated = recipe.validate_parameters(args.parameters)
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    if args.recipe_id != approved["recipe_id"] or validated != approved["parameters"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    if callable(getattr(session, "scalar", None)):
+        automation_installations.lock_recipe_installations_for_write(session)
+        current = automation_installations.install_preconditions_snapshot(
+            session, args.recipe_id, validated
+        )
+        if current != approved:
+            raise ToolValidationError("preconditions are no longer satisfied")
+    try:
+        with _handler_savepoint(session):
+            installation = automation_installations.install(
+                session,
+                args.recipe_id,
+                args.parameters,
+                actor="assistant",
+                executor_origin=True,
+            )
+            if hasattr(session, "flush"):
+                session.flush()
+    except automation_installations.RecipeAlreadyInstalled as exc:
+        raise ToolValidationError("preconditions are no longer satisfied") from exc
+    except IntegrityError as exc:
+        raise ToolValidationError("preconditions are no longer satisfied") from exc
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
     return automation_installations.installation_snapshot(installation)
 
 
@@ -2644,23 +3637,169 @@ def _project_find(session, args: ProjectFindArgs, *, owner_id: int | None = None
     }
 
 
-def _project_create(session, args: ProjectCreateArgs, *, owner_id: int | None = None, _approval=None):
-    result = projects.create(session, args.slug, args.name, args.purpose, owner_id=owner_id, _approval=_approval)
-    if hasattr(session, "flush"):
-        session.flush()
+def _project_create(
+    session, args: ProjectCreateArgs, *, owner_id: int | None = None,
+    _approval=None, actor=None, execution_context=None,
+):
+    approved = _approved_project_create_preconditions(execution_context)
+    owner = _handler_owner_id(owner_id, actor)
+    if (
+        projects.normalize_slug(args.slug) != approved["slug"]
+        or args.name.strip() != approved["name"]
+        or projects.normalize(args.purpose) != approved["purpose"]
+    ):
+        raise ToolValidationError("preconditions are no longer satisfied")
+    purpose_embedding = None
+    if callable(getattr(session, "scalar", None)):
+        purpose_embedding = projects.embed_purpose(args.purpose)
+        projects.lock_project_namespace_for_write(session)
+        current = projects.create_conflict_snapshot(
+            session, args.slug, args.name, args.purpose,
+            owner_id=owner, purpose_embedding=purpose_embedding,
+        )
+        if current != approved:
+            raise ToolValidationError("preconditions are no longer satisfied")
+    service_approval = _approval
+    if purpose_embedding is not None:
+        service_approval = projects._ApprovedProjectDecision(
+            operation=_approval.operation if _approval is not None else "create",
+            decision=_approval.decision if _approval is not None else {},
+            purpose_embedding=purpose_embedding,
+        )
+    try:
+        with _handler_savepoint(session):
+            result = projects.create(
+                session, args.slug, args.name, args.purpose,
+                owner_id=owner, _approval=service_approval,
+            )
+            if hasattr(session, "flush"):
+                session.flush()
+    except (projects.ProjectSlugConflictError, IntegrityError) as exc:
+        raise ToolValidationError("preconditions are no longer satisfied") from exc
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
     return result
 
 
-def _project_rename(session, args: ProjectRenameArgs, *, owner_id: int | None = None):
-    return projects.rename(session, args.project, args.name, owner_id=owner_id)
+def _project_rename(
+    session, args: ProjectRenameArgs, *, owner_id: int | None = None,
+    actor=None, execution_context=None,
+):
+    approved = _approved_project_rename_preconditions(execution_context)
+    owner = _handler_owner_id(owner_id, actor)
+    normalized_slug = projects.normalize_slug(args.project)
+    if normalized_slug != approved["project"]["slug"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    new_name = args.name.strip()
+    if not new_name:
+        raise ToolValidationError("project name cannot be empty")
+    target_alias = projects.normalize(new_name)
+    if target_alias != approved["target_alias"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    if callable(getattr(session, "scalar", None)):
+        projects.lock_project_namespace_for_write(session)
+        try:
+            row = projects.lock_project_for_write(session, args.project, owner_id=owner)
+        except ValueError as exc:
+            raise ToolValidationError("preconditions are no longer satisfied") from exc
+        current = projects.rename_preconditions_snapshot(session, row, args.name)
+        if current != approved:
+            raise ToolValidationError("preconditions are no longer satisfied")
+    try:
+        with _handler_savepoint(session):
+            result = projects.rename(session, args.project, args.name, owner_id=owner)
+            if hasattr(session, "flush"):
+                session.flush()
+    except (projects.ProjectAliasConflictError, IntegrityError) as exc:
+        raise ToolValidationError("preconditions are no longer satisfied") from exc
+    except ValueError as exc:
+        if "already exists" in str(exc):
+            raise ToolValidationError("preconditions are no longer satisfied") from exc
+        raise ToolValidationError(str(exc)) from exc
+    return result
 
 
-def _project_archive(session, args: ProjectArchiveArgs, *, owner_id: int | None = None):
-    return projects.archive(session, args.project, owner_id=owner_id)
+def _project_archive(
+    session, args: ProjectArchiveArgs, *, owner_id: int | None = None,
+    actor=None, execution_context=None,
+):
+    approved = _approved_project_archive_preconditions(execution_context)
+    owner = _handler_owner_id(owner_id, actor)
+    normalized_slug = projects.normalize_slug(args.project)
+    if normalized_slug == "default":
+        raise ToolValidationError("default project cannot be archived")
+    if normalized_slug != approved["project"]["slug"]:
+        raise ToolValidationError("preconditions are no longer satisfied")
+    if callable(getattr(session, "scalar", None)):
+        projects.lock_project_namespace_for_write(session)
+        try:
+            row = projects.lock_project_for_write(session, args.project, owner_id=owner)
+        except ValueError as exc:
+            raise ToolValidationError("preconditions are no longer satisfied") from exc
+        if row.slug == "default":
+            raise ToolValidationError("default project cannot be archived")
+        if projects.archive_preconditions_snapshot(row) != approved:
+            raise ToolValidationError("preconditions are no longer satisfied")
+    try:
+        with _handler_savepoint(session):
+            result = projects.archive(session, args.project, owner_id=owner)
+            if hasattr(session, "flush"):
+                session.flush()
+    except ValueError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    return result
 
 
-def _project_merge(session, args: ProjectMergeArgs, *, owner_id: int | None = None):
-    return projects.merge(session, args.source, args.target, owner_id=owner_id)
+def _project_merge(
+    session, args: ProjectMergeArgs, *, owner_id: int | None = None,
+    actor=None, execution_context=None,
+):
+    approved = _approved_project_merge_preconditions(execution_context)
+    owner = _handler_owner_id(owner_id, actor)
+    source_slug = projects.normalize_slug(args.source)
+    target_slug = projects.normalize_slug(args.target)
+    if source_slug == target_slug:
+        raise ToolValidationError("cannot merge a project into itself")
+    if (
+        source_slug != approved["source"]["slug"]
+        or target_slug != approved["target"]["slug"]
+    ):
+        raise ToolValidationError("preconditions are no longer satisfied")
+    if source_slug == "default":
+        raise ToolValidationError("default project cannot be merged away")
+    if callable(getattr(session, "scalar", None)):
+        projects.lock_project_namespace_for_write(session)
+        try:
+            locked = projects._lock_projects(
+                session, source_slug, target_slug, owner_id=owner, refresh=True
+            )
+        except ValueError as exc:
+            raise ToolValidationError("preconditions are no longer satisfied") from exc
+        source_row, target_row = locked[source_slug], locked[target_slug]
+        if source_row.slug == "default":
+            raise ToolValidationError("default project cannot be merged away")
+        current = projects.merge_preconditions_snapshot(
+            session, source_row, target_row, lock=True
+        )
+        if current != approved:
+            raise ToolValidationError("preconditions are no longer satisfied")
+    try:
+        with _handler_savepoint(session):
+            result = projects.merge(
+                session, args.source, args.target, owner_id=owner
+            )
+            if hasattr(session, "flush"):
+                session.flush()
+    except projects.ProjectAliasConflictError as exc:
+        raise ToolValidationError("preconditions are no longer satisfied") from exc
+    except IntegrityError as exc:
+        raise ToolValidationError("preconditions are no longer satisfied") from exc
+    except ValueError as exc:
+        message = str(exc)
+        if message.startswith("merge conflict") or message.startswith("project alias"):
+            raise ToolValidationError("preconditions are no longer satisfied") from exc
+        raise ToolValidationError(message) from exc
+    return result
 
 
 def _list_project_files(session, args: ProjectListFilesArgs, *, owner_id: int | None = None, proyecto: str = "default", project_id: int | None = None):
@@ -3623,6 +4762,37 @@ def _recorded_retry_message_replay(
     }
 
 
+_T3_PRECONDITION_TOOLS = frozenset({
+    "project.create", "project.rename", "project.archive", "project.merge",
+    "automation.create_rule",
+})
+
+
+def _require_exact_execution(name, payload, approval, current_context):
+    if validate_execution(payload, approval, current_context=current_context):
+        return
+    if (
+        name in _T3_PRECONDITION_TOOLS
+        and isinstance(approval, dict)
+        and validate_execution(payload, approval)
+        and isinstance(current_context, dict)
+    ):
+        current = {
+            "tool": payload.get("tool"),
+            "arguments": payload.get("arguments"),
+            "actor": current_context.get("actor"),
+            "scope": current_context.get("scope") or {},
+            "preconditions": current_context.get("preconditions") or {},
+            "effects": current_context.get("effects") or {},
+            "recipient": current_context.get("recipient"),
+        }
+        if execution_context_mismatch(
+            approval.get("execution_context") or {}, current
+        ) == "preconditions are no longer satisfied":
+            raise ToolValidationError("preconditions are no longer satisfied")
+    raise ToolValidationError("approval does not match exact tool arguments")
+
+
 def execute_tool(
     session,
     name: str,
@@ -3715,8 +4885,7 @@ def execute_tool(
         )
         if isinstance(project_payload, dict):
             payload["project_payload"] = project_payload
-        if not validate_execution(payload, approval, current_context=current_context):
-            raise ToolValidationError("approval does not match exact tool arguments")
+        _require_exact_execution(name, payload, approval, current_context)
         decision = project_payload.get("decision") if isinstance(project_payload, dict) else None
         if name == "project.create" and (
             not isinstance(project_payload, dict)
@@ -3740,10 +4909,8 @@ def execute_tool(
             )
     if approval_class is ApprovalClass.APPROVED_WRITE and not approval:
         raise ToolValidationError("write tool requires consumed exact approval")
-    if approval_class is ApprovalClass.APPROVED_WRITE and not project_approval and not validate_execution(
-        payload, approval or {}, current_context=current_context
-    ):
-        raise ToolValidationError("approval does not match exact tool arguments")
+    if approval_class is ApprovalClass.APPROVED_WRITE and not project_approval:
+        _require_exact_execution(name, payload, approval or {}, current_context)
     operation_id = approval_operation_id(approval) if approval else None
     approved_context = (approval or {}).get("execution_context") if isinstance(approval, dict) else None
     if not isinstance(approved_context, dict):
@@ -3808,4 +4975,18 @@ EXECUTION_CONTEXT_PROVIDERS.update({
     "cases.unarchive": _cases_unarchive_context,
     "cases.ack": _cases_ack_context,
     "cases.start_evaluation": _cases_start_evaluation_context,
+    "customers.create": _customers_create_context,
+    "customers.update": _customers_update_context,
+    "customers.set_state": _customers_set_state_context,
+    "customers.archive": _customers_archive_context,
+    "customers.unarchive": _customers_unarchive_context,
+    "customers.merge": _customers_merge_context,
+    "kb.propose_document": _kb_propose_document_context,
+    "settings.update": _settings_update_context,
+    "settings.revert": _settings_revert_context,
+    "project.create": _project_create_context,
+    "project.rename": _project_rename_context,
+    "project.archive": _project_archive_context,
+    "project.merge": _project_merge_context,
+    "automation.create_rule": _automation_create_rule_context,
 })

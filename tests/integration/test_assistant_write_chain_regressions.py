@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
-from app.chat.assistant.approval import issue_approval
+from app.chat.assistant.approval import execution_context_inputs, issue_approval
 from app.db import SessionLocal
 from app.models import InternalChatMessage, InternalChatThread, User
 from app.services.agent_chat import approve_plan
@@ -77,7 +77,7 @@ def test_single_write_turn_issues_one_approval_and_never_chains(migrated_db, mon
     monkeypatch.setattr(approval_module, "issue_approval", lambda p: issued.append(p) or original(p))
 
     with SessionLocal() as session:
-        approval = issue_approval(plan)
+        approval = _issue(session, plan)
         user, thread = _pending_write_thread(session, plan=plan, approval=approval, run_id=run_id)
 
         message = approve_plan(session, thread, user, run_id, approval["token"])
@@ -97,3 +97,17 @@ def test_single_write_turn_issues_one_approval_and_never_chains(migrated_db, mon
             InternalChatMessage.thread_id == thread.id, InternalChatMessage.author == "agent",
         ))
         assert agent is not None and agent.content == "Listo."
+
+SCOPE = {"thread_id": None, "proyecto": "default"}
+
+
+def _issue(session, plan):
+    context = execution_context_inputs(
+        session,
+        plan.get("tool"),
+        plan.get("arguments") or {},
+        actor=None,
+        actor_role="admin",
+        scope=SCOPE,
+    )
+    return issue_approval(plan, context=context)
