@@ -8,6 +8,7 @@ const SETTINGS_KEYS = [
   "booking",
   "conversation_limit",
   "capture_questions",
+  "chat",
   "conduct",
   "coverage",
   "daily_limit",
