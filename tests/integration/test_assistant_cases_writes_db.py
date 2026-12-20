@@ -237,10 +237,12 @@ def test_execution_context_providers_capture_preconditions_and_effects(migrated_
             scope=SCOPE,
         )
         assert create_inputs["preconditions"] == {
-            "customer": {"id": customer.id, "archived": False}
+            "customer": {"id": customer.id, "archived": False, "state": "nuevo"}
         }
         assert create_inputs["effects"]["entity"] == "case"
         assert create_inputs["effects"]["operation"] == "create"
+        assert create_inputs["effects"]["new_cycle"] is False
+        assert create_inputs["effects"]["new_cycle_message"] is None
 
         for tool, arguments, operation in (
             ("cases.archive", {"case_id": closed.id}, "archive"),
