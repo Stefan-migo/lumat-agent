@@ -94,6 +94,14 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in infra/.env}
       META_ACCESS_TOKEN: ${META_ACCESS_TOKEN:?set META_ACCESS_TOKEN in infra/.env}
       META_PHONE_NUMBER_ID: ${META_PHONE_NUMBER_ID:?set META_PHONE_NUMBER_ID in infra/.env}
+      # Read-only WhatsApp template status sync (F3; docs/meta-templates.md).
+      # Optional at boot: unset means empty, and the panel's "Plantillas" tab
+      # answers 503 "META_WABA_ID and META_TEMPLATES_ACCESS_TOKEN are required
+      # to read Meta templates". These MUST be forwarded here: the api service
+      # declares its environment explicitly, so a value living only in
+      # infra/.env never reaches the container (docs/ops.md §2.8.10).
+      META_WABA_ID: ${META_WABA_ID:-}
+      META_TEMPLATES_ACCESS_TOKEN: ${META_TEMPLATES_ACCESS_TOKEN:-}
       PANEL_SESSION_SECRET: ${PANEL_SESSION_SECRET:?set PANEL_SESSION_SECRET in infra/.env}
       # Panel web push (VAPID). Optional: without them `GET /panel/api/push/config`
       # answers `public_key: null`, the operator sees "push not configured on the

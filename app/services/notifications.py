@@ -96,7 +96,7 @@ def _send_appointment_followup(
         raise TemplatePolicyError(f"{event} WhatsApp template is not published")
     validate_channel_policy(channel="whatsapp", approved=template.approved, business_initiated=True)
     params = [
-        customer.name,
+        notify.customer_display_name(customer),
         appointment.local_start.strftime("%d/%m/%Y"),
         appointment.local_start.strftime("%H:%M"),
     ]
@@ -210,7 +210,7 @@ def _send_appointment_no_show(session: Session, operation: NotificationOperation
         session, "notify.no_show_template_name", default="appointment_no_show"
     )
     params = [
-        customer.name,
+        notify.customer_display_name(customer),
         appointment.local_start.strftime("%d/%m/%Y"),
         appointment.local_start.strftime("%H:%M"),
     ]
@@ -227,7 +227,7 @@ def _send_appointment_review_request(session: Session, operation: NotificationOp
     template_name = get_setting(
         session, "notify.review_request_template_name", default="appointment_review_request"
     )
-    params = [customer.name, appointment.local_start.strftime("%d/%m/%Y")]
+    params = [notify.customer_display_name(customer), appointment.local_start.strftime("%d/%m/%Y")]
     return notify.send_template(operation.recipient, params, template_name=template_name)
 
 
@@ -240,7 +240,7 @@ def _send_customer_maintenance(session: Session, operation: NotificationOperatio
     template_name = get_setting(
         session, "notify.maintenance_template_name", default="customer_maintenance"
     )
-    params = [customer.name]
+    params = [notify.customer_display_name(customer)]
     return notify.send_template(operation.recipient, params, template_name=template_name)
 
 
@@ -271,7 +271,7 @@ def _send_case_new_request(session: Session, operation: NotificationOperation) -
     template_name = get_setting(
         session, "notify.case_new_request_template_name", default="case_new_request"
     )
-    params = [customer.name, customer.phone_e164]
+    params = [notify.customer_display_name(customer), customer.phone_e164]
     return notify.send_template(operation.recipient, params, template_name=template_name)
 
 

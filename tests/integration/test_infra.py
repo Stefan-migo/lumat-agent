@@ -102,6 +102,23 @@ def test_api_service_wires_health_endpoint_port():
     assert any("8000" in p for p in ports), "api must expose port 8000"
 
 
+def test_api_forwards_meta_template_sync_env():
+    """F3 template status sync reads META_WABA_ID + META_TEMPLATES_ACCESS_TOKEN.
+
+    The api service declares its environment explicitly, so values that live
+    only in infra/.env never reach the container: without these two lines the
+    panel's "Plantillas" tab answers 503 with "META_WABA_ID and
+    META_TEMPLATES_ACCESS_TOKEN are required to read Meta templates"
+    (docs/ops.md §2.8.10). Optional at boot like the VAPID pair: unset means an
+    empty value, not a boot failure.
+    """
+    env = _load_compose()["services"]["api"]["environment"]
+    for name in ("META_WABA_ID", "META_TEMPLATES_ACCESS_TOKEN"):
+        assert env.get(name) == f"${{{name}:-}}", (
+            f"api must forward {name} (optional); got {env.get(name)!r}"
+        )
+
+
 def test_prod_api_build_wires_deployed_identity():
     compose_text = PROD_COMPOSE.read_text().replace("!reset", "").replace("!override", "")
     compose = yaml.safe_load(compose_text)

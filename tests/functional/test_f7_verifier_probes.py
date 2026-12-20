@@ -79,7 +79,7 @@ def test_s2_e2e_artifacts_mocks_and_observed_null_param():
         "worker.run_cycle",
         "sweep.run",
         "notification-operations",
-        '[None, "+56977770001"]',
+        '["sin nombre", "+56977770001"]',
     ):
         assert token in src
     assert "smtplib" not in src and "send_email" not in src

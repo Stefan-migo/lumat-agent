@@ -279,7 +279,7 @@ def test_automation_delivery_e2e_f0_to_f5(
     assert [
         param["text"]
         for param in template_call["body"]["template"]["components"][0]["parameters"]
-    ] == [None, "+56977770001"]
+    ] == ["sin nombre", "+56977770001"]
 
     # F4 — signed provider-status callback through the real webhook route.
     status_body = json.dumps(
