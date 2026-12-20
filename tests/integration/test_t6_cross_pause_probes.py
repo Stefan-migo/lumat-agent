@@ -4,7 +4,7 @@ import json
 from types import SimpleNamespace
 from uuid import uuid4
 
-from app.chat.assistant.approval import issue_approval
+from app.chat.assistant.approval import execution_context_inputs, issue_approval
 from app.chat.assistant.nodes import MAX_ASSISTANT_TOOL_STEPS
 from app.db import SessionLocal
 from app.models import InternalChatMessage, InternalChatThread, User
@@ -47,22 +47,36 @@ def _write_step():
     }
 
 
-def _thread(session, *, plan, approval, run_id):
+def _thread(session, *, plan, run_id):
     user = User(username=f"t6-{uuid4().hex[:10]}", password_hash=hash_password("pass"), role="admin")
     session.add(user)
     session.flush()
     thread = InternalChatThread(
         user_id=user.id, active_run_id=run_id, current_plan=plan,
-        assistant_state={"stage": "approval_pending", "approval": approval, "actor_role": "admin"},
+        assistant_state={"stage": "approval_pending", "actor_role": "admin"},
     )
     session.add(thread)
     session.flush()
+    # The paused approval carries the trusted context the plan is answered against.
+    approval = issue_approval(
+        plan,
+        context=execution_context_inputs(
+            session,
+            plan["tool"],
+            plan["arguments"],
+            actor=user,
+            scope={"thread_id": thread.id, "proyecto": "default"},
+        ),
+    )
+    thread.assistant_state = {
+        "stage": "approval_pending", "approval": approval, "actor_role": "admin",
+    }
     session.add(InternalChatMessage(
         thread_id=thread.id, author="admin", content="hacelo",
         status="approval_pending", assistant_metadata={"run_id": run_id, "approval": approval},
     ))
     session.commit()
-    return user, thread
+    return user, thread, approval
 
 
 def test_s7_across_pause_cuts_at_budget_with_surplus_plans(migrated_db, monkeypatch):
@@ -72,8 +86,7 @@ def test_s7_across_pause_cuts_at_budget_with_surplus_plans(migrated_db, monkeypa
     step = _write_step()
     c = _client(monkeypatch, [json.dumps(step) for _ in range(MAX_ASSISTANT_TOOL_STEPS + 2)])
     with SessionLocal() as session:
-        approval = issue_approval(step)
-        user, thread = _thread(session, plan=step, approval=approval, run_id=run_id)
+        user, thread, approval = _thread(session, plan=step, run_id=run_id)
         message = None
         for executed in range(1, MAX_ASSISTANT_TOOL_STEPS + 1):
             message = approve_plan(session, thread, user, run_id, approval["token"])
@@ -99,8 +112,7 @@ def test_s7_three_step_paused_chain_is_not_cut_before_the_budget(migrated_db, mo
     step = _write_step()
     _client(monkeypatch, [json.dumps(step) for _ in range(3)])
     with SessionLocal() as session:
-        approval = issue_approval(step)
-        user, thread = _thread(session, plan=step, approval=approval, run_id=run_id)
+        user, thread, approval = _thread(session, plan=step, run_id=run_id)
         for _ in (1, 2):
             message = approve_plan(session, thread, user, run_id, approval["token"])
             session.commit()

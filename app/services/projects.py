@@ -290,7 +290,7 @@ def create(
     *,
     owner_id: int | None = None,
     _approval: _ApprovedProjectDecision | None = None,
-    purpose_embedding: list[float] | None = None,
+    purpose_embedding: "list[float] | None" = None,
 ) -> models.Project | ProjectResult:
     """Create a project only when no exact or semantic purpose candidate exists."""
     decision = _create_decision(_approval)

@@ -6,7 +6,7 @@ import time
 import pytest
 from sqlalchemy import select
 
-from app.chat.assistant.approval import consume_approval, issue_approval
+from app.chat.assistant.approval import consume_approval, execution_context_inputs, issue_approval
 from app.chat.assistant.tools.registry import execute_tool
 from app.db import SessionLocal
 from app.models import AuditLog, AutomationInstallation, AutomationRule
@@ -17,9 +17,19 @@ from app.services.events import publish_event
 
 def test_assistant_tool_creates_inactive_installation(migrated_db):
     args = {"recipe_id": "appointment_confirmation", "parameters": {"channel": "whatsapp"}}
-    approval = issue_approval({"tool": "automation.create_rule", "arguments": args})
-    assert consume_approval(approval, approval["token"])
     with SessionLocal() as session:
+        approval = issue_approval(
+            {"tool": "automation.create_rule", "arguments": args},
+            context=execution_context_inputs(
+                session,
+                "automation.create_rule",
+                args,
+                actor=None,
+                actor_role="admin",
+                scope={"thread_id": None, "proyecto": "default"},
+            ),
+        )
+        assert consume_approval(approval, approval["token"])
         result = execute_tool(session, "automation.create_rule", args, approval=approval, role="admin")
         assert result["status"] == "completed", result
         installation = session.scalar(
