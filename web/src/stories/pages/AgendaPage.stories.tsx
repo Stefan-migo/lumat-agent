@@ -3,6 +3,7 @@ import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { AgendaPage, type AgendaPageProps } from "../../components/pages/AgendaPage";
 import type { AgendaAppointment } from "../../types";
+import { NewCycleConfirmationDialog } from "../../components/shared/NewCycleConfirmationDialog";
 
 export interface AgendaPageStoryProps extends AgendaPageProps {
   width?: number;
@@ -86,6 +87,20 @@ export const OverdueVisits: Story = {
   },
 };
 export const CreateVisit: Story = { args: { data: [], state: "empty", width: 1280 } };
+export const NewCycleConfirmation: Story = {
+  args: { data: [], state: "empty", width: 1280 },
+  render: () => (
+    <NewCycleConfirmationDialog
+      open
+      operation="appointment"
+      serverMessage="Este cliente tiene su ciclo de atención finalizado. Para agendar una nueva visita se iniciará un nuevo ciclo de atención. ¿Desea continuar?"
+      customerName="Camila Soto"
+      customerState="finalizado"
+      onCancel={() => {}}
+      onConfirm={() => {}}
+    />
+  ),
+};
 export const Loading: Story = { args: { data: null, state: "loading", width: 1280 } };
 export const Empty: Story = { args: { data: [], state: "empty", width: 1280 } };
 export const SectionEmpty: Story = { args: { data: [{ ...DATA[2], status: "booked" }], state: "ready", width: 1280 } };

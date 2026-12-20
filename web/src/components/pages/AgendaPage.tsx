@@ -1,8 +1,8 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { CalendarDays, CalendarPlus, CalendarX, Check, Clock3, ExternalLink, FileText, Globe, Plus, RefreshCw, Timer, UserRound, Wrench, X } from "lucide-react";
-import { ApiError, bulkCloseAppointments, cancelAppointment, closeAppointment, createAppointment, createCase, fetchCases, fetchClients, fetchTechnicians, listAppointments, listOverdueAppointments, rescheduleAppointment, retryCalendarSync } from "../../api";
+import { bulkCloseAppointments, cancelAppointment, closeAppointment, createAppointment, createCase, fetchCases, fetchClients, fetchTechnicians, listAppointments, listOverdueAppointments, rescheduleAppointment, retryCalendarSync } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
-import type { AgendaAppointment, AppointmentClosureOutcome, Case, Customer, UserRef } from "../../types";
+import type { AgendaAppointment, AppointmentClosureOutcome, AppointmentCreateRequest, Case, Customer, UserRef } from "../../types";
 import { Badge } from "../primitives/Badge";
 import { Card } from "../primitives/Card";
 import { Button } from "../primitives/Button";
@@ -18,6 +18,7 @@ import { EmptyState } from "../shared/EmptyState";
 import { AppointmentClosureDialog } from "../shared/AppointmentClosureDialog";
 import { OverdueVisitsPanel } from "../shared/OverdueVisitsPanel";
 import { AppointmentRescheduleDialog, type AppointmentRescheduleForm } from "../shared/AppointmentRescheduleDialog";
+import { NewCycleConfirmationDialog, apiErrorInfo } from "../shared/NewCycleConfirmationDialog";
 import { PageFrame } from "../shared/PageFrame";
 import { StateMessage } from "../shared/StateMessage";
 import { AgendaTimeError, agendaDayLabel, agendaMonthDays, agendaPeriodLabel, agendaShiftPeriod, agendaTodayKey, agendaWeekDays, composeAgendaTime, formatAgendaSlot } from "../shared/agendaTime";
@@ -39,6 +40,12 @@ export interface AgendaPageProps {
 }
 
 type ActionFeedback = { id: number; tone: "success" | "danger"; title: string; detail?: string };
+type NewCycleConfirmationState =
+  | { operation: "appointment"; requestId: string; payload: AppointmentCreateRequest; message?: string; customerState?: string }
+  | { operation: "case"; requestId: string; customerId: number; query: string; message?: string; customerState?: string };
+
+const newRequestId = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+const ARCHIVED_APPOINTMENT_COPY = "Para crear trabajo nuevo debes desarchivar el cliente desde su ficha. Desarchivar no reabre el ciclo de atención.";
 
 function localDate(value: string) { return value.slice(0, 10); }
 
@@ -79,6 +86,11 @@ export function AgendaPage({ data: controlledData, state: controlledState, onRet
   const [createOpen, setCreateOpen] = useState(false);
   const [createBusy, setCreateBusy] = useState(false);
   const [createFeedback, setCreateFeedback] = useState<{ tone: "danger" | "success"; title: string; detail?: string } | null>(null);
+  const [newCycleConfirmation, setNewCycleConfirmation] = useState<NewCycleConfirmationState | null>(null);
+  const [newCycleFeedback, setNewCycleFeedback] = useState<{ title: string; detail?: string } | null>(null);
+  const createRequestIdRef = useRef<string | null>(null);
+  const manualCaseRequestRef = useRef<{ requestId: string; query: string; customerId: number } | null>(null);
+  const createBusyRef = useRef(false);
   const [clients, setClients] = useState<Customer[]>([]);
   const [cases, setCases] = useState<Case[]>([]);
   const [technicians, setTechnicians] = useState<UserRef[]>([]);
@@ -193,6 +205,10 @@ export function AgendaPage({ data: controlledData, state: controlledState, onRet
     }
   };
   const openCreate = async () => {
+    createRequestIdRef.current = null;
+    manualCaseRequestRef.current = null;
+    setNewCycleConfirmation(null);
+    setNewCycleFeedback(null);
     setCreateOpen(true);
     setCreateFeedback(null);
     setCreateForm((form) => ({ ...form, local_date: form.local_date || from }));
@@ -206,20 +222,25 @@ export function AgendaPage({ data: controlledData, state: controlledState, onRet
     }
   };
   const selectRegisterTab = (tab: string) => setRegisterView(tab);
-  const create = async () => {
-    if (createBusy) return;
-    const customerId = Number(createForm.customer_id);
-    const caseId = Number(createForm.case_id);
-    const technicianId = Number(createForm.technician_id);
-    if (!customerId || !caseId || !technicianId || !createForm.service?.trim() || !createForm.local_date || !createForm.local_time || Number(createForm.duration_minutes) <= 0) {
-      setCreateFeedback({ tone: "danger", title: "Completa todos los campos de la visita" });
-      return;
-    }
-    setCreateBusy(true);
-    setCreateFeedback(null);
+  const closeCreateDialog = () => {
+    if (createBusyRef.current) return;
+    createRequestIdRef.current = null;
+    manualCaseRequestRef.current = null;
+    setNewCycleConfirmation(null);
+    setNewCycleFeedback(null);
+    setCreateOpen(false);
+  };
+  const submitAppointment = async (payload: AppointmentCreateRequest, requestIdValue: string, confirmNewCycle: boolean, operation: "initial" | "confirm") => {
     try {
-      const localTime = composeAgendaTime(createForm.local_date, createForm.local_time, timezone);
-      await createAppointment({ ...localTime, service: createForm.service.trim(), customer_id: customerId, case_id: caseId, technician_id: technicianId, duration_minutes: Number(createForm.duration_minutes) });
+      await createAppointment({
+        ...payload,
+        request_id: requestIdValue,
+        ...(confirmNewCycle ? { confirm_new_cycle: true } : {}),
+      });
+      createRequestIdRef.current = null;
+      manualCaseRequestRef.current = null;
+      setNewCycleConfirmation(null);
+      setNewCycleFeedback(null);
       setCreateOpen(false);
       await refreshAgenda();
       setCreateFeedback(null);
@@ -229,41 +250,179 @@ export function AgendaPage({ data: controlledData, state: controlledState, onRet
         const title = error.code === "nonexistent_local_time"
           ? "Esa hora no existe ese día por el cambio de horario de verano"
           : "Esa hora se repite ese día por el cambio de horario de verano";
+        setNewCycleConfirmation(null);
+        setCreateFeedback({ tone: "danger", title });
+        return;
+      }
+      const info = apiErrorInfo(error);
+      const code = info?.code ?? "";
+      if (info?.status === 409 && code === "new_cycle_confirmation_required") {
+        setNewCycleConfirmation({ operation: "appointment", requestId: requestIdValue, payload, message: info.message, customerState: info.customerState });
+        if (operation === "confirm") {
+          setNewCycleFeedback({ title: "No se pudo crear la visita", detail: info.message ?? "Vuelve a intentarlo." });
+        } else {
+          setNewCycleFeedback(null);
+        }
+        return;
+      }
+      if (info?.status === 409 && code === "customer_archived") {
+        setNewCycleConfirmation(null);
+        setNewCycleFeedback(null);
+        setCreateFeedback({ tone: "danger", title: "Cliente archivado", detail: info.message ?? ARCHIVED_APPOINTMENT_COPY });
+        return;
+      }
+      if (info?.status === 409 && code === "request_id_reused") {
+        createRequestIdRef.current = null;
+        manualCaseRequestRef.current = null;
+        setNewCycleConfirmation(null);
+        setNewCycleFeedback(null);
+        setCreateFeedback({ tone: "danger", title: "La solicitud ya fue usada con otros datos", detail: info.message ?? "Actualiza los datos e inténtalo nuevamente." });
+        return;
+      }
+      if (operation === "confirm") {
+        setNewCycleFeedback({ title: "No se pudo crear la visita", detail: info?.message ?? "Intenta nuevamente." });
+        return;
+      }
+      const title = info?.status === 409 && ["appointment_conflict", "technician_unavailable"].includes(code)
+        ? "Ese técnico ya tiene una visita a esa hora"
+        : code === "invalid_local_time" ? "Elige una hora local válida"
+        : info?.status !== undefined ? (info.message ?? "No pudimos crear la visita")
+        : "No pudimos crear la visita";
+      setCreateFeedback({ tone: "danger", title });
+    }
+  };
+  const create = async () => {
+    if (createBusyRef.current) return;
+    const customerId = Number(createForm.customer_id);
+    const caseId = Number(createForm.case_id);
+    const technicianId = Number(createForm.technician_id);
+    if (!customerId || !caseId || !technicianId || !createForm.service?.trim() || !createForm.local_date || !createForm.local_time || Number(createForm.duration_minutes) <= 0) {
+      setCreateFeedback({ tone: "danger", title: "Completa todos los campos de la visita" });
+      return;
+    }
+    createBusyRef.current = true;
+    setCreateBusy(true);
+    setCreateFeedback(null);
+    setNewCycleFeedback(null);
+    try {
+      const localTime = composeAgendaTime(createForm.local_date, createForm.local_time, timezone);
+      const payload: AppointmentCreateRequest = {
+        ...localTime,
+        service: createForm.service.trim(),
+        customer_id: customerId,
+        case_id: caseId,
+        technician_id: technicianId,
+        duration_minutes: Number(createForm.duration_minutes),
+      };
+      const requestIdValue = createRequestIdRef.current ?? newRequestId();
+      createRequestIdRef.current = requestIdValue;
+      await submitAppointment(payload, requestIdValue, false, "initial");
+    } catch (error) {
+      if (error instanceof AgendaTimeError) {
+        const title = error.code === "nonexistent_local_time"
+          ? "Esa hora no existe ese día por el cambio de horario de verano"
+          : "Esa hora se repite ese día por el cambio de horario de verano";
         setCreateFeedback({ tone: "danger", title });
       } else {
-        let code = "";
-        if (error instanceof ApiError) {
-          try { code = String((JSON.parse(error.detail) as { code?: string }).code ?? ""); } catch { /* raw detail */ }
-        }
-        const title = error instanceof ApiError && error.status === 409 && ["appointment_conflict", "technician_unavailable"].includes(code)
-          ? "Ese técnico ya tiene una visita a esa hora"
-          : code === "invalid_local_time" ? "Elige una hora local válida" : error instanceof ApiError ? error.detail : "No pudimos crear la visita";
-        setCreateFeedback({ tone: "danger", title });
+        setCreateFeedback({ tone: "danger", title: "No pudimos crear la visita" });
       }
     } finally {
+      createBusyRef.current = false;
       setCreateBusy(false);
     }
   };
-  const createManualCase = async (query: string) => {
-    if (createBusy) return;
-    const customerId = Number(createForm.customer_id);
-    if (!customerId) {
-      setCreateFeedback({ tone: "danger", title: "Selecciona un cliente antes de crear un caso" });
-      return;
-    }
-    setCreateBusy(true);
-    setCreateFeedback(null);
+  const submitManualCase = async (customerId: number, query: string, requestIdValue: string, confirmNewCycle: boolean, operation: "initial" | "confirm") => {
     try {
-      const response = await createCase({ customer_id: customerId, service: query });
+      const response = await createCase({
+        customer_id: customerId,
+        service: query,
+        request_id: requestIdValue,
+        ...(confirmNewCycle ? { confirm_new_cycle: true } : {}),
+      });
+      manualCaseRequestRef.current = null;
+      setNewCycleConfirmation(null);
+      setNewCycleFeedback(null);
       const createdCase = { ...response.case, customer: clients.find((client) => client.id === customerId)! };
       setCases((items) => [...items, createdCase]);
       field("case_id", String(response.case.id));
       if (!createForm.service.trim()) field("service", query);
     } catch (error) {
-      setCreateFeedback({ tone: "danger", title: "No se pudo crear el caso", detail: error instanceof Error ? error.message : undefined });
+      const info = apiErrorInfo(error);
+      const code = info?.code ?? "";
+      if (info?.status === 409 && code === "new_cycle_confirmation_required") {
+        setNewCycleConfirmation({ operation: "case", requestId: requestIdValue, customerId, query, message: info.message, customerState: info.customerState });
+        if (operation === "confirm") {
+          setNewCycleFeedback({ title: "No se pudo crear el caso", detail: info.message ?? "Vuelve a intentarlo." });
+        } else {
+          setNewCycleFeedback(null);
+        }
+        return;
+      }
+      if (info?.status === 409 && code === "customer_archived") {
+        setNewCycleConfirmation(null);
+        setNewCycleFeedback(null);
+        setCreateFeedback({ tone: "danger", title: "Cliente archivado", detail: info.message ?? ARCHIVED_APPOINTMENT_COPY });
+        return;
+      }
+      if (info?.status === 409 && code === "request_id_reused") {
+        createRequestIdRef.current = null;
+        manualCaseRequestRef.current = null;
+        setNewCycleConfirmation(null);
+        setNewCycleFeedback(null);
+        setCreateFeedback({ tone: "danger", title: "La solicitud ya fue usada con otros datos", detail: info.message ?? "Actualiza los datos e inténtalo nuevamente." });
+        return;
+      }
+      if (operation === "confirm") {
+        setNewCycleFeedback({ title: "No se pudo crear el caso", detail: info?.message ?? "Intenta nuevamente." });
+        return;
+      }
+      setCreateFeedback({ tone: "danger", title: "No se pudo crear el caso", detail: info?.message ?? (error instanceof Error ? error.message : undefined) });
+    }
+  };
+  const createManualCase = async (query: string) => {
+    if (createBusyRef.current) return;
+    const customerId = Number(createForm.customer_id);
+    if (!customerId) {
+      setCreateFeedback({ tone: "danger", title: "Selecciona un cliente antes de crear un caso" });
+      return;
+    }
+    createBusyRef.current = true;
+    setCreateBusy(true);
+    setCreateFeedback(null);
+    setNewCycleFeedback(null);
+    try {
+      const previous = manualCaseRequestRef.current;
+      const pending = previous && previous.query === query && previous.customerId === customerId
+        ? previous
+        : { requestId: newRequestId(), query, customerId };
+      manualCaseRequestRef.current = pending;
+      await submitManualCase(customerId, query, pending.requestId, false, "initial");
     } finally {
+      createBusyRef.current = false;
       setCreateBusy(false);
     }
+  };
+  const confirmNewCycle = async () => {
+    const pending = newCycleConfirmation;
+    if (!pending || createBusyRef.current) return;
+    createBusyRef.current = true;
+    setCreateBusy(true);
+    setNewCycleFeedback(null);
+    try {
+      if (pending.operation === "appointment") {
+        await submitAppointment(pending.payload, pending.requestId, true, "confirm");
+      } else {
+        await submitManualCase(pending.customerId, pending.query, pending.requestId, true, "confirm");
+      }
+    } finally {
+      createBusyRef.current = false;
+      setCreateBusy(false);
+    }
+  };
+  const cancelNewCycleConfirmation = () => {
+    if (createBusyRef.current) return;
+    setNewCycleConfirmation(null);
+    setNewCycleFeedback(null);
   };
   const sortedAppointments = [...appointments].sort((a, b) => a.local_start.localeCompare(b.local_start));
   const visitCounts = appointments.reduce<Record<string, number>>((counts, row) => {
@@ -314,7 +473,11 @@ export function AgendaPage({ data: controlledData, state: controlledState, onRet
   const renderedRows = registerView === "non-active" ? nonActiveRows : selectedRows ?? (containsToday ? [...todayRows, ...upcomingRows] : periodRows);
   const showEmpty = data?.length === 0 || state === "empty" || renderedRows.length === 0;
 
-  const field = (key: keyof typeof createForm, value: string) => setCreateForm((form) => ({ ...form, [key]: value }));
+  const field = (key: keyof typeof createForm, value: string) => {
+    createRequestIdRef.current = null;
+    manualCaseRequestRef.current = null;
+    setCreateForm((form) => ({ ...form, [key]: value }));
+  };
   const headerCount = data ? <Badge tone="success">{appointments.length} {appointments.length === 1 ? "visita" : "visitas"}</Badge> : null;
   return <PageFrame title="Agenda" titleAdornment={headerCount} meta={data ? undefined : "Visitas de la agenda"} subtitle="Organiza las visitas y consulta la disponibilidad." actions={<Button onClick={() => void openCreate()}><Plus />Nueva visita</Button>} state={stateMessage(state, retry)}>
     <OverdueVisitsPanel appointments={overdueRows ?? []} onCloseAppointment={closeOverdue} onBulkClose={bulkCloseOverdue} />
@@ -356,7 +519,7 @@ export function AgendaPage({ data: controlledData, state: controlledState, onRet
       mutating={mutatingId !== null}
       feedback={rescheduleFeedback?.tone === "danger" ? rescheduleFeedback : null}
     /> : null}
-    <Dialog open={createOpen} onClose={() => { if (!createBusy) setCreateOpen(false); }} title="Nueva visita" icon={CalendarPlus} description="Completa los datos para agendar una visita.">
+    <Dialog open={createOpen} onClose={closeCreateDialog} title="Nueva visita" icon={CalendarPlus} description="Completa los datos para agendar una visita.">
       <div className="agenda-create-form">
         <section className="agenda-create-form__section" aria-labelledby="agenda-create-visit-heading">
           <h3 id="agenda-create-visit-heading">Datos de la visita</h3>
@@ -381,10 +544,21 @@ export function AgendaPage({ data: controlledData, state: controlledState, onRet
         </section>
         {createFeedback?.tone === "danger" ? <StateMessage tone="danger" role="alert" title={createFeedback.title} detail={createFeedback.detail} /> : null}
         <div className="agenda-create-form__actions">
-          <Button variant="secondary" disabled={createBusy} onClick={() => { if (!createBusy) setCreateOpen(false); }}>Cancelar</Button>
+          <Button variant="secondary" disabled={createBusy} onClick={closeCreateDialog}>Cancelar</Button>
           <Button disabled={createBusy} onClick={() => void create()}><Icon icon={CalendarPlus} size="sm" />{createBusy ? "Creando…" : "Crear visita"}</Button>
         </div>
       </div>
     </Dialog>
+    <NewCycleConfirmationDialog
+      open={newCycleConfirmation !== null}
+      operation={newCycleConfirmation?.operation ?? "appointment"}
+      serverMessage={newCycleConfirmation?.message}
+      customerName={selectedCustomer?.name ?? null}
+      customerState={newCycleConfirmation?.customerState}
+      busy={createBusy}
+      feedback={newCycleFeedback}
+      onCancel={cancelNewCycleConfirmation}
+      onConfirm={() => void confirmNewCycle()}
+    />
   </PageFrame>;
 }

@@ -208,7 +208,8 @@ export function searchKb({ q, topK, minSim }: { q: string; topK: number; minSim:
 
 import type { ActiveConversationsResponse, ActiveRunsResponse, AdminUser, AdminUserProfileUpdate, AdminUsersResponse, AdvancedDashboardData, AgendaResponse, AppointmentCreateRequest, AppointmentDetail, AppointmentMutationResponse, AssistantAttachment, AssistantCapabilities, AssistantMemoriesResponse, AutomationInstallationResponse, AutomationInstallationsResponse, AutomationRecipesResponse, AutomationRuleResponse, AutomationRulesResponse, CasesResponse, ConversationTemplatesResponse, MetaTemplatesResponse, NotificationOperationResponse, NotificationOperationsResponse, RegisterLocalMetaTemplateResponse, SendTestNotificationRequest, ChatbotMetrics, ChatbotSignalConversations, Conversation, ConversationsResponse, ConversationState, ConversationThread, Customer, Message, NotificationsResponse, PanelNotification, PanelSessionsResponse, InternalChatResponse, InternalChatMessage, InternalChatThread, InternalChatThreadSummary, InternalChatThreadsResponse, AssistantEvent, Role, Rule, ClientNoteMutationResponse, ClientStateMutationResponse, CustomerState, DashboardDrilldownRow, DashboardTrendBucket, DashboardToday, Kpis, BulkAppointmentCloseResponse, AppointmentClosureOutcome, OverdueAppointmentsResponse, TechnicianAgendaResponse, TechnicianAppointmentDetail, TechnicianVisitState, ProjectsResponse, ProjectDetailResponse, ProjectCreateRequest, ProjectCreateResponse, ProjectAgentsResponse, MemoryRelation, MemoryRelationKind, Case, ManualCaseRequest, TechniciansResponse, TechnicianScheduleEntry, TechnicianScheduleResponse, SelfPasswordChange, SelfProfile, SelfProfileUpdate, SelfProfileUpdateResponse, SkillsCatalogResponse, ThreadToolPolicy, ThreadResources, ThreadResourcesSelection, StopThreadRunResponse } from './types';
 export interface ConversationFilters { state?: ConversationState; responsible_id?: number; q?: string; exclude_closed?: boolean; emergency?: boolean; has_case?: boolean; limit?: number; offset?: number; }
-const requestId = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+/** Opaque idempotency key for panel mutations; exported so callers can reuse it across retries. */
+export const requestId = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
 const command = <T>(path: string, body: unknown) => postJson<T>(path, body);
 export function listConversations(filters: ConversationFilters = {}) {
   const params = new URLSearchParams();
@@ -313,7 +314,7 @@ export function rescheduleAppointment(id: number, body: { local_date: string; lo
 export function retryCalendarSync(id: number) {
   return postJson<{ ok: boolean; calendar: { status: string; error: string | null } }>(`/panel/api/appointments/${id}/calendar/sync`);
 }
-export const createAppointment = (body: AppointmentCreateRequest) => postJson<AppointmentMutationResponse>('/panel/api/appointments', body);
+export const createAppointment = (body: AppointmentCreateRequest) => postJson<AppointmentMutationResponse>('/panel/api/appointments', { ...body, request_id: body.request_id?.trim() || requestId() });
 export function fetchClients({ includeArchived = false, onlyArchived = false, query = '', consent, sort }: { includeArchived?: boolean; onlyArchived?: boolean; query?: string; consent?: boolean; sort?: 'created_desc' | 'created_asc' } = {}) {
   const params = new URLSearchParams();
   if (query) params.set('q', query);
@@ -331,9 +332,9 @@ export const archiveCustomer = (id: number) => postJson<CustomerMutationResponse
 export const unarchiveCustomer = (id: number) => postJson<CustomerMutationResponse>(`/panel/api/clients/${id}/unarchive`);
 export const getClientFicha = (id: number, includeArchivedCases = false) => apiFetch<ClientFichaResponse>(`/panel/api/clients/${id}${includeArchivedCases ? '?include_archived_cases=true' : ''}`);
 export const previewClientMerge = (id: number, otherId: number) => apiFetch<ClientMergePreview>(`/panel/api/clients/${id}/merge-preview?with=${otherId}`);
-export const mergeClient = (id: number, otherId: number) => postJson<ClientMergeResponse>(`/panel/api/clients/${id}/merge`, { other_id: otherId });
+export const mergeClient = (id: number, otherId: number, options?: { confirm_new_cycle?: boolean }) => postJson<ClientMergeResponse>(`/panel/api/clients/${id}/merge`, { other_id: otherId, ...(options ? { confirm_new_cycle: Boolean(options.confirm_new_cycle) } : {}) });
 export const fetchCases = () => apiFetch<CasesResponse>('/panel/api/cases');
-export const createCase = (body: ManualCaseRequest) => postJson<{ ok: true; case: Case }>('/panel/api/cases', body);
+export const createCase = (body: ManualCaseRequest) => postJson<{ ok: true; case: Case }>('/panel/api/cases', { ...body, request_id: body.request_id?.trim() || requestId() });
 export const updateCaseAmount = (id: number, amount: number | null) => postJson<{ ok: true; case: Case }>(`/panel/api/cases/${id}/update`, { amount });
 export const archiveCase = (id: number) => postJson<{ ok: true; case: Case }>(`/panel/api/cases/${id}/archive`);
 export const unarchiveCase = (id: number) => postJson<{ ok: true; case: Case }>(`/panel/api/cases/${id}/unarchive`);

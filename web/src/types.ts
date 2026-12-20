@@ -311,6 +311,14 @@ export interface AssistantPlan { tool?: string | null; arguments?: Record<string
 export type ProjectDecisionOption = 'selected_slug' | 'create_distinct' | 'create_anyway';
 export interface ProjectDecisionCandidate { slug: string; name: string; similarity: number; }
 export interface ProjectDecisionEnvelope { operation?: 'create' | 'find'; options?: ProjectDecisionOption[]; candidates?: ProjectDecisionCandidate[]; }
+export interface AssistantApprovalEffects {
+  entity?: 'case' | 'customer' | string;
+  operation?: 'create' | 'merge' | string;
+  new_cycle?: boolean;
+  /** Server-authored explanation of the new cycle; never derived from plan arguments. */
+  new_cycle_message?: string | null;
+  [key: string]: unknown;
+}
 export interface AssistantApproval {
   token?: string;
   token_sha256?: string;
@@ -323,6 +331,8 @@ export interface AssistantApproval {
   project_sha256?: string;
   /** The answer a project approval needs before it can be consumed; absent when it needs none. */
   project_decision?: ProjectDecisionEnvelope | null;
+  /** Server-computed consequences covered by this single approval (F2 S14). */
+  effects?: AssistantApprovalEffects | null;
 }
 export interface AssistantEvidence { tool?: string | null; status: string; detail?: string; }
 export type AssistantEventType = 'plan' | 'approval' | 'tool' | 'evidence' | 'status' | 'response' | 'error' | 'timeout' | 'handoff';
@@ -584,7 +594,7 @@ export interface CasesResponse {
   users: UserRef[];
 }
 
-export interface ManualCaseRequest { customer_id: number; service: string; summary?: string; }
+export interface ManualCaseRequest { customer_id: number; service: string; summary?: string; request_id?: string; confirm_new_cycle?: boolean; }
 
 export type DocFormat = 'pdf' | 'md' | 'csv' | 'docx' | 'xlsx';
 export type KbVisibility = 'customer' | 'internal';
@@ -912,6 +922,8 @@ export interface AppointmentCreateRequest {
   local_time: string;
   timezone: string;
   duration_minutes: number;
+  request_id?: string;
+  confirm_new_cycle?: boolean;
 }
 
 export interface AppointmentMutationResponse {

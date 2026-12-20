@@ -5,7 +5,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { AgendaPage } from './AgendaPage';
 import type { AgendaAppointment } from '../../types';
-import { cancelAppointment, closeAppointment, createAppointment, createCase, fetchCases, fetchClients, fetchTechnicians, getTechnicianSchedule, listAppointments, listOverdueAppointments, rescheduleAppointment, retryCalendarSync } from '../../api';
+import { ApiError, cancelAppointment, closeAppointment, createAppointment, createCase, fetchCases, fetchClients, fetchTechnicians, getTechnicianSchedule, listAppointments, listOverdueAppointments, rescheduleAppointment, retryCalendarSync } from '../../api';
 import { appointmentStatusLabel, appointmentSyncLabel } from '../shared/toneMaps';
 import { ToastProvider } from '../primitives/Toast';
 import type { ReactElement } from 'react';
@@ -13,7 +13,8 @@ import type { ReactElement } from 'react';
 /** Every action result is reported as a toast, so these renders need the provider. */
 const renderAgenda = (ui: ReactElement) => render(<ToastProvider>{ui}</ToastProvider>);
 
-vi.mock('../../api', () => ({
+vi.mock('../../api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api')>(),
   listAppointments: vi.fn(),
   listOverdueAppointments: vi.fn(),
   bulkCloseAppointments: vi.fn(),
@@ -61,6 +62,28 @@ async function selectCustomer(user: ReturnType<typeof userEvent.setup>, query = 
   const input = screen.getByRole('combobox', { name: 'Cliente' });
   await user.type(input, query);
   await user.click(await screen.findByRole('option', { name: /Camila Soto/ }));
+}
+
+function mockCreateOptions() {
+  vi.mocked(fetchClients).mockResolvedValue({ clients: [{ id: 10, name: 'Camila Soto', address: 'Calle Uno 2', comuna: 'Macul' }] as never });
+  vi.mocked(fetchCases).mockResolvedValue({ cases: [{ id: 20, service: 'Mantención', customer: { id: 10, name: 'Camila Soto' } }] as never, users: [] });
+  vi.mocked(fetchTechnicians).mockResolvedValue({ technicians: [{ id: 30, username: 'Luis' }] });
+}
+
+async function openCreateDialog(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole('button', { name: 'Nueva visita' }));
+  await waitFor(() => expect(screen.getByRole('dialog', { name: 'Nueva visita' })).toBeInTheDocument());
+}
+
+async function fillVisitForm(user: ReturnType<typeof userEvent.setup>) {
+  await selectCustomer(user);
+  await user.type(screen.getByLabelText('Caso vinculado'), 'Mantención');
+  await user.click(await screen.findByRole('option', { name: 'Mantención (#20)' }));
+  await user.selectOptions(screen.getByLabelText('Técnico'), '30');
+  await user.clear(screen.getByLabelText('Fecha'));
+  await user.type(screen.getByLabelText('Fecha'), '2026-09-05');
+  await user.clear(screen.getByLabelText('Hora'));
+  await user.type(screen.getByLabelText('Hora'), '10:00');
 }
 
 describe('AgendaPage', () => {
@@ -635,6 +658,168 @@ describe('AgendaPage', () => {
     await waitFor(() => expect(listAppointments).toHaveBeenCalled());
   }, 15000);
 
+  it('confirms a new cycle for a closed client before creating a visit and resends the exact payload with the same request_id', async () => {
+    const user = userEvent.setup({ delay: null });
+    mockCreateOptions();
+    vi.mocked(createAppointment)
+      .mockRejectedValueOnce(new ApiError(409, 'conflict', { code: 'new_cycle_confirmation_required', message: 'El cliente está finalizado. Para agendar se iniciará un nuevo ciclo de atención. ¿Desea continuar?', customer_state: 'finalizado' }))
+      .mockResolvedValueOnce({ ok: true, appointment: {} as never });
+    renderAgenda(<AgendaPage data={[]} state="empty" timezone="America/Santiago" />);
+    await openCreateDialog(user);
+    await fillVisitForm(user);
+    await user.click(screen.getByRole('button', { name: 'Crear visita' }));
+
+    const confirmation = await screen.findByRole('dialog', { name: 'Iniciar nuevo ciclo de atención' });
+    expect(confirmation).toHaveTextContent('El cliente está finalizado. Para agendar se iniciará un nuevo ciclo de atención. ¿Desea continuar?');
+    expect(within(confirmation).getByRole('button', { name: 'Cancelar' })).toBeInTheDocument();
+    const firstPayload = vi.mocked(createAppointment).mock.calls[0][0];
+    expect(firstPayload.request_id).toEqual(expect.any(String));
+    expect(firstPayload.confirm_new_cycle).toBeUndefined();
+
+    await user.click(within(confirmation).getByRole('button', { name: 'Iniciar nuevo ciclo y agendar' }));
+    await waitFor(() => expect(createAppointment).toHaveBeenCalledTimes(2));
+    const secondPayload = vi.mocked(createAppointment).mock.calls[1][0];
+    expect(secondPayload).toEqual({ ...firstPayload, confirm_new_cycle: true });
+    expect(secondPayload.request_id).toBe(firstPayload.request_id);
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Nueva visita' })).not.toBeInTheDocument());
+  });
+
+  it('keeps create form values and request_id when cancelling the new-cycle confirmation, rotating it after edits', async () => {
+    const user = userEvent.setup({ delay: null });
+    mockCreateOptions();
+    const conflict = new ApiError(409, 'conflict', { code: 'new_cycle_confirmation_required', message: 'Nuevo ciclo requerido' });
+    vi.mocked(createAppointment)
+      .mockRejectedValueOnce(conflict)
+      .mockRejectedValueOnce(conflict)
+      .mockResolvedValueOnce({ ok: true, appointment: {} as never });
+    renderAgenda(<AgendaPage data={[]} state="empty" timezone="America/Santiago" />);
+    await openCreateDialog(user);
+    await fillVisitForm(user);
+    await user.click(screen.getByRole('button', { name: 'Crear visita' }));
+    const confirmation = await screen.findByRole('dialog', { name: 'Iniciar nuevo ciclo de atención' });
+    await user.click(within(confirmation).getByRole('button', { name: 'Cancelar' }));
+
+    expect(screen.queryByRole('dialog', { name: 'Iniciar nuevo ciclo de atención' })).not.toBeInTheDocument();
+    const createDialog = screen.getByRole('dialog', { name: 'Nueva visita' });
+    expect(within(createDialog).getByLabelText('Servicio')).toHaveValue('Mantención');
+    expect(within(createDialog).getByLabelText('Hora')).toHaveValue('10:00');
+    expect(within(createDialog).getByRole('combobox', { name: 'Caso vinculado' })).toHaveValue('Mantención (#20)');
+    expect(createAppointment).toHaveBeenCalledTimes(1);
+
+    await user.click(within(createDialog).getByRole('button', { name: 'Crear visita' }));
+    const secondConfirmation = await screen.findByRole('dialog', { name: 'Iniciar nuevo ciclo de atención' });
+    const firstId = (vi.mocked(createAppointment).mock.calls[0][0] as { request_id: string }).request_id;
+    const secondId = (vi.mocked(createAppointment).mock.calls[1][0] as { request_id: string }).request_id;
+    expect(secondId).toBe(firstId);
+    await user.click(within(secondConfirmation).getByRole('button', { name: 'Cancelar' }));
+
+    await user.clear(within(createDialog).getByLabelText('Servicio'));
+    await user.type(within(createDialog).getByLabelText('Servicio'), 'Instalación');
+    await user.click(within(createDialog).getByRole('button', { name: 'Crear visita' }));
+    await waitFor(() => expect(createAppointment).toHaveBeenCalledTimes(3));
+    const thirdPayload = vi.mocked(createAppointment).mock.calls[2][0] as { request_id: string; service: string };
+    expect(thirdPayload.service).toBe('Instalación');
+    expect(thirdPayload.request_id).not.toBe(firstId);
+  });
+
+  it('blocks an archived customer with explicit unarchive guidance and never offers new-cycle confirmation', async () => {
+    const user = userEvent.setup({ delay: null });
+    mockCreateOptions();
+    vi.mocked(createAppointment).mockRejectedValueOnce(new ApiError(409, 'archived', { code: 'customer_archived', message: 'El cliente está archivado. Desarchívalo explícitamente antes de agendar.' }));
+    renderAgenda(<AgendaPage data={[]} state="empty" timezone="America/Santiago" />);
+    await openCreateDialog(user);
+    await fillVisitForm(user);
+    await user.click(screen.getByRole('button', { name: 'Crear visita' }));
+
+    const alert = await within(screen.getByRole('dialog', { name: 'Nueva visita' })).findByRole('alert');
+    expect(alert).toHaveTextContent(/desarch/i);
+    expect(alert).toHaveTextContent('Desarchívalo explícitamente');
+    expect(screen.queryByRole('dialog', { name: 'Iniciar nuevo ciclo de atención' })).not.toBeInTheDocument();
+  });
+
+  it('confirms a new cycle for a closed client before creating a manual case from the combobox', async () => {
+    const user = userEvent.setup();
+    vi.mocked(fetchClients).mockResolvedValue({ clients: [{ id: 10, name: 'Camila Soto' }] as never });
+    vi.mocked(fetchCases).mockResolvedValue({ cases: [] as never, users: [] });
+    vi.mocked(fetchTechnicians).mockResolvedValue({ technicians: [] });
+    vi.mocked(createCase)
+      .mockRejectedValueOnce(new ApiError(409, 'conflict', { code: 'new_cycle_confirmation_required', message: 'El cliente está en postventa y crear el caso iniciará un nuevo ciclo.', customer_state: 'postventa' }))
+      .mockResolvedValueOnce({ ok: true, case: { id: 21, service: 'Instalación', customer_id: 10 } as never });
+    renderAgenda(<AgendaPage data={[]} state="empty" />);
+    await openCreateDialog(user);
+    await selectCustomer(user);
+    const caseInput = screen.getByRole('combobox', { name: 'Caso vinculado' });
+    await user.type(caseInput, 'Instalación');
+    await user.click(screen.getByRole('option', { name: 'Crear «Instalación»' }));
+
+    const confirmation = await screen.findByRole('dialog', { name: 'Iniciar nuevo ciclo de atención' });
+    expect(confirmation).toHaveTextContent('El cliente está en postventa y crear el caso iniciará un nuevo ciclo.');
+    const firstCall = vi.mocked(createCase).mock.calls[0][0];
+    expect(firstCall).toEqual(expect.objectContaining({ customer_id: 10, service: 'Instalación', request_id: expect.any(String) }));
+    expect(firstCall.confirm_new_cycle).toBeUndefined();
+    await user.click(within(confirmation).getByRole('button', { name: 'Iniciar nuevo ciclo y crear caso' }));
+    await waitFor(() => expect(createCase).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(createCase).mock.calls[1][0]).toEqual({ ...firstCall, confirm_new_cycle: true });
+    await waitFor(() => expect(caseInput).toHaveValue('Instalación (#21)'));
+    expect(screen.getByLabelText('Servicio')).toHaveValue('Instalación');
+  });
+
+  it('preserves the typed manual-case query on cancel, reuses its request_id and rotates it when the query changes', async () => {
+    const user = userEvent.setup();
+    vi.mocked(fetchClients).mockResolvedValue({ clients: [{ id: 10, name: 'Camila Soto' }] as never });
+    vi.mocked(fetchCases).mockResolvedValue({ cases: [] as never, users: [] });
+    vi.mocked(fetchTechnicians).mockResolvedValue({ technicians: [] });
+    const conflict = new ApiError(409, 'conflict', { code: 'new_cycle_confirmation_required', message: 'Nuevo ciclo requerido' });
+    vi.mocked(createCase)
+      .mockRejectedValueOnce(conflict)
+      .mockRejectedValueOnce(conflict)
+      .mockResolvedValueOnce({ ok: true, case: { id: 22, service: 'Fuga', customer_id: 10 } as never });
+    renderAgenda(<AgendaPage data={[]} state="empty" />);
+    await openCreateDialog(user);
+    await selectCustomer(user);
+    const caseInput = screen.getByRole('combobox', { name: 'Caso vinculado' });
+    await user.type(caseInput, 'Instalación');
+    await user.click(screen.getByRole('option', { name: 'Crear «Instalación»' }));
+    const confirmation = await screen.findByRole('dialog', { name: 'Iniciar nuevo ciclo de atención' });
+    await user.click(within(confirmation).getByRole('button', { name: 'Cancelar' }));
+
+    expect(screen.queryByRole('dialog', { name: 'Iniciar nuevo ciclo de atención' })).not.toBeInTheDocument();
+    expect(caseInput).toHaveValue('Instalación');
+    expect(createCase).toHaveBeenCalledTimes(1);
+
+    await user.click(caseInput);
+    await user.click(screen.getByRole('option', { name: 'Crear «Instalación»' }));
+    const secondConfirmation = await screen.findByRole('dialog', { name: 'Iniciar nuevo ciclo de atención' });
+    const firstId = vi.mocked(createCase).mock.calls[0][0].request_id;
+    expect(vi.mocked(createCase).mock.calls[1][0].request_id).toBe(firstId);
+    await user.click(within(secondConfirmation).getByRole('button', { name: 'Cancelar' }));
+
+    await user.clear(caseInput);
+    await user.type(caseInput, 'Fuga');
+    await user.click(screen.getByRole('option', { name: 'Crear «Fuga»' }));
+    await waitFor(() => expect(createCase).toHaveBeenCalledTimes(3));
+    const third = vi.mocked(createCase).mock.calls[2][0];
+    expect(third).toEqual(expect.objectContaining({ customer_id: 10, service: 'Fuga', request_id: expect.any(String) }));
+    expect(third.request_id).not.toBe(firstId);
+  });
+
+  it('blocks an archived customer when creating a manual case from the combobox', async () => {
+    const user = userEvent.setup();
+    vi.mocked(fetchClients).mockResolvedValue({ clients: [{ id: 10, name: 'Camila Soto' }] as never });
+    vi.mocked(fetchCases).mockResolvedValue({ cases: [] as never, users: [] });
+    vi.mocked(fetchTechnicians).mockResolvedValue({ technicians: [] });
+    vi.mocked(createCase).mockRejectedValueOnce(new ApiError(409, 'archived', { code: 'customer_archived', message: 'Cliente archivado: primero desarchívalo desde su ficha.' }));
+    renderAgenda(<AgendaPage data={[]} state="empty" />);
+    await openCreateDialog(user);
+    await selectCustomer(user);
+    await user.type(screen.getByRole('combobox', { name: 'Caso vinculado' }), 'Instalación');
+    await user.click(screen.getByRole('option', { name: 'Crear «Instalación»' }));
+
+    const alert = await within(screen.getByRole('dialog', { name: 'Nueva visita' })).findByRole('alert');
+    expect(alert).toHaveTextContent(/desarch/i);
+    expect(screen.queryByRole('dialog', { name: 'Iniciar nuevo ciclo de atención' })).not.toBeInTheDocument();
+  });
+
   it('searches clients by email and phone and filters cases to the selected client', async () => {
     const user = userEvent.setup();
     vi.mocked(fetchClients).mockResolvedValue({ clients: [
@@ -740,7 +925,7 @@ describe('AgendaPage', () => {
     expect(screen.getByRole('option', { name: 'Crear «Instalación»' })).toBeInTheDocument();
     await user.click(screen.getByRole('option', { name: 'Crear «Instalación»' }));
 
-    expect(createCase).toHaveBeenCalledWith({ customer_id: 10, service: 'Instalación' });
+    expect(createCase).toHaveBeenCalledWith(expect.objectContaining({ customer_id: 10, service: 'Instalación', request_id: expect.any(String) }));
     await waitFor(() => expect(caseInput).toHaveValue('Instalación (#21)'));
     expect(screen.getByLabelText('Servicio')).toHaveValue('Instalación');
     await user.selectOptions(screen.getByLabelText('Técnico'), '30');
