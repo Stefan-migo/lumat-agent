@@ -1,6 +1,7 @@
 """Authenticated operational notification status and recovery actions."""
 
 from datetime import datetime, timezone
+from typing import Any
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -14,8 +15,8 @@ from app.panel.api.serializers import to_notification_dict, to_notification_pref
 from app.panel.deps import get_db
 from app.config import get_settings
 from app.services.audit import record_audit
+from app.services import settings as settings_service
 from app.services.notifications import NOTIFICATION_EVENTS, create_operation, list_panel_notifications, mark_all_notifications_read, mark_notification_read, process_operation
-from app.services.recipes import normalize_recipient_list
 
 router = APIRouter(tags=["panel-api-notifications"])
 
@@ -39,6 +40,10 @@ class TestNotificationBody(BaseModel):
     channel: str
     recipient: str
     message: str
+
+
+class TestAuthorizedRecipientsBody(BaseModel):
+    recipients: list[Any]
 
 
 @router.get("/notification-operations")
@@ -132,6 +137,35 @@ def delete_push_subscription(endpoint: str, session: Session = Depends(get_db), 
     return {"ok": True}
 
 
+@router.get("/notification-operations/authorized-recipients")
+def list_authorized_test_recipients(
+    session: Session = Depends(get_db),
+    current: User = Depends(require_admin_json),
+) -> dict:
+    return {"recipients": settings_service.get_test_authorized_recipients(session)}
+
+
+@router.put("/notification-operations/authorized-recipients")
+def save_authorized_test_recipients(
+    body: TestAuthorizedRecipientsBody,
+    session: Session = Depends(get_db),
+    current: User = Depends(require_admin_json),
+) -> dict:
+    try:
+        recipients = settings_service.validate_test_authorized_recipients(body.recipients)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    settings_service.set_setting(
+        session,
+        settings_service.TEST_AUTHORIZED_RECIPIENTS_KEY,
+        recipients,
+        updated_by=current.id,
+        actor=current.username,
+    )
+    session.commit()
+    return {"recipients": recipients}
+
+
 @router.post("/notification-operations/test")
 def send_test_notification(
     body: TestNotificationBody,
@@ -141,7 +175,7 @@ def send_test_notification(
     if body.channel not in {"whatsapp", "email"}:
         raise HTTPException(status_code=422, detail="invalid channel")
     try:
-        recipient = normalize_recipient_list(body.channel, [body.recipient])[0]
+        recipient = settings_service.normalize_test_recipient(body.channel, body.recipient)
     except ValueError:
         raise HTTPException(status_code=422, detail="invalid recipient")
     message = body.message.strip()
@@ -150,6 +184,17 @@ def send_test_notification(
             status_code=422,
             detail="message must be between 1 and 1000 characters",
         )
+    authorized = settings_service.get_test_authorized_recipients(session)
+    if not authorized:
+        raise HTTPException(
+            status_code=422,
+            detail="no authorized test recipients configured",
+        )
+    if not any(
+        entry["channel"] == body.channel and entry["recipient"] == recipient
+        for entry in authorized
+    ):
+        raise HTTPException(status_code=422, detail="recipient is not authorized")
     now = datetime.now(timezone.utc)
     operation = create_operation(
         session,

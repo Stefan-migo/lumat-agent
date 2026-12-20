@@ -496,6 +496,12 @@ DEFAULT_SMTP_FROM: str = "notificaciones@lumat.cl"
 DEFAULT_SMTP_USER: str = ""
 DEFAULT_SMTP_TLS: str = "none"
 
+# F2 S19: dedicated allowlist of recipients an admin may use for test sends.
+# Stored in the settings KV as a list of `{name, channel, recipient}` objects.
+# An empty list is valid configuration and blocks every test send.
+TEST_AUTHORIZED_RECIPIENTS_KEY = "notify.test_authorized_recipients"
+TEST_AUTHORIZED_RECIPIENT_CHANNELS: tuple[str, ...] = ("whatsapp", "email")
+
 # SS-3: USD per million tokens. Sources/effective date are retained in the
 # default so a pricing change is auditable without a second configuration table.
 DEFAULT_LLM_RATES = {
@@ -627,6 +633,7 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     # | "ssl". Both stay out of ASSISTANT_WRITABLE_SETTINGS (credentials).
     "notify.smtp_user": DEFAULT_SMTP_USER,
     "notify.smtp_tls": DEFAULT_SMTP_TLS,
+    TEST_AUTHORIZED_RECIPIENTS_KEY: [],
     # SS-5: tone style used by the chat nodes.
     "tone.style": DEFAULT_TONE_STYLE,
     "capture.preventive_keywords": [
@@ -1777,6 +1784,70 @@ def validate_assistant_setting(
         fields = get_conduct(session)["orden"] if session is not None else _capture_field_order()
         return validate_capture_questions(value, fields)
     return value
+
+
+def normalize_test_recipient(channel: str, recipient: Any) -> str:
+    """Normalize one test-send recipient with the recipe channel rules (F2 S19)."""
+    from app.services.recipes import normalize_recipient_list
+
+    return normalize_recipient_list(channel, [recipient])[0]
+
+
+def validate_test_authorized_recipients(value: Any) -> list[dict[str, str]]:
+    """Validate/normalize the dedicated test-send allowlist (F2 S19).
+
+    The list may be empty: saving it clears the allowlist, and
+    `send_test_notification` then blocks sends until an entry is configured.
+    Duplicate normalized `(channel, recipient)` pairs are rejected so one
+    person cannot appear twice under different formatting.
+    """
+    if not isinstance(value, list):
+        raise ValueError("test authorized recipients must be a list")
+    normalized: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for index, entry in enumerate(value):
+        if not isinstance(entry, dict):
+            raise ValueError(f"test authorized recipients[{index}] must be an object")
+        if set(entry) != {"name", "channel", "recipient"}:
+            raise ValueError(
+                f"test authorized recipients[{index}] must have exactly name, channel and recipient"
+            )
+        name = entry["name"]
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"test authorized recipients[{index}].name must be a non-empty string"
+            )
+        channel = entry["channel"]
+        if channel not in TEST_AUTHORIZED_RECIPIENT_CHANNELS:
+            raise ValueError(
+                f"test authorized recipients[{index}].channel must be one of "
+                f"{list(TEST_AUTHORIZED_RECIPIENT_CHANNELS)}"
+            )
+        try:
+            recipient = normalize_test_recipient(channel, entry["recipient"])
+        except ValueError as error:
+            raise ValueError(
+                f"test authorized recipients[{index}].recipient is invalid for {channel}: {error}"
+            ) from error
+        key = (channel, recipient)
+        if key in seen:
+            raise ValueError(
+                f"test authorized recipients has a duplicate: {channel} {recipient}"
+            )
+        seen.add(key)
+        normalized.append(
+            {"name": name.strip(), "channel": channel, "recipient": recipient}
+        )
+    return normalized
+
+
+def get_test_authorized_recipients(session: Session) -> list[dict[str, str]]:
+    """Return the stored allowlist; malformed data fails closed to `[]`."""
+    stored = get_setting(session, TEST_AUTHORIZED_RECIPIENTS_KEY, default=[])
+    try:
+        return validate_test_authorized_recipients(stored)
+    except ValueError:
+        return []
 
 
 def validate_hours_schedule(schedule: Any) -> None:

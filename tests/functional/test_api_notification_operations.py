@@ -1,7 +1,31 @@
 from datetime import datetime, timezone
 
 from app.db import SessionLocal
-from app.models import AuditLog, NotificationAttempt, NotificationOperation
+from app.models import AuditLog, NotificationAttempt, NotificationOperation, Settings
+
+AUTHORIZED_RECIPIENTS_URL = "/panel/api/notification-operations/authorized-recipients"
+TEST_SEND_URL = "/panel/api/notification-operations/test"
+
+
+def _authorize(client, *entries: dict) -> None:
+    response = client.put(AUTHORIZED_RECIPIENTS_URL, json={"recipients": list(entries)})
+    assert response.status_code == 200, response.text
+
+
+def _notification_side_effects() -> tuple[int, int, int]:
+    with SessionLocal() as session:
+        operations = session.query(NotificationOperation).count()
+        attempts = session.query(NotificationAttempt).count()
+        audits = session.query(AuditLog).filter(
+            AuditLog.action.in_(
+                [
+                    "notification.test_send_requested",
+                    "notification.operation_sent",
+                    "notification.attempt_failed",
+                ]
+            )
+        ).count()
+    return operations, attempts, audits
 
 
 def _login(client, make_user, username, password, role):
@@ -165,6 +189,7 @@ def test_test_send_requires_admin_and_admin_gets_200(client, make_user, monkeypa
         client.post("/panel/api/logout")
 
     _login(client, make_user, "test-send-admin", "test-send-admin-pass", "admin")
+    _authorize(client, {"name": "Prueba", "channel": "whatsapp", "recipient": "+56911112222"})
     response = client.post(url, json=body)
     assert response.status_code == 200, response.text
     payload = response.json()
@@ -184,6 +209,7 @@ def test_test_send_whatsapp_happy_path_persists_operation_attempt_and_audits(cli
 
     monkeypatch.setattr(notifications, "send_whatsapp", fake_send_whatsapp)
     _login(client, make_user, "test-send-wa-admin", "test-send-wa-pass", "admin")
+    _authorize(client, {"name": "Guardia", "channel": "whatsapp", "recipient": "+56 9 1234 5678"})
 
     response = client.post(
         "/panel/api/notification-operations/test",
@@ -249,6 +275,7 @@ def test_test_send_email_happy_path_uses_fixed_subject(client, make_user, monkey
 
     monkeypatch.setattr(notify, "send_email", fake_send_email)
     _login(client, make_user, "test-send-email-admin", "test-send-email-pass", "admin")
+    _authorize(client, {"name": "Operaciones", "channel": "email", "recipient": "Ops@Example.COM"})
 
     response = client.post(
         "/panel/api/notification-operations/test",
@@ -289,6 +316,7 @@ def test_test_send_provider_failure_returns_200_honest_state_and_is_retryable(cl
 
     monkeypatch.setattr(notifications, "send_whatsapp", failing_send)
     _login(client, make_user, "test-send-fail-admin", "test-send-fail-pass", "admin")
+    _authorize(client, {"name": "Guardia", "channel": "whatsapp", "recipient": "+56911112222"})
 
     response = client.post(
         "/panel/api/notification-operations/test",
@@ -498,3 +526,179 @@ def test_notification_action_is_retry_only_for_retryable_and_failed(client, make
     assert actions["sent"] is None
     assert actions["pending"] is None
     assert actions["cancelled"] is None
+
+
+def test_authorized_recipients_endpoints_are_admin_only_normalized_and_audited(client, make_user):
+    payload = {
+        "recipients": [
+            {"name": "  Guardia  ", "channel": "whatsapp", "recipient": " +56 9 1234 5678 "},
+            {"name": "Operaciones", "channel": "email", "recipient": " Ops@Example.COM "},
+        ]
+    }
+    expected = [
+        {"name": "Guardia", "channel": "whatsapp", "recipient": "+56912345678"},
+        {"name": "Operaciones", "channel": "email", "recipient": "ops@example.com"},
+    ]
+    assert client.get(AUTHORIZED_RECIPIENTS_URL).status_code == 401
+    assert client.put(AUTHORIZED_RECIPIENTS_URL, json=payload).status_code == 401
+
+    for role in ("operador", "tecnico"):
+        username = f"authorized-{role}"
+        password = f"authorized-{role}-pass"
+        make_user(username, password, role=role)
+        assert client.post("/panel/api/login", json={"username": username, "password": password}).status_code == 200
+        assert client.get(AUTHORIZED_RECIPIENTS_URL).status_code == 403
+        assert client.put(AUTHORIZED_RECIPIENTS_URL, json=payload).status_code == 403
+        client.post("/panel/api/logout")
+
+    with SessionLocal() as session:
+        assert session.query(Settings).filter_by(key="notify.test_authorized_recipients").count() == 0
+
+    _login(client, make_user, "authorized-admin", "authorized-admin-pass", "admin")
+    assert client.get(AUTHORIZED_RECIPIENTS_URL).json() == {"recipients": []}
+
+    saved = client.put(AUTHORIZED_RECIPIENTS_URL, json=payload)
+    assert saved.status_code == 200, saved.text
+    assert saved.json() == {"recipients": expected}
+    assert client.get(AUTHORIZED_RECIPIENTS_URL).json() == {"recipients": expected}
+
+    with SessionLocal() as session:
+        row = session.get(Settings, "notify.test_authorized_recipients")
+        assert row is not None and row.value == expected
+        audits = session.query(AuditLog).filter_by(
+            action="settings.change",
+            entity="settings",
+            entity_id="notify.test_authorized_recipients",
+        ).all()
+        assert len(audits) == 1
+        assert audits[0].actor == "authorized-admin"
+        assert audits[0].after == {"value": expected}
+
+
+def test_authorized_recipients_config_rejects_invalid_and_duplicate_without_saving(client, make_user):
+    _login(client, make_user, "authorized-invalid-admin", "authorized-invalid-pass", "admin")
+    baseline = [{"name": "Guardia", "channel": "whatsapp", "recipient": "+56912345678"}]
+    _authorize(client, *baseline)
+
+    invalid_payloads = [
+        {"recipients": "not-a-list"},
+        {"recipients": ["not-an-object"]},
+        {"recipients": [{"channel": "whatsapp", "recipient": "+56912345678"}]},
+        {"recipients": [{"name": "A", "channel": "whatsapp"}]},
+        {"recipients": [{"name": "A", "channel": "whatsapp", "recipient": "+56912345678", "extra": 1}]},
+        {"recipients": [{"name": "   ", "channel": "whatsapp", "recipient": "+56912345678"}]},
+        {"recipients": [{"name": "A", "channel": "sms", "recipient": "+56912345678"}]},
+        {"recipients": [{"name": "A", "channel": "whatsapp", "recipient": "abc"}]},
+        {"recipients": [{"name": "A", "channel": "email", "recipient": "not-an-email"}]},
+        {
+            "recipients": [
+                {"name": "A", "channel": "whatsapp", "recipient": "+56912345678"},
+                {"name": "B", "channel": "whatsapp", "recipient": "+56 9 1234 5678"},
+            ]
+        },
+        {
+            "recipients": [
+                {"name": "A", "channel": "email", "recipient": "ops@example.com"},
+                {"name": "B", "channel": "email", "recipient": " OPS@Example.COM "},
+            ]
+        },
+    ]
+    for payload in invalid_payloads:
+        response = client.put(AUTHORIZED_RECIPIENTS_URL, json=payload)
+        assert response.status_code == 422, (payload, response.text)
+
+    assert client.get(AUTHORIZED_RECIPIENTS_URL).json() == {"recipients": baseline}
+    with SessionLocal() as session:
+        row = session.get(Settings, "notify.test_authorized_recipients")
+        assert row is not None and row.value == baseline
+        audits = session.query(AuditLog).filter_by(
+            action="settings.change",
+            entity="settings",
+            entity_id="notify.test_authorized_recipients",
+        ).all()
+        assert len(audits) == 1
+
+
+def test_test_send_blocks_when_authorized_list_is_empty(client, make_user, monkeypatch):
+    from app.services import notifications, notify
+
+    calls = []
+    monkeypatch.setattr(notifications, "send_whatsapp", lambda *args: calls.append(args))
+    monkeypatch.setattr(notify, "send_email", lambda *args, **kwargs: calls.append(args))
+    _login(client, make_user, "empty-list-admin", "empty-list-pass", "admin")
+
+    for channel, recipient in (("whatsapp", "+56911112222"), ("email", "ops@example.com")):
+        response = client.post(
+            TEST_SEND_URL,
+            json={"channel": channel, "recipient": recipient, "message": "Hola"},
+        )
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"] == "no authorized test recipients configured"
+
+    saved_empty = client.put(AUTHORIZED_RECIPIENTS_URL, json={"recipients": []})
+    assert saved_empty.status_code == 200, saved_empty.text
+    assert saved_empty.json() == {"recipients": []}
+    blocked = client.post(
+        TEST_SEND_URL,
+        json={"channel": "whatsapp", "recipient": "+56911112222", "message": "Hola"},
+    )
+    assert blocked.status_code == 422
+    assert blocked.json()["detail"] == "no authorized test recipients configured"
+    assert calls == []
+    assert _notification_side_effects() == (0, 0, 0)
+
+
+def test_test_send_rejects_unauthorized_recipient_and_accepts_authorized_ones(client, make_user, monkeypatch):
+    from app.services import notifications, notify
+
+    whatsapp_calls = []
+    email_calls = []
+    monkeypatch.setattr(
+        notifications,
+        "send_whatsapp",
+        lambda recipient, content: whatsapp_calls.append((recipient, content)) or "wamid-authorized-wa",
+    )
+    monkeypatch.setattr(
+        notify,
+        "send_email",
+        lambda session, recipient, subject, body, *, from_name="unset": email_calls.append(
+            (recipient, subject, body, from_name)
+        ),
+    )
+    _login(client, make_user, "authorized-send-admin", "authorized-send-pass", "admin")
+    _authorize(
+        client,
+        {"name": "Guardia", "channel": "whatsapp", "recipient": "+56 9 1234 5678"},
+        {"name": "Operaciones", "channel": "email", "recipient": "Ops@Example.COM"},
+    )
+
+    for channel, recipient in (("whatsapp", "+56999999999"), ("email", "other@example.com")):
+        rejected = client.post(
+            TEST_SEND_URL,
+            json={"channel": channel, "recipient": recipient, "message": "Hola"},
+        )
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()["detail"] == "recipient is not authorized"
+        assert _notification_side_effects() == (0, 0, 0)
+
+    sent_whatsapp = client.post(
+        TEST_SEND_URL,
+        json={"channel": "whatsapp", "recipient": "+56912345678", "message": "Prueba WA"},
+    )
+    assert sent_whatsapp.status_code == 200, sent_whatsapp.text
+    assert sent_whatsapp.json()["operation"]["recipient"] == "+56912345678"
+    assert sent_whatsapp.json()["operation"]["status"] == "sent"
+
+    sent_email = client.post(
+        TEST_SEND_URL,
+        json={"channel": "email", "recipient": " OPS@Example.COM ", "message": "Prueba email"},
+    )
+    assert sent_email.status_code == 200, sent_email.text
+    assert sent_email.json()["operation"]["recipient"] == "ops@example.com"
+    assert sent_email.json()["operation"]["status"] == "sent"
+
+    assert whatsapp_calls == [("+56912345678", "Prueba WA")]
+    assert email_calls == [
+        ("ops@example.com", "Prueba de notificación — Lumat", "Prueba email", None)
+    ]
+    assert _notification_side_effects() == (2, 2, 4)

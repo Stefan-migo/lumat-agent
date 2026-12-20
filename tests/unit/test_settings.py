@@ -6,13 +6,16 @@ from app.services.settings import (
     BURST_IDLE_SECONDS_KEY,
     MESSAGE_DEFAULTS,
     SETTINGS_DEFAULTS,
+    TEST_AUTHORIZED_RECIPIENTS_KEY,
     get_burst_idle_seconds,
     get_hours_closure_enabled,
     get_message_templates,
     get_service_duration,
+    get_test_authorized_recipients,
     validate_assistant_setting,
     validate_burst_idle_seconds,
     validate_message_templates,
+    validate_test_authorized_recipients,
 )
 
 
@@ -257,3 +260,53 @@ def test_validate_assistant_setting_rejects_near_miss_and_privileged_keys(key):
 def test_validate_assistant_setting_rejects_an_overlong_message():
     with pytest.raises(ValueError):
         validate_assistant_setting("messages.greeting", "x" * 2001)
+
+
+def test_validate_test_authorized_recipients_normalizes_name_channel_and_recipient():
+    assert TEST_AUTHORIZED_RECIPIENTS_KEY == "notify.test_authorized_recipients"
+    assert validate_test_authorized_recipients([
+        {"name": "  Guardia  ", "channel": "whatsapp", "recipient": " +56 9 1234 5678 "},
+        {"name": "Operaciones", "channel": "email", "recipient": " Ops@Example.COM "},
+    ]) == [
+        {"name": "Guardia", "channel": "whatsapp", "recipient": "+56912345678"},
+        {"name": "Operaciones", "channel": "email", "recipient": "ops@example.com"},
+    ]
+
+
+def test_validate_test_authorized_recipients_accepts_empty_list():
+    assert validate_test_authorized_recipients([]) == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        {},
+        "not-a-list",
+        ["not-an-object"],
+        [{"name": "   ", "channel": "whatsapp", "recipient": "+56912345678"}],
+        [{"channel": "whatsapp", "recipient": "+56912345678"}],
+        [{"name": "A", "channel": "whatsapp", "recipient": "+56912345678", "extra": 1}],
+        [{"name": "A", "channel": "sms", "recipient": "+56912345678"}],
+        [{"name": "A", "channel": "whatsapp", "recipient": "abc"}],
+        [{"name": "A", "channel": "email", "recipient": "not-an-email"}],
+        [
+            {"name": "A", "channel": "whatsapp", "recipient": "+56912345678"},
+            {"name": "B", "channel": "whatsapp", "recipient": "+56 9 1234 5678"},
+        ],
+        [
+            {"name": "A", "channel": "email", "recipient": "ops@example.com"},
+            {"name": "B", "channel": "email", "recipient": " OPS@Example.COM "},
+        ],
+    ],
+)
+def test_validate_test_authorized_recipients_rejects_invalid_and_duplicate_entries(value):
+    with pytest.raises(ValueError):
+        validate_test_authorized_recipients(value)
+
+
+def test_get_test_authorized_recipients_reads_stored_list_and_fails_closed_when_malformed():
+    stored = [{"name": "Ops", "channel": "email", "recipient": "ops@example.com"}]
+    assert get_test_authorized_recipients(FakeSession(stored)) == stored
+    assert get_test_authorized_recipients(FakeSession({"bad": "shape"})) == []
+    assert get_test_authorized_recipients(FakeSession()) == []
