@@ -316,7 +316,7 @@ Mantener actualizado Engram durante todo el proceso."
 
 ## Tasks
 
-T0 | S1-S11 | preparación: worktree, ficha, mirror Engram, Graph Check, superficies compartidas F8, riesgos, unidades | (ficha)
+T0 | S1-S11 | preparación: worktree, ficha, mirror Engram, Graph Check, superficies compartidas F8, riesgos, unidades | bc940fcfd
 T1 | S7 | reproducciones RED con PostgreSQL real, sesiones independientes y sincronización determinista; secuenciales y carreras, ambos órdenes; registrar reproducidas/no reproducidas | TBD
 T2 | S1,S2,S6,S8 | dominio: definición canónica de estados de cierre y recálculo de update_case; confirmación explícita de nuevo ciclo; bloqueo de archivados; desarchivo independiente; auditoría | TBD
 T3 | S6,S7 | concurrencia y locks en caminos afectados (panel, asistente, chat/flujos automáticos, merge): orden Customer → Case → User, revalidación, rollback, idempotencia | TBD
@@ -328,6 +328,8 @@ T8 | S8 | cancelación de última visita: documentar regla vigente y recomendaci
 T9 | S10,S11 | verificación integral F2, quick+shape+full, verificación independiente, revisión nativa RDD y reporte final | TBD
 
 ## Log
+
+L2: Preparación F2 (21-12-2026): base main local f6e90c5f1; worktree sibling ../lumat-agent-odd-asistente-consistencia-f2 creado con rapso worktree create asistente-consistencia-f2 --yes, rama odd/asistente-consistencia-f2; commit inicial de ficha bc940fcfd; mirror Engram odd/asistente-consistencia-f2/tasks (obs 7527). Graph Check ejecutado con graphify query sobre recalculate_customer_state/create_manual_case/book/Customer/lock y customer.state_derived/aprobación (nodos consultados: recalculate_customer_state, create_manual_case, book, record_audit, CustomerStateDerivation, issue_approval, consume_approval, registry.py, agent_chat.py, chat.py, conversations.py). Superficies compartidas con Automatizaciones F8 (rama odd/automatizaciones-f8 en ../lumat-agent-odd-automatizaciones-f8, HEAD 7f00cb760): app/services/cases.py (diff de 10 líneas en create_handoff_case que sincroniza Conversation.summary), app/chat/state.py, app/webhook/ingest.py, web/DESIGN_SYSTEM.md; no tocar F8, coordinar al integrar (especialmente create_handoff_case/cases.py y DESIGN_SYSTEM.md si se edita). Riesgos registrados: concurrencia y deadlocks (orden Customer → Case → User, caminos de panel/chat sin lock); aprobaciones del asistente (una sola aprobación debe cubrir nuevo ciclo + operación sin crear tools ni relajar esquema); contratos HTTP/panel (nuevo campo/estado/códigos requieren propuesta y aprobación previa); compatibilidad (solicitudes antiguas, aprobaciones pendientes, reintentos/idempotencia); datos históricos inconsistentes sin reparación masiva; superficies F8. RDD activo (global on). DB de test aislada del worktree en puerto 6371 (proyecto lumat-test-lumat-agent-odd-asistente-consistencia-f2) levantada con variables locales dummy sin leer infra/.env; .venv enlazado al de main. Unidades T0–T9 registradas.
 
 L1: Pedido del owner (21-12-2026), aprobación de opción A y condiciones para F2:
 
