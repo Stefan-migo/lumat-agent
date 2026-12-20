@@ -26,8 +26,10 @@ from app.models import (
     MessageDirection,
     MessageStatus,
     MessageType,
+    User,
 )
-from app.services import notify
+from app.services import conversations, notify
+from app.services.send import APPROVED_RECIPIENT_CHANGED_ERROR
 from app.services.settings import set_setting
 from app.services.templates import publish
 from tests.functional.test_api_conversations import _login
@@ -1254,3 +1256,63 @@ def test_template_retry_rejects_unresolvable_template_without_free_text(
     assert stored.text == "Hola, tu visita es el 28/12/2026 a las 10:00."
     assert _audits("message.retry_requested", str(failed_id)) == []
     assert _audits("message.delivery_sent", str(failed_id)) == []
+
+
+def test_template_retry_with_approved_recipient_rejects_conversation_phone_mismatch(
+    client, make_user, monkeypatch
+):
+    conversation_id = _seed_conversation(inbound_age=timedelta(minutes=5))
+    operator_id = make_user("oper", "oper-pass", role="operador")
+    _login(client)
+    with SessionLocal() as session:
+        _publish_template(
+            session,
+            CONFIRMATION_EVENT,
+            "Hola, tu visita es el {fecha} a las {hora}.",
+            ["fecha", "hora"],
+        )
+        session.commit()
+
+    calls = _mock_send_template(monkeypatch, error=RuntimeError("provider down"))
+    variables = {"fecha": "28/12/2026", "hora": "10:00"}
+    assert client.post(
+        f"/panel/api/conversations/{conversation_id}/messages/template",
+        json={
+            "event": CONFIRMATION_EVENT,
+            "variables": variables,
+            "request_id": "template-mismatch-origin",
+        },
+    ).status_code == 502
+    row = _outbound_rows(conversation_id)[0]
+    with SessionLocal() as session:
+        conversation = session.get(Conversation, conversation_id)
+        conversation.wa_phone = "+56999990001"
+        session.commit()
+
+    calls.clear()
+    _forbid_free_text(monkeypatch)
+    provider_calls = []
+    monkeypatch.setattr(
+        notify,
+        "send_template",
+        lambda *args, **kwargs: provider_calls.append((args, kwargs)) or "wamid.wrong",
+    )
+    with SessionLocal() as session:
+        actor = session.get(User, operator_id)
+        conversations.retry_operator_message(
+            session,
+            conversation_id,
+            row.id,
+            actor,
+            "template-retry-mismatch",
+            "failed",
+            recipient="+56911110001",
+        )
+
+    assert calls == []
+    assert provider_calls == []
+    with SessionLocal() as session:
+        stored = session.get(Message, row.id)
+        assert stored.delivery_status == DeliveryStatus.FAILED
+        assert stored.delivery_error == APPROVED_RECIPIENT_CHANGED_ERROR
+        assert stored.delivery_attempts == 1

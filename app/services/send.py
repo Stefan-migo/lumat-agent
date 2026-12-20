@@ -178,19 +178,12 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
                 resolved = conversations.resolve_stored_template_retry(session, earlier)
             except conversations.ConversationValidationError as exc:
                 raise ValueError(exc.detail) from exc
-            conversation_phone = session.scalar(
-                select(Conversation.wa_phone).where(Conversation.id == earlier.conversation_id)
-            )
-            template_delivery = (
-                recipient if recipient is not None else conversation_phone,
-                resolved.params,
-                resolved.name,
-            )
+            template_delivery = (resolved.params, resolved.name)
     if template_delivery is not None:
-        target_phone, params, template_name = template_delivery
+        params, template_name = template_delivery
         return deliver_template_message(
             message_id,
-            phone=target_phone,
+            phone=recipient,
             params=params,
             template_name=template_name,
             recipient=recipient,
@@ -376,7 +369,7 @@ def _finalize_delivery(
 def deliver_template_message(
     message_id: int,
     *,
-    phone: str,
+    phone: str | None = None,
     params: list[str],
     template_name: str,
     recipient: str | None = None,
@@ -425,6 +418,12 @@ def deliver_template_message(
                 notify_finalized(session, message)
                 return message
             phone = recipient
+        elif phone is None:
+            phone = session.scalar(
+                select(Conversation.wa_phone).where(Conversation.id == message.conversation_id)
+            )
+            if phone is None:
+                raise ValueError("conversation not found")
         message.delivery_status = DeliveryStatus.SENDING
         message.delivery_attempts += 1
         message.last_attempt_at = datetime.now(timezone.utc)

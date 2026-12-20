@@ -1086,13 +1086,11 @@ def _retry_operator_message(
         if detail is not None:
             raise HTTPException(status_code=422, detail=detail)
     template_retry = None
-    template_phone = None
     if stored_template:
         try:
             template_retry = resolve_stored_template_retry(session, message)
         except ConversationValidationError as exc:
             raise HTTPException(status_code=exc.status, detail=exc.detail)
-        template_phone = conversation.wa_phone
     record_audit(session, actor=actor.username, action="message.retry_requested", entity="message", entity_id=str(message.id), after={"request_id": request_id, "conversation_id": message.conversation_id})
     if not commit:
         session.flush()
@@ -1101,9 +1099,10 @@ def _retry_operator_message(
     if template_retry is not None:
         return deliver_template_message(
             message.id,
-            phone=recipient if recipient is not None else template_phone,
+            phone=recipient,
             params=template_retry.params,
             template_name=template_retry.name,
+            recipient=recipient,
         ), True
     if recipient is None:
         return deliver_message(message.id), True
