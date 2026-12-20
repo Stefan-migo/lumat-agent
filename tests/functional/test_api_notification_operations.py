@@ -507,6 +507,8 @@ def test_test_send_validation_errors_are_exact_and_leave_no_rows(client, make_us
             {"channel": "email", "recipient": "ops@example.com"},
             "message must be between 1 and 1000 characters",
         ),
+        ([], "invalid request body"),
+        ("hola", "invalid request body"),
     ]
     for body, detail in cases:
         response = client.post("/panel/api/notification-operations/test", json=body)
@@ -527,6 +529,57 @@ def test_test_send_validation_errors_are_exact_and_leave_no_rows(client, make_us
             )
         ).all()
         assert notification_audits == []
+
+
+def test_test_send_request_body_exposes_typed_openapi_contract(client):
+    from app.main import app
+
+    schema = app.openapi()
+    operation = schema["paths"]["/panel/api/notification-operations/test"]["post"]
+    body_schema = operation["requestBody"]["content"]["application/json"]["schema"]
+    assert body_schema == {"$ref": "#/components/schemas/TestNotificationBody"}
+    model = schema["components"]["schemas"]["TestNotificationBody"]
+    assert set(model["properties"]) == {"channel", "recipient", "message"}
+    assert set(model["required"]) == {"channel", "recipient", "message"}
+    assert model["properties"]["channel"]["enum"] == ["whatsapp", "email"]
+
+
+def test_test_send_source_marker_is_shared_constant_across_route_retry_and_sweep(
+    client, make_user, monkeypatch
+):
+    from app.services import notifications, notify
+
+    marker = "test-send-constant-marker"
+    monkeypatch.setattr(notifications, "TEST_SEND_SOURCE_ENTITY", marker)
+    calls = []
+
+    def flaky_send_email(session, recipient, subject, body, *, from_name="unset"):
+        calls.append((recipient, subject, body, from_name))
+        if len(calls) == 1:
+            raise RuntimeError("smtp unavailable")
+
+    monkeypatch.setattr(notify, "send_email", flaky_send_email)
+    _login(client, make_user, "test-send-marker-admin", "test-send-marker-pass", "admin")
+    _authorize(client, {"name": "Operaciones", "channel": "email", "recipient": "ops@example.com"})
+
+    response = client.post(
+        TEST_SEND_URL,
+        json={"channel": "email", "recipient": "ops@example.com", "message": "Correo de prueba"},
+    )
+    assert response.status_code == 200, response.text
+    operation = response.json()["operation"]
+    assert operation["source_entity"] == marker
+    assert operation["source_id"] == marker
+    assert operation["status"] == "retryable"
+    assert calls == [("ops@example.com", notifications.TEST_SEND_EMAIL_SUBJECT, "Correo de prueba", None)]
+
+    retried = client.post(f"/panel/api/notification-operations/{operation['id']}/retry")
+    assert retried.status_code == 200, retried.text
+    assert notifications.sweep_due_operations(limit=10) == 1
+    assert calls == [
+        ("ops@example.com", notifications.TEST_SEND_EMAIL_SUBJECT, "Correo de prueba", None),
+        ("ops@example.com", notifications.TEST_SEND_EMAIL_SUBJECT, "Correo de prueba", None),
+    ]
 
 
 def test_notification_history_exposes_new_fields_and_preserves_existing(client, make_user):

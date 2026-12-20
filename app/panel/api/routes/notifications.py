@@ -1,11 +1,11 @@
 """Authenticated operational notification status and recovery actions."""
 
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal, get_args
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
@@ -15,6 +15,7 @@ from app.panel.api.serializers import to_notification_dict, to_notification_pref
 from app.panel.deps import get_db
 from app.config import get_settings
 from app.services.audit import record_audit
+from app.services import notifications as notifications_service
 from app.services import settings as settings_service
 from app.services.notifications import NOTIFICATION_EVENTS, create_operation, list_panel_notifications, mark_all_notifications_read, mark_notification_read, process_operation
 
@@ -36,10 +37,54 @@ class PushSubscriptionBody(BaseModel):
     user_agent: str | None = None
 
 
+TestNotificationChannel = Literal["whatsapp", "email"]
+_TEST_NOTIFICATION_CHANNELS = get_args(TestNotificationChannel)
+
+
+def _validated_test_notification_payload(value: object) -> dict[str, str]:
+    """Single validation/normalization path for the test-send request body.
+
+    Keeps the endpoint's historical 422 detail strings and their check order
+    while the typed model documents the contract in OpenAPI.
+    """
+    if not isinstance(value, dict):
+        raise HTTPException(status_code=422, detail="invalid request body")
+    channel = value.get("channel")
+    if not isinstance(channel, str) or channel not in _TEST_NOTIFICATION_CHANNELS:
+        raise HTTPException(status_code=422, detail="invalid channel")
+    raw_recipient = value.get("recipient")
+    if not isinstance(raw_recipient, str):
+        raise HTTPException(status_code=422, detail="invalid recipient")
+    try:
+        recipient = settings_service.normalize_test_recipient(channel, raw_recipient)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="invalid recipient") from None
+    raw_message = value.get("message")
+    if not isinstance(raw_message, str):
+        raise HTTPException(
+            status_code=422,
+            detail="message must be between 1 and 1000 characters",
+        )
+    message = raw_message.strip()
+    if not 1 <= len(message) <= 1000:
+        raise HTTPException(
+            status_code=422,
+            detail="message must be between 1 and 1000 characters",
+        )
+    return {"channel": channel, "recipient": recipient, "message": message}
+
+
 class TestNotificationBody(BaseModel):
-    channel: str
+    model_config = ConfigDict(extra="ignore")
+
+    channel: TestNotificationChannel
     recipient: str
     message: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validated(cls, value: object) -> dict[str, str]:
+        return _validated_test_notification_payload(value)
 
 
 class TestAuthorizedRecipientsBody(BaseModel):
@@ -169,45 +214,21 @@ def save_authorized_test_recipients(
 
 @router.post("/notification-operations/test")
 def send_test_notification(
-    body: Any = Body(...),
+    body: TestNotificationBody,
     session: Session = Depends(get_db),
     current: User = Depends(require_admin_json),
 ) -> dict:
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=422, detail="invalid request body")
-    channel = body.get("channel")
-    if not isinstance(channel, str) or channel not in {"whatsapp", "email"}:
-        raise HTTPException(status_code=422, detail="invalid channel")
-    raw_recipient = body.get("recipient")
-    if not isinstance(raw_recipient, str):
-        raise HTTPException(status_code=422, detail="invalid recipient")
-    try:
-        recipient = settings_service.normalize_test_recipient(channel, raw_recipient)
-    except ValueError:
-        raise HTTPException(status_code=422, detail="invalid recipient")
-    raw_message = body.get("message")
-    if not isinstance(raw_message, str):
-        raise HTTPException(
-            status_code=422,
-            detail="message must be between 1 and 1000 characters",
-        )
-    message = raw_message.strip()
-    if not 1 <= len(message) <= 1000:
-        raise HTTPException(
-            status_code=422,
-            detail="message must be between 1 and 1000 characters",
-        )
-    block_reason = settings_service.test_send_block_reason(session, channel, recipient)
+    block_reason = settings_service.test_send_block_reason(session, body.channel, body.recipient)
     if block_reason is not None:
         raise HTTPException(status_code=422, detail=block_reason)
     now = datetime.now(timezone.utc)
     operation = create_operation(
         session,
-        recipient=recipient,
-        channel=channel,
-        content=message,
-        source_entity="test",
-        source_id="test",
+        recipient=body.recipient,
+        channel=body.channel,
+        content=body.message,
+        source_entity=notifications_service.TEST_SEND_SOURCE_ENTITY,
+        source_id=notifications_service.TEST_SEND_SOURCE_ENTITY,
         idempotency_key=f"test-send:{uuid4().hex}",
         status="pending",
         next_attempt_at=now,
@@ -218,7 +239,7 @@ def send_test_notification(
         action="notification.test_send_requested",
         entity="notification_operation",
         entity_id=str(operation.id),
-        after={"channel": channel, "recipient": recipient},
+        after={"channel": body.channel, "recipient": body.recipient},
     )
     process_operation(session, operation.id, now=now)
     session.commit()
@@ -241,7 +262,7 @@ def retry_notification_operation(
         raise HTTPException(status_code=404, detail="notification operation not found")
     if operation.status not in {"retryable", "failed"} or (installation is not None and (installation.removed_at is not None or not installation.enabled)):
         raise HTTPException(status_code=409, detail={"code": "notification_not_retryable", "message": "notification is not retryable"})
-    if operation.source_entity == "test":
+    if operation.source_entity == notifications_service.TEST_SEND_SOURCE_ENTITY:
         block_reason = settings_service.test_send_block_reason(
             session, operation.channel, operation.recipient
         )
