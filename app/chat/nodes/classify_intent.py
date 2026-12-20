@@ -32,7 +32,13 @@ from app.models import ConversationEvent, Customer
 from app.services import prompts
 from app.services.audit import record_audit
 from app.services.cases import set_case_status, get_or_create_case
-from app.services.customers import CLOSED_CUSTOMER_STATES, recalculate_customer_state
+from app.services.customers import (
+    CLOSED_CUSTOMER_STATES,
+    NewCycleAuthorization,
+    authorization_with_relation,
+    lock_customer,
+    recalculate_customer_state,
+)
 from app.services.costs import record_llm_cost
 from app.services.llm import CHAT_MODEL, openai_client
 from app.services.settings import get_message_templates, get_scope_mode
@@ -222,26 +228,41 @@ def _extracted(result: dict) -> dict:
 
 
 def _store_classification(
-    session, state: ConversationState, result: dict, *, confirmed_new_cycle: bool | None = None
+    session,
+    state: ConversationState,
+    result: dict,
+    *,
+    new_cycle: NewCycleAuthorization | None = None,
 ) -> dict:
     """Persist the classification, the case and the derived customer state in one transaction.
 
     The new-cycle decision and the recalculation live here, not in the node: the node keeps a
     single database boundary, so a caller that stubs this function for a unit test keeps working.
     """
-    customer = session.get(Customer, state.customer_id)
-    if confirmed_new_cycle is None:
-        confirmed_new_cycle = bool(
-            customer is not None and customer.state in CLOSED_CUSTOMER_STATES
+    customer = lock_customer(session, state.customer_id)
+    was_closed = bool(
+        customer is not None and customer.state in CLOSED_CUSTOMER_STATES
+    )
+    if was_closed and new_cycle is None:
+        # S17 6.2: a classified new need is a domain cause that may open a new cycle.
+        new_cycle = NewCycleAuthorization(
+            expected_state=customer.state,
+            actor="system",
+            channel="auto_new_need",
+            reason="classified_new_need",
+            operation="whatsapp.classify_intent",
+            approved_customer_id=customer.id,
         )
     case = get_or_create_case(
-        session, state.conversation_id, state.customer_id, force_new=confirmed_new_cycle
+        session, state.conversation_id, state.customer_id, force_new=was_closed
     )
     case.service = result.get("service")
     case.priority = result.get("priority")
     set_case_status(case, result.get("status"))
     if customer is not None:
-        recalculate_customer_state(session, customer, confirmed_new_cycle=confirmed_new_cycle)
+        if new_cycle is not None and was_closed:
+            new_cycle = authorization_with_relation(new_cycle, case_id=case.id)
+        recalculate_customer_state(session, customer, new_cycle=new_cycle)
     return {
         "case": {
             "id": case.id,
