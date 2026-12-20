@@ -622,8 +622,9 @@ def send_operator_template(
 ) -> Message:
     """Persist and deliver one operator-approved WhatsApp template message.
 
-    Templates are the business-initiated path that reopens the conversation, so
-    eligibility checks the human state but never the 24 h WhatsApp window.
+    Templates bypass the 24 h WhatsApp window eligibility check, so only the
+    human conversation state is required. Sending a template does not itself
+    reopen the free-text window: only a later customer inbound reopens it.
     """
     variables = dict(variables or {})
     conversation = _lock_conversation(session, conversation_id)
