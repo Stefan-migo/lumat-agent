@@ -21,7 +21,7 @@ import httpx
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.db import session_scope
+from app.db import SessionLocal, session_scope
 from app.models import (
     Conversation,
     Customer,
@@ -169,7 +169,7 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
     recorded result commits atomically with it and is never missing after a persisted outcome.
     """
     template_delivery = None
-    with session_scope() as session:
+    with SessionLocal() as session:
         earlier = session.get(Message, message_id)
         if earlier is not None and isinstance(earlier.payload, dict) and "template" in earlier.payload:
             from app.services import conversations
