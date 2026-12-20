@@ -1603,7 +1603,7 @@ wheels = [
 
 [[package]]
 name = "lumatagent"
-version = "2026.12.3"
+version = "2026.12.11"
 source = { editable = "." }
 dependencies = [
     { name = "authlib" },

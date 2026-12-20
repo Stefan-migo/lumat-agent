@@ -4,6 +4,58 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses CalVer in the `YYYY.MM.N` format.
 
+## [2026.12.11] - 2026-12-20
+
+### Agregado
+
+- **Automatizaciones operables en producción (F0–F7)**: las recetas tienen un ciclo seguro — alta,
+  activación con elegibilidad, pausa y eliminación que cancela lo encolado conservando el rastro — y una
+  política de frecuencia por receta (#978); los destinatarios del equipo se configuran por instalación
+  con reenvío a cada destinatario (#981); el contrato de cada plantilla de Meta queda escrito con su
+  sincronización de solo lectura y la pestaña «Plantillas» del panel (#984); la entrega de avisos es
+  verificable porque los estados de proveedor (`sent`, `delivered`, `read`, `failed`) se correlacionan con
+  el intento que produjo el `wamid` (#985) y la pestaña «Envíos» muestra el historial y permite un envío
+  de prueba (#988); y la observabilidad suma un bootstrap de crons versionado e idempotente
+  (`infra/cron/install-lumat-crons.sh`) con latidos de worker y sweep y horarios que respetan el cambio
+  de hora (#977).
+- **Continuidad de conversación y plantillas para el operador (F6)**: un hilo cerrado puede continuarse
+  desde su conversación previa (`conversations.previous_conversation_id`, migración `086`) y el operador
+  puede elegir una plantilla aprobada de WhatsApp en español para reabrir la ventana de 24 h, con sus
+  parámetros y contenido renderizado (#989).
+- **El asistente Lumat ya escribe con aprobaciones verificables**: lecturas operativas nuevas de
+  conversaciones, casos y clientes (#976), escrituras aprobadas de casos (#979), conversaciones (#980),
+  ciclo de vida de clientes (#973) y mensajería externa de la bandeja del operador (#982); las
+  aprobaciones quedan ligadas al contexto de ejecución y al actor autenticado (#975), con idempotencia,
+  transacciones en savepoint y el interruptor de simulación explícito (#970), proveedores de precondición
+  para las catorce escrituras que no los tenían (#993), `settings.read` y capacidades MCP veraces (#972),
+  catálogo MCP ampliado a 21 herramientas de solo lectura (#983) y dictado o audio adjunto para hablarle
+  al asistente (#968).
+- **Espera antes de responder configurable desde el panel**: `Chatbot › Conducta` expone
+  `chat.burst_idle_seconds` — 5 s por defecto, entre 0 y 15 s, `0` desactiva la espera — para agrupar
+  mensajes seguidos del cliente en un solo turno; el valor guardado manda sobre `BURST_IDLE_SECONDS` y el
+  asistente puede proponerlo con aprobación (#994).
+
+### Corregido
+
+- **Un callback de estado tardío ya no retrocede una entrega confirmada**: el espejo de estado del
+  proveedor se serializa por operación y el gate audita sus rechazos (#986).
+- **El aviso por WhatsApp de un cliente sin nombre cae a «sin nombre»** en vez de fallar, y el `api`
+  recibe `META_WABA_ID` y `META_TEMPLATES_ACCESS_TOKEN` para que la pestaña «Plantillas» pueda leer
+  Meta (#992).
+- **Los anuncios del sidebar llegan solo a su operador** (#971); `cases.list` y la memoria del cliente
+  devuelven proyecciones explícitas en vez de filas del ORM (#974); y las escrituras del asistente se
+  endurecieron en aprobaciones, mensajería y contratos MCP (#987).
+
+### Cambiado
+
+- **Nuevas migraciones aditivas**: `082_ops_heartbeats`, `083_automation_activation`,
+  `084_meta_templates`, `085_notification_provider_status` y `086_conversation_previous`.
+- **Configuración de compose**: `META_WABA_ID` y `META_TEMPLATES_ACCESS_TOKEN` se reenvían al servicio
+  `api` como opcionales (#992) y se agrega el bootstrap de crons para `worker`, `sweep` y `transcribe`
+  (#977).
+- **Runbook de Automatizaciones**: `docs/ops.md` §2.8.10 documenta el pase a producción F0–F6 y la
+  auditoría de aceptación quedó en `odd/acceptance/automatizaciones-f0-f6.md` (#991).
+
 ## [2026.12.10] - 2026-12-14
 
 ### Corregido
