@@ -900,11 +900,13 @@ request id and prior audits are untouched, and replaying the same retry
   messages rendered like the transcript; original conversations get none.
 - **Return to bot (`human -> bot`):** drops stale `_pending` from
   `captured_data` while keeping captured fields, `_skipped` and `turn_count`,
-  so answered questions are not re-asked. The conversation `summary` and the
-  operator messages already in the window are included in the bot prompt
-  context. Conversation state and `reply_window_open` stay independent: state
-  transitions never change the derived window, and window expiry/reopening
-  never changes state.
+  so answered questions are not re-asked. Handoff persists the same summary on
+  both `case.summary` and `Conversation.summary` — including the deterministic
+  fallback when cost is blocked or summary generation fails — replacing any
+  previous summary; the conversation `summary` and the operator messages
+  already in the window are included in the bot prompt context. Conversation
+  state and `reply_window_open` stay independent: state transitions never
+  change the derived window, and window expiry/reopening never changes state.
 
 ### 2.8.10 Pase a producción de Automatizaciones (F0–F6)
 

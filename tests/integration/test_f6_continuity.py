@@ -24,6 +24,7 @@ from app.chat.state import (
 )
 from app.db import SessionLocal
 from app.models import (
+    Case,
     Conversation,
     ConversationEvent,
     ConversationState as ConvState,
@@ -807,6 +808,192 @@ def test_t5_return_to_bot_next_inbound_keeps_operator_context_and_prompt_carries
     conversation_block = user.split("<conversation>")[1].split("</conversation>")[0]
     assert summary in conversation_block
     assert "Asistente: Hola, soy la operadora Ana. Ya revisé tu caso." in conversation_block
+
+
+def test_t5_handoff_fallback_summary_is_shared_and_reaches_prompt_after_return(
+    monkeypatch, mock_openai_chat
+):
+    from app.chat.nodes.handoff import handoff
+    from app.chat.nodes.respond import respond
+    from app.chat.state import set_conversation_state
+
+    def fail_summary(state, customer):
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr("app.chat.nodes.handoff.generate_summary", fail_summary)
+    captured = {
+        "failure": "no enciende",
+        "equipment": "calefont",
+        "comuna": "Ñuñoa",
+        "_skipped": ["email"],
+        "_pending": ["address"],
+    }
+    conv_id, _ = _seed_conversation(
+        captured=captured,
+        turn_count=3,
+        summary="Resumen obsoleto de un handoff anterior.",
+    )
+    base = datetime(2026, 1, 4, 10, 0, tzinfo=timezone.utc)
+    old_id = _add_message(
+        conv_id,
+        "Hola, necesito ayuda con mi calefont",
+        created_at=base,
+        wamid="wamid.handoff.fallback.old",
+    )
+    with SessionLocal() as session:
+        state = ConversationState.from_db(
+            session, conv_id, through_message_id=old_id
+        )
+    state.case = {
+        "service": "calefont",
+        "priority": "alta",
+        "status": "en_evaluacion",
+    }
+
+    result = handoff(state)
+
+    expected = "Motivo: calefont. Clasificación: prioridad alta, estado en_evaluacion."
+    assert result["summary"] == expected
+    with SessionLocal() as session:
+        conversation = session.get(Conversation, conv_id)
+        case = session.scalar(select(Case).where(Case.conversation_id == conv_id))
+        assert conversation.state == ConvState.HUMAN
+        assert conversation.summary == expected
+        assert case.summary == expected
+        assert case.bundle["summary"] == expected
+
+    with SessionLocal() as session:
+        conversation = session.get(Conversation, conv_id)
+        set_conversation_state(
+            session, conversation, ConvState.BOT, cause="panel:return"
+        )
+        session.commit()
+    with SessionLocal() as session:
+        conversation = session.get(Conversation, conv_id)
+        assert conversation.summary == expected
+        assert "_pending" not in conversation.captured_data
+        assert conversation.captured_data["failure"] == "no enciende"
+        assert conversation.captured_data["equipment"] == "calefont"
+        assert conversation.captured_data["_skipped"] == ["email"]
+        assert session.get(Message, old_id).text == (
+            "Hola, necesito ayuda con mi calefont"
+        )
+
+    _add_message(
+        conv_id,
+        "Hola, soy la operadora Ana.",
+        direction=MessageDirection.OUTBOUND,
+        created_at=base + timedelta(minutes=1),
+        status=MessageStatus.PROCESSED,
+    )
+    current_id = _add_message(
+        conv_id,
+        "sigo esperando respuesta",
+        created_at=base + timedelta(minutes=10),
+        wamid="wamid.handoff.fallback.new",
+    )
+    with SessionLocal() as session:
+        state = ConversationState.from_db(
+            session, conv_id, through_message_id=current_id
+        )
+    assert state.summary == expected
+    assert "_pending" not in state.captured
+    assert state.captured["failure"] == "no enciende"
+
+    state.intent = "consulta"
+    state.cost_mode = "normal"
+    state.memory_context = ""
+    state.template_id = None
+    state.retrieval = [{"content": "Contenido de prueba de la base de conocimiento."}]
+    reply_result = respond(state)
+
+    assert reply_result["replies"]
+    respond_calls = [
+        body
+        for body in mock_openai_chat
+        if "<kb>" in body["messages"][-1]["content"]
+    ]
+    assert respond_calls
+    user = respond_calls[-1]["messages"][-1]["content"]
+    conversation_block = user.split("<conversation>")[1].split("</conversation>")[0]
+    assert expected in conversation_block
+    assert "Asistente: Hola, soy la operadora Ana." in conversation_block
+
+
+def test_t5_handoff_summary_survives_24h_inactivity_reset(monkeypatch):
+    from app.chat.nodes.handoff import handoff
+    from app.chat.state import set_conversation_state
+
+    def fail_summary(state, customer):
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr("app.chat.nodes.handoff.generate_summary", fail_summary)
+    now = datetime.now(timezone.utc)
+    captured = {
+        "failure": "no enciende",
+        "equipment": "calefont",
+        "comuna": "Ñuñoa",
+        "_skipped": ["email"],
+        "_pending": ["address"],
+    }
+    conv_id, customer_id = _seed_conversation(
+        captured=captured,
+        turn_count=3,
+        summary="Resumen obsoleto de un handoff anterior.",
+    )
+    old_id = _add_message(
+        conv_id,
+        "Hola, necesito ayuda con mi calefont",
+        created_at=now - RESET_AFTER - timedelta(hours=2),
+        wamid="wamid.handoff.reset.old",
+    )
+    with SessionLocal() as session:
+        state = ConversationState.from_db(
+            session, conv_id, through_message_id=old_id
+        )
+    state.case = {"service": "calefont"}
+
+    result = handoff(state)
+    expected = "Motivo: calefont."
+    assert result["summary"] == expected
+
+    with SessionLocal() as session:
+        conversation = session.get(Conversation, conv_id)
+        set_conversation_state(
+            session, conversation, ConvState.BOT, cause="panel:return"
+        )
+        session.commit()
+
+    seen: list[ConversationState] = []
+    _stub_graph(monkeypatch, seen)
+    current_id = _add_message(
+        conv_id,
+        "nuevo mensaje tras 24 h",
+        created_at=now,
+        wamid="wamid.handoff.reset.new",
+    )
+    _run_message(current_id)
+
+    assert [state.turn for state in seen] == [1]
+    assert seen[0].summary == expected
+    assert "_pending" not in seen[0].captured
+    assert seen[0].captured["failure"] == "no enciende"
+    assert seen[0].captured["_skipped"] == ["email"]
+    assert len(_events(conv_id, "inactivity_reset")) == 1
+    with SessionLocal() as session:
+        conversation = session.get(Conversation, conv_id)
+        assert conversation.turn_count == 1
+        assert conversation.summary == expected
+        assert conversation.captured_data == {
+            "failure": "no enciende",
+            "equipment": "calefont",
+            "comuna": "Ñuñoa",
+            "_skipped": ["email"],
+        }
+        assert session.get(Message, old_id).text == (
+            "Hola, necesito ayuda con mi calefont"
+        )
+        assert session.get(Customer, customer_id).phone_e164 == PHONE
 
 
 # ---------------------------------------------------------------------------
