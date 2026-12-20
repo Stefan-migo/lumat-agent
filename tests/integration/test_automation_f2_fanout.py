@@ -599,13 +599,17 @@ def test_summary_recipient_changes_never_duplicate_or_backfill_a_period(migrated
             actor="admin",
         )
         session.flush()
-        # Re-ticking the current period after removing A and adding C never
-        # duplicates a recipient that already received it.
+        # Re-ticking the current period after removing A and adding C delivers the
+        # period to C on this next tick and never duplicates a recipient that
+        # already received it.
         tick(day1)
         day1_rows = _period_rows(session, "2026-10-10")
         day1_counts = Counter(recipient for recipient, _ in day1_rows)
-        assert day1_counts["a@team.example"] == 1
-        assert day1_counts["b@team.example"] == 1
+        assert day1_counts == {
+            "a@team.example": 1,
+            "b@team.example": 1,
+            "c@team.example": 1,
+        }
         assert all(count == 1 for count in day1_counts.values())
 
         # D is added after the day1 period is over. Day2 must deliver to the
