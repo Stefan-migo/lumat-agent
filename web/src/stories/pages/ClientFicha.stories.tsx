@@ -3,6 +3,7 @@ import type { ClientFichaResponse } from "../../types";
 import { ClientFicha } from "../../components/pages/ClientFicha";
 import { clients } from "./_shared/mockData/clients";
 import { memories } from "./_shared/mockData/memories";
+import { NewCycleConfirmationDialog } from "../../components/shared/NewCycleConfirmationDialog";
 
 const customer = clients[0];
 
@@ -230,3 +231,30 @@ export const Archived: Story = { render: () => <ArchivedClientFicha /> };
 export const PagedVisitAndConversationHistory: Story = { render: () => <PagedHistory /> };
 export const Casos: Story = { render: () => <CasesTab /> };
 export const Visitas: Story = { render: () => <VisitsTab /> };
+export const MergeNewCycleConfirmation: Story = {
+  render: () => (
+    <NewCycleConfirmationDialog
+      open
+      operation="merge"
+      serverMessage="El cliente superviviente tiene su ciclo de atención finalizado y la fusión iniciará un nuevo ciclo de atención. ¿Desea continuar?"
+      customerName={customer.name}
+      customerState="finalizado"
+      onCancel={() => {}}
+      onConfirm={() => {}}
+    />
+  ),
+};
+export const CaseReopenNewCycleConfirmation: Story = {
+  render: () => (
+    <NewCycleConfirmationDialog
+      open
+      operation="case_reopen"
+      serverMessage="Este caso pertenece a un cliente finalizado. Al reabrirlo, el cliente volverá a tener atención activa. Se conservará el historial del caso."
+      customerName={customer.name}
+      caseLabel="#8 · Reparación calefón"
+      customerState="finalizado"
+      onCancel={() => {}}
+      onConfirm={() => {}}
+    />
+  ),
+};

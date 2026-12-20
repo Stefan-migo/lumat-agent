@@ -813,7 +813,7 @@ describe("ClientFicha page grammar", () => {
     await user.selectOptions(screen.getByLabelText("Estado"), "cerrado");
     await user.selectOptions(screen.getByLabelText("Responsable"), "");
     await user.click(screen.getByRole("button", { name: "Guardar cambios" }));
-    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/update", { status: "cerrado", responsible_id: null });
+    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/2/update", { status: "cerrado", responsible_id: null, request_id: expect.any(String) });
     await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10&include_archived_cases=true"));
     await user.click(screen.getByRole("tab", { name: "Casos" }));
     await clickCaseMenuItem(user, "Editar caso");
@@ -861,7 +861,7 @@ describe("ClientFicha page grammar", () => {
     await user.selectOptions(within(dialog).getByLabelText("Estado"), "cerrado");
     await user.click(within(dialog).getByRole("button", { name: "Guardar cambios" }));
 
-    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/1/update", { status: "cerrado", responsible_id: null });
+    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/1/update", { status: "cerrado", responsible_id: null, request_id: expect.any(String) });
   });
 
   it("defines the amount of an archived case in its whole-record dialog", async () => {
@@ -878,7 +878,7 @@ describe("ClientFicha page grammar", () => {
     await user.type(within(dialog).getByLabelText("Monto del servicio (CLP)"), "90000");
     await user.click(within(dialog).getByRole("button", { name: "Guardar cambios" }));
 
-    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/1/update", { status: "cerrado", responsible_id: null, amount: 90000 });
+    expect(postJson).toHaveBeenCalledWith("/panel/api/cases/1/update", { status: "cerrado", responsible_id: null, amount: 90000, request_id: expect.any(String) });
   });
 
   it("renders an archived case with a null priority without crashing", async () => {
@@ -1240,6 +1240,92 @@ describe("ClientFicha merge dialog", () => {
     expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/8?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10&include_archived_cases=true");
   });
 
+  it("asks for new-cycle confirmation on merge, keeps the preview on cancel and resends with confirm_new_cycle", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listClientEquipment).mockResolvedValue({ equipment: [] });
+    vi.mocked(fetchClients).mockResolvedValue({ clients: [{ ...ficha.customer, id: 8, name: "José Soto", phone_e164: "+56987654321" }] });
+    const preview = { survivor_id: 7, loser_id: 8, moved: { conversations: 2, cases: 1, customer_notes: 3, customer_equipment: 1, appointments: 0 }, memory_conflicts: 2, scalar_conflicts: ["name"] };
+    vi.mocked(previewClientMerge).mockResolvedValue(preview);
+    vi.mocked(mergeClient)
+      .mockRejectedValueOnce(new ApiError(409, "conflict", { code: "new_cycle_confirmation_required", message: "El cliente superviviente está finalizado y la fusión iniciará un nuevo ciclo de atención.", customer_state: "finalizado" }))
+      .mockResolvedValueOnce({ survivor: ficha.customer, moved: preview.moved });
+    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : ficha);
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await clickCustomerMenuItem(user, "Fusionar con otro cliente");
+    const mergeDialog = screen.getByRole("dialog", { name: "Fusionar clientes" });
+    await user.click(within(mergeDialog).getByLabelText("Otro cliente"));
+    await user.click(await within(mergeDialog).findByRole("option"));
+    await user.click(within(mergeDialog).getByRole("button", { name: "Confirmar fusión" }));
+
+    const confirmation = await screen.findByRole("dialog", { name: "Iniciar nuevo ciclo de atención" });
+    expect(confirmation).toHaveTextContent("El cliente superviviente está finalizado y la fusión iniciará un nuevo ciclo de atención.");
+    expect(mergeClient).toHaveBeenCalledWith(7, 8);
+    expect(within(mergeDialog).getByText(/Vista previa: se moverán/)).toBeInTheDocument();
+    await user.click(within(confirmation).getByRole("button", { name: "Cancelar" }));
+
+    expect(screen.queryByRole("dialog", { name: "Iniciar nuevo ciclo de atención" })).not.toBeInTheDocument();
+    expect(mergeDialog).toHaveTextContent("Vista previa: se moverán");
+    expect(within(mergeDialog).getByLabelText("Otro cliente")).toHaveValue("José Soto · +56987654321");
+    expect(mergeClient).toHaveBeenCalledTimes(1);
+
+    await user.click(within(mergeDialog).getByRole("button", { name: "Confirmar fusión" }));
+    await waitFor(() => expect(mergeClient).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(mergeClient).mock.calls[1]).toEqual([7, 8]);
+  });
+
+  it("confirms the new-cycle merge with confirm_new_cycle on the retry", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listClientEquipment).mockResolvedValue({ equipment: [] });
+    vi.mocked(fetchClients).mockResolvedValue({ clients: [{ ...ficha.customer, id: 8, name: "José Soto", phone_e164: "+56987654321" }] });
+    const preview = { survivor_id: 8, loser_id: 7, moved: { conversations: 0, cases: 1, customer_notes: 0, customer_equipment: 0, appointments: 0 }, memory_conflicts: 0, scalar_conflicts: [] };
+    vi.mocked(previewClientMerge).mockResolvedValue(preview);
+    vi.mocked(mergeClient)
+      .mockRejectedValueOnce(new ApiError(409, "conflict", { code: "new_cycle_confirmation_required", message: "La fusión iniciará un nuevo ciclo de atención.", customer_state: "cancelado" }))
+      .mockResolvedValueOnce({ survivor: { ...ficha.customer, id: 8, name: "José Soto" }, moved: preview.moved });
+    vi.mocked(apiFetch).mockImplementation(async (path) => {
+      if (path.endsWith("/memories")) return { memories };
+      if (path.endsWith("/pending")) return { relations: [] };
+      return { ...ficha, customer: { ...ficha.customer, id: 8, name: "José Soto" } };
+    });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await clickCustomerMenuItem(user, "Fusionar con otro cliente");
+    const mergeDialog = screen.getByRole("dialog", { name: "Fusionar clientes" });
+    await user.click(within(mergeDialog).getByLabelText("Otro cliente"));
+    await user.click(await within(mergeDialog).findByRole("option"));
+    await user.click(within(mergeDialog).getByRole("button", { name: "Confirmar fusión" }));
+    const confirmation = await screen.findByRole("dialog", { name: "Iniciar nuevo ciclo de atención" });
+    await user.click(within(confirmation).getByRole("button", { name: "Iniciar nuevo ciclo y fusionar" }));
+
+    await waitFor(() => expect(mergeClient).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(mergeClient).mock.calls[0]).toEqual([7, 8]);
+    expect(vi.mocked(mergeClient).mock.calls[1]).toEqual([7, 8, { confirm_new_cycle: true }]);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Fusionar clientes" })).not.toBeInTheDocument());
+  });
+
+  it("blocks an archived merge with explicit unarchive guidance and never auto-unarchives", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listClientEquipment).mockResolvedValue({ equipment: [] });
+    vi.mocked(fetchClients).mockResolvedValue({ clients: [{ ...ficha.customer, id: 8, name: "José Soto", phone_e164: "+56987654321" }] });
+    vi.mocked(previewClientMerge).mockResolvedValue({ survivor_id: 7, loser_id: 8, moved: { conversations: 0, cases: 0, customer_notes: 0, customer_equipment: 0, appointments: 0 }, memory_conflicts: 0, scalar_conflicts: [] });
+    vi.mocked(mergeClient).mockRejectedValueOnce(new ApiError(409, "archived", { code: "customer_archived", message: "Uno de los clientes está archivado. Desarchívalo explícitamente antes de fusionar." }));
+    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : ficha);
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await clickCustomerMenuItem(user, "Fusionar con otro cliente");
+    const mergeDialog = screen.getByRole("dialog", { name: "Fusionar clientes" });
+    await user.click(within(mergeDialog).getByLabelText("Otro cliente"));
+    await user.click(await within(mergeDialog).findByRole("option"));
+    await user.click(within(mergeDialog).getByRole("button", { name: "Confirmar fusión" }));
+
+    const alert = await within(mergeDialog).findByRole("alert");
+    expect(alert).toHaveTextContent(/desarch/i);
+    expect(alert).toHaveTextContent('Desarchívalo explícitamente');
+    expect(screen.queryByRole("dialog", { name: "Iniciar nuevo ciclo de atención" })).not.toBeInTheDocument();
+    expect(unarchiveCustomer).not.toHaveBeenCalled();
+  });
+
   it("surfaces the backend guard detail in the merge dialog", async () => {
     const user = userEvent.setup();
     vi.mocked(fetchClients).mockResolvedValue({ clients: [{ ...ficha.customer, id: 8 }] });
@@ -1253,6 +1339,234 @@ describe("ClientFicha merge dialog", () => {
 
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("cannot merge a customer tombstone");
     expect(within(dialog).getByRole("button", { name: "Confirmar fusión" })).toBeDisabled();
+  });
+});
+
+describe("ClientFicha case reopen dialog", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listClientEquipment).mockResolvedValue({ equipment: [] });
+  });
+
+  const openClosedCaseEditor = async (user: ReturnType<typeof userEvent.setup>) => {
+    await user.click(screen.getByRole("tab", { name: "Casos" }));
+    await user.click(archivedRowMenu(1));
+    await user.click(await screen.findByRole("menuitem", { name: "Editar caso" }));
+    const dialog = screen.getByRole("dialog", { name: "Editar caso" });
+    await user.selectOptions(within(dialog).getByLabelText("Estado"), "abierto");
+    return dialog;
+  };
+
+  const mockFichaRefresh = () => vi.mocked(apiFetch).mockImplementation(async (path) =>
+    path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : ficha,
+  );
+
+  it("asks for new-cycle confirmation when reopening a closed case and resends the exact payload with confirm_new_cycle", async () => {
+    const user = userEvent.setup();
+    mockFichaRefresh();
+    vi.mocked(postJson)
+      .mockRejectedValueOnce(new ApiError(409, "conflict", {
+        code: "new_cycle_confirmation_required",
+        message: "Este caso pertenece a un cliente finalizado. Al reabrirlo, el cliente volverá a tener atención activa.",
+        customer_state: "finalizado",
+      }))
+      .mockResolvedValueOnce({ ok: true });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const editDialog = await openClosedCaseEditor(user);
+    await user.click(within(editDialog).getByRole("button", { name: "Guardar cambios" }));
+
+    const confirmation = await screen.findByRole("dialog", { name: "Iniciar nuevo ciclo de atención" });
+    expect(confirmation).toHaveTextContent("Este caso pertenece a un cliente finalizado. Al reabrirlo, el cliente volverá a tener atención activa.");
+    expect(confirmation).toHaveTextContent("Cliente: Marcela Fuentes");
+    expect(confirmation).toHaveTextContent("Caso: #1 · Gasfitería");
+    expect(within(confirmation).getByRole("button", { name: "Cancelar" })).toBeInTheDocument();
+    expect(within(confirmation).getByRole("button", { name: "Reabrir caso y reactivar atención" })).toBeInTheDocument();
+
+    const firstPayload = vi.mocked(postJson).mock.calls[0][1] as Record<string, unknown>;
+    expect(firstPayload).toEqual({ status: "abierto", responsible_id: null, request_id: expect.any(String) });
+    expect(firstPayload.confirm_new_cycle).toBeUndefined();
+
+    await user.click(within(confirmation).getByRole("button", { name: "Reabrir caso y reactivar atención" }));
+    await waitFor(() => expect(postJson).toHaveBeenCalledTimes(2));
+    const secondPayload = vi.mocked(postJson).mock.calls[1][1] as Record<string, unknown>;
+    expect(secondPayload).toEqual({ ...firstPayload, confirm_new_cycle: true });
+    expect(secondPayload.request_id).toBe(firstPayload.request_id);
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Editar caso" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("dialog", { name: "Iniciar nuevo ciclo de atención" })).not.toBeInTheDocument();
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/panel/api/clients/7?messages_limit=10&appointments_page=1&appointments_page_size=10&conversations_page=1&conversations_page_size=10&include_archived_cases=true"));
+  });
+
+  it("keeps the edit form values and request_id after cancelling, and rotates the request_id when the payload changes", async () => {
+    const user = userEvent.setup();
+    mockFichaRefresh();
+    const conflict = () => new ApiError(409, "conflict", {
+      code: "new_cycle_confirmation_required",
+      message: "Nuevo ciclo requerido",
+      customer_state: "finalizado",
+    });
+    vi.mocked(postJson)
+      .mockRejectedValueOnce(conflict())
+      .mockRejectedValueOnce(conflict())
+      .mockResolvedValueOnce({ ok: true });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const editDialog = await openClosedCaseEditor(user);
+    await user.selectOptions(within(editDialog).getByLabelText("Responsable"), "9");
+    await user.type(within(editDialog).getByLabelText("Monto del servicio (CLP)"), "90000");
+    await user.click(within(editDialog).getByRole("button", { name: "Guardar cambios" }));
+
+    const firstConfirmation = await screen.findByRole("dialog", { name: "Iniciar nuevo ciclo de atención" });
+    await user.click(within(firstConfirmation).getByRole("button", { name: "Cancelar" }));
+
+    expect(screen.queryByRole("dialog", { name: "Iniciar nuevo ciclo de atención" })).not.toBeInTheDocument();
+    const preservedDialog = screen.getByRole("dialog", { name: "Editar caso" });
+    expect(within(preservedDialog).getByLabelText("Estado")).toHaveValue("abierto");
+    expect(within(preservedDialog).getByLabelText("Responsable")).toHaveValue("9");
+    expect(within(preservedDialog).getByLabelText("Monto del servicio (CLP)")).toHaveValue(90000);
+    expect(postJson).toHaveBeenCalledTimes(1);
+    expect(apiFetch).not.toHaveBeenCalled();
+
+    await user.click(within(preservedDialog).getByRole("button", { name: "Guardar cambios" }));
+    await waitFor(() => expect(postJson).toHaveBeenCalledTimes(2));
+    const firstPayload = vi.mocked(postJson).mock.calls[0][1] as Record<string, unknown>;
+    const secondPayload = vi.mocked(postJson).mock.calls[1][1] as Record<string, unknown>;
+    expect(secondPayload).toEqual(firstPayload);
+    expect(secondPayload.request_id).toBe(firstPayload.request_id);
+
+    const secondConfirmation = await screen.findByRole("dialog", { name: "Iniciar nuevo ciclo de atención" });
+    await user.click(within(secondConfirmation).getByRole("button", { name: "Cancelar" }));
+    const amountInput = within(preservedDialog).getByLabelText("Monto del servicio (CLP)");
+    await user.clear(amountInput);
+    await user.type(amountInput, "95000");
+    await user.click(within(preservedDialog).getByRole("button", { name: "Guardar cambios" }));
+
+    await waitFor(() => expect(postJson).toHaveBeenCalledTimes(3));
+    const thirdPayload = vi.mocked(postJson).mock.calls[2][1] as Record<string, unknown>;
+    expect(thirdPayload.amount).toBe(95000);
+    expect(thirdPayload.request_id).not.toBe(firstPayload.request_id);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Editar caso" })).not.toBeInTheDocument());
+  });
+
+  it("ignores repeated confirm clicks while the reopen request is pending", async () => {
+    const user = userEvent.setup();
+    mockFichaRefresh();
+    let finish!: (value: { ok: boolean }) => void;
+    vi.mocked(postJson)
+      .mockRejectedValueOnce(new ApiError(409, "conflict", {
+        code: "new_cycle_confirmation_required",
+        message: "Nuevo ciclo requerido",
+        customer_state: "finalizado",
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }) as never);
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const editDialog = await openClosedCaseEditor(user);
+    await user.click(within(editDialog).getByRole("button", { name: "Guardar cambios" }));
+    const confirmation = await screen.findByRole("dialog", { name: "Iniciar nuevo ciclo de atención" });
+    await user.click(within(confirmation).getByRole("button", { name: "Reabrir caso y reactivar atención" }));
+
+    expect(postJson).toHaveBeenCalledTimes(2);
+    const busyButton = within(confirmation).getByRole("button", { name: "Iniciando nuevo ciclo…" });
+    expect(busyButton).toBeDisabled();
+    expect(within(confirmation).getByRole("button", { name: "Cancelar" })).toBeDisabled();
+    fireEvent.click(busyButton);
+    fireEvent.keyDown(busyButton, { key: "Enter" });
+    expect(postJson).toHaveBeenCalledTimes(2);
+
+    finish({ ok: true });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Editar caso" })).not.toBeInTheDocument());
+  });
+
+  it("shows archived-client guidance without opening the new-cycle dialog", async () => {
+    const user = userEvent.setup();
+    mockFichaRefresh();
+    vi.mocked(postJson).mockRejectedValueOnce(new ApiError(409, "archived", {
+      code: "customer_archived",
+      message: "El cliente está archivado. Desarchívalo explícitamente antes de reabrir el caso.",
+    }));
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const editDialog = await openClosedCaseEditor(user);
+    await user.click(within(editDialog).getByRole("button", { name: "Guardar cambios" }));
+
+    const alert = await within(editDialog).findByRole("alert");
+    expect(alert).toHaveTextContent("Cliente archivado");
+    expect(alert).toHaveTextContent("Desarchívalo explícitamente");
+    expect(screen.queryByRole("dialog", { name: "Iniciar nuevo ciclo de atención" })).not.toBeInTheDocument();
+    expect(within(editDialog).getByLabelText("Estado")).toHaveValue("abierto");
+    expect(postJson).toHaveBeenCalledTimes(1);
+  });
+
+  it("resets the request_id after 409 request_id_reused and sends a new one on the next save", async () => {
+    const user = userEvent.setup();
+    mockFichaRefresh();
+    vi.mocked(postJson)
+      .mockRejectedValueOnce(new ApiError(409, "reused", {
+        code: "request_id_reused",
+        message: "Reutiliza la operación con un nuevo identificador.",
+      }))
+      .mockResolvedValueOnce({ ok: true });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const editDialog = await openClosedCaseEditor(user);
+    await user.click(within(editDialog).getByRole("button", { name: "Guardar cambios" }));
+
+    const alert = await within(editDialog).findByRole("alert");
+    expect(alert).toHaveTextContent("La solicitud ya fue usada con otros datos");
+    expect(alert).toHaveTextContent("Reutiliza la operación con un nuevo identificador.");
+    expect(screen.queryByRole("dialog", { name: "Iniciar nuevo ciclo de atención" })).not.toBeInTheDocument();
+
+    await user.click(within(editDialog).getByRole("button", { name: "Guardar cambios" }));
+    await waitFor(() => expect(postJson).toHaveBeenCalledTimes(2));
+    const firstRequestId = (vi.mocked(postJson).mock.calls[0][1] as { request_id: string }).request_id;
+    const secondRequestId = (vi.mocked(postJson).mock.calls[1][1] as { request_id: string }).request_id;
+    expect(secondRequestId).not.toBe(firstRequestId);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Editar caso" })).not.toBeInTheDocument());
+  });
+
+  it("keeps the confirmation open with updated server copy after a stale reopen 409 and retries with the same request_id", async () => {
+    const user = userEvent.setup();
+    mockFichaRefresh();
+    vi.mocked(postJson)
+      .mockRejectedValueOnce(new ApiError(409, "conflict", {
+        code: "new_cycle_confirmation_required",
+        message: "Primer mensaje de confirmación.",
+        customer_state: "finalizado",
+      }))
+      .mockRejectedValueOnce(new ApiError(409, "conflict", {
+        code: "new_cycle_confirmation_required",
+        message: "El cliente cambió de estado a cancelado. Confirma nuevamente.",
+        customer_state: "cancelado",
+      }))
+      .mockResolvedValueOnce({ ok: true });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    const editDialog = await openClosedCaseEditor(user);
+    await user.click(within(editDialog).getByRole("button", { name: "Guardar cambios" }));
+    const confirmation = await screen.findByRole("dialog", { name: "Iniciar nuevo ciclo de atención" });
+    expect(confirmation).toHaveTextContent("Primer mensaje de confirmación.");
+
+    await user.click(within(confirmation).getByRole("button", { name: "Reabrir caso y reactivar atención" }));
+    await waitFor(() => expect(postJson).toHaveBeenCalledTimes(2));
+    expect(confirmation).toHaveTextContent("El cliente cambió de estado a cancelado. Confirma nuevamente.");
+    const alert = await within(confirmation).findByRole("alert");
+    expect(alert).toHaveTextContent("No se pudo reabrir el caso");
+    expect(alert).toHaveTextContent("El cliente cambió de estado a cancelado. Confirma nuevamente.");
+    expect(postJson).toHaveBeenCalledTimes(2);
+
+    const retryButton = await within(confirmation).findByRole("button", { name: "Reabrir caso y reactivar atención" });
+    await waitFor(() => expect(retryButton).toBeEnabled());
+    await user.click(retryButton);
+    await waitFor(() => expect(postJson).toHaveBeenCalledTimes(3));
+    const firstPayload = vi.mocked(postJson).mock.calls[0][1] as Record<string, unknown>;
+    const stalePayload = vi.mocked(postJson).mock.calls[1][1] as Record<string, unknown>;
+    const retryPayload = vi.mocked(postJson).mock.calls[2][1] as Record<string, unknown>;
+    expect(stalePayload.request_id).toBe(firstPayload.request_id);
+    expect(retryPayload).toEqual({ ...firstPayload, confirm_new_cycle: true });
+    expect(retryPayload.request_id).toBe(firstPayload.request_id);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Editar caso" })).not.toBeInTheDocument());
   });
 });
 
