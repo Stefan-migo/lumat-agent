@@ -978,6 +978,15 @@ _CUSTOMER_STATE_SNAPSHOT_FIELDS = (
 )
 _CUSTOMER_ARCHIVE_SNAPSHOT_FIELDS = ("id", "archived_at")
 _CUSTOMER_RESOLUTION_FIELDS = ("survivor_id", "loser_id")
+_CUSTOMER_STATE_REQUIRED_FIELDS = ("id", "archived", "state")
+_CLOSED_CUSTOMER_STATE_VALUES = frozenset(
+    state.value for state in customers.CLOSED_CUSTOMER_STATES
+)
+_OPEN_WORK_SNAPSHOT_FIELDS = ("open_cases", "booked_visits", "has_open_work")
+ARCHIVED_PROPOSAL_MESSAGE = (
+    "customer {customer_id} is archived; unarchive it explicitly and request a new "
+    "proposal before {operation}"
+)
 
 
 def _customer_state_value(customer):
@@ -1010,6 +1019,50 @@ def _customer_state_snapshot(customer) -> dict:
 
 def _customer_archive_snapshot(customer) -> dict:
     return {"id": customer.id, "archived_at": _iso(customer.archived_at)}
+
+
+def _customer_write_state_snapshot(customer) -> dict:
+    return {
+        "id": customer.id,
+        "archived": customer.archived_at is not None,
+        "state": _customer_state_value(customer),
+    }
+
+
+def _valid_customer_write_state_snapshot(snapshot) -> bool:
+    if not isinstance(snapshot, dict) or set(snapshot) != set(_CUSTOMER_STATE_REQUIRED_FIELDS):
+        return False
+    if type(snapshot["id"]) is not int or type(snapshot["archived"]) is not bool:
+        return False
+    return isinstance(snapshot["state"], str) and snapshot["state"] in {
+        state.value for state in customers.CustomerState
+    }
+
+
+def _valid_open_work_snapshot(snapshot) -> bool:
+    if not isinstance(snapshot, dict) or set(snapshot) != set(_OPEN_WORK_SNAPSHOT_FIELDS):
+        return False
+    if type(snapshot["has_open_work"]) is not bool:
+        return False
+    return isinstance(snapshot["open_cases"], list) and isinstance(snapshot["booked_visits"], list)
+
+
+def _archived_proposal_error(customer, operation: str) -> ToolValidationError:
+    return ToolValidationError(
+        ARCHIVED_PROPOSAL_MESSAGE.format(customer_id=customer.id, operation=operation)
+    )
+
+
+def _new_cycle_message(state: str, action: str) -> str:
+    return (
+        f"El cliente está {state}. Para {action} se iniciará un nuevo ciclo de atención. "
+        "¿Confirmás ambas acciones?"
+    )
+
+
+def _merge_actor_username(actor) -> str:
+    username = actor.get("username") if isinstance(actor, dict) else getattr(actor, "username", None)
+    return username if isinstance(username, str) and username.strip() else "assistant"
 
 
 def _valid_customer_write_snapshot(snapshot) -> bool:
@@ -1115,9 +1168,12 @@ def _approved_customers_archive_snapshot(execution_context) -> dict:
 
 def _approved_customers_merge_snapshot(execution_context) -> dict:
     preconditions = _execution_preconditions(execution_context)
-    if not isinstance(preconditions, dict) or set(preconditions) != {
-        "first", "second", "resolution"
-    }:
+    if not isinstance(preconditions, dict):
+        raise ToolValidationError("approval preconditions are required")
+    keys = set(preconditions)
+    legacy_keys = {"first", "second", "resolution"}
+    current_keys = legacy_keys | {"survivor", "incoming_open_work"}
+    if keys not in (legacy_keys, current_keys):
         raise ToolValidationError("approval preconditions are required")
     first = preconditions.get("first")
     second = preconditions.get("second")
@@ -1130,6 +1186,11 @@ def _approved_customers_merge_snapshot(execution_context) -> dict:
         or type(resolution.get("survivor_id")) is not int
         or type(resolution.get("loser_id")) is not int
         or resolution["survivor_id"] == resolution["loser_id"]
+    ):
+        raise ToolValidationError("approval preconditions are required")
+    if keys == current_keys and (
+        not _valid_customer_write_state_snapshot(preconditions.get("survivor"))
+        or not _valid_open_work_snapshot(preconditions.get("incoming_open_work"))
     ):
         raise ToolValidationError("approval preconditions are required")
     return preconditions
@@ -1319,6 +1380,30 @@ def _merge_customer(session, args: CustomerMergeArgs, *, actor=None, execution_c
         or _customer_write_snapshot(second) != approved["second"]
     ):
         raise ToolValidationError("preconditions are no longer satisfied")
+    authorization = None
+    if "incoming_open_work" in approved:
+        survivor_id = resolution["survivor_id"]
+        survivor = first if survivor_id == first.id else second
+        loser = second if survivor.id == first.id else first
+        if _customer_write_state_snapshot(survivor) != approved["survivor"]:
+            raise ToolValidationError("preconditions are no longer satisfied")
+        if not callable(getattr(session, "execute", None)):
+            raise ToolValidationError("preconditions are no longer satisfied")
+        current_open_work = customers._open_work_fingerprint(session, loser.id)
+        if current_open_work != approved["incoming_open_work"]:
+            raise ToolValidationError("preconditions are no longer satisfied")
+        if survivor.archived_at is not None:
+            raise _archived_proposal_error(survivor, "customers.merge")
+        state_value = _customer_state_value(survivor)
+        if state_value in _CLOSED_CUSTOMER_STATE_VALUES and current_open_work["has_open_work"]:
+            authorization = customers.NewCycleAuthorization(
+                expected_state=survivor.state,
+                actor=_merge_actor_username(actor),
+                channel="assistant_approval",
+                reason="assistant_approved_merge_new_cycle",
+                operation="assistant.customers.merge",
+                approved_customer_id=survivor.id,
+            )
     try:
         preview = customers.preview_customer_merge(session, first, second)
         if (
@@ -1326,13 +1411,14 @@ def _merge_customer(session, args: CustomerMergeArgs, *, actor=None, execution_c
             or preview["loser_id"] != resolution["loser_id"]
         ):
             raise ToolValidationError("preconditions are no longer satisfied")
-        survivor = customers.merge_customers(
-            session,
-            first,
-            second,
-            actor="assistant",
-            expected_survivor_id=resolution["survivor_id"],
-        )
+        merge_kwargs = {
+            "actor": "assistant",
+            "expected_survivor_id": resolution["survivor_id"],
+        }
+        if authorization is not None:
+            merge_kwargs["new_cycle"] = authorization
+            merge_kwargs["operation"] = authorization.operation
+        survivor = customers.merge_customers(session, first, second, **merge_kwargs)
     except ToolValidationError:
         raise
     except ValueError as exc:
@@ -1550,11 +1636,7 @@ def _approved_customer_snapshot(execution_context) -> dict:
         execution_context.get("preconditions") if isinstance(execution_context, dict) else None
     )
     snapshot = preconditions.get("customer") if isinstance(preconditions, dict) else None
-    if (
-        not isinstance(snapshot, dict)
-        or type(snapshot.get("id")) is not int
-        or type(snapshot.get("archived")) is not bool
-    ):
+    if not _valid_customer_write_state_snapshot(snapshot):
         raise ToolValidationError("approval preconditions are required")
     return snapshot
 
@@ -1599,40 +1681,56 @@ def _locked_case_with_customer(session, case_id: int, approved_snapshot: dict):
 
 
 def _create_case(session, args: CaseCreateArgs, *, actor=None, execution_context=None):
-    from app.services.audit import record_audit
-
     username = _require_case_write_actor(actor)
     approved_customer = _approved_customer_snapshot(execution_context)
     customer = cases.lock_customer(session, args.customer_id)
     if customer is None:
         raise ToolValidationError("customer not found")
-    current_customer = {"id": customer.id, "archived": customer.archived_at is not None}
-    if current_customer != approved_customer:
+    if _customer_write_state_snapshot(customer) != approved_customer:
         raise ToolValidationError("preconditions are no longer satisfied")
+    if customer.archived_at is not None:
+        raise _archived_proposal_error(customer, "cases.create")
+    authorization = None
+    if customer.state in customers.CLOSED_CUSTOMER_STATES:
+        authorization = customers.NewCycleAuthorization(
+            expected_state=customer.state,
+            actor=username,
+            channel="assistant_approval",
+            reason="assistant_approved_new_cycle",
+            operation="assistant.cases.create",
+            approved_customer_id=customer.id,
+        )
     try:
         case = cases.create_manual_case(
-            session, args.customer_id, args.service, summary=args.summary, amount=args.amount
+            session,
+            args.customer_id,
+            args.service,
+            summary=args.summary,
+            amount=args.amount,
+            actor=username,
+            operation=authorization.operation if authorization is not None else "assistant.cases.create",
+            new_cycle=authorization,
         )
+    except (
+        customers.CustomerArchivedError,
+        customers.NewCycleConfirmationRequired,
+        customers.NewCycleAuthorizationInvalid,
+    ) as exc:
+        raise ToolValidationError(str(exc)) from exc
     except cases.CaseValidationError as exc:
         raise ToolValidationError(str(exc)) from exc
-    record_audit(
-        session,
-        actor=username,
-        action="case.created",
-        entity="case",
-        entity_id=str(case.id),
-        after={
-            "customer_id": case.customer_id,
-            "service": case.service,
-            "summary": case.summary,
-            "status": case.status,
-            "priority": case.priority,
-            "amount": _amount(case.amount),
-            "responsible_id": case.responsible_id,
-        },
-    )
     session.flush()
     return _case_detail_projection(case)
+
+
+def _update_case_reopens(args: CaseUpdateArgs, approved_snapshot: dict) -> bool:
+    provided = args.model_fields_set
+    return (
+        "status" in provided
+        and args.status is not None
+        and args.status not in cases.CLOSING_CASE_STATUSES
+        and approved_snapshot.get("status") in cases.CLOSING_CASE_STATUSES
+    )
 
 
 def _update_case_recalculates_customer(args: CaseUpdateArgs, approved_snapshot: dict) -> bool:
@@ -1650,20 +1748,42 @@ def _update_case_recalculates_customer(args: CaseUpdateArgs, approved_snapshot: 
         if "status" in provided and args.status is not None
         else approved_snapshot.get("status")
     )
-    # `cases.update_case` recalculates the customer state only for these closed statuses.
-    return resulting_status in {"cerrado", "closed"}
+    # `cases.update_case` recalculates the customer state for every canonical closing status
+    # and when reopening a closing case back into open work.
+    return (
+        resulting_status in cases.CLOSING_CASE_STATUSES
+        or _update_case_reopens(args, approved_snapshot)
+    )
 
 
 def _update_case_tool(session, args: CaseUpdateArgs, *, actor=None, execution_context=None):
     username = _require_case_write_actor(actor)
     approved_case = _approved_case_snapshot(execution_context)
     approved_target = _approved_responsible_target(execution_context)
+    reopening = _update_case_reopens(args, approved_case)
     # The closing-status recalculation writes the customer row, so that path takes the
     # customer lock first and keeps the global customer -> case order `merge_customers` uses.
     if _update_case_recalculates_customer(args, approved_case):
         case = _locked_case_with_customer(session, args.case_id, approved_case)
     else:
         case = _case_for_write(session, args.case_id, approved_case)
+    authorization = None
+    if reopening:
+        approved_customer = _approved_customer_snapshot(execution_context)
+        customer = session.get(Customer, case.customer_id)
+        if customer is None or _customer_write_state_snapshot(customer) != approved_customer:
+            raise ToolValidationError("preconditions are no longer satisfied")
+        if customer.archived_at is not None:
+            raise _archived_proposal_error(customer, "cases.update")
+        if customer.state in customers.CLOSED_CUSTOMER_STATES:
+            authorization = customers.NewCycleAuthorization(
+                expected_state=customer.state,
+                actor=username,
+                channel="assistant_approval",
+                reason="assistant_approved_new_cycle",
+                operation="assistant.cases.update",
+                approved_customer_id=customer.id,
+            )
     provided = args.model_fields_set
     try:
         status_value = None
@@ -1696,9 +1816,31 @@ def _update_case_tool(session, args: CaseUpdateArgs, *, actor=None, execution_co
     if amount is not cases._UNSET:
         updates["amount"] = amount
     if updates:
-        # Only the provided fields reach the service: an omitted status is never sent as None,
-        # so the domain contract cannot read it as a value to write.
-        cases.update_case(session, case, actor=username, **updates)
+        try:
+            if reopening:
+                # Only the provided fields reach the service: an omitted status is never sent as
+                # None, so the domain contract cannot read it as a value to write.
+                cases.update_case(
+                    session,
+                    case,
+                    actor=username,
+                    new_cycle=authorization,
+                    operation="assistant.cases.update",
+                    _already_locked=True,
+                    **updates,
+                )
+            else:
+                cases.update_case(
+                    session, case, actor=username, _already_locked=True, **updates
+                )
+        except (
+            customers.CustomerArchivedError,
+            customers.NewCycleConfirmationRequired,
+            customers.NewCycleAuthorizationInvalid,
+        ) as exc:
+            raise ToolValidationError(str(exc)) from exc
+        except cases.CaseValidationError as exc:
+            raise ToolValidationError(str(exc)) from exc
     if "priority" in provided:
         cases.set_case_priority(session, case, args.priority, actor=username)
     session.flush()
@@ -1814,11 +1956,20 @@ def _cases_create_context(session, arguments, *, actor=None, scope=None):
     customer = session.get(Customer, arguments.get("customer_id"))
     if customer is None:
         raise ToolValidationError("customer not found")
+    if customer.archived_at is not None:
+        raise _archived_proposal_error(customer, "cases.create")
+    state = _customer_state_value(customer)
+    new_cycle = state in _CLOSED_CUSTOMER_STATE_VALUES
     return {
-        "preconditions": {
-            "customer": {"id": customer.id, "archived": customer.archived_at is not None}
+        "preconditions": {"customer": _customer_write_state_snapshot(customer)},
+        "effects": {
+            "entity": "case",
+            "operation": "create",
+            "new_cycle": new_cycle,
+            "new_cycle_message": (
+                _new_cycle_message(state, "crear este caso") if new_cycle else None
+            ),
         },
-        "effects": {"entity": "case", "operation": "create"},
         "recipient": None,
     }
 
@@ -1853,9 +2004,36 @@ def _cases_update_context(session, arguments, *, actor=None, scope=None):
                 preconditions["responsible_target"] = _responsible_target_snapshot(target)
     except cases.CaseValidationError as exc:
         raise ToolValidationError(str(exc)) from exc
+    status_value = arguments.get("status")
+    reopening = (
+        status_value is not None
+        and status_value not in cases.CLOSING_CASE_STATUSES
+        and case.status in cases.CLOSING_CASE_STATUSES
+    )
+    if reopening:
+        customer = session.get(Customer, case.customer_id)
+        if customer is None:
+            raise ToolValidationError("customer not found")
+        if customer.archived_at is not None:
+            raise _archived_proposal_error(customer, "cases.update")
+        preconditions["customer"] = _customer_write_state_snapshot(customer)
+        state = _customer_state_value(customer)
+        new_cycle = state in _CLOSED_CUSTOMER_STATE_VALUES
+        effects = {
+            "entity": "case",
+            "operation": "update",
+            "fields": fields,
+            "reopen": True,
+            "new_cycle": new_cycle,
+            "new_cycle_message": (
+                _new_cycle_message(state, "reabrir este caso") if new_cycle else None
+            ),
+        }
+    else:
+        effects = {"entity": "case", "operation": "update", "fields": fields}
     return {
         "preconditions": preconditions,
-        "effects": {"entity": "case", "operation": "update", "fields": fields},
+        "effects": effects,
         "recipient": None,
     }
 
@@ -2378,16 +2556,34 @@ def _customers_merge_context(session, arguments, *, actor=None, scope=None):
         "survivor_id": preview["survivor_id"],
         "loser_id": preview["loser_id"],
     }
+    survivor = first if resolution["survivor_id"] == first.id else second
+    loser = second if survivor.id == first.id else first
+    if survivor.archived_at is not None:
+        raise _archived_proposal_error(survivor, "customers.merge")
+    if callable(getattr(session, "execute", None)):
+        incoming_open_work = customers._open_work_fingerprint(session, loser.id)
+    else:
+        incoming_open_work = {
+            "open_cases": [], "booked_visits": [], "has_open_work": False,
+        }
+    state = _customer_state_value(survivor)
+    new_cycle = state in _CLOSED_CUSTOMER_STATE_VALUES and incoming_open_work["has_open_work"]
     return {
         "preconditions": {
             "first": _customer_write_snapshot(first),
             "second": _customer_write_snapshot(second),
             "resolution": resolution,
+            "survivor": _customer_write_state_snapshot(survivor),
+            "incoming_open_work": incoming_open_work,
         },
         "effects": {
             "entity": "customer",
             "operation": "merge",
             **resolution,
+            "new_cycle": new_cycle,
+            "new_cycle_message": (
+                _new_cycle_message(state, "realizar esta fusión") if new_cycle else None
+            ),
         },
         "recipient": None,
     }
@@ -4857,14 +5053,29 @@ def execute_tool(
     )
     if replay is not None:
         return replay
-    current_inputs = execution_context_inputs(
-        session,
-        name,
-        parsed_arguments,
-        actor=actor,
-        actor_role=role,
-        scope={"thread_id": trusted_thread_id, "proyecto": proyecto},
-    )
+    try:
+        current_inputs = execution_context_inputs(
+            session,
+            name,
+            parsed_arguments,
+            actor=actor,
+            actor_role=role,
+            scope={"thread_id": trusted_thread_id, "proyecto": proyecto},
+        )
+    except ToolValidationError as exc:
+        if (
+            (
+                name in {"cases.create", "customers.merge"}
+                or (
+                    name == "cases.update"
+                    and "unarchive it explicitly" in str(exc)
+                )
+            )
+            and isinstance(approval, dict)
+            and isinstance(approval.get("execution_context"), dict)
+        ):
+            raise ToolValidationError("preconditions are no longer satisfied") from None
+        raise
     if definition.external_io and has_transaction_api and not had_transaction:
         # The turn transaction was already released before this external-I/O wait. The actor and
         # context lookups must not pin a pooled connection for the whole wait: detach the actor

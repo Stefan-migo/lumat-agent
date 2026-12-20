@@ -144,6 +144,41 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_PUBLIC_APPROVAL_EFFECT_KEYS = (
+    "entity", "operation", "survivor_id", "loser_id", "new_cycle", "new_cycle_message",
+)
+
+
+def _public_approval_effects(approval: dict) -> dict:
+    effects = None
+    context = approval.get("execution_context")
+    if isinstance(context, dict) and isinstance(context.get("effects"), dict):
+        effects = context["effects"]
+    elif isinstance(approval.get("effects"), dict):
+        effects = approval["effects"]
+    if not isinstance(effects, dict):
+        return {}
+    return {
+        key: effects[key]
+        for key in _PUBLIC_APPROVAL_EFFECT_KEYS
+        if key in effects
+    }
+
+
+def _public_approval(approval):
+    if not isinstance(approval, dict):
+        return approval
+    return {**approval, "effects": _public_approval_effects(approval)}
+
+
+def _public_event(event):
+    if not isinstance(event, dict):
+        return event
+    if not isinstance(event.get("approval"), dict):
+        return event
+    return {**event, "approval": _public_approval(event["approval"])}
+
+
 def _thread_project_authorization(session: Session, thread: InternalChatThread):
     proyecto = thread.proyecto
     return None if not proyecto or proyecto == "default" else projects.agent_context(
@@ -154,13 +189,30 @@ def _thread_project_authorization(session: Session, thread: InternalChatThread):
 def thread_dict(thread: InternalChatThread) -> dict:
     from app.panel.api.serializers import to_internal_chat_thread_dict
 
-    return to_internal_chat_thread_dict(thread)
+    data = to_internal_chat_thread_dict(thread)
+    state = data.get("assistant_state")
+    if isinstance(state, dict):
+        state = dict(state)
+        if isinstance(state.get("approval"), dict):
+            state["approval"] = _public_approval(state["approval"])
+        events = state.get("events")
+        if isinstance(events, list):
+            state["events"] = [_public_event(event) for event in events]
+        data["assistant_state"] = state
+    return data
 
 
 def message_dict(message: InternalChatMessage) -> dict:
     from app.panel.api.serializers import to_internal_chat_message_dict
 
-    return to_internal_chat_message_dict(message)
+    data = to_internal_chat_message_dict(message)
+    metadata = data.get("assistant_metadata")
+    if isinstance(metadata, dict) and isinstance(metadata.get("approval"), dict):
+        data["assistant_metadata"] = {
+            **metadata,
+            "approval": _public_approval(metadata["approval"]),
+        }
+    return data
 
 
 def flush_panel_session(session, thread_id: int, *, source_message_ids: list[int], recap: str,
@@ -716,7 +768,7 @@ def submit_message(
 def _events_for(result: dict, thread_id: int, run_id: str, sequence: int = 0) -> list[dict]:
     events = [
         {"type": "plan", "thread_id": thread_id, "run_id": run_id, "sequence": sequence, "plan": result.get("plan", {})},
-        {"type": "approval", "thread_id": thread_id, "run_id": run_id, "sequence": sequence + 1, "approval": result.get("approval"), "status": result.get("status")},
+        {"type": "approval", "thread_id": thread_id, "run_id": run_id, "sequence": sequence + 1, "approval": _public_approval(result.get("approval")), "status": result.get("status")},
     ]
     if result.get("status") != "approval_pending":
         events.extend(_execution_events(result, thread_id, run_id, sequence + len(events)))
@@ -836,7 +888,8 @@ def _poll_once(session_factory, thread_id: int, run_id: str) -> tuple[list[dict]
         thread = session.get(InternalChatThread, thread_id)
         if thread is None:
             return None
-        return recover_events(thread, run_id), dict((thread.assistant_state or {}).get("live") or {})
+        events = [_public_event(event) for event in recover_events(thread, run_id)]
+        return events, dict((thread.assistant_state or {}).get("live") or {})
     finally:
         session.close()
 
@@ -1090,6 +1143,10 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
             binding = approved_project_binding(approval, resolved)
         context_tool = approval.get("tool") or plan.get("tool")
         context_arguments = approval.get("arguments") or plan.get("arguments") or {}
+        if approval.get("execution_context") is None and context_tool in {
+            "cases.create", "cases.update", "customers.merge",
+        }:
+            raise ApprovalStaleError("preconditions are no longer satisfied")
         try:
             inputs = execution_context_inputs(
                 session,
@@ -1100,6 +1157,8 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
             )
         except ToolValidationError as exc:
             if approval.get("execution_context") is not None:
+                if context_tool in {"cases.create", "cases.update", "customers.merge"}:
+                    raise ApprovalStaleError("preconditions are no longer satisfied") from exc
                 raise ApprovalStaleError(str(exc)) from exc
             raise
         consumed_context = build_execution_context(
