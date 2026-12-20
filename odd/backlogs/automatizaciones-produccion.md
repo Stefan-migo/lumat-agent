@@ -12,14 +12,17 @@
 - [ ] **Migraciones 084/085/086**: aplicar en producción las migraciones de templates Meta (`084`), estado de proveedor (`085`) y vínculo de conversación previa (`086`) con el procedimiento y rollback documentados en §2.8.10; verificar `schema_migrations`, grants y columnas por efecto.
 - [ ] **Configuración y verificación de crons**: instalar/verificar los crons de `sweep`, `worker`, `transcribe` y `followup` según el runbook y comprobar ejecución/heartbeats sin tocar el crontab durante F8.
 - [ ] **Aprobación y registro de `case_new_request` y `emergency_alert`**: crear/aprobar en Meta las plantillas pendientes y registrarlas localmente; hasta entonces esos flujos fallan cerrados. Decidir también recategorización opcional de `appointment_reminder_24h`/`appointment_cancellation` y confirmar el borrado de `hello_world`.
-- [ ] **Configuración de `notify.*` y SMTP**: revisar destinatarios/configuración de notificaciones, credenciales SMTP y verificación de envío real según el runbook, sin usar secretos en el chat ni commitearlos.
-- [ ] **Decisión de Resend SMTP vs API HTTP**: el owner debe elegir el transporte de email definitivo y registrar la decisión; F8 no cambió el proveedor de email.
+- [ ] **Configuración de `notify.*` y SMTP**: revisar destinatarios/configuración de notificaciones, credenciales SMTP y verificación de envío real según el runbook, sin usar secretos en el chat ni commitearlos. Con el default `notify.owner_whatsapp=""`, las alertas de emergencia caen a email a `notify.owner_email` (`emergencias@lumat.cl`): la entrega de emergencias depende de que este tramo SMTP/Resend quede configurado y verificado en producción.
+- [ ] **Decisión de Resend SMTP vs API HTTP**: el owner debe elegir el transporte de email definitivo y registrar la decisión; F8 no cambió el proveedor de email. Esta decisión es dependencia directa de la entrega email-only de emergencias descrita arriba.
 - [ ] **Verificación de buzón y dominio**: comprobar dominio remitente, buzón y logs de entrega del proveedor elegido.
 - [ ] **Smoke tests reales**: ejecutar el smoke post-deploy del runbook (panel Automatizaciones: Recetas/Instaladas/Plantillas/Envíos, envío de prueba con allowlist configurada, heartbeats/worker, callbacks Meta y flujos F6) con autorización y ventana de producción.
 - [ ] **Rollback**: dejar preparado y probado el rollback del tag/migraciones/plantillas según §2.8.10 antes de habilitar tráfico real.
 
 ## Decisiones funcionales/de producto pendientes del owner (no bloquean F8 local)
 
+- **F2.1 (impacto funcional real local, corrección barata pendiente de decisión)**: `app/services/recipes.py:10` acepta emails malformados (`a@b..c`), que luego fallan como `permanently_failed` en vez de 422 al configurar.
+- **F2.3 (semántica aceptada a documentar/decidir)**: un destinatario agregado a mitad de período recibe el resumen en el tick siguiente; no duplica a existentes ni backfillea períodos cerrados.
+- **F2.5/F4.1 (dependencia operativa de producción)**: con `notify.owner_whatsapp=""`, las emergencias van solo por email; SMTP/Resend debe estar configurado y verificado.
 - Fuente definitiva de `notify.*`, SMTP y proveedor de email (Resend SMTP vs API HTTP).
 - Alta y aprobación en Meta de `case_new_request` y `emergency_alert` (más decisiones opcionales de recategorización/`hello_world`).
 - Aceptación explícita de la deuda técnica residual no bloqueante listada en `odd/acceptance/automatizaciones-f0-f6.md` («Resoluciones F8 — Deuda técnica residual no bloqueante»), si el owner decide no convertirla en trabajo local posterior.
