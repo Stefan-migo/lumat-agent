@@ -23,6 +23,8 @@ upserts the KV row AND audits with the acting admin, SH-5):
   meta   {"service_message_cost": n}      -> meta_pricing
   simulation {"enabled": bool}            -> chatbot.simulation_enabled (S5)
 - POST /settings/message-templates -> validated additive message-template catalog
+- POST /settings/booking-lead {"hours": n} -> booking.lead_minutes (1..48)
+- POST /settings/burst-window {"seconds": n} -> chat.burst_idle_seconds (0..15)
 - POST /settings/email -> SMTP connection settings (WU-E): host/port/from/user/tls
 - POST|DELETE /settings/email/password -> the encrypted SMTP password (write-only)
 
@@ -44,6 +46,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.chat.nodes.capture import CAPTURE_FIELD_LABELS, CAPTURE_FIELDS, CAPTURE_FIELD_ORDER
 from app.models import Settings, User
 from app.panel.api.deps import require_admin_json
@@ -192,6 +195,10 @@ class SimulationBody(BaseModel):
 class BookingLeadBody(BaseModel):
     # `Any` preserves booleans/floats so the route can reject rather than coerce.
     hours: Any
+
+
+class BurstWindowBody(BaseModel):
+    seconds: Any
 
 
 class ModelApiKeyBody(BaseModel):
@@ -485,6 +492,11 @@ def settings_get(
             # Round up partial hours so the UI never understates stored lead time.
             "lead_hours": (settings_service.get_booking_lead_minutes(session) + 59) // 60,
         },
+        "chat": {
+            "burst_idle_seconds": settings_service.get_burst_idle_seconds(
+                session, fallback=float(get_settings().burst_idle_seconds)
+            ),
+        },
         "conversation_limit": settings_service.get_setting(
             session, "cost.conversation_limit", default=1.50
         ),
@@ -641,6 +653,21 @@ def settings_booking_lead(
     if isinstance(hours, bool) or not isinstance(hours, int) or not 1 <= hours <= 48:
         raise HTTPException(status_code=400, detail="hours must be an integer between 1 and 48")
     _save(session, settings_service.BOOKING_LEAD_MINUTES_KEY, hours * 60, current)
+    session.commit()
+    return {"ok": True}
+
+
+@router.post("/settings/burst-window")
+def settings_burst_window(
+    body: BurstWindowBody,
+    session: Session = Depends(get_db),
+    current: User = Depends(require_admin_json),
+) -> dict:
+    try:
+        seconds = settings_service.validate_burst_idle_seconds(body.seconds)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    _save(session, settings_service.BURST_IDLE_SECONDS_KEY, seconds, current)
     session.commit()
     return {"ok": True}
 

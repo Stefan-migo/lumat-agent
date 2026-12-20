@@ -144,6 +144,7 @@ def test_settings_endpoints_require_login_401_json(client):
         ("post", "/panel/api/settings/limits", {"conversation_limit": 2.0, "daily_limit": 5.0}),
         ("post", "/panel/api/settings/meta", {"service_message_cost": 0.01}),
         ("post", "/panel/api/settings/booking-lead", {"hours": 2}),
+        ("post", "/panel/api/settings/burst-window", {"seconds": 5}),
         ("post", "/panel/api/settings/message-templates", {"templates": []}),
         ("post", "/panel/api/settings/unknown", {}),
     ]
@@ -929,6 +930,8 @@ def test_settings_get_returns_all_sections_and_snapshot(client, make_user):
         "scope_rules", "keywords", "tone", "messages", "templates",
         "conversation_limit", "daily_limit", "meta_cost", "hours", "snapshot",
         "model_api_key", "email", "tarifa", "coverage", "service_durations", "booking",
+        # Panel-editable response wait window (chat.burst_idle_seconds).
+        "chat",
         # S12/S13: the editable persona and safety protocol.
         "persona", "emergency",
         # S18: the conduct surfaces F3/F4 shipped without a read.
@@ -1746,6 +1749,51 @@ def test_settings_fixed_messages_accept_only_their_own_marker(client, make_user)
         assert "{{" + marker + "}}" in rejected.json()["detail"]
         with SessionLocal() as session:
             assert session.get(Settings, f"messages.{key}").value == value[key]
+
+
+def test_settings_get_exposes_burst_idle_seconds_default(client, make_user):
+    make_user("adm", "adm-pass", role="admin")
+    _login(client)
+
+    resp = client.get("/panel/api/settings")
+
+    assert resp.status_code == 200
+    assert resp.json()["chat"] == {"burst_idle_seconds": 5.0}
+
+
+def test_settings_burst_window_validates_bounds_and_audits(client, make_user):
+    make_user("adm", "adm-pass", role="admin")
+    _login(client)
+
+    for seconds in (0, 15, 7.5):
+        response = client.post(
+            "/panel/api/settings/burst-window", json={"seconds": seconds}
+        )
+        assert response.status_code == 200
+        with SessionLocal() as session:
+            assert session.get(Settings, "chat.burst_idle_seconds").value == float(seconds)
+        assert client.get("/panel/api/settings").json()["chat"] == {
+            "burst_idle_seconds": float(seconds)
+        }
+        audit = _last_audit("settings.change")
+        assert audit is not None and audit.entity_id == "chat.burst_idle_seconds"
+
+    with SessionLocal() as session:
+        audits_before_rejections = session.scalars(
+            select(AuditLog).where(AuditLog.action == "settings.change")
+        ).all()
+    for invalid_seconds in (-0.5, 15.5, 20, "5", True):
+        response = client.post(
+            "/panel/api/settings/burst-window", json={"seconds": invalid_seconds}
+        )
+        assert response.status_code == 400
+        assert response.headers["content-type"].startswith("application/json")
+        with SessionLocal() as session:
+            assert session.get(Settings, "chat.burst_idle_seconds").value == 7.5
+            audits_after_rejection = session.scalars(
+                select(AuditLog).where(AuditLog.action == "settings.change")
+            ).all()
+            assert len(audits_after_rejection) == len(audits_before_rejections)
 
 
 def test_settings_get_exposes_booking_lead_hours_rounding_up_partial_hours(client, make_user):

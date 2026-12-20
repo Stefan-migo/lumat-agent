@@ -2,12 +2,16 @@ import pytest
 
 from app.services.settings import (
     ASSISTANT_WRITABLE_SETTINGS,
+    BURST_IDLE_SECONDS_DEFAULT,
+    BURST_IDLE_SECONDS_KEY,
     MESSAGE_DEFAULTS,
     SETTINGS_DEFAULTS,
+    get_burst_idle_seconds,
     get_hours_closure_enabled,
     get_message_templates,
     get_service_duration,
     validate_assistant_setting,
+    validate_burst_idle_seconds,
     validate_message_templates,
 )
 
@@ -117,6 +121,7 @@ def test_assistant_writable_settings_is_the_curated_allowlist():
         "hours.schedule",
         "scope_rules",
         "chat.conduct",
+        "chat.burst_idle_seconds",
         "capture.questions",
         "messages.templates",
         "reply.texts",
@@ -147,6 +152,9 @@ def test_assistant_writable_settings_is_the_curated_allowlist():
         ("hours.timezone", "UTC"),
         ("hours.schedule", []),
         ("hours.schedule", [{"days": [1, 2, 3, 4, 5], "open": "09:00", "close": "18:00"}]),
+        ("chat.burst_idle_seconds", 0),
+        ("chat.burst_idle_seconds", 5),
+        ("chat.burst_idle_seconds", 15.0),
     ],
 )
 def test_validate_assistant_setting_accepts_valid_values(key, value):
@@ -177,6 +185,10 @@ def test_validate_assistant_setting_accepts_valid_values(key, value):
                 {"days": [1], "open": "09:00", "close": "13:00"},
             ],
         ),
+        ("chat.burst_idle_seconds", -0.5),
+        ("chat.burst_idle_seconds", 15.5),
+        ("chat.burst_idle_seconds", True),
+        ("chat.burst_idle_seconds", "5"),
     ],
 )
 def test_validate_assistant_setting_rejects_invalid_values(key, value):
@@ -188,6 +200,36 @@ def test_hours_closure_enabled_defaults_to_false_and_reads_stored_boolean():
     assert SETTINGS_DEFAULTS["hours.closure_enabled"] is False
     assert get_hours_closure_enabled(FakeSession()) is False
     assert get_hours_closure_enabled(FakeSession(True)) is True
+
+
+def test_burst_idle_seconds_default_is_five_seconds():
+    assert BURST_IDLE_SECONDS_DEFAULT == 5.0
+    assert SETTINGS_DEFAULTS[BURST_IDLE_SECONDS_KEY] == 5.0
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [(0, 0.0), (0.5, 0.5), (5, 5.0), (15, 15.0), (7.25, 7.25)],
+)
+def test_validate_burst_idle_seconds_accepts_zero_to_fifteen(value, expected):
+    assert validate_burst_idle_seconds(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [-0.1, 15.1, 20, True, "5", None, float("nan"), float("inf")],
+)
+def test_validate_burst_idle_seconds_rejects_out_of_range_and_non_numbers(value):
+    with pytest.raises(ValueError):
+        validate_burst_idle_seconds(value)
+
+
+def test_get_burst_idle_seconds_prefers_the_stored_value_over_the_fallback():
+    assert get_burst_idle_seconds(FakeSession(7.5), fallback=3.0) == 7.5
+    assert get_burst_idle_seconds(FakeSession(), fallback=3.0) == 3.0
+    assert get_burst_idle_seconds(FakeSession()) == 5.0
+    assert get_burst_idle_seconds(FakeSession(99), fallback=3.0) == 3.0
+    assert get_burst_idle_seconds(FakeSession("lento"), fallback=3.0) == 3.0
 
 
 def test_validate_assistant_setting_rejects_keys_outside_the_allowlist():

@@ -50,7 +50,7 @@ from app.models import (
     User,
 )
 from app.services.emergency import classify_emergency, compile_keywords
-from app.services.settings import get_emergency_keywords
+from app.services.settings import get_burst_idle_seconds, get_emergency_keywords
 from app.services.customers import get_or_create_customer, normalize_phone_e164
 from app.services.events import publish_event
 from app.services.notify import acknowledge_emergency_if_ack, send_pending_emergency_reminders
@@ -666,7 +666,9 @@ def download_media(media_url: str, wamid: str, token: str, media_dir: str) -> Do
 # broke production on 2026-11-06. Read from settings on every call so ops can
 # change it without a deploy, and so tests can zero it.
 def _burst_idle_seconds() -> float:
-    return float(get_settings().burst_idle_seconds)
+    fallback = float(get_settings().burst_idle_seconds)
+    with session_scope() as session:
+        return get_burst_idle_seconds(session, fallback=fallback)
 
 
 # Messages to skip while draining one conversation: a failed media download goes

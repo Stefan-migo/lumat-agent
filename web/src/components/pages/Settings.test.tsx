@@ -54,7 +54,7 @@ const settings = (overrides: Partial<SettingsWithOptions> = {}): SettingsWithOpt
   hours: { timezone: "America/Santiago", schedule: [{ days: [1], open: "09:00", close: "18:00" }] },
   tarifa: { visita_tecnica: [{ desde_mes: 1, hasta_mes: 12, valor: 30000 }], mantencion_calefont: [{ desde_mes: 1, hasta_mes: 12, valor: 50000 }], mantencion_caldera: [{ desde_mes: 1, hasta_mes: 12, valor: 80000 }], lavado_red: [{ desde_mes: 1, hasta_mes: 12, valor: 140000 }] },
   coverage: ["Las Condes"], service_durations: {}, chatbot: { simulation_enabled: false },
-  conversation_limit: 4, daily_limit: 20, meta_cost: 0.05, booking: { lead_hours: 2 },
+  conversation_limit: 4, daily_limit: 20, meta_cost: 0.05, booking: { lead_hours: 2 }, chat: { burst_idle_seconds: 5 },
   persona: { orchestrator: "Eres Max.", orchestrator_brief: "Sé breve.", customized: false },
   emergency: { safety_instructions: ["Corta el gas."], contacts: ["Bomberos 132."], notify_message: "Notificado.", customized: false },
   conduct: {
@@ -1243,6 +1243,21 @@ describe("Settings", () => {
     await user.click(screen.getByRole("button", { name: "Guardar cambios" }));
     await waitFor(() => expect(fetchSpy).toHaveBeenCalledWith("/panel/api/settings/booking-lead", expect.objectContaining({
       method: "POST", body: JSON.stringify({ hours: 6 }),
+    })));
+  });
+
+  it("saves the response wait window in seconds using the burst-window contract", async () => {
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }));
+    renderSettings(<Settings data={settings()} state="ready" capabilities={capabilities} />);
+    await selectSection(user, "Conducta");
+    const waitSeconds = screen.getByLabelText("Espera antes de responder");
+    expect(waitSeconds).toHaveValue(5);
+    await user.clear(waitSeconds);
+    await user.type(waitSeconds, "8");
+    await user.click(screen.getByRole("button", { name: "Guardar cambios" }));
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledWith("/panel/api/settings/burst-window", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ seconds: 8 }),
     })));
   });
 

@@ -25,6 +25,7 @@ app/services/customers.py / audit.py style).
 from __future__ import annotations
 
 import logging
+import math
 import re
 import unicodedata
 from collections.abc import Callable, Sequence
@@ -510,6 +511,12 @@ SERVICE_DURATIONS_KEY = "booking.service_durations"
 BOOKING_LEAD_MINUTES_KEY = "booking.lead_minutes"
 BOOKING_LEAD_MINUTES_DEFAULT = 120
 BOOKING_LEAD_MINUTES_MAX = 48 * 60
+# chat-rafagas S1 / caso #50: seconds of silence before answering a burst of
+# customer messages, so two halves of one idea become one turn. Panel-editable;
+# BURST_IDLE_SECONDS is the env fallback while the panel stores no value.
+BURST_IDLE_SECONDS_KEY = "chat.burst_idle_seconds"
+BURST_IDLE_SECONDS_DEFAULT = 5.0
+BURST_IDLE_SECONDS_MAX = 15.0
 # A visit cannot reserve more than a day; anything longer is a typo, not intent.
 MAX_SERVICE_DURATION_MINUTES = 1440
 
@@ -581,6 +588,7 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     SERVICE_DURATIONS_KEY: {},    # S1: the commercial tariff, resolved by date before the prompt sees it.
     # S1 (chatbot-experiencia): lead time before the first offered slot.
     BOOKING_LEAD_MINUTES_KEY: BOOKING_LEAD_MINUTES_DEFAULT,
+    BURST_IDLE_SECONDS_KEY: BURST_IDLE_SECONDS_DEFAULT,
     TARIFA_PRECIOS_KEY: DEFAULT_TARIFA_PRECIOS,
     # S3: service coverage, matched without accents or case.
     COVERAGE_COMMUNES_KEY: DEFAULT_COVERAGE_COMMUNES,
@@ -759,6 +767,26 @@ def get_booking_lead_minutes(session: Session) -> int:
     if value < 0 or value > BOOKING_LEAD_MINUTES_MAX:
         return BOOKING_LEAD_MINUTES_DEFAULT
     return value
+
+
+def get_burst_idle_seconds(session: Session, *, fallback: float | None = None) -> float:
+    """Seconds of silence before answering one burst of customer messages.
+
+    The panel setting wins; an absent or malformed value falls back to the
+    env-driven `fallback` (or the built-in default). Values outside 0..15 are
+    treated as malformed instead of trusted: a typo must not add minutes of
+    delay to every reply.
+    """
+    resolved_fallback = (
+        BURST_IDLE_SECONDS_DEFAULT if fallback is None else float(fallback)
+    )
+    row = session.get(Settings, BURST_IDLE_SECONDS_KEY)
+    if row is None:
+        return resolved_fallback
+    try:
+        return validate_burst_idle_seconds(row.value)
+    except ValueError:
+        return resolved_fallback
 
 
 # S15: how close a spelling must be to count as the same place. Below this
@@ -1541,6 +1569,7 @@ ASSISTANT_WRITABLE_SETTINGS: frozenset[str] = frozenset(
         COVERAGE_COMMUNES_KEY,
         SERVICE_DURATIONS_KEY,
         BOOKING_LEAD_MINUTES_KEY,
+        BURST_IDLE_SECONDS_KEY,
         TARIFA_PRECIOS_KEY,
         "cost.conversation_limit",
         "cost.daily_limit",
@@ -1592,6 +1621,20 @@ def validate_booking_lead_minutes(value: Any) -> int:
     if value % 60 or not 60 <= value <= 48 * 60:
         raise ValueError("booking.lead_minutes must be whole hours between 1 and 48")
     return value
+
+
+def validate_burst_idle_seconds(value: Any) -> float:
+    """Seconds between 0 and 15; 0 disables the wait; booleans and NaN refused."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("chat.burst_idle_seconds must be a number of seconds")
+    seconds = float(value)
+    if not math.isfinite(seconds):
+        raise ValueError("chat.burst_idle_seconds must be a finite number")
+    if seconds < 0 or seconds > BURST_IDLE_SECONDS_MAX:
+        raise ValueError(
+            f"chat.burst_idle_seconds must be between 0 and {BURST_IDLE_SECONDS_MAX:g} seconds"
+        )
+    return seconds
 
 
 def validate_cost_limit(value: Any) -> float:
@@ -1780,6 +1823,7 @@ _ASSISTANT_SHAPE_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     COVERAGE_COMMUNES_KEY: validate_coverage_communes,
     SERVICE_DURATIONS_KEY: validate_service_durations,
     BOOKING_LEAD_MINUTES_KEY: validate_booking_lead_minutes,
+    BURST_IDLE_SECONDS_KEY: validate_burst_idle_seconds,
     TARIFA_PRECIOS_KEY: validate_tarifa_precios,
     MESSAGE_TEMPLATES_KEY: validate_message_templates,
     REPLY_TEXTS_KEY: validate_reply_texts,

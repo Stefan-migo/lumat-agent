@@ -688,6 +688,7 @@ export interface Settings {
   coverage: string[];
   service_durations: Record<string, number>;
   booking: { lead_hours: number };
+  chat: { burst_idle_seconds: number };
   conversation_limit: number;
   daily_limit: number;
   meta_cost: number;
