@@ -570,3 +570,22 @@ Alcance: política y elegibilidad de reintento de WhatsApp consistentes entre pa
 - Worktree creado con `rapso worktree create --yes asistente-consistencia-f1`: `/home/stefan/repos/lumat-agent-odd-asistente-consistencia-f1`, rama `odd/asistente-consistencia-f1`, HEAD `806a06074`.
 - `graphify-out/` copiado por rapso desde la sesión previa (grafo del 2026-12-15, previo a F2/F8); se lanzó `graphify . --update` en el worktree.
 - Worktrees ajenos presentes: `lumat-agent-odd-automatizaciones-notificaciones`, `lumat-agent-odd-panel-respaldos-f2`. No se tocaron.
+
+### L3 — Diagnóstico T1 ejecutado (2026-12-22, read-only + reproducciones aisladas)
+
+Evidencia principal (base 806a06074):
+- Dominio: `app/services/conversations.py:782-803` (`RetryPolicy`, `PANEL_RETRY_POLICY` solo FAILED; `ASSISTANT_RETRY_POLICY` HUMAN+ventana+texto), `:1027-1109` (`_retry_operator_message`), `:357-407` (`reply_window`), `:459-481` (`reply_window_rejection`/`reply_eligibility_detail`), `:972-1024` (ventana duplicada inline en media), `:547-590` (`resolve_stored_template_retry` falla cerrado).
+- Envío: `app/services/send.py:152-340` (`deliver_message`; claim SENDING+attempt antes de I/O, fencing, UNKNOWN por transporte/inesperado, recálculo F2 bajo lock Customer), `:373-487` (`deliver_template_message`: todo `Exception` → FAILED), `:73-85` (`upload_media`: archivo faltante → FileNotFoundError → UNKNOWN), `:509-571` (sweep legacy `deliver_outbound` sin claim/estado/ventana).
+- Panel: `app/panel/api/routes/conversations.py:318-401` (send, media, template, retry); media devuelve 200 aunque FAILED (:387-392).
+- Asistente: `app/chat/assistant/tools/registry.py:4412-4430` (tools), `:2418-2445` (contexto/preconditions/recipient), `:2862-2915` (handler), `:4878-4964` (replay con outcome grabado); `approval.py:308-367`, `app/services/agent_chat.py:1106-1230`, `routes/chat.py:525-553`.
+- Automatizaciones: `app/services/notifications.py:587-771` (claim/sweep/backoff/unknown), `routes/notifications.py:250-281` (retry admin), `notify.py:333-445` (emergencia/fallback). Independiente; solo comparte constantes/`send_text` de send.py.
+- UI: `web/src/components/pages/ConversationThread.tsx:454-473` (botón reintentar en todo `failed`, sin mirar estado/ventana/tipo), `web/src/api.ts:242`, `web/src/types.ts:453,531-532`.
+
+Reproducciones aisladas (sin tocar código de producción):
+- `PYTHON=/home/stefan/repos/lumat-agent/.venv/bin/python bash scripts/test.sh focused tests/unit/test_assistant_messaging_policy.py` → 19 passed.
+- Snippet Python contra `retry_policy_rejection` (sin DB): `ASSISTANT_RETRY_POLICY` devuelve None para fila con `payload.template` (msg_type TEXT) → fuga de plantilla en el asistente CONFIRMADA; `PANEL_RETRY_POLICY` devuelve None para BOT + sin ventana + IMAGE → brecha panel CONFIRMADA; `reply_window_rejection` rechaza exactamente a las 24h.
+- NO ejecutadas aún (bloqueo de entorno: el worktree no tiene `.venv` propio ni el archivo de entorno local no versionado; no se leen ni copian secretos): pruebas con PostgreSQL real (concurrencia dos operadores, race de auditoría, TOCTOU ventana/estado en claim, plantilla timeout→FAILED, media faltante→UNKNOWN). Quedan como hipótesis a reproducir en la implementación (RED).
+
+Hallazgos confirmados (detalle en la entrega de la etapa): (1) panel permite retry en BOT/CLOSED/fuera de ventana y multimedia en esos estados; (2) panel no revalida destinatario aprobado (recipient=None → teléfono actual); (3) asistente puede reintentar plantilla almacenada pese a `text_only`; (4) `deliver_template_message` clasifica todo error como FAILED (pierde UNKNOWN); (5) ni panel ni asistente revalidan HUMAN/ventana en el último paso seguro (claim); (6) media faltante o error inesperado previo al I/O se clasifica UNKNOWN; (7) panel replay devuelve fila viva; (8) media send duplica la regla 24h inline; (9) media route 200 vs 502; (10) docstring falso "reopens the window" en routes:324.
+
+Estado: T1 y T2 cerrados en diagnóstico; T3–T7 pendientes de aprobación explícita del owner.
