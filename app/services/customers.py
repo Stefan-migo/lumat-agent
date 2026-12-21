@@ -20,7 +20,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, inspect as sa_inspect, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -507,39 +507,73 @@ def new_cycle_authorization_identity(
     }
 
 
-def _has_pending_instance_changes(session: Session, model, object_id) -> bool:
-    """Whether this session already holds an unflushed edit for that identity.
+def _capture_pending_column_values(session: Session, model, object_id) -> dict:
+    """Snapshot this session's unflushed column edits for one identity.
 
-    `autoflush=False` in this project means a caller may have pending in-memory
-    edits on the very row a single-row lock is about to take. The row is still
-    locked for serialization, but the caller's pending values are preserved
-    instead of silently discarded by `populate_existing=True`. Multi-row locks
-    (`lock_customers`, `merge_customers`) always refresh so no row can hide a
-    committed tombstone or state behind another row's pending edit.
+    `autoflush=False` in this project means a caller may hold pending in-memory
+    edits on the row a lock is about to take. Only column attributes whose
+    history carries an added value are captured, so the locked refresh can reload
+    committed state for every other attribute without dropping local intent.
     """
     if object_id is None:
-        return False
+        return {}
     existing = session.identity_map.get((model, (object_id,), None))
     if existing is None:
         existing = session.identity_map.get((model, (object_id,)))
-    return existing is not None and session.is_modified(
+    if existing is None or not session.is_modified(
         existing, include_collections=False
-    )
+    ):
+        return {}
+    state = sa_inspect(existing)
+    pending: dict = {}
+    for attribute in state.mapper.column_attrs:
+        history = state.attrs[attribute.key].history
+        if history.has_changes() and history.added:
+            pending[attribute.key] = history.added[-1]
+    return pending
+
+
+def _reapply_pending_column_values(instance, pending: dict) -> None:
+    for key, value in pending.items():
+        setattr(instance, key, value)
 
 
 def lock_customer(session: Session, customer_id: int) -> Customer | None:
-    """Lock one customer row; reload it unless this session has pending edits."""
-    statement = select(Customer).where(Customer.id == customer_id).with_for_update()
-    if not _has_pending_instance_changes(session, Customer, customer_id):
-        statement = statement.execution_options(populate_existing=True)
-    return session.scalar(statement)
+    """Lock one customer row and refresh it from current committed data.
+
+    Every locked row reflects committed state for all attributes except the ones
+    this same session explicitly edited before the lock: those pending local
+    values are caller intent, are re-applied after the refresh, and win any
+    conflict on the same attribute. The `FOR UPDATE` lock still serializes
+    against concurrent writers; global lock order stays Customer -> Case -> User.
+    """
+    pending = _capture_pending_column_values(session, Customer, customer_id)
+    customer = session.scalar(
+        select(Customer)
+        .where(Customer.id == customer_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if customer is not None:
+        _reapply_pending_column_values(customer, pending)
+    return customer
 
 
 def lock_customers(session: Session, customer_ids) -> dict[int, Customer]:
-    """Lock customer rows in ascending id order (the global merge order)."""
+    """Lock customer rows in ascending id order (the global merge order) and refresh.
+
+    Every row reflects committed state for all attributes except attributes this
+    session explicitly edited on that same row; each row's own pending values are
+    re-applied after the single multi-row refresh. `FOR UPDATE` still serializes
+    against concurrent writers, and no extra per-row query is issued.
+    """
     ordered = sorted(set(customer_ids))
     if not ordered:
         return {}
+    pending = {
+        customer_id: _capture_pending_column_values(session, Customer, customer_id)
+        for customer_id in ordered
+    }
     rows = session.scalars(
         select(Customer)
         .where(Customer.id.in_(ordered))
@@ -547,7 +581,12 @@ def lock_customers(session: Session, customer_ids) -> dict[int, Customer]:
         .with_for_update()
         .execution_options(populate_existing=True)
     ).all()
-    return {row.id: row for row in rows}
+    locked = {row.id: row for row in rows}
+    for customer_id, values in pending.items():
+        row = locked.get(customer_id)
+        if row is not None and values:
+            _reapply_pending_column_values(row, values)
+    return locked
 
 
 def set_customer_state(
@@ -805,7 +844,10 @@ def merge_customers(
     from app.services import idempotency
 
     pair = sorted((first.id, second.id))
-    merge_base_digest = idempotency.challenge_args_digest({"customer_ids": pair})
+    merge_base_digest = idempotency.challenge_args_digest({
+        "customer_ids": pair,
+        "expected_survivor_id": expected_survivor_id,
+    })
     merge_success_digest = idempotency.success_args_digest({
         "customer_ids": pair,
         "expected_survivor_id": expected_survivor_id,
@@ -833,6 +875,10 @@ def merge_customers(
                 raise ValueError("customer not found")
             return survivor_row
 
+    pending = {
+        customer_id: _capture_pending_column_values(session, Customer, customer_id)
+        for customer_id in pair
+    }
     rows = session.scalars(
         select(Customer).where(Customer.id.in_((first.id, second.id)))
         .order_by(Customer.id).with_for_update()
@@ -841,6 +887,9 @@ def merge_customers(
     locked = {row.id: row for row in rows}
     if len(locked) != 2:
         raise ValueError("customer not found")
+    for customer_id, values in pending.items():
+        if values:
+            _reapply_pending_column_values(locked[customer_id], values)
     first, second = locked[first.id], locked[second.id]
     if first.merged_into_customer_id is not None or second.merged_into_customer_id is not None:
         raise ValueError("cannot merge a customer tombstone")

@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import or_, select
+from sqlalchemy import inspect as sa_inspect, or_, select
 from sqlalchemy.orm import Session
 
 from app.chat.state import ConversationState
@@ -116,42 +116,76 @@ def get_current_case(session: Session, case_id: int) -> Case | None:
     )
 
 
-def _has_pending_instance_changes(session: Session, model, object_id) -> bool:
+def _capture_pending_column_values(session: Session, model, object_id) -> dict:
+    """Snapshot this session's unflushed column edits for one identity.
+
+    Only column attributes whose history already carries an added value are
+    captured. With `autoflush=False` this lets a locked refresh reload committed
+    state for every other attribute without dropping local caller intent.
+    """
     if object_id is None:
-        return False
+        return {}
     existing = session.identity_map.get((model, (object_id,), None))
     if existing is None:
         existing = session.identity_map.get((model, (object_id,)))
-    return existing is not None and session.is_modified(
+    if existing is None or not session.is_modified(
         existing, include_collections=False
-    )
+    ):
+        return {}
+    state = sa_inspect(existing)
+    pending: dict = {}
+    for attribute in state.mapper.column_attrs:
+        history = state.attrs[attribute.key].history
+        if history.has_changes() and history.added:
+            pending[attribute.key] = history.added[-1]
+    return pending
+
+
+def _reapply_pending_column_values(instance, pending: dict) -> None:
+    for key, value in pending.items():
+        setattr(instance, key, value)
 
 
 def lock_customer(session: Session, customer_id: int) -> Customer | None:
-    """Lock one customer row; reload it unless this session has pending edits.
+    """Lock one customer row and refresh it from current committed data.
 
-    Global lock order: customer before case. A pending in-memory edit on this very
-    row is preserved (autoflush=False contract); otherwise `populate_existing`
-    refreshes from current committed data.
+    Every locked row reflects committed state for all attributes except the ones
+    this same session explicitly edited before the lock: those pending local
+    values are caller intent, are re-applied after the refresh, and win any
+    conflict on the same attribute. The `FOR UPDATE` lock still serializes
+    against concurrent writers; global lock order stays Customer -> Case -> User.
     """
-    statement = select(Customer).where(Customer.id == customer_id).with_for_update()
-    if not _has_pending_instance_changes(session, Customer, customer_id):
-        statement = statement.execution_options(populate_existing=True)
-    return session.scalar(statement)
+    pending = _capture_pending_column_values(session, Customer, customer_id)
+    customer = session.scalar(
+        select(Customer)
+        .where(Customer.id == customer_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if customer is not None:
+        _reapply_pending_column_values(customer, pending)
+    return customer
 
 
 def lock_case(session: Session, case_id: int) -> Case | None:
-    """Lock one case row and reload it so a write revalidates current committed data.
+    """Lock one case row and refresh it from current committed data.
 
-    `populate_existing` refreshes the Session identity map, so a concurrent committed
-    change is seen instead of the copy loaded when the approval was issued. When this
-    session already holds pending edits on the case row itself, those pending values
-    are preserved while the row is still locked.
+    Every locked row reflects committed state for all attributes except the ones
+    this same session explicitly edited before the lock: those pending local
+    values are caller intent, are re-applied after the refresh, and win any
+    conflict on the same attribute. The `FOR UPDATE` lock still serializes
+    against concurrent writers, so a write revalidates current committed data.
     """
-    statement = select(Case).where(Case.id == case_id).with_for_update()
-    if not _has_pending_instance_changes(session, Case, case_id):
-        statement = statement.execution_options(populate_existing=True)
-    return session.scalar(statement)
+    pending = _capture_pending_column_values(session, Case, case_id)
+    case = session.scalar(
+        select(Case)
+        .where(Case.id == case_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if case is not None:
+        _reapply_pending_column_values(case, pending)
+    return case
 
 
 def current_case_responsible(session: Session, responsible_id, *, actor=None):

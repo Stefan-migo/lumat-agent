@@ -1949,3 +1949,458 @@ def test_merge_request_id_replay_binds_new_cycle_authorization(migrated_db):
         state_audits = _audits(reader, "customer.state_derived", survivor_id)
         assert len(state_audits) == 1
         assert state_audits[0].after["reason"] == "merge_new_cycle_confirmed"
+
+
+# ---------------------------------------------------------------------------
+# Single-row and multi-row locks: refresh after lock, re-apply pending edits
+# ---------------------------------------------------------------------------
+
+
+def test_lock_customer_refreshes_concurrent_close_and_preserves_pending_edit(migrated_db):
+    with SessionLocal() as session:
+        customer = _seed_customer(session, state=CustomerState.PENDIENTE)
+        session.commit()
+        customer_id = customer.id
+
+    with SessionLocal() as session:
+        stale = session.get(Customer, customer_id)
+        assert stale.state is CustomerState.PENDIENTE
+        stale.name = "pending local name"
+        with SessionLocal() as concurrent:
+            customers.set_customer_state(
+                concurrent,
+                concurrent.get(Customer, customer_id),
+                CustomerState.FINALIZADO,
+                actor="operator2",
+            )
+            concurrent.commit()
+
+        locked = customers.lock_customer(session, customer_id)
+        assert locked is not None
+        assert locked.state is CustomerState.FINALIZADO
+        assert locked.name == "pending local name"
+        session.commit()
+
+    with SessionLocal() as reader:
+        row = reader.get(Customer, customer_id)
+        assert row.state is CustomerState.FINALIZADO
+        assert row.name == "pending local name"
+
+
+def test_lock_customer_refreshes_concurrent_archive_and_manual_case_refuses(migrated_db):
+    with SessionLocal() as session:
+        customer = _seed_customer(session, state=CustomerState.PENDIENTE)
+        session.commit()
+        customer_id = customer.id
+
+    with SessionLocal() as session:
+        stale = session.get(Customer, customer_id)
+        stale.name = "pending local name"
+        with SessionLocal() as concurrent:
+            customers.archive_customer(
+                concurrent, concurrent.get(Customer, customer_id), actor="operator2"
+            )
+            concurrent.commit()
+
+        with pytest.raises(customers.CustomerArchivedError):
+            cases.create_manual_case(
+                session,
+                customer_id,
+                "reparacion",
+                actor="operator1",
+                confirm_new_cycle=True,
+                request_id=f"req-{uuid4().hex}",
+            )
+        session.rollback()
+
+    with SessionLocal() as reader:
+        row = reader.get(Customer, customer_id)
+        assert row.archived_at is not None
+        assert row.name == "Cliente Dominio F2"
+        assert _count(reader, Case, Case.customer_id == customer_id) == 0
+        assert _audits(reader, "case.created") == []
+
+
+def test_lock_customer_refreshes_concurrent_merge_tombstone_and_paths_reject(migrated_db):
+    with SessionLocal() as session:
+        victim = _seed_customer(session, state=CustomerState.PENDIENTE)
+        survivor = _seed_customer(session, state=CustomerState.PENDIENTE)
+        session.commit()
+        victim_id, survivor_id = victim.id, survivor.id
+
+    with SessionLocal() as session:
+        stale_victim = session.get(Customer, victim_id)
+        stale_survivor = session.get(Customer, survivor_id)
+        stale_victim.name = "pending local name"
+        with SessionLocal() as concurrent:
+            customers.merge_customers(
+                concurrent,
+                concurrent.get(Customer, victim_id),
+                concurrent.get(Customer, survivor_id),
+                actor="operator2",
+                expected_survivor_id=survivor_id,
+            )
+            concurrent.commit()
+
+        locked = customers.lock_customer(session, victim_id)
+        assert locked is not None
+        assert locked.merged_into_customer_id == survivor_id
+        assert locked.archived_at is not None
+        assert locked.name == "pending local name"
+
+        with pytest.raises(ValueError, match="tombstone"):
+            customers.merge_customers(
+                session,
+                stale_victim,
+                stale_survivor,
+                actor="operator1",
+                expected_survivor_id=survivor_id,
+            )
+        with pytest.raises(customers.CustomerArchivedError):
+            cases.create_manual_case(session, victim_id, "reparacion", actor="operator1")
+        session.rollback()
+
+    with SessionLocal() as reader:
+        row = reader.get(Customer, victim_id)
+        assert row.merged_into_customer_id == survivor_id
+        assert row.name == "Cliente Dominio F2"
+        assert _count(reader, Case, Case.customer_id == victim_id) == 0
+        assert len(_audits(reader, "customer.merged")) == 1
+
+
+def test_lock_customers_refreshes_other_row_and_preserves_dirty_row_pending_edit(
+    migrated_db,
+):
+    with SessionLocal() as session:
+        dirty = _seed_customer(session, state=CustomerState.PENDIENTE)
+        other = _seed_customer(session, state=CustomerState.PENDIENTE)
+        session.commit()
+        dirty_id, other_id = dirty.id, other.id
+
+    with SessionLocal() as session:
+        dirty_row = session.get(Customer, dirty_id)
+        session.get(Customer, other_id)
+        dirty_row.name = "pending local name"
+        with SessionLocal() as concurrent:
+            concurrent_dirty = concurrent.get(Customer, dirty_id)
+            concurrent_dirty.email = "dirty-concurrent@example.com"
+            concurrent_other = concurrent.get(Customer, other_id)
+            concurrent_other.state = CustomerState.FINALIZADO
+            concurrent_other.email = "other-concurrent@example.com"
+            concurrent.commit()
+
+        locked = customers.lock_customers(session, (other_id, dirty_id))
+        assert set(locked) == {dirty_id, other_id}
+        assert locked[dirty_id].name == "pending local name"
+        assert locked[dirty_id].email == "dirty-concurrent@example.com"
+        assert locked[other_id].state is CustomerState.FINALIZADO
+        assert locked[other_id].email == "other-concurrent@example.com"
+        session.commit()
+
+    with SessionLocal() as reader:
+        dirty_row = reader.get(Customer, dirty_id)
+        assert dirty_row.name == "pending local name"
+        assert dirty_row.email == "dirty-concurrent@example.com"
+        other_row = reader.get(Customer, other_id)
+        assert other_row.state is CustomerState.FINALIZADO
+        assert other_row.email == "other-concurrent@example.com"
+
+
+def test_lock_customer_pending_value_wins_same_attribute_conflict_and_refreshes_rest(
+    migrated_db,
+):
+    with SessionLocal() as session:
+        customer = _seed_customer(session, state=CustomerState.PENDIENTE)
+        session.commit()
+        customer_id = customer.id
+
+    with SessionLocal() as session:
+        stale = session.get(Customer, customer_id)
+        stale.name = "local pending wins"
+        with SessionLocal() as concurrent:
+            row = concurrent.get(Customer, customer_id)
+            row.name = "concurrent committed"
+            row.email = "concurrent@example.com"
+            concurrent.commit()
+
+        locked = customers.lock_customer(session, customer_id)
+        assert locked is not None
+        assert locked.name == "local pending wins"
+        assert locked.email == "concurrent@example.com"
+        session.commit()
+
+    with SessionLocal() as reader:
+        row = reader.get(Customer, customer_id)
+        assert row.name == "local pending wins"
+        assert row.email == "concurrent@example.com"
+
+
+def test_lock_case_refreshes_concurrent_close_and_reopen_preserving_pending_edit(
+    migrated_db,
+):
+    with SessionLocal() as session:
+        customer = _seed_customer(session, state=CustomerState.PENDIENTE)
+        case = _seed_case(session, customer=customer, status="abierto")
+        session.commit()
+        customer_id, case_id = customer.id, case.id
+
+    with SessionLocal() as session:
+        case = session.get(Case, case_id)
+        case.summary = "pending local summary"
+        with SessionLocal() as concurrent:
+            cases.update_case(
+                concurrent,
+                concurrent.get(Case, case_id),
+                status="cerrado",
+                actor="operator2",
+            )
+            concurrent.commit()
+
+        locked = cases.lock_case(session, case_id)
+        assert locked is not None
+        assert locked.status == "cerrado"
+        assert locked.closed_at is not None
+        assert locked.summary == "pending local summary"
+        with pytest.raises(cases.CaseValidationError, match="only open cases"):
+            cases.start_case_evaluation(session, locked, actor="operator1")
+        session.commit()
+
+    with SessionLocal() as reader:
+        case = reader.get(Case, case_id)
+        assert case.status == "cerrado"
+        assert case.summary == "pending local summary"
+        assert case.evaluation_started_at is None
+
+    with SessionLocal() as session:
+        customer = _seed_customer(session, state=CustomerState.PENDIENTE)
+        case = _seed_case(session, customer=customer, status="cerrado")
+        session.commit()
+        customer_id, case_id = customer.id, case.id
+
+    with SessionLocal() as session:
+        case = session.get(Case, case_id)
+        case.summary = "pending reopened summary"
+        with SessionLocal() as concurrent:
+            cases.update_case(
+                concurrent,
+                concurrent.get(Case, case_id),
+                status="abierto",
+                actor="operator2",
+            )
+            concurrent.commit()
+
+        locked = cases.lock_case(session, case_id)
+        assert locked is not None
+        assert locked.status == "abierto"
+        assert locked.closed_at is None
+        assert locked.summary == "pending reopened summary"
+        session.commit()
+
+    with SessionLocal() as reader:
+        case = reader.get(Case, case_id)
+        assert case.status == "abierto"
+        assert case.closed_at is None
+        assert case.summary == "pending reopened summary"
+
+
+def test_rollback_after_lock_with_reapply_leaves_db_unchanged(migrated_db):
+    with SessionLocal() as session:
+        customer = _seed_customer(session, state=CustomerState.PENDIENTE)
+        case = _seed_case(session, customer=customer, status="abierto")
+        session.commit()
+        customer_id, case_id = customer.id, case.id
+
+    with SessionLocal() as session:
+        customer = session.get(Customer, customer_id)
+        case = session.get(Case, case_id)
+        customer.name = "rolled back name"
+        case.summary = "rolled back summary"
+        with SessionLocal() as concurrent:
+            concurrent.get(Customer, customer_id).email = "committed@example.com"
+            concurrent.get(Case, case_id).amount = 500
+            concurrent.commit()
+
+        locked_customer = customers.lock_customer(session, customer_id)
+        locked_case = cases.lock_case(session, case_id)
+        assert locked_customer.name == "rolled back name"
+        assert locked_customer.email == "committed@example.com"
+        assert locked_case.summary == "rolled back summary"
+        assert locked_case.amount == 500
+        session.rollback()
+
+    with SessionLocal() as reader:
+        customer = reader.get(Customer, customer_id)
+        assert customer.name == "Cliente Dominio F2"
+        assert customer.email == "committed@example.com"
+        case = reader.get(Case, case_id)
+        assert case.summary is None
+        assert case.amount == 500
+
+
+def test_concurrent_closed_or_archived_state_with_pending_edit_never_authorizes_active(
+    migrated_db,
+):
+    with SessionLocal() as session:
+        customer = _seed_customer(session, state=CustomerState.PENDIENTE)
+        session.commit()
+        customer_id = customer.id
+
+    with SessionLocal() as session:
+        stale = session.get(Customer, customer_id)
+        stale.name = "pending local name"
+        with SessionLocal() as concurrent:
+            customers.archive_customer(
+                concurrent, concurrent.get(Customer, customer_id), actor="operator2"
+            )
+            concurrent.commit()
+
+        locked = cases.lock_customer(session, customer_id)
+        assert locked is not None
+        assert locked.archived_at is not None
+        assert locked.name == "pending local name"
+        with pytest.raises(customers.CustomerArchivedError):
+            customers.authorize_closed_customer_work(locked, operation="cases.create")
+        session.rollback()
+
+    with SessionLocal() as session:
+        customer = _seed_customer(session, state=CustomerState.PENDIENTE)
+        session.commit()
+        customer_id = customer.id
+
+    with SessionLocal() as session:
+        stale = session.get(Customer, customer_id)
+        stale.name = "pending local name"
+        with SessionLocal() as concurrent:
+            customers.set_customer_state(
+                concurrent,
+                concurrent.get(Customer, customer_id),
+                CustomerState.FINALIZADO,
+                actor="operator2",
+            )
+            concurrent.commit()
+
+        locked = customers.lock_customer(session, customer_id)
+        assert locked is not None
+        assert locked.state is CustomerState.FINALIZADO
+        assert locked.name == "pending local name"
+        with pytest.raises(customers.NewCycleConfirmationRequired):
+            customers.authorize_closed_customer_work(locked, operation="cases.create")
+        session.rollback()
+
+    with SessionLocal() as session:
+        customer = _seed_customer(session, state=CustomerState.PENDIENTE)
+        case = _seed_case(session, customer=customer, status="cerrado")
+        session.commit()
+        customer_id, case_id = customer.id, case.id
+
+    with SessionLocal() as session:
+        stale_customer = session.get(Customer, customer_id)
+        stale_case = session.get(Case, case_id)
+        stale_customer.name = "pending local name"
+        with SessionLocal() as concurrent:
+            customers.set_customer_state(
+                concurrent,
+                concurrent.get(Customer, customer_id),
+                CustomerState.FINALIZADO,
+                actor="operator2",
+            )
+            concurrent.commit()
+
+        with pytest.raises(customers.NewCycleConfirmationRequired):
+            cases.update_case(session, stale_case, status="abierto", actor="operator1")
+        session.rollback()
+
+    with SessionLocal() as reader:
+        assert reader.get(Case, case_id).status == "cerrado"
+        assert reader.get(Customer, customer_id).state is CustomerState.FINALIZADO
+        assert _count(reader, Case, Case.customer_id == customer_id) == 1
+
+
+def test_merge_challenge_digest_binds_expected_survivor_resolution(migrated_db):
+    with SessionLocal() as session:
+        first = _seed_customer(session, state=CustomerState.FINALIZADO)
+        second = _seed_customer(session, state=CustomerState.FINALIZADO)
+        _seed_case(session, customer=first, status="abierto")
+        _seed_case(session, customer=second, status="abierto")
+        session.commit()
+        first_id, second_id = first.id, second.id
+
+    request_id = f"merge-resolution-{uuid4().hex}"
+    with SessionLocal() as session:
+        with pytest.raises(customers.NewCycleConfirmationRequired):
+            customers.merge_customers(
+                session,
+                session.get(Customer, first_id),
+                session.get(Customer, second_id),
+                actor="operator1",
+                actor_id=7,
+                operation="customers.merge",
+                request_id=request_id,
+                confirm_new_cycle=False,
+                expected_survivor_id=first_id,
+            )
+        session.commit()
+
+    with SessionLocal() as session:
+        with pytest.raises(customers.RequestIdReusedError):
+            customers.merge_customers(
+                session,
+                session.get(Customer, first_id),
+                session.get(Customer, second_id),
+                actor="operator1",
+                actor_id=7,
+                operation="customers.merge",
+                request_id=request_id,
+                confirm_new_cycle=True,
+                expected_survivor_id=second_id,
+            )
+        session.rollback()
+
+    with SessionLocal() as reader:
+        assert reader.get(Customer, first_id).merged_into_customer_id is None
+        assert reader.get(Customer, second_id).merged_into_customer_id is None
+        assert _audits(reader, "customer.merged") == []
+        challenges = _audits(reader, CHALLENGE_ACTION)
+        assert len(challenges) == 1
+        assert challenges[0].after["challenge"]["resolution"]["survivor_id"] == first_id
+
+
+def test_merge_customers_refreshes_pair_and_preserves_each_pending_local_edit(
+    migrated_db,
+):
+    with SessionLocal() as session:
+        survivor = _seed_customer(session, state=CustomerState.PENDIENTE)
+        loser = _seed_customer(session, state=CustomerState.PENDIENTE)
+        session.commit()
+        survivor_id, loser_id = survivor.id, loser.id
+
+    with SessionLocal() as session:
+        survivor = session.get(Customer, survivor_id)
+        loser = session.get(Customer, loser_id)
+        survivor.name = "pending survivor name"
+        loser.name = "pending loser name"
+        with SessionLocal() as concurrent:
+            concurrent.get(Customer, survivor_id).email = "survivor-concurrent@example.com"
+            concurrent.get(Customer, loser_id).email = "loser-concurrent@example.com"
+            concurrent.commit()
+
+        merged = customers.merge_customers(
+            session,
+            survivor,
+            loser,
+            actor="operator1",
+            expected_survivor_id=survivor_id,
+        )
+        assert merged.id == survivor_id
+        assert merged.name == "pending survivor name"
+        assert merged.email == "survivor-concurrent@example.com"
+        session.commit()
+
+    with SessionLocal() as reader:
+        survivor_row = reader.get(Customer, survivor_id)
+        loser_row = reader.get(Customer, loser_id)
+        assert survivor_row.name == "pending survivor name"
+        assert survivor_row.email == "survivor-concurrent@example.com"
+        assert loser_row.name == "pending loser name"
+        assert loser_row.email == "loser-concurrent@example.com"
+        assert loser_row.merged_into_customer_id == survivor_id
