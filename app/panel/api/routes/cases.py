@@ -247,9 +247,14 @@ def case_update(
                 request_args={
                     "priority": "unchanged" if body.priority is _UNSET else body.priority
                 },
+                priority=body.priority,
             )
-        if body.priority is not _UNSET:
-            cases_service.set_case_priority(session, case, body.priority, actor=current.username)
+        elif body.priority is not _UNSET:
+            # Priority-only request without request_id: the priority writer audits
+            # it on its own and update_case stays untouched (one audit, not two).
+            cases_service.set_case_priority(
+                session, case, body.priority, actor=current.username
+            )
     except customers_service.CustomerArchivedError as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail=_archived_detail(operation)) from exc

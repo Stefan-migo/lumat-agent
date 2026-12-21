@@ -1591,6 +1591,38 @@ def test_priority_only_update_request_id_replays_and_rejects_incompatible_args(
     assert _audit_count("case.updated", case_id) == audits_after_first
 
 
+def test_priority_replay_does_not_overwrite_a_newer_priority_or_duplicate_audits(
+    client, make_user
+):
+    """S13: a delayed replay of a priority-bearing update is a no-op, not a rewrite."""
+    customer_id, case_id = _seed_customer(
+        state=CustomerState.PENDIENTE, case_status="abierto"
+    )
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+    request_id = _request_id()
+
+    first = client.post(
+        _case_update_url(case_id), json={"priority": "alta", "request_id": request_id}
+    )
+    assert first.status_code == 200, first.text
+    audits_after_first = _audit_count("case.updated", case_id)
+
+    newer = client.post(_case_update_url(case_id), json={"priority": "baja"})
+    assert newer.status_code == 200, newer.text
+    audits_after_newer = _audit_count("case.updated", case_id)
+    assert audits_after_newer > audits_after_first
+
+    replay = client.post(
+        _case_update_url(case_id), json={"priority": "alta", "request_id": request_id}
+    )
+
+    assert replay.status_code == 200, replay.text
+    with SessionLocal() as session:
+        assert session.get(Case, case_id).priority == "baja"
+    assert _audit_count("case.updated", case_id) == audits_after_newer
+
+
 def test_case_reopen_challenge_is_bound_to_authenticated_actor(client, make_user):
     """S12/L9: another operator cannot confirm a challenge opened by someone else."""
     customer_id, case_id = _seed_customer(

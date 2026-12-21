@@ -789,6 +789,7 @@ def update_case(
     confirm_new_cycle: bool = False,
     request_meta: dict | None = None,
     request_args: dict | None = None,
+    priority: str | None | object = _UNSET,
     _already_locked: bool = False,
 ) -> Case:
     """AP-5: change case state, responsible user, and/or service amount; audited.
@@ -1016,4 +1017,9 @@ def update_case(
         },
         dedupe_key=f"case:{case.id}:updated:{case.status}:{case.responsible_id}:{case.amount}",
     )
+    # The priority writer runs inside the same idempotent gate: a matching
+    # request_id replay returned above before touching the priority or its audit,
+    # so a retried priority-bearing update cannot overwrite a newer priority.
+    if priority is not _UNSET:
+        set_case_priority(session, case, priority, actor=effective_actor)
     return case
