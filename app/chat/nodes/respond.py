@@ -246,12 +246,10 @@ def _conversation_context(state: ConversationState) -> str:
     are absent this is byte-identical to `conversation_transcript`.
     """
     parts: list[str] = []
-    previous_context = getattr(state, "previous_context", None)
-    if previous_context:
-        parts.append(previous_context)
-    summary = getattr(state, "summary", None)
-    if summary:
-        parts.append(f"Resumen del caso: {summary}")
+    if state.previous_context:
+        parts.append(state.previous_context)
+    if state.summary:
+        parts.append(f"Resumen del caso: {state.summary}")
     parts.append(conversation_transcript(state.window))
     return "\n\n".join(parts)
 

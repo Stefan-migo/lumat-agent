@@ -334,6 +334,27 @@ def test_automation_delivery_e2e_f0_to_f5(
     assert attempt_row["provider_status"] == "delivered"
 
     # F5 — admin test-send with mocked provider returns the honest persisted state.
+    # F8/S1: the recipient must be in the dedicated admin-managed allowlist.
+    allowlist = client.put(
+        "/panel/api/notification-operations/authorized-recipients",
+        json={
+            "recipients": [
+                {
+                    "name": "Equipo E2E",
+                    "channel": "whatsapp",
+                    "recipient": "+56 9 5555 0000",
+                }
+            ]
+        },
+    )
+    assert allowlist.status_code == 200, allowlist.text
+    assert allowlist.json()["recipients"] == [
+        {
+            "name": "Equipo E2E",
+            "channel": "whatsapp",
+            "recipient": "+56955550000",
+        }
+    ]
     test_send = client.post(
         "/panel/api/notification-operations/test",
         json={

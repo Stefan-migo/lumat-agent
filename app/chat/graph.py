@@ -85,7 +85,11 @@ from app.chat.nodes.receive import (
 )
 from app.chat.nodes.respond import respond
 from app.chat.nodes.summary import summary
-from app.chat.state import INACTIVITY_RESET, ConversationState
+from app.chat.state import (
+    INACTIVITY_RESET,
+    ConversationState,
+    drop_pending_capture,
+)
 from app.chat.subgraphs.research_triage import build_research_triage_subgraph
 from app.models import (
     Conversation,
@@ -468,11 +472,9 @@ def _reset_inactive_flow(session: Session, message: Message) -> bool:
     if gap < INACTIVITY_RESET:
         return False
     conversation.turn_count = 0
-    captured = conversation.captured_data
-    if isinstance(captured, dict) and "_pending" in captured:
-        updated = dict(captured)
-        updated.pop("_pending", None)
-        conversation.captured_data = updated
+    updated_captured = drop_pending_capture(conversation.captured_data)
+    if updated_captured is not conversation.captured_data:
+        conversation.captured_data = updated_captured
     session.add(
         ConversationEvent(
             conversation_id=conversation.id,

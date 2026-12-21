@@ -186,7 +186,6 @@ function TemplatePicker({ conversationId, open, onClose, onSent }: { conversatio
       setSending(false);
     }
   };
-  const selectedValues = selectedTemplate ? valuesByEvent[selectedTemplate.event] ?? {} : {};
   return <Dialog open={open} onClose={onClose} title="Enviar plantilla" description="Elige una plantilla aprobada para reabrir la conversación con el cliente." variant="sheet">
     <div className="conversation-template-picker">
       {loadState === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando plantillas" /> : null}
@@ -205,7 +204,7 @@ function TemplatePicker({ conversationId, open, onClose, onSent }: { conversatio
           </label>)}
         </fieldset>
         {selectedTemplate ? <div className="conversation-template-picker__variables">
-          {selectedTemplate.parameters.length > 0 ? selectedTemplate.parameters.map((parameter) => <Input key={parameter} label={parameter} value={selectedValues[parameter] ?? ""} disabled={sending} onChange={(event) => setValuesByEvent((current) => ({ ...current, [selectedTemplate.event]: { ...(current[selectedTemplate.event] ?? {}), [parameter]: event.target.value } }))} />) : <p className="conversation-template-picker__no-vars">Esta plantilla no requiere variables.</p>}
+          {selectedTemplate.parameters.length > 0 ? selectedTemplate.parameters.map((parameter) => <Input key={parameter} label={parameter} value={currentValues[parameter] ?? ""} disabled={sending} onChange={(event) => setValuesByEvent((current) => ({ ...current, [selectedTemplate.event]: { ...(current[selectedTemplate.event] ?? {}), [parameter]: event.target.value } }))} />) : <p className="conversation-template-picker__no-vars">Esta plantilla no requiere variables.</p>}
         </div> : null}
         {sendError ? <StateMessage tone="danger" role="alert" title="No pudimos enviar la plantilla" detail={sendError} /> : null}
         <div className="conversation-template-picker__actions">

@@ -1,4 +1,4 @@
--- 077_ops_heartbeats.sql — persistent worker/sweep heartbeats for ops observability.
+-- 082_ops_heartbeats.sql — persistent worker/sweep heartbeats for ops observability.
 --
 -- One row per process (`process` is the primary key) so an upsert is idempotent and two
 -- concurrent cron runs of the same process cannot create duplicate rows. The row stores the

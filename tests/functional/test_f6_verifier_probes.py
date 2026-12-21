@@ -16,7 +16,7 @@ from sqlalchemy import select
 from app.chat.graph import run_conversation
 from app.chat.nodes.capture import CAPTURE_FIELD_ORDER, _missing_fields
 from app.chat.nodes.respond import _conversation_context
-from app.chat.state import ConversationState, get_or_create_conversation
+from app.chat.state import ConversationState, conversation_transcript, get_or_create_conversation
 from app.db import SessionLocal
 from app.models import (
     Conversation,
@@ -213,3 +213,24 @@ def test_s3_microsecond_boundary_resets_flow_keeps_history_customer_and_memories
             assert session.scalars(select(Message).where(Message.conversation_id == conv_id,
                                                           Message.text == "previo")).one() is not None
             assert session.get(Customer, customer_id).phone_e164 == phone
+
+
+def test_s5_conversation_context_renders_declared_fields_and_transcript_byte_identically():
+    window = [{
+        "id": 1,
+        "direction": "inbound",
+        "msg_type": "text",
+        "text": "hola",
+        "status": "processed",
+        "created_at": None,
+    }]
+    state = ConversationState(customer_id=1, conversation_id=1, phone=PHONE, window=window)
+    transcript = conversation_transcript(window)
+    assert _conversation_context(state) == transcript
+
+    state.previous_context = "Hilo anterior: resumen y mensajes."
+    state.summary = "Resumen del operador."
+    assert _conversation_context(state) == (
+        f"Hilo anterior: resumen y mensajes.\n\n"
+        f"Resumen del caso: Resumen del operador.\n\n{transcript}"
+    )

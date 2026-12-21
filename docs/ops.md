@@ -584,7 +584,7 @@ gains one `Delivered N notification operation(s)` line per run.
 The worker tick runs `app.ops.worker.run_cycle`, which evaluates the time-offset
 and calendar-summary automation recipes (`evaluate_time_triggers`), then drains
 the `domain_events` outbox. `app.services.automation.evaluate_event` has exactly
-one caller — `app/ops/worker.py:26` — so **event-driven** recipes are evaluated
+one caller — `app/ops/worker.py:27` — so **event-driven** recipes are evaluated
 by this tick too; the api pipeline does not evaluate them. The real chain is:
 the worker tick evaluates time triggers and drains `domain_events` (enqueuing
 `notification_operations`), and `app.ops.sweep` (§2.8.1) delivers those
@@ -605,6 +605,13 @@ nothing). The runner requires the deployed image to carry both
 `app/ops/worker.py` and `app/services/time_triggers.py` — the latter first shipped
 in `v2026.10.2`, so on `v2026.10.1` and earlier this cron is a no-op for the
 time/calendar recipes.
+
+Admin calendar summaries (`admin_daily_summary`, `admin_weekly_summary`) dedupe
+by local period **and** normalized recipient
+(`schedule:{recipe}:{period}:{recipient}`). A recipient added mid-period
+receives that current period's summary on the next worker tick; recipients that
+already received the period are not duplicated, and periods that already closed
+are never backfilled for later recipients.
 
 **Fresh host: versioned bootstrap.** Do not install the three `deploy` crons by
 hand. The executable, idempotent script `infra/cron/install-lumat-crons.sh`
@@ -791,20 +798,67 @@ The provider axis is stored next to the operation's own state machine
   own provider state transitions: a lower state accepted on another attempt
   records on that attempt without auditing, and replaying the attempt's current
   state still repairs a lagging operation mirror.
+- `provider_error` has one canonical one-line format shared by `_delivery_error`
+  and `_error_code_from_message`: entries join with `"; "`, code/title with
+  `": "`, and reason with `" — "`. Titles/reasons escape those separator
+  tokens with `\` so text such as `bad; 132000: ...` cannot be mistaken for a
+  code. The audit `error_code` lists only numeric codes; missing-code entries
+  and legacy plain strings do not invent codes. A code-less entry whose text
+  would otherwise read as a legacy bare numeric code (`404`, or a numeric-only
+  reason) is written with the explicit prefix `sin código: ` so persistence,
+  replay, history and audit keep returning no code. Historical bare numeric
+  heads (`131053 — reason`, `500`) are still parsed as codes for stored records.
 
-### 2.8.7 Panel test-send endpoint (F5)
+### 2.8.7 Panel test-send endpoint and authorized recipients (F5 / F2 S19)
 
-`POST /panel/api/notification-operations/test` is admin-only (`401` without a
-session, `403` for non-admin roles). Body: `channel` (`whatsapp` or `email`),
-`recipient` and `message` (trimmed, 1–1000 characters). Validation failures
-return `422` with `invalid channel`, `invalid recipient` or
-`message must be between 1 and 1000 characters`. WhatsApp recipients are
-normalized to E.164 and sent as free text via `send_text` (deliverable only
-inside Meta's 24 h window); email is sent via `notify.send_email` with the
-fixed subject `Prueba de notificación — Lumat`.
+The dedicated test-send allowlist lives in the `notify.test_authorized_recipients`
+setting as a list of `{name, channel, recipient}` entries. Both routes are
+admin-only (`401` without a session, `403` for non-admin roles):
+
+- `GET /panel/api/notification-operations/authorized-recipients` returns
+  `{"recipients": [...]}`.
+- `PUT /panel/api/notification-operations/authorized-recipients` accepts
+  `{"recipients": [...]}` and normalizes each entry: `name` trimmed non-empty,
+  `channel` one of `whatsapp` / `email`, and `recipient` normalized with the
+  recipe channel rules (WhatsApp to E.164, email lowercased and validated as an
+  ASCII dot-atom local part plus DNS-style labels with a 2+ letter TLD;
+  malformed addresses such as `a@b..c` are rejected with `422`). Malformed,
+  invalid or duplicate normalized `(channel, recipient)` entries return `422`
+  without changing the stored list. The list may be empty; saving `[]` clears
+  it. A successful save audits `settings.change` on entity `settings`,
+  `entity_id=notify.test_authorized_recipients`.
+
+`POST /panel/api/notification-operations/test` is admin-only. Its request body
+is the typed `TestNotificationBody` schema exposed in OpenAPI (`channel` enum
+`whatsapp`/`email`, `recipient` and `message`, all required); one model
+validator normalizes `recipient`/`message` and keeps the exact `422` details
+below. Body: `channel` (`whatsapp` or `email`), `recipient` and `message`
+(trimmed, 1–1000 characters). Validation failures return `422` with
+`invalid channel`, `invalid recipient` or
+`message must be between 1 and 1000 characters` (plus `invalid request body`
+for a non-object JSON body). After validation the normalized
+`(channel, recipient)` must be in the authorized list: an empty list returns `422 no authorized test recipients configured`, and
+any other non-member returns `422 recipient is not authorized`; neither case
+creates an operation, sends anything or audits. Authorized WhatsApp recipients
+are sent as free text via `send_text` (deliverable only inside Meta's 24 h
+window); authorized email recipients are sent via `notify.send_email` with the
+fixed subject `Prueba de notificación — Lumat`. Retries
+(`POST /panel/api/notification-operations/{id}/retry`) and the delivery sweep
+revalidate the current allowlist for every `source_entity=test` operation: if
+the list is empty or the normalized `(channel, recipient)` is no longer a
+member, retry returns `409` (`notification_not_retryable`, message `no
+authorized test recipients configured` or `recipient is not authorized`) and
+leaves the operation unchanged, while the sweep cancels the operation with that
+error and audits `notification.test_send_blocked` without calling the provider
+or creating an attempt. Non-test operations are unaffected. In the panel, admins manage the
+list from `Destinatarios autorizados` and choose the recipient from the
+channel-filtered `Destinatario` dropdown in the test-send dialog (no free-text
+recipient).
 
 The endpoint creates a real `notification_operations` row (`source_entity` /
-`source_id` = `test`, unique `idempotency_key` `test-send:<uuid4 hex>`), audits
+`source_id` = the shared `TEST_SEND_SOURCE_ENTITY` marker, value `test`, unique
+`idempotency_key` `test-send:<uuid4 hex>`; the producer and the retry/sweep and
+fixed-subject consumers all read that one constant), audits
 `notification.test_send_requested`, processes it immediately in the request
 with `process_operation` (audits `notification.operation_sent` or
 `notification.attempt_failed`), commits and returns `200`
@@ -843,6 +897,27 @@ text route (`request_id` replay returns the sent message, conflicts `409`,
 in-progress `409`, failed `502`). The template send leaves `reply_window_open`
 unchanged; only a fresh customer inbound reopens the 24 h window.
 
+Retrying a failed outbound message (`POST
+/panel/api/conversations/{conversation_id}/messages/{message_id}/retry`) keeps
+the stored message type: a row with `payload.template` is retried through
+`deliver_template_message` / `notify.send_template`, never through
+`deliver_message` / `send_text`. Its stored `event`, `name`, `language: "es"`
+and `variables` are preserved; positional parameters are derived in
+`META_TEMPLATE_CATALOG` binding order, and the stored template name is sent.
+The binding and current local WhatsApp approval policy are validated before
+the retry audit is written: malformed payloads, unknown events, unpublished or
+unapproved templates, and missing, blank or unknown variables return `422`
+with the named detail, leaving the row failed with no provider call and no
+free-text fallback. The panel retry policy allows template retries both inside
+and outside the 24 h reply window (templates are the business-initiated path),
+while state/window policy for text, media and assistant retries is unchanged.
+Success moves the same row to `sent` with a new wamid and audits
+`message.delivery_sent` (`cause=template`); provider failure keeps it `failed`
+with the updated error and a `message.delivery_failed` audit, so a later retry
+with a new `request_id` can succeed. Payload, rendered history text, original
+request id and prior audits are untouched, and replaying the same retry
+`request_id` returns the recorded outcome without another send or audit.
+
 ### 2.8.9 Chat continuity (F6b)
 
 - **Inactivity (24 h, bot state only):** before rebuilding state, a `bot`
@@ -858,11 +933,13 @@ unchanged; only a fresh customer inbound reopens the 24 h window.
   messages rendered like the transcript; original conversations get none.
 - **Return to bot (`human -> bot`):** drops stale `_pending` from
   `captured_data` while keeping captured fields, `_skipped` and `turn_count`,
-  so answered questions are not re-asked. The conversation `summary` and the
-  operator messages already in the window are included in the bot prompt
-  context. Conversation state and `reply_window_open` stay independent: state
-  transitions never change the derived window, and window expiry/reopening
-  never changes state.
+  so answered questions are not re-asked. Handoff persists the same summary on
+  both `case.summary` and `Conversation.summary` — including the deterministic
+  fallback when cost is blocked or summary generation fails — replacing any
+  previous summary; the conversation `summary` and the operator messages
+  already in the window are included in the bot prompt context. Conversation
+  state and `reply_window_open` stay independent: state transitions never
+  change the derived window, and window expiry/reopening never changes state.
 
 ### 2.8.10 Pase a producción de Automatizaciones (F0–F6)
 
@@ -1027,11 +1104,14 @@ crontab -l
 - [ ] **«Envíos» (admin)**: historial con estado propio,
       `provider_status`/`provider_error`, `Ver intentos` y `Reintentar`
       (`retryable`/`failed`).
-- [ ] **Envío de prueba admin** (§2.8.7): «Enviar prueba» de email → operación
-      `test` visible en la tab, `status=sent`, auditorías
+- [ ] **Envío de prueba admin** (§2.8.7): configurar un destinatario autorizado en
+      «Destinatarios autorizados», elegirlo en el desplegable `Destinatario` y
+      «Enviar prueba» de email → operación `test` visible en la tab, `status=sent`,
+      auditorías `settings.change` (al guardar la lista),
       `notification.test_send_requested` y `notification.operation_sent`; un fallo
       del proveedor queda honesto (`retryable`/`permanently_failed`) en la respuesta
-      200, no un `500`. WhatsApp libre solo entrega dentro de la ventana de 24 h.
+      200, no un `500`. Lista vacía o destinatario no autorizado devuelve `422` y no
+      crea operación. WhatsApp libre solo entrega dentro de la ventana de 24 h.
 - [ ] **Heartbeats de worker y sweep** (tabla `ops_heartbeats`, migración 082):
       ```bash
       # en el panel admin: GET /panel/api/ops/health  (worker/sweep, stale, counts)
@@ -1039,8 +1119,9 @@ crontab -l
         "SELECT process, last_ok_at, last_error, last_detail FROM ops_heartbeats ORDER BY process;"
       tail -n 5 /home/deploy/lumat-sweep.log /home/deploy/lumat-worker.log
       ```
-      Esperado: `worker` y `sweep` con `last_ok_at` fresco (< 900 s, el umbral por
-      defecto), `stale: false`, `Delivered N notification operation(s)` y
+      Esperado: `worker` y `sweep` con `last_ok_at` fresco (por debajo de
+      `LUMAT_OPS_STALE_SECONDS`, default 900 s, umbral configurable leído por
+      `app/services/ops_health.py`), `stale: false`, `Delivered N notification operation(s)` y
       `worker cycle: processed=… pending=… failed=… leased=…`.
 - [ ] **Auditorías del camino** (`audit_log.action`):
       ```bash

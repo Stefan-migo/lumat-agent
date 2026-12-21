@@ -17,6 +17,8 @@ from app.services.realtime import stage_event
 
 SWEEP_LOCK_KEY = 832731
 DEFAULT_BATCH_SIZE = 50
+TEST_SEND_SOURCE_ENTITY = "test"
+TEST_SEND_EMAIL_SUBJECT = "Prueba de notificación — Lumat"
 
 NOTIFICATION_EVENTS = {
     "visits.booked": ("visits", "Reservas"),
@@ -321,6 +323,21 @@ def send_email(session: Session, recipient: str, content: str) -> None:
     notify.send_email(session, recipient, "Notificación Lumat", content, from_name=None)
 
 
+def _send_operation_email(session: Session, operation: NotificationOperation) -> str | None:
+    """Deliver an email operation, preserving the test-send fixed subject."""
+    if operation.source_entity == TEST_SEND_SOURCE_ENTITY:
+        from app.services import notify
+
+        return notify.send_email(
+            session,
+            operation.recipient,
+            TEST_SEND_EMAIL_SUBJECT,
+            operation.content,
+            from_name=None,
+        )
+    return send_email(session, operation.recipient, operation.content)
+
+
 def create_operation(session: Session, **values) -> NotificationOperation:
     existing = session.scalar(
         select(NotificationOperation).where(
@@ -602,6 +619,27 @@ def process_operation(
         return False
     if operation.next_attempt_at and operation.next_attempt_at > now:
         return False
+    if operation.source_entity == TEST_SEND_SOURCE_ENTITY:
+        from app.services.settings import test_send_block_reason
+
+        reason = test_send_block_reason(session, operation.channel, operation.recipient)
+        if reason is not None:
+            operation.status = "cancelled"
+            operation.error = reason
+            record_audit(
+                session,
+                actor="system",
+                action="notification.test_send_blocked",
+                entity="notification_operation",
+                entity_id=str(operation.id),
+                after={
+                    "channel": operation.channel,
+                    "recipient": operation.recipient,
+                    "reason": reason,
+                },
+            )
+            session.flush()
+            return False
     if installation is not None and (installation.removed_at is not None or not installation.enabled):
         operation.status = "cancelled"
         operation.error = "Automation is no longer active"
@@ -648,7 +686,7 @@ def process_operation(
             elif operation.channel == "whatsapp":
                 external_id = send_whatsapp(operation.recipient, operation.content)
             else:
-                external_id = send_email(session, operation.recipient, operation.content)
+                external_id = _send_operation_email(session, operation)
     except Exception as exc:
         error = str(exc)[:2000]
         if isinstance(exc, MissingReminderEmail):

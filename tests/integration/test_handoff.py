@@ -655,8 +655,45 @@ def test_handoff_summary_failure_uses_deterministic_fallback(monkeypatch):
     assert _conversation_state(conv_id) == "human"
     with SessionLocal() as session:
         case = session.scalar(select(Case).where(Case.conversation_id == conv_id))
+        conversation = session.get(Conversation, conv_id)
         assert case.summary == "Solicitud registrada sin detalle del problema."
         assert case.bundle["summary"] == case.summary
+        assert conversation.summary == case.summary
+
+
+def test_handoff_cost_blocked_persists_fallback_summary_on_conversation_and_case(
+    monkeypatch,
+):
+    """SS-3 cost block skips the LLM but must still sync both summaries."""
+    monkeypatch.setattr(
+        "app.chat.nodes.handoff.generate_summary",
+        lambda state, customer: (_ for _ in ()).throw(
+            AssertionError("cost-blocked handoff must not call the summary LLM")
+        ),
+    )
+    conv_id = _start_conversation()
+    with SessionLocal() as session:
+        conversation = session.get(Conversation, conv_id)
+        conversation.summary = "Resumen obsoleto de un handoff anterior."
+        session.commit()
+
+    with SessionLocal() as session:
+        state = ConversationState.from_db(session, conv_id)
+    state.cost_mode = "blocked"
+    state.case = {"service": "calefont", "priority": "alta", "status": "abierto"}
+
+    result = handoff(state)
+
+    expected = "Motivo: calefont. Clasificación: prioridad alta, estado abierto."
+    assert result["summary"] == expected
+    assert _conversation_state(conv_id) == "human"
+    with SessionLocal() as session:
+        conversation = session.get(Conversation, conv_id)
+        case = session.scalar(select(Case).where(Case.conversation_id == conv_id))
+        assert case.summary == expected
+        assert case.bundle["summary"] == expected
+        assert conversation.summary == expected
+        assert "obsoleto" not in conversation.summary
 
 
 def _coverage_handoff_state(
@@ -818,8 +855,10 @@ def test_empty_model_summary_is_persisted_as_fallback(monkeypatch):
 
     with SessionLocal() as session:
         case = session.scalar(select(Case).where(Case.conversation_id == conv_id))
+        conversation = session.get(Conversation, conv_id)
         assert case.summary == "Solicitud registrada sin detalle del problema."
         assert case.bundle["summary"] == case.summary
+        assert conversation.summary == case.summary
 
 
 # ---------------------------------------------------------------------------

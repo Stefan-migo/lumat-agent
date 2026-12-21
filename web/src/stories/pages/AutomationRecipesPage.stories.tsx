@@ -1,7 +1,9 @@
 import type { Meta, StoryObj } from '@storybook/react';
+import { screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { ApiError } from '../../api';
 import { AutomationRecipesPage } from '../../components/pages/AutomationRecipesPage';
-import type { AutomationInstallation, AutomationRecipe, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationAttempt } from '../../types';
+import type { AutomationInstallation, AutomationRecipe, AuthorizedRecipientsResponse, AuthorizedTestRecipient, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationAttempt, NotificationOperationsResponse } from '../../types';
 
 const descriptions = [
   'Envía un mensaje automático al confirmar una reserva.',
@@ -187,8 +189,18 @@ const operations: NotificationOperation[] = [
   }),
 ];
 const loadOperations = async () => ({ operations });
-const loadEmptyOperations = async () => ({ operations: [] });
-const loadForbiddenOperations = async (): Promise<{ operations: NotificationOperation[] }> => { throw new ApiError(403, 'Forbidden'); };
+const loadEmptyOperations = async (): Promise<NotificationOperationsResponse> => ({ operations: [] });
+const loadForbiddenOperations = async (): Promise<NotificationOperationsResponse> => { throw new ApiError(403, 'Forbidden'); };
+const authorizedRecipients: AuthorizedTestRecipient[] = [
+  { name: 'Guardia', channel: 'whatsapp', recipient: '+56912345678' },
+  { name: 'Operaciones', channel: 'email', recipient: 'ops@lumat.cl' },
+];
+const loadAuthorizedRecipients = async () => ({ recipients: authorizedRecipients });
+const loadEmptyAuthorizedRecipients = async () => ({ recipients: [] });
+const loadPendingAuthorizedRecipients = () => new Promise<AuthorizedRecipientsResponse>(() => {});
+const loadForbiddenAuthorizedRecipients = async (): Promise<AuthorizedRecipientsResponse> => { throw new ApiError(403, 'Forbidden'); };
+const loadBrokenAuthorizedRecipients = async (): Promise<AuthorizedRecipientsResponse> => { throw new Error('network'); };
+const saveAuthorizedRecipients = async (recipients: AuthorizedTestRecipient[]) => ({ recipients });
 
 const emptyTemplates: MetaTemplatesResponse = { templates: [], last_synced_at: null };
 const staleTemplates: MetaTemplatesResponse = { ...syncedTemplates, last_synced_at: '2020-01-01T12:00:00Z' };
@@ -206,7 +218,12 @@ const registerTemplate = async () => ({
   template: { id: 9, event: 'appointment.confirmation', channel: 'whatsapp', locale: 'es', version: 1, content: 'Hola {fecha}, tu visita es el {hora}.', required_variables: ['fecha', 'hora'], approved: true, smtp_allowed: true, created_at: null },
 });
 
-const meta = { title: 'pages/AutomationRecipesPage', component: AutomationRecipesPage, parameters: { layout: 'fullscreen' } } satisfies Meta<typeof AutomationRecipesPage>;
+const meta = {
+  title: 'pages/AutomationRecipesPage',
+  component: AutomationRecipesPage,
+  parameters: { layout: 'fullscreen' },
+  args: { loadNotificationOperations: loadEmptyOperations, loadAuthorizedRecipients, saveAuthorizedRecipients },
+} satisfies Meta<typeof AutomationRecipesPage>;
 export default meta;
 type Story = StoryObj<typeof meta>;
 
@@ -238,4 +255,43 @@ export const OperationsEmpty: Story = {
 };
 export const OperationsDenied: Story = {
   args: { initialTab: 'operations', loadRecipes, loadInstallations, loadMetaTemplates: loadSyncedTemplates, loadNotificationOperations: loadForbiddenOperations },
+};
+export const OperationsAuthorizedEmpty: Story = {
+  args: { initialTab: 'operations', loadRecipes, loadInstallations, loadMetaTemplates: loadSyncedTemplates, loadNotificationOperations: loadOperations, loadAuthorizedRecipients: loadEmptyAuthorizedRecipients },
+};
+export const AuthorizedRecipients: Story = {
+  args: { initialTab: 'operations', loadRecipes, loadInstallations, loadMetaTemplates: loadSyncedTemplates, loadNotificationOperations: loadOperations },
+  play: async () => {
+    await userEvent.setup().click(await screen.findByRole('button', { name: /Destinatarios autorizados/ }));
+  },
+};
+export const AuthorizedRecipientsLoading: Story = {
+  args: { initialTab: 'operations', loadRecipes, loadInstallations, loadMetaTemplates: loadSyncedTemplates, loadNotificationOperations: loadOperations, loadAuthorizedRecipients: loadPendingAuthorizedRecipients },
+  play: async () => {
+    await userEvent.setup().click(await screen.findByRole('button', { name: /Destinatarios autorizados/ }));
+  },
+};
+export const AuthorizedRecipientsEmpty: Story = {
+  args: { initialTab: 'operations', loadRecipes, loadInstallations, loadMetaTemplates: loadSyncedTemplates, loadNotificationOperations: loadOperations, loadAuthorizedRecipients: loadEmptyAuthorizedRecipients },
+  play: async () => {
+    await userEvent.setup().click(await screen.findByRole('button', { name: /Destinatarios autorizados/ }));
+  },
+};
+export const AuthorizedRecipientsError: Story = {
+  args: { initialTab: 'operations', loadRecipes, loadInstallations, loadMetaTemplates: loadSyncedTemplates, loadNotificationOperations: loadOperations, loadAuthorizedRecipients: loadBrokenAuthorizedRecipients },
+  play: async () => {
+    await userEvent.setup().click(await screen.findByRole('button', { name: /Destinatarios autorizados/ }));
+  },
+};
+export const AuthorizedRecipientsDenied: Story = {
+  args: { initialTab: 'operations', loadRecipes, loadInstallations, loadMetaTemplates: loadSyncedTemplates, loadNotificationOperations: loadOperations, loadAuthorizedRecipients: loadForbiddenAuthorizedRecipients },
+  play: async () => {
+    await userEvent.setup().click(await screen.findByRole('button', { name: /Destinatarios autorizados/ }));
+  },
+};
+export const TestSendEmpty: Story = {
+  args: { initialTab: 'operations', loadRecipes, loadInstallations, loadMetaTemplates: loadSyncedTemplates, loadNotificationOperations: loadOperations, loadAuthorizedRecipients: loadEmptyAuthorizedRecipients },
+  play: async () => {
+    await userEvent.setup().click(await screen.findByRole('button', { name: 'Enviar prueba' }));
+  },
 };

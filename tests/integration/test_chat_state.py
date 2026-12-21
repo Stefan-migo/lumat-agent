@@ -20,7 +20,12 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from sqlalchemy import func, select
 
-from app.chat.state import WINDOW_SIZE, ConversationState, get_or_create_conversation  # noqa: E402
+from app.chat.state import (  # noqa: E402
+    WINDOW_SIZE,
+    ConversationState,
+    drop_pending_capture,
+    get_or_create_conversation,
+)
 from app.db import SessionLocal  # noqa: E402
 from app.models import (  # noqa: E402
     Appointment,
@@ -595,3 +600,32 @@ def test_turn_count_advances_once_per_burst():
         assert ConversationState.from_db(session, conversation_id).turn == 3
 
     assert monkeypatch_replies == [1, 2]
+
+
+def test_drop_pending_capture_removes_only_the_marker_without_mutating_input():
+    captured = {
+        "name": "Ana",
+        "failure": "no enciende",
+        "_skipped": ["email"],
+        "_asked": {"address": 1},
+        "_pending": ["address"],
+    }
+    original = dict(captured)
+
+    result = drop_pending_capture(captured)
+
+    assert result == {
+        "name": "Ana",
+        "failure": "no enciende",
+        "_skipped": ["email"],
+        "_asked": {"address": 1},
+    }
+    assert captured == original
+    assert drop_pending_capture(captured).get("_skipped") == ["email"]
+
+
+def test_drop_pending_capture_is_a_noop_without_the_marker():
+    captured = {"name": "Ana", "_skipped": ["email"]}
+    assert drop_pending_capture(captured) is captured
+    assert drop_pending_capture({}) == {}
+    assert drop_pending_capture(None) is None

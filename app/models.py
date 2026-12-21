@@ -1396,7 +1396,7 @@ class MetaTemplate(Base):
 
 
 class OpsHeartbeat(Base):
-    """One persistent heartbeat row per ops process (077_ops_heartbeats.sql)."""
+    """One persistent heartbeat row per ops process (082_ops_heartbeats.sql)."""
 
     __tablename__ = "ops_heartbeats"
 

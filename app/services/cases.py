@@ -12,7 +12,9 @@ case row lifecycle and the deriva bundle.
   (HH-4/T5.3) renders the bundle without re-joining live rows, so the case
   stays self-contained even after the conversation/customer evolve.
 - `create_handoff_case` — escalate the case: summary + status + escalated_at
-  + the bundle snapshot (HH-2 "Handoff bundle complete").
+  + the bundle snapshot (HH-2 "Handoff bundle complete"). The same summary is
+  synchronized onto `Conversation.summary` (F6b/S3) so the bot keeps the
+  handoff context if the panel returns the conversation to it.
 
 All functions take an explicit session; the caller commits (matches
 app/services/customers.py / audit.py style).
@@ -627,6 +629,13 @@ def create_handoff_case(
         case = locked_case
     opened_work = created or not case_is_open(case)
     case.summary = summary_text
+    conversation = session.get(Conversation, state.conversation_id)
+    if conversation is not None:
+        # F6b/S3: handoff owns the conversation summary too, including the
+        # deterministic fallback (cost-blocked or failed LLM), so a later
+        # human -> bot return rebuilds ConversationState.summary consistently
+        # and never keeps a stale previous summary.
+        conversation.summary = summary_text
     set_case_status(case, "escalado")
     case.escalated_at = datetime.now(timezone.utc)
     case.bundle = build_deriva_bundle(
