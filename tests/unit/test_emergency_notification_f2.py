@@ -171,6 +171,8 @@ def test_emergency_alert_delivery_error_carries_outcome_flag():
         (smtplib.SMTPDataError(554, b"rejected"), False),
         (smtplib.SMTPAuthenticationError(535, b"bad credentials"), False),
         (smtplib.SMTPConnectError(421, b"service unavailable"), False),
+        (ConnectionRefusedError("connection refused before send"), False),
+        (OSError("SMTP connection refused"), False),
     ],
 )
 def test_outcome_is_unknown_classifies_smtp_disconnection_as_ambiguous(error, expected):

@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import smtplib
+import socket
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import formataddr
@@ -249,10 +250,11 @@ def emergency_params_from_content(content: str) -> list[str]:
 def outcome_is_unknown(error: BaseException) -> bool:
     """True when a provider failure leaves the delivery outcome unknown.
 
-    Transport/timeout/socket failures (HTTP or SMTP) may have reached the
-    recipient after the body was sent, so they stay ambiguous; an SMTP
-    disconnection after DATA is exactly that case. An explicit HTTP status
-    rejection or an explicit SMTP refusal/authentication error is definitive.
+    Transport/timeout/socket failures after the body was sent may have reached
+    the recipient, so they stay ambiguous: an SMTP disconnection after DATA, a
+    reset/broken pipe or a read timeout. Failures that provably never sent the
+    message are definitive: an explicit HTTP status rejection, an SMTP
+    refusal/authentication error, a refused connection or an unresolvable host.
     Mirrors the classification in `process_operation` so the operation never
     looks delivered on uncertainty.
     """
@@ -266,6 +268,8 @@ def outcome_is_unknown(error: BaseException) -> bool:
             smtplib.SMTPRecipientsRefused,
             smtplib.SMTPSenderRefused,
             smtplib.SMTPDataError,
+            ConnectionRefusedError,
+            socket.gaierror,
         ),
     ):
         return False
@@ -275,8 +279,8 @@ def outcome_is_unknown(error: BaseException) -> bool:
             httpx.TransportError,
             smtplib.SMTPServerDisconnected,
             TimeoutError,
-            ConnectionError,
-            OSError,
+            ConnectionResetError,
+            BrokenPipeError,
         ),
     ):
         return True
