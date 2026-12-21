@@ -490,14 +490,32 @@ def validate_customer_transition(
     return new_state
 
 
-def _has_pending_instance_changes(session: Session, model, object_id) -> bool:
-    """Whether the session already holds a dirty instance for this identity.
+def new_cycle_authorization_identity(
+    authorization: NewCycleAuthorization | None,
+) -> dict | None:
+    """Stable digest payload binding a replay to the exact explicit authorization."""
+    if authorization is None:
+        return None
+    return {
+        "expected_state": authorization.expected_state,
+        "actor": authorization.actor,
+        "channel": authorization.channel,
+        "reason": authorization.reason,
+        "operation": authorization.operation,
+        "approved_customer_id": authorization.approved_customer_id,
+        "relation": authorization.relation,
+    }
 
-    `autoflush=False` in this project means a caller may have unflushed in-memory
-    edits on the very row a service is about to lock. Locking with
-    `populate_existing=True` would silently discard those edits; when the identity
-    is dirty we still issue `SELECT ... FOR UPDATE` for serialization but keep the
-    pending values on the identity-mapped instance.
+
+def _has_pending_instance_changes(session: Session, model, object_id) -> bool:
+    """Whether this session already holds an unflushed edit for that identity.
+
+    `autoflush=False` in this project means a caller may have pending in-memory
+    edits on the very row a single-row lock is about to take. The row is still
+    locked for serialization, but the caller's pending values are preserved
+    instead of silently discarded by `populate_existing=True`. Multi-row locks
+    (`lock_customers`, `merge_customers`) always refresh so no row can hide a
+    committed tombstone or state behind another row's pending edit.
     """
     if object_id is None:
         return False
@@ -510,7 +528,7 @@ def _has_pending_instance_changes(session: Session, model, object_id) -> bool:
 
 
 def lock_customer(session: Session, customer_id: int) -> Customer | None:
-    """Lock one customer row and reload it from the database."""
+    """Lock one customer row; reload it unless this session has pending edits."""
     statement = select(Customer).where(Customer.id == customer_id).with_for_update()
     if not _has_pending_instance_changes(session, Customer, customer_id):
         statement = statement.execution_options(populate_existing=True)
@@ -522,18 +540,13 @@ def lock_customers(session: Session, customer_ids) -> dict[int, Customer]:
     ordered = sorted(set(customer_ids))
     if not ordered:
         return {}
-    statement = (
+    rows = session.scalars(
         select(Customer)
         .where(Customer.id.in_(ordered))
         .order_by(Customer.id)
         .with_for_update()
-    )
-    if not any(
-        _has_pending_instance_changes(session, Customer, customer_id)
-        for customer_id in ordered
-    ):
-        statement = statement.execution_options(populate_existing=True)
-    rows = session.scalars(statement).all()
+        .execution_options(populate_existing=True)
+    ).all()
     return {row.id: row for row in rows}
 
 
@@ -797,6 +810,7 @@ def merge_customers(
         "customer_ids": pair,
         "expected_survivor_id": expected_survivor_id,
         "confirm_new_cycle": confirm_new_cycle,
+        "new_cycle": new_cycle_authorization_identity(new_cycle),
     })
     if request_id:
         idempotency.acquire_panel_operation_lock(
@@ -822,12 +836,7 @@ def merge_customers(
     rows = session.scalars(
         select(Customer).where(Customer.id.in_((first.id, second.id)))
         .order_by(Customer.id).with_for_update()
-        .execution_options(
-            populate_existing=not any(
-                _has_pending_instance_changes(session, Customer, customer_id)
-                for customer_id in (first.id, second.id)
-            )
-        )
+        .execution_options(populate_existing=True)
     ).all()
     locked = {row.id: row for row in rows}
     if len(locked) != 2:

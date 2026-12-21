@@ -128,7 +128,12 @@ def _has_pending_instance_changes(session: Session, model, object_id) -> bool:
 
 
 def lock_customer(session: Session, customer_id: int) -> Customer | None:
-    """Lock one customer row and reload it. Global lock order: customer before case."""
+    """Lock one customer row; reload it unless this session has pending edits.
+
+    Global lock order: customer before case. A pending in-memory edit on this very
+    row is preserved (autoflush=False contract); otherwise `populate_existing`
+    refreshes from current committed data.
+    """
     statement = select(Customer).where(Customer.id == customer_id).with_for_update()
     if not _has_pending_instance_changes(session, Customer, customer_id):
         statement = statement.execution_options(populate_existing=True)
@@ -139,9 +144,9 @@ def lock_case(session: Session, case_id: int) -> Case | None:
     """Lock one case row and reload it so a write revalidates current committed data.
 
     `populate_existing` refreshes the Session identity map, so a concurrent committed
-    change is seen instead of the copy loaded when the approval was issued. If the
-    caller already made pending in-memory edits on this case under `autoflush=False`,
-    the row is still locked but those pending values are preserved.
+    change is seen instead of the copy loaded when the approval was issued. When this
+    session already holds pending edits on the case row itself, those pending values
+    are preserved while the row is still locked.
     """
     statement = select(Case).where(Case.id == case_id).with_for_update()
     if not _has_pending_instance_changes(session, Case, case_id):

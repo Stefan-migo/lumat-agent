@@ -1833,3 +1833,119 @@ def test_start_case_evaluation_locks_customer_then_case(migrated_db):
         case = reader.get(Case, case_id)
         assert case.evaluation_started_by == "operator1"
         assert reader.get(Customer, customer_id).state is CustomerState.EN_EVALUACION
+
+
+def test_merge_rejects_concurrent_tombstone_even_with_pending_local_edit(migrated_db):
+    with SessionLocal() as session:
+        first = _seed_customer(session, state=CustomerState.PENDIENTE)
+        second = _seed_customer(session, state=CustomerState.PENDIENTE)
+        third = _seed_customer(session, state=CustomerState.PENDIENTE)
+        session.commit()
+        first_id, second_id, third_id = first.id, second.id, third.id
+
+    with SessionLocal() as session:
+        first = session.get(Customer, first_id)
+        second = session.get(Customer, second_id)
+        assert second.merged_into_customer_id is None
+
+        with SessionLocal() as concurrent:
+            customers.merge_customers(
+                concurrent,
+                concurrent.get(Customer, second_id),
+                concurrent.get(Customer, third_id),
+                actor="operator2",
+                expected_survivor_id=third_id,
+            )
+            concurrent.commit()
+
+        # A pending in-memory edit must not disable the locked refresh of the pair.
+        first.name = "pending local edit"
+        with pytest.raises(ValueError, match="tombstone"):
+            customers.merge_customers(
+                session,
+                first,
+                second,
+                actor="operator1",
+                expected_survivor_id=first_id,
+            )
+        session.rollback()
+
+    with SessionLocal() as reader:
+        assert reader.get(Customer, first_id).merged_into_customer_id is None
+        assert reader.get(Customer, second_id).merged_into_customer_id == third_id
+        assert len(_audits(reader, "customer.merged")) == 1
+
+
+def test_merge_request_id_replay_binds_new_cycle_authorization(migrated_db):
+    with SessionLocal() as session:
+        survivor = _seed_customer(session, state=CustomerState.FINALIZADO)
+        loser = _seed_customer(session, state=CustomerState.PENDIENTE)
+        _seed_case(session, customer=loser, status="abierto")
+        session.commit()
+        survivor_id, loser_id = survivor.id, loser.id
+
+    request_id = f"merge-replay-{uuid4().hex}"
+    authorization = customers.NewCycleAuthorization(
+        expected_state=CustomerState.FINALIZADO,
+        actor="operator1",
+        channel="panel",
+        reason="merge_new_cycle_confirmed",
+        operation="customers.merge",
+        approved_customer_id=survivor_id,
+    )
+    with SessionLocal() as session:
+        merged = customers.merge_customers(
+            session,
+            session.get(Customer, survivor_id),
+            session.get(Customer, loser_id),
+            actor="operator1",
+            expected_survivor_id=survivor_id,
+            new_cycle=authorization,
+            request_id=request_id,
+            actor_id="operator1",
+        )
+        session.commit()
+        assert merged.id == survivor_id
+
+    with SessionLocal() as session:
+        replay = customers.merge_customers(
+            session,
+            session.get(Customer, survivor_id),
+            session.get(Customer, loser_id),
+            actor="operator1",
+            expected_survivor_id=survivor_id,
+            new_cycle=authorization,
+            request_id=request_id,
+            actor_id="operator1",
+        )
+        session.commit()
+        assert replay.id == survivor_id
+
+    different_authorization = customers.NewCycleAuthorization(
+        expected_state=CustomerState.FINALIZADO,
+        actor="operator1",
+        channel="panel",
+        reason="merge_new_cycle_confirmed_other",
+        operation="customers.merge",
+        approved_customer_id=survivor_id,
+    )
+    with SessionLocal() as session:
+        with pytest.raises(customers.RequestIdReusedError):
+            customers.merge_customers(
+                session,
+                session.get(Customer, survivor_id),
+                session.get(Customer, loser_id),
+                actor="operator1",
+                expected_survivor_id=survivor_id,
+                new_cycle=different_authorization,
+                request_id=request_id,
+                actor_id="operator1",
+            )
+        session.rollback()
+
+    with SessionLocal() as reader:
+        assert reader.get(Customer, loser_id).merged_into_customer_id == survivor_id
+        assert len(_audits(reader, "customer.merged")) == 1
+        state_audits = _audits(reader, "customer.state_derived", survivor_id)
+        assert len(state_audits) == 1
+        assert state_audits[0].after["reason"] == "merge_new_cycle_confirmed"
