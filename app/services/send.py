@@ -233,6 +233,8 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
         attempt = message.delivery_attempts
         if recipient is not None:
             phone = recipient
+        if message.recipient_phone is None:
+            message.recipient_phone = phone
         msg_type = message.msg_type
         text = message.text or ""
         stored_path = message.stored_path
@@ -432,6 +434,8 @@ def deliver_template_message(
         message.delivery_attempts += 1
         message.last_attempt_at = datetime.now(timezone.utc)
         attempt = message.delivery_attempts
+        if message.recipient_phone is None:
+            message.recipient_phone = phone
     try:
         from app.services import notify
 
@@ -532,6 +536,8 @@ def deliver_outbound(session, conversation_id: int) -> int:
             # The legacy sweep has no durable two-step media claim; fail closed
             # rather than silently delivering the media row as empty text.
             continue
+        if row.recipient_phone is None:
+            row.recipient_phone = conversation.wa_phone
         wamid = send_text(conversation.wa_phone, row.text or "")
         row.wamid = wamid
         row.cost_meta = unit

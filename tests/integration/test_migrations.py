@@ -849,6 +849,7 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("084_meta_templates",),
         ("085_notification_provider_status",),
         ("086_conversation_previous",),
+        ("090_message_recipient_phone",),
     ]
 
 

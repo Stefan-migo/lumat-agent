@@ -385,6 +385,7 @@ class Message(Base):
     wamid: Mapped[str | None] = mapped_column(String(255))
     author_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
     request_id: Mapped[str | None] = mapped_column(String(255))
+    recipient_phone: Mapped[str | None] = mapped_column(String(20))
     conversation_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("conversations.id"), nullable=False
     )
