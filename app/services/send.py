@@ -298,9 +298,13 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
     # a separate short transaction after the network call; ingest never sends here.
     if accepted_reply and customer_id is not None:
         with session_scope() as session:
-            from app.models import Customer
-            from app.services.customers import recalculate_customer_state
-            customer = session.get(Customer, customer_id)
+            from app.services.customers import lock_customer, recalculate_customer_state
+            # Lock the Customer row (global order Customer -> Case -> User; no Case
+            # lock is taken here) after provider I/O, so the derivation reads facts
+            # and writes the derived state atomically with respect to concurrent F2
+            # writers (close/create/book/reopen/merge); stale state cannot overwrite
+            # a newer committed state or leave a closed customer with open work.
+            customer = lock_customer(session, customer_id)
             if customer is not None:
                 recalculate_customer_state(session, customer, actor="system")
     if finalized_message is not None:
@@ -464,9 +468,14 @@ def deliver_outbound(session, conversation_id: int) -> int:
         sent += 1
     if sent:
         session.flush()
-        customer = session.get(Customer, conversation.customer_id)
+        from app.services.customers import lock_customer, recalculate_customer_state
+        # Provider I/O for every pending row is already complete above. Lock the
+        # Customer row before deriving state, in the caller's transaction, so the
+        # recalculation serializes with concurrent F2 writers (global lock order
+        # Customer -> Case -> User; no Case lock here) and commits atomically with
+        # the delivered rows recorded just above.
+        customer = lock_customer(session, conversation.customer_id)
         if customer is not None:
-            from app.services.customers import recalculate_customer_state
             recalculate_customer_state(session, customer, actor="system")
     return sent
 
