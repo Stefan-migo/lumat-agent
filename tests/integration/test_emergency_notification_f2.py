@@ -905,3 +905,38 @@ def test_pending_and_permanently_failed_deliveries_are_operationally_visible(
     ) == 0
     assert len(provider["template_calls"]) == 2
     assert len(provider["email_calls"]) == 2
+
+
+def test_post_commit_notify_bookkeeping_error_is_contained_and_alert_stays_recoverable(
+    provider, monkeypatch
+):
+    _configure_delivery()
+    world = _seed_world(closed=True, admin=True)
+
+    def fail_delivery(**_kwargs):
+        raise RuntimeError("transient database error after safety commit")
+
+    monkeypatch.setattr(emergency_node, "_deliver_emergency_alert", fail_delivery)
+
+    result = emergency_node.emergency(_state(world))
+
+    assert result["emergency"] is True
+    assert any("INSTRUCCIONES DE SEGURIDAD" in reply for reply in result["replies"])
+    assert provider["template_calls"] == []
+
+    with SessionLocal() as session:
+        case = _case_for_conversation(session, world["conversation_id"])
+        assert case.emergency is True
+        assert case.notified_at is None
+        operation = _emergency_operation(session, case.id)
+        assert operation is not None
+        assert (operation.status, operation.attempts) == ("pending", 0)
+        case_id = case.id
+
+    # The durable pending row is what the sweep recovers after the interruption.
+    assert notifications.sweep_due_operations(limit=10) >= 1
+    assert provider["template_calls"] == [
+        (OWNER_WHATSAPP, ["Ana", world["phone"], "sin ubicación", EMERGENCY_TEXT], "emergency_alert")
+    ]
+    with SessionLocal() as session:
+        assert session.get(Case, case_id).notified_at is not None

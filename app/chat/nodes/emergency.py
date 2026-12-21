@@ -77,8 +77,26 @@ def _notify_emergency(*, case_id: int, conversation_id: int, customer_id: int, c
     crash before this call leaves a durable row that the notification sweep
     recovers. The customer/case locks are released before this network-capable
     step, and `process_operation` releases its own claim before provider I/O,
-    so no database lock spans an external send.
+    so no database lock spans an external send. Any bookkeeping error in this
+    post-commit step (session open, lookup, claim commit, flush) is contained
+    here so it never escapes into the safety response.
     """
+    try:
+        _deliver_emergency_alert(
+            case_id=case_id,
+            conversation_id=conversation_id,
+            customer_id=customer_id,
+            context=context,
+        )
+    except Exception:
+        logger.exception(
+            "emergency notification failed for conversation %s",
+            conversation_id,
+        )
+
+
+def _deliver_emergency_alert(*, case_id: int, conversation_id: int, customer_id: int, context: str) -> None:
+    """Post-commit durability handoff; errors are contained by `_notify_emergency`."""
     with session_scope() as session:
         case = session.get(Case, case_id)
         conversation = session.get(Conversation, conversation_id)

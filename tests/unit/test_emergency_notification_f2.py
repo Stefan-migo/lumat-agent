@@ -8,6 +8,8 @@ DB-free contracts for the pure pieces of the emergency-alert outbox
 - unknown delivery outcome classification
 """
 
+import smtplib
+
 from types import SimpleNamespace
 
 import httpx
@@ -157,3 +159,19 @@ def test_emergency_alert_delivery_error_carries_outcome_flag():
     unknown = notify.EmergencyAlertDeliveryError("timed out", outcome_unknown=True)
     assert unknown.outcome_unknown is True
     assert "timed out" in str(unknown)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (smtplib.SMTPServerDisconnected("connection closed after DATA"), True),
+        (ConnectionResetError("reset after body sent"), True),
+        (TimeoutError("smtp read timed out"), True),
+        (smtplib.SMTPRecipientsRefused({"owner@example.com": (550, b"no such user")}), False),
+        (smtplib.SMTPDataError(554, b"rejected"), False),
+        (smtplib.SMTPAuthenticationError(535, b"bad credentials"), False),
+        (smtplib.SMTPConnectError(421, b"service unavailable"), False),
+    ],
+)
+def test_outcome_is_unknown_classifies_smtp_disconnection_as_ambiguous(error, expected):
+    assert notify.outcome_is_unknown(error) is expected

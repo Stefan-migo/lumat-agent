@@ -249,13 +249,36 @@ def emergency_params_from_content(content: str) -> list[str]:
 def outcome_is_unknown(error: BaseException) -> bool:
     """True when a provider failure leaves the delivery outcome unknown.
 
-    Transport/timeout failures may have reached the recipient; an explicit HTTP
-    status rejection is a definitive failure. Mirrors the classification in
-    `process_operation` so the operation never looks delivered on uncertainty.
+    Transport/timeout/socket failures (HTTP or SMTP) may have reached the
+    recipient after the body was sent, so they stay ambiguous; an SMTP
+    disconnection after DATA is exactly that case. An explicit HTTP status
+    rejection or an explicit SMTP refusal/authentication error is definitive.
+    Mirrors the classification in `process_operation` so the operation never
+    looks delivered on uncertainty.
     """
-    if isinstance(error, httpx.HTTPStatusError):
+    if isinstance(
+        error,
+        (
+            httpx.HTTPStatusError,
+            smtplib.SMTPConnectError,
+            smtplib.SMTPHeloError,
+            smtplib.SMTPAuthenticationError,
+            smtplib.SMTPRecipientsRefused,
+            smtplib.SMTPSenderRefused,
+            smtplib.SMTPDataError,
+        ),
+    ):
         return False
-    if isinstance(error, (httpx.TransportError, TimeoutError)):
+    if isinstance(
+        error,
+        (
+            httpx.TransportError,
+            smtplib.SMTPServerDisconnected,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+        ),
+    ):
         return True
     message = str(error).lower()
     return "outcome is unknown" in message or "delivery outcome unknown" in message
@@ -433,7 +456,7 @@ def send_emergency_notification(
     context: str,
     yield_transaction: bool = False,
 ) -> dict:
-    """EM-4: deliver the durable emergency owner alert; never raises.
+    """EM-4: deliver the durable emergency owner alert; callers contain failures.
 
     The pending operation is enqueued inside the safety transaction by
     `enqueue_emergency_notification`; this processes that row through
