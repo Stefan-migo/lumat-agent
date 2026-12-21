@@ -347,6 +347,8 @@ def test_respond_model_call_receives_conversation_and_booking(respond_client):
         turn=3,
         cost_mode="normal",
         memory_context="",
+        previous_context=None,
+        summary=None,
         template_id=None,
         # S4: the turn reached `respond` without a prior retrieval.
         retrieval=None,
@@ -421,6 +423,8 @@ def _respond_state(**overrides):
         turn=3,
         cost_mode="normal",
         memory_context="",
+        previous_context=None,
+        summary=None,
         # S4: "nobody retrieved yet" — the same value `from_db` leaves in a turn
         # that was routed straight to `respond`.
         retrieval=None,

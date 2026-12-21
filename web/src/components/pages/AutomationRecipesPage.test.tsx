@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { ApiError } from '../../api';
 import { AutomationRecipesPage } from './AutomationRecipesPage';
 import { ToastProvider } from '../primitives/Toast';
-import type { AutomationInstallation, AutomationRecipe, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationAttempt, NotificationOperationsResponse } from '../../types';
+import type { AutomationInstallation, AutomationRecipe, AuthorizedRecipientsResponse, AuthorizedTestRecipient, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationAttempt, NotificationOperationChannel, NotificationOperationsResponse, NotificationOperationStatus } from '../../types';
 
 const recipes: AutomationRecipe[] = [
   { recipe_id: 'appointment_confirmation', name: 'Confirmación de reserva', description: 'Envía un mensaje automático al confirmar una reserva.', category: 'reservas', trigger_kind: 'event', event_type: 'appointment.booked', channel_allowed: ['whatsapp'], recipient_target: 'customer', content: 'Tu visita quedó registrada.', cooldown_seconds: 0, parameters: [{ key: 'channel', label: 'Canal', type: 'channel', required: true, default: 'whatsapp' }] },
@@ -702,12 +702,24 @@ const cancelledOperation = notificationOperation({
   attempts_log: [],
 });
 
-const renderOperations = (loadOperations: () => Promise<NotificationOperationsResponse>) => render(<ToastProvider><AutomationRecipesPage
+const defaultAuthorizedRecipients: AuthorizedTestRecipient[] = [
+  { name: 'Guardia', channel: 'whatsapp', recipient: '+56912345678' },
+  { name: 'Operaciones', channel: 'email', recipient: 'ops@example.com' },
+];
+
+interface RenderOperationsOptions {
+  loadAuthorizedRecipients?: () => Promise<AuthorizedRecipientsResponse>;
+  saveAuthorizedRecipients?: (recipients: AuthorizedTestRecipient[]) => Promise<AuthorizedRecipientsResponse>;
+}
+
+const renderOperations = (loadOperations: () => Promise<NotificationOperationsResponse>, options: RenderOperationsOptions = {}) => render(<ToastProvider><AutomationRecipesPage
   initialTab="operations"
   loadRecipes={async () => ({ recipes })}
   loadInstallations={async () => ({ installations: [] })}
   loadMetaTemplates={loadNoTemplates}
   loadNotificationOperations={loadOperations}
+  loadAuthorizedRecipients={options.loadAuthorizedRecipients ?? (async () => ({ recipients: defaultAuthorizedRecipients }))}
+  saveAuthorizedRecipients={options.saveAuthorizedRecipients ?? (async (recipients) => ({ recipients }))}
 /></ToastProvider>);
 
 const operationsTable = (): HTMLElement => {
@@ -778,6 +790,43 @@ describe('AutomationRecipesPage — Envíos', () => {
     expect(within(retryableCard as HTMLElement).getByText('Ver intentos')).toBeInTheDocument();
   });
 
+  it('types notification operation channel and status with the declared unions', () => {
+    const status: NotificationOperationStatus = sentOperation.status;
+    const channel: NotificationOperationChannel = sentOperation.channel;
+    expect(status).toBe('sent');
+    expect(channel).toBe('whatsapp');
+  });
+
+  it('uses action, not status, to decide Reintentar when the two disagree', async () => {
+    const statusRetryableBlocked = notificationOperation({
+      id: 21,
+      recipient: 'retryable-sin-action@example.com',
+      status: 'retryable',
+      action: null,
+      attempts_log: [],
+    });
+    const statusFailedBlocked = notificationOperation({
+      id: 22,
+      recipient: 'failed-sin-action@example.com',
+      status: 'failed',
+      action: null,
+      attempts_log: [],
+    });
+    const actionRetryAllowed = notificationOperation({
+      id: 23,
+      recipient: 'action-retry@example.com',
+      status: 'sent',
+      action: 'retry',
+      attempts_log: [],
+    });
+    renderOperations(async () => ({ operations: [statusRetryableBlocked, statusFailedBlocked, actionRetryAllowed] }));
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+
+    expect(within(operationsRow('retryable-sin-action@example.com')).queryByRole('button', { name: 'Reintentar' })).not.toBeInTheDocument();
+    expect(within(operationsRow('failed-sin-action@example.com')).queryByRole('button', { name: 'Reintentar' })).not.toBeInTheDocument();
+    expect(within(operationsRow('action-retry@example.com')).getByRole('button', { name: 'Reintentar' })).toBeEnabled();
+  });
+
   it('offers Reintentar only for retryable and failed operations, disables it in flight, calls the retry endpoint and refreshes', async () => {
     const failedOperation = notificationOperation({
       id: 8,
@@ -804,7 +853,7 @@ describe('AutomationRecipesPage — Envíos', () => {
       return {
         operations: loads === 1
           ? [retryableOperation, failedOperation, sentOperation, permanentlyFailedOperation]
-          : [{ ...retryableOperation, status: 'pending', error: null }, failedOperation, sentOperation, permanentlyFailedOperation],
+          : [{ ...retryableOperation, status: 'pending', error: null, action: null }, failedOperation, sentOperation, permanentlyFailedOperation],
       };
     });
     renderOperations(loadOperations);
@@ -819,7 +868,7 @@ describe('AutomationRecipesPage — Envíos', () => {
     const busy = within(operationsRow('ops@example.com')).getByRole('button', { name: 'Reintentando…' });
     expect(busy).toBeDisabled();
 
-    finishRetry(json({ ok: true, operation: { ...retryableOperation, status: 'pending' } }));
+    finishRetry(json({ ok: true, operation: { ...retryableOperation, status: 'pending', action: null } }));
     expect(await screen.findByText('Reintento solicitado.', { selector: '.toast__message' })).toBeInTheDocument();
     await waitFor(() => expect(loadOperations).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(within(operationsRow('ops@example.com')).getByText('Pendiente')).toBeInTheDocument());
@@ -868,7 +917,7 @@ describe('AutomationRecipesPage — Envíos', () => {
     expect(within(dialog).getAllByText('Fallido')).toHaveLength(3);
   });
 
-  it('opens the test-send dialog, swaps the recipient label by channel, sends the payload and refreshes the history', async () => {
+  it('opens the test-send dialog, filters authorized recipients by channel, sends the payload and refreshes the history', async () => {
     const created = notificationOperation({ id: 99, recipient: 'ops@example.com', channel: 'email', source_entity: 'test', status: 'sent', provider_status: 'delivered', attempts: 1 });
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       if (String(input) === '/panel/api/notification-operations/test' && init?.method === 'POST') return json({ ok: true, operation: created });
@@ -887,15 +936,20 @@ describe('AutomationRecipesPage — Envíos', () => {
     const dialog = await screen.findByRole('dialog', { name: 'Envío de prueba' });
     const channel = within(dialog).getByLabelText('Canal');
     expect(channel).toHaveValue('whatsapp');
-    expect(within(dialog).getByLabelText('Número de WhatsApp')).toHaveAttribute('type', 'tel');
+    expect(within(dialog).queryByLabelText('Número de WhatsApp')).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText('Correo electrónico')).not.toBeInTheDocument();
+    const whatsappRecipient = await within(dialog).findByLabelText('Destinatario');
+    expect(within(whatsappRecipient).getByRole('option', { name: 'Guardia — +56912345678' })).toBeInTheDocument();
+    expect(within(whatsappRecipient).queryByRole('option', { name: /Operaciones/ })).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Enviar prueba' })).toBeDisabled();
 
     fireEvent.change(channel, { target: { value: 'email' } });
-    expect(within(dialog).queryByLabelText('Número de WhatsApp')).not.toBeInTheDocument();
-    const recipient = within(dialog).getByLabelText('Correo electrónico');
-    expect(recipient).toHaveAttribute('type', 'email');
+    const emailRecipient = within(dialog).getByLabelText('Destinatario');
+    expect(within(emailRecipient).getByRole('option', { name: 'Operaciones — ops@example.com' })).toBeInTheDocument();
+    expect(within(emailRecipient).queryByRole('option', { name: /Guardia/ })).not.toBeInTheDocument();
     expect(within(dialog).getByText('0/1000')).toBeInTheDocument();
 
-    fireEvent.change(recipient, { target: { value: 'ops@example.com' } });
+    fireEvent.change(emailRecipient, { target: { value: 'ops@example.com' } });
     fireEvent.change(within(dialog).getByLabelText('Mensaje'), { target: { value: 'Hola desde el panel' } });
     expect(within(dialog).getByText('19/1000')).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Enviar prueba' }));
@@ -910,11 +964,13 @@ describe('AutomationRecipesPage — Envíos', () => {
     expect(await within(operationsRow('ops@example.com')).findByText('Enviada')).toBeInTheDocument();
   });
 
-  it('keeps Enviar prueba disabled for an empty or whitespace-only message', async () => {
+  it('keeps Enviar prueba disabled without an authorized recipient and for an empty or whitespace-only message', async () => {
     renderOperations(async () => ({ operations: [] }));
     fireEvent.click(await screen.findByRole('button', { name: 'Enviar prueba' }));
     const dialog = await screen.findByRole('dialog', { name: 'Envío de prueba' });
     const submit = within(dialog).getByRole('button', { name: 'Enviar prueba' });
+    expect(submit).toBeDisabled();
+    fireEvent.change(await within(dialog).findByLabelText('Destinatario'), { target: { value: '+56912345678' } });
     expect(submit).toBeDisabled();
     fireEvent.change(within(dialog).getByLabelText('Mensaje'), { target: { value: '   ' } });
     expect(submit).toBeDisabled();
@@ -947,7 +1003,7 @@ describe('AutomationRecipesPage — Envíos', () => {
     renderOperations(loadOperations);
     fireEvent.click(await screen.findByRole('button', { name: 'Enviar prueba' }));
     const dialog = await screen.findByRole('dialog', { name: 'Envío de prueba' });
-    fireEvent.change(within(dialog).getByLabelText('Número de WhatsApp'), { target: { value: '+56912345678' } });
+    fireEvent.change(await within(dialog).findByLabelText('Destinatario'), { target: { value: '+56912345678' } });
     fireEvent.change(within(dialog).getByLabelText('Mensaje'), { target: { value: 'Hola' } });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Enviar prueba' }));
 
@@ -960,16 +1016,16 @@ describe('AutomationRecipesPage — Envíos', () => {
 
   it('keeps the send dialog open with the backend detail on a validation error and enters denied on 403', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      if (String(input) === '/panel/api/notification-operations/test') return json({ detail: 'invalid recipient' }, 422);
+      if (String(input) === '/panel/api/notification-operations/test') return json({ detail: 'recipient is not authorized' }, 422);
       throw new Error(`unexpected fetch ${String(input)}`);
     });
     const first = renderOperations(async () => ({ operations: [] }));
     fireEvent.click(await screen.findByRole('button', { name: 'Enviar prueba' }));
     const dialog = await screen.findByRole('dialog', { name: 'Envío de prueba' });
-    fireEvent.change(within(dialog).getByLabelText('Número de WhatsApp'), { target: { value: 'not-a-number' } });
+    fireEvent.change(await within(dialog).findByLabelText('Destinatario'), { target: { value: '+56912345678' } });
     fireEvent.change(within(dialog).getByLabelText('Mensaje'), { target: { value: 'Hola' } });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Enviar prueba' }));
-    expect(await within(dialog).findByText('invalid recipient')).toBeInTheDocument();
+    expect(await within(dialog).findByText('recipient is not authorized')).toBeInTheDocument();
     expect(screen.getByRole('dialog', { name: 'Envío de prueba' })).toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: 'Enviar prueba' })).toBeEnabled();
     first.unmount();
@@ -981,6 +1037,7 @@ describe('AutomationRecipesPage — Envíos', () => {
     renderOperations(async () => ({ operations: [] }));
     fireEvent.click(await screen.findByRole('button', { name: 'Enviar prueba' }));
     const second = await screen.findByRole('dialog', { name: 'Envío de prueba' });
+    fireEvent.change(await within(second).findByLabelText('Destinatario'), { target: { value: '+56912345678' } });
     fireEvent.change(within(second).getByLabelText('Mensaje'), { target: { value: 'Hola' } });
     fireEvent.click(within(second).getByRole('button', { name: 'Enviar prueba' }));
     expect(await screen.findByText('No tienes permiso para ver los envíos')).toBeInTheDocument();
@@ -1021,5 +1078,239 @@ describe('AutomationRecipesPage — Envíos', () => {
     expect(loadOperations).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole('button', { name: 'Actualizar' }));
     await waitFor(() => expect(loadOperations).toHaveBeenCalledTimes(2));
+  });
+
+  it('keeps the Envíos table visible without a skeleton while Actualizar is in flight and updates the data when it resolves', async () => {
+    let finishRefresh!: (value: NotificationOperationsResponse) => void;
+    const refreshed = notificationOperation({
+      id: 50,
+      recipient: 'actualizado@example.com',
+      channel: 'email',
+      status: 'sent',
+      attempts: 1,
+    });
+    let loads = 0;
+    const loadOperations = vi.fn(async (): Promise<NotificationOperationsResponse> => {
+      loads += 1;
+      if (loads === 1) return { operations: [sentOperation] };
+      return new Promise<NotificationOperationsResponse>((resolve) => { finishRefresh = resolve; });
+    });
+    renderOperations(loadOperations);
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+    expect(within(operationsRow('+56912345678')).getByText('Enviada')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actualizar' }));
+    await waitFor(() => expect(loadOperations).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('status', { name: 'Cargando los envíos' })).not.toBeInTheDocument();
+    expect(operationsTable()).toBeInTheDocument();
+    expect(within(operationsRow('+56912345678')).getByText('Enviada')).toBeInTheDocument();
+
+    finishRefresh({ operations: [refreshed] });
+    await waitFor(() => expect(within(operationsTable()).queryByText('+56912345678')).not.toBeInTheDocument());
+    expect(within(operationsRow('actualizado@example.com')).getByText('Enviada')).toBeInTheDocument();
+  });
+
+  it('manages authorized recipients with add, edit, remove, save and keeps the send dropdown in sync', async () => {
+    const initial: AuthorizedTestRecipient[] = [
+      { name: 'Guardia', channel: 'whatsapp', recipient: '+56912345678' },
+      { name: 'Operaciones', channel: 'email', recipient: 'ops@example.com' },
+    ];
+    let saved: AuthorizedTestRecipient[] | null = null;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input) === '/panel/api/notification-operations/authorized-recipients') {
+        if (init?.method === 'PUT') {
+          saved = (JSON.parse(String(init.body)) as { recipients: AuthorizedTestRecipient[] }).recipients;
+          return json({ recipients: saved });
+        }
+        return json({ recipients: saved ?? initial });
+      }
+      throw new Error(`unexpected fetch ${String(input)}`);
+    });
+    render(<ToastProvider><AutomationRecipesPage
+      initialTab="operations"
+      loadRecipes={async () => ({ recipes })}
+      loadInstallations={async () => ({ installations: [] })}
+      loadMetaTemplates={loadNoTemplates}
+      loadNotificationOperations={async () => ({ operations: [sentOperation] })}
+    /></ToastProvider>);
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Destinatarios autorizados/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Destinatarios autorizados' });
+    expect(await within(dialog).findByLabelText('Nombre 1')).toHaveValue('Guardia');
+    expect(within(dialog).getByLabelText('Canal 2')).toHaveValue('email');
+    expect(within(dialog).getByLabelText('Correo electrónico 2')).toHaveValue('ops@example.com');
+
+    fireEvent.change(within(dialog).getByLabelText('Nombre 1'), { target: { value: 'Guardia nocturna' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Quitar destinatario 2' }));
+    expect(within(dialog).queryByLabelText('Nombre 2')).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: /Agregar destinatario/ }));
+    fireEvent.change(within(dialog).getByLabelText('Nombre 2'), { target: { value: 'Respaldos' } });
+    fireEvent.change(within(dialog).getByLabelText('Canal 2'), { target: { value: 'email' } });
+    fireEvent.change(within(dialog).getByLabelText('Correo electrónico 2'), { target: { value: 'respaldo@example.com' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Guardar cambios' }));
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/notification-operations/authorized-recipients', expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ recipients: [
+        { name: 'Guardia nocturna', channel: 'whatsapp', recipient: '+56912345678' },
+        { name: 'Respaldos', channel: 'email', recipient: 'respaldo@example.com' },
+      ] }),
+    })));
+    expect(await screen.findByText('Destinatarios autorizados guardados.', { selector: '.toast__message' })).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar prueba' }));
+    const sendDialog = await screen.findByRole('dialog', { name: 'Envío de prueba' });
+    const whatsapp = await within(sendDialog).findByLabelText('Destinatario');
+    expect(within(whatsapp).getByRole('option', { name: 'Guardia nocturna — +56912345678' })).toBeInTheDocument();
+    expect(within(whatsapp).queryByRole('option', { name: /Operaciones/ })).not.toBeInTheDocument();
+    fireEvent.change(within(sendDialog).getByLabelText('Canal'), { target: { value: 'email' } });
+    const email = within(sendDialog).getByLabelText('Destinatario');
+    expect(within(email).getByRole('option', { name: 'Respaldos — respaldo@example.com' })).toBeInTheDocument();
+  });
+
+  it('does not keep a stale authorized override after saving and reloading from the server', async () => {
+    let server: AuthorizedTestRecipient[] = [
+      { name: 'Guardia', channel: 'whatsapp', recipient: '+56912345678' },
+    ];
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input) === '/panel/api/notification-operations/authorized-recipients') {
+        if (init?.method === 'PUT') {
+          server = (JSON.parse(String(init.body)) as { recipients: AuthorizedTestRecipient[] }).recipients;
+          return json({ recipients: server });
+        }
+        return json({ recipients: server });
+      }
+      throw new Error(`unexpected fetch ${String(input)}`);
+    });
+    render(<ToastProvider><AutomationRecipesPage
+      initialTab="operations"
+      loadRecipes={async () => ({ recipes })}
+      loadInstallations={async () => ({ installations: [] })}
+      loadMetaTemplates={loadNoTemplates}
+      loadNotificationOperations={async () => ({ operations: [sentOperation] })}
+    /></ToastProvider>);
+    const user = userEvent.setup();
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Destinatarios autorizados/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Destinatarios autorizados' });
+    fireEvent.change(await within(dialog).findByLabelText('Nombre 1'), { target: { value: 'Guardia editada' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Guardar cambios' }));
+    expect(await screen.findByText('Destinatarios autorizados guardados.', { selector: '.toast__message' })).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    server = [{ name: 'Externo', channel: 'whatsapp', recipient: '+56977770000' }];
+    await user.click(screen.getByRole('tab', { name: /Catálogo/ }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: /Catálogo/ })).toHaveAttribute('aria-selected', 'true'));
+    await user.click(screen.getByRole('tab', { name: 'Envíos' }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Envíos' })).toHaveAttribute('aria-selected', 'true'));
+    await waitFor(() => {
+      const reads = fetchMock.mock.calls.filter(([input, init]) => String(input) === '/panel/api/notification-operations/authorized-recipients' && init?.method !== 'PUT');
+      expect(reads.length).toBeGreaterThanOrEqual(2);
+    });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Enviar prueba' }));
+    const sendDialog = await screen.findByRole('dialog', { name: 'Envío de prueba' });
+    const select = await within(sendDialog).findByLabelText('Destinatario');
+    expect(within(select).getByRole('option', { name: 'Externo — +56977770000' })).toBeInTheDocument();
+    expect(within(select).queryByRole('option', { name: /Guardia editada/ })).not.toBeInTheDocument();
+  });
+
+  it('blocks test sends when the authorized list is empty and opens management from the empty states', async () => {
+    const loadAuthorized = vi.fn(async (): Promise<AuthorizedRecipientsResponse> => ({ recipients: [] }));
+    renderOperations(async () => ({ operations: [sentOperation] }), { loadAuthorizedRecipients: loadAuthorized });
+    expect(await screen.findByText('Los envíos de prueba están bloqueados')).toBeInTheDocument();
+    expect(screen.getByText(/No hay destinatarios autorizados configurados/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Configurar destinatarios autorizados' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar prueba' }));
+    const sendDialog = await screen.findByRole('dialog', { name: 'Envío de prueba' });
+    expect(await within(sendDialog).findByText('No hay destinatarios autorizados configurados')).toBeInTheDocument();
+    expect(within(sendDialog).queryByLabelText('Destinatario')).not.toBeInTheDocument();
+    expect(within(sendDialog).queryByLabelText('Número de WhatsApp')).not.toBeInTheDocument();
+    expect(within(sendDialog).queryByLabelText('Mensaje')).not.toBeInTheDocument();
+    expect(within(sendDialog).getByRole('button', { name: 'Enviar prueba' })).toBeDisabled();
+
+    fireEvent.click(within(sendDialog).getByRole('button', { name: 'Configurar destinatarios autorizados' }));
+    const management = await screen.findByRole('dialog', { name: 'Destinatarios autorizados' });
+    expect(screen.queryByRole('dialog', { name: 'Envío de prueba' })).not.toBeInTheDocument();
+    expect(await within(management).findByText('No hay destinatarios autorizados')).toBeInTheDocument();
+    expect(within(management).getByRole('button', { name: /Agregar destinatario/ })).toBeInTheDocument();
+  });
+
+  it('shows an honest filtered-empty recipient state when the channel has no authorized recipients', async () => {
+    const onlyWhatsapp: AuthorizedTestRecipient[] = [{ name: 'Guardia', channel: 'whatsapp', recipient: '+56912345678' }];
+    renderOperations(async () => ({ operations: [sentOperation] }), {
+      loadAuthorizedRecipients: async () => ({ recipients: onlyWhatsapp }),
+    });
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar prueba' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Envío de prueba' });
+    expect(await within(dialog).findByLabelText('Destinatario')).toBeInTheDocument();
+    fireEvent.change(within(dialog).getByLabelText('Canal'), { target: { value: 'email' } });
+    expect(within(dialog).queryByLabelText('Destinatario')).not.toBeInTheDocument();
+    expect(within(dialog).getByText('No hay destinatarios autorizados para Email')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Configurar destinatarios autorizados' })).toBeInTheDocument();
+    fireEvent.change(within(dialog).getByLabelText('Canal'), { target: { value: 'whatsapp' } });
+    expect(within(dialog).getByLabelText('Destinatario')).toBeInTheDocument();
+  });
+
+  it('shows loading and retryable error states for authorized recipients and keeps save errors inline', async () => {
+    let resolveAuthorized!: (value: AuthorizedRecipientsResponse) => void;
+    let attempts = 0;
+    const loadAuthorized = vi.fn(() => {
+      attempts += 1;
+      if (attempts === 1) return new Promise<AuthorizedRecipientsResponse>((resolve) => { resolveAuthorized = resolve; });
+      return Promise.resolve({ recipients: defaultAuthorizedRecipients });
+    });
+    const saveAuthorized = vi.fn(async () => {
+      throw new ApiError(422, 'test authorized recipients[0].name must be a non-empty string');
+    });
+    const loadingRender = renderOperations(async () => ({ operations: [sentOperation] }), { loadAuthorizedRecipients: loadAuthorized, saveAuthorizedRecipients: saveAuthorized });
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: /Destinatarios autorizados/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Destinatarios autorizados' });
+    expect(within(dialog).getByText('Cargando los destinatarios autorizados…')).toBeInTheDocument();
+    resolveAuthorized({ recipients: defaultAuthorizedRecipients });
+    expect(await within(dialog).findByLabelText('Nombre 1')).toHaveValue('Guardia');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Guardar cambios' }));
+    expect(await within(dialog).findByText('No pudimos guardar los destinatarios autorizados')).toBeInTheDocument();
+    expect(within(dialog).getByText('test authorized recipients[0].name must be a non-empty string')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Guardar cambios' })).toBeEnabled();
+    loadingRender.unmount();
+
+    let failLoad = true;
+    const retryLoad = vi.fn(async (): Promise<AuthorizedRecipientsResponse> => {
+      if (failLoad) { failLoad = false; throw new Error('network'); }
+      return { recipients: defaultAuthorizedRecipients };
+    });
+    renderOperations(async () => ({ operations: [sentOperation] }), { loadAuthorizedRecipients: retryLoad });
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: /Destinatarios autorizados/ }));
+    const errorDialog = await screen.findByRole('dialog', { name: 'Destinatarios autorizados' });
+    expect(await within(errorDialog).findByText('No pudimos cargar los destinatarios autorizados')).toBeInTheDocument();
+    fireEvent.click(within(errorDialog).getByRole('button', { name: 'Reintentar' }));
+    await waitFor(() => expect(retryLoad).toHaveBeenCalledTimes(2));
+    expect(await within(errorDialog).findByLabelText('Nombre 1')).toHaveValue('Guardia');
+  });
+
+  it('shows the authorized-recipients permission denied state in management and send dialogs', async () => {
+    renderOperations(async () => ({ operations: [sentOperation] }), {
+      loadAuthorizedRecipients: async () => { throw new ApiError(403, 'Forbidden'); },
+    });
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: /Destinatarios autorizados/ }));
+    const management = await screen.findByRole('dialog', { name: 'Destinatarios autorizados' });
+    expect(await within(management).findByText('No tienes permiso para configurar los destinatarios autorizados')).toBeInTheDocument();
+    expect(within(management).queryByRole('button', { name: 'Guardar cambios' })).not.toBeInTheDocument();
+    fireEvent.click(within(management).getByRole('button', { name: 'Cerrar' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar prueba' }));
+    const sendDialog = await screen.findByRole('dialog', { name: 'Envío de prueba' });
+    expect(await within(sendDialog).findByText('No tienes permiso para enviar pruebas')).toBeInTheDocument();
+    expect(within(sendDialog).queryByLabelText('Destinatario')).not.toBeInTheDocument();
+    expect(within(sendDialog).getByRole('button', { name: 'Enviar prueba' })).toBeDisabled();
   });
 });

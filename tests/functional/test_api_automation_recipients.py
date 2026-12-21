@@ -51,6 +51,11 @@ def test_recipient_validation_errors_return_field_detail(client, make_user):
              "parameters": {"channel": "email", "recipient_emails": ["not-an-email"]}},
             "recipient_emails",
         ),
+        (
+            {"recipe_id": "appointment_no_show",
+             "parameters": {"channel": "email", "recipient_emails": ["a@b..c"]}},
+            "recipient_emails",
+        ),
     ]
     for body, field in cases:
         response = client.post(url, json=body)

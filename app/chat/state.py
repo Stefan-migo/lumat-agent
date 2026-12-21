@@ -212,6 +212,20 @@ def unknown_streak(session: Session, conversation_id: int) -> int:
     return streak
 
 
+def drop_pending_capture(captured: dict | None) -> dict | None:
+    """Return captured data without the stale `_pending` flow marker.
+
+    A copy without `_pending` is returned only when the marker is present, so
+    every other captured field, `_skipped` and `_asked` survive untouched and
+    data without the marker keeps its identity (a no-op).
+    """
+    if isinstance(captured, dict) and "_pending" in captured:
+        updated = dict(captured)
+        updated.pop("_pending", None)
+        return updated
+    return captured
+
+
 def set_conversation_state(
     session: Session,
     conversation: Conversation,
@@ -234,11 +248,9 @@ def set_conversation_state(
         # F6b/T5 (S5): returning attention to the bot drops the stale capture
         # marker while keeping every captured field, `_skipped` and turn_count
         # so the flow resumes instead of re-asking answered questions.
-        captured = conversation.captured_data
-        if isinstance(captured, dict) and "_pending" in captured:
-            updated = dict(captured)
-            updated.pop("_pending", None)
-            conversation.captured_data = updated
+        updated_captured = drop_pending_capture(conversation.captured_data)
+        if updated_captured is not conversation.captured_data:
+            conversation.captured_data = updated_captured
     conversation.state = new_state
     if new_state == ConvState.CLOSED:
         conversation.closed_at = datetime.now(timezone.utc)

@@ -64,8 +64,10 @@ def test_s1_partials_are_consistent_with_repo_state():
         assert "F2 S19" in gaps and "PARTIAL" in gaps
     log = (ROOT / "odd/tasks/automatizaciones-ciclo-seguro.md").read_text()
     l3 = log[log.index("- **L3**"):]
+    resolutions = _section(AUDIT.read_text(), "## Resoluciones F8", "## Follow-ups")
     assert "F1 S12" in gaps
-    assert "RED" not in l3
+    assert "reproducción posterior" in l3 and "no se encontró" in l3
+    assert "G1 — F1 S12" in resolutions and "G2 — F2 S19" in resolutions
 
 
 def test_s2_e2e_artifacts_mocks_and_observed_null_param():

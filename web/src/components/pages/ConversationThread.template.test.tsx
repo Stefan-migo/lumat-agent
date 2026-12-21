@@ -165,4 +165,24 @@ describe('conversation template composer', () => {
     expect(await within(dialog).findByRole('alert')).toHaveTextContent('No tienes permiso para ver las plantillas');
     expect(within(dialog).queryByRole('radio')).not.toBeInTheDocument();
   });
+
+  it('keeps entered parameter values per template while switching the selected template', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(json(templatesPayload));
+    const user = userEvent.setup();
+    render(<ConversationThread conversationId={9} data={closedThread} state="ready" interactive />);
+    await user.click(screen.getByRole('button', { name: 'Enviar plantilla' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Enviar plantilla' });
+    await within(dialog).findByRole('radio', { name: /confirmacion_visita/i });
+    await user.type(within(dialog).getByLabelText('nombre'), 'Ana');
+    await user.type(within(dialog).getByLabelText('fecha'), '20 de agosto');
+
+    await user.click(within(dialog).getByRole('radio', { name: /reprogramacion_visita/i }));
+    const reprogramarNombre = within(dialog).getByLabelText('nombre');
+    expect(reprogramarNombre).toHaveValue('');
+    await user.type(reprogramarNombre, 'Luis');
+
+    await user.click(within(dialog).getByRole('radio', { name: /confirmacion_visita/i }));
+    expect(within(dialog).getByLabelText('nombre')).toHaveValue('Ana');
+    expect(within(dialog).getByLabelText('fecha')).toHaveValue('20 de agosto');
+  });
 });

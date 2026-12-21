@@ -7,6 +7,7 @@ export interface AsyncData<T> {
   data: T | null;
   state: AsyncDataState;
   retry: () => void;
+  mutate: (next: T) => void;
   error: unknown;
 }
 
@@ -31,22 +32,31 @@ export function useAsyncData<T>(fetcher: () => Promise<T>, enabled = true, refre
   const keepDataRef = useRef(options.keepData);
   keepDataRef.current = options.keepData;
   const loadedRef = useRef(false);
+  const requestIdRef = useRef(0);
   const retry = useCallback(() => setAttempt((current) => current + 1), []);
+  const mutate = useCallback((next: T) => {
+    requestIdRef.current += 1;
+    loadedRef.current = true;
+    setData(next);
+    setState(isEmpty(next) ? "empty" : "ready");
+    setError(null);
+  }, []);
 
   useEffect(() => {
     if (!enabled) return;
     let active = true;
+    const requestId = ++requestIdRef.current;
     if (!keepDataRef.current || !loadedRef.current) setState("loading");
     setError(null);
     fetcherRef.current().then(
       (next) => {
-        if (!active) return;
+        if (!active || requestIdRef.current !== requestId) return;
         loadedRef.current = true;
         setData(next);
         setState(isEmpty(next) ? "empty" : "ready");
       },
       (error: unknown) => {
-        if (!active) return;
+        if (!active || requestIdRef.current !== requestId) return;
         setState(error instanceof ApiError && error.status === 403 ? "denied" : "error");
         setError(error);
       },
@@ -56,5 +66,5 @@ export function useAsyncData<T>(fetcher: () => Promise<T>, enabled = true, refre
     };
   }, [attempt, enabled, refreshKey]);
 
-  return { data, state, retry, error };
+  return { data, state, retry, mutate, error };
 }
