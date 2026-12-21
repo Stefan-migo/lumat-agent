@@ -144,11 +144,6 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-_PUBLIC_APPROVAL_EFFECT_KEYS = (
-    "entity", "operation", "survivor_id", "loser_id", "new_cycle", "new_cycle_message",
-)
-
-
 def _public_approval_effects(approval: dict) -> dict:
     effects = None
     context = approval.get("execution_context")
@@ -158,11 +153,9 @@ def _public_approval_effects(approval: dict) -> dict:
         effects = approval["effects"]
     if not isinstance(effects, dict):
         return {}
-    return {
-        key: effects[key]
-        for key in _PUBLIC_APPROVAL_EFFECT_KEYS
-        if key in effects
-    }
+    # Keep every existing public effect key (e.g. cases.update `fields` and the
+    # `reopen` flag) plus the new-cycle keys; never filter tool-specific effects.
+    return dict(effects)
 
 
 def _public_approval(approval):

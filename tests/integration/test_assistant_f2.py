@@ -651,12 +651,10 @@ def test_approval_serialization_exposes_only_effects_and_handles_old_approvals(m
         assert public["token_sha256"] == approval["token_sha256"]
         assert public["tool"] == "cases.create"
         assert public["arguments_sha256"] == approval["arguments_sha256"]
-        assert public["effects"] == {
-            "entity": "case",
-            "operation": "create",
-            "new_cycle": True,
-            "new_cycle_message": approval["execution_context"]["effects"]["new_cycle_message"],
-        }
+        context_effects = approval["execution_context"]["effects"]
+        assert public["effects"] == context_effects
+        assert public["effects"]["new_cycle"] is True
+        assert public["effects"]["new_cycle_message"] == context_effects["new_cycle_message"]
         assert "preconditions" not in public["effects"]
         assert "context_sha256" not in public["effects"]
         event_approval = serialized_thread["assistant_state"]["events"][1]["approval"]

@@ -460,3 +460,31 @@ def test_case_write_handlers_require_approved_preconditions(
             actor={"username": "oper"},
             execution_context=execution_context,
         )
+
+
+def test_public_approval_keeps_existing_and_new_cycle_effect_keys():
+    """F2: public approval effects keep baseline tool-specific keys plus new-cycle keys."""
+    from app.services import agent_chat
+
+    approval = {
+        "tool": "cases.update",
+        "execution_context": {
+            "effects": {
+                "entity": "case",
+                "operation": "update",
+                "fields": ["status", "priority"],
+                "reopen": True,
+                "new_cycle": True,
+                "new_cycle_message": "Se iniciará un nuevo ciclo de atención.",
+            }
+        },
+    }
+    public = agent_chat._public_approval(approval)
+    assert public["effects"] == {
+        "entity": "case",
+        "operation": "update",
+        "fields": ["status", "priority"],
+        "reopen": True,
+        "new_cycle": True,
+        "new_cycle_message": "Se iniciará un nuevo ciclo de atención.",
+    }
