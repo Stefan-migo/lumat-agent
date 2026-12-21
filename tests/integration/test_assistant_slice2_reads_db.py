@@ -98,6 +98,7 @@ def _message(
     delivery_attempts: int = 0,
     last_attempt_at: datetime | None = None,
     created_at: datetime | None = None,
+    recipient_phone: str | None = None,
 ) -> Message:
     kwargs = {
         "conversation_id": conversation.id,
@@ -109,6 +110,7 @@ def _message(
         "delivery_error": delivery_error,
         "delivery_attempts": delivery_attempts,
         "last_attempt_at": last_attempt_at,
+        "recipient_phone": recipient_phone,
     }
     if created_at is not None:
         kwargs["created_at"] = created_at
@@ -397,12 +399,14 @@ def test_failed_messages_lists_only_currently_failed_outbound_and_distinguishes_
             text="Fallo texto", delivery_status=DeliveryStatus.FAILED, delivery_error="timeout",
             delivery_attempts=2, last_attempt_at=attempt_at,
             created_at=now - timedelta(hours=2),
+            recipient_phone=human.wa_phone,
         )
         fallback = _message(
             session, human, direction=MessageDirection.OUTBOUND, msg_type=MessageType.TEXT,
             text="Fallback", delivery_status=DeliveryStatus.FAILED, delivery_error=None,
             delivery_attempts=1, last_attempt_at=None,
             created_at=now - timedelta(minutes=20),
+            recipient_phone=human.wa_phone,
         )
         image = _message(
             session, human, direction=MessageDirection.OUTBOUND, msg_type=MessageType.IMAGE,

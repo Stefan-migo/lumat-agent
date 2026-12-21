@@ -421,10 +421,19 @@ def test_failed_messages_projects_rows_uses_attempt_fallback_and_flags_has_more(
         "app.services.conversations.latest_inbound_times",
         lambda session, ids: {11: inbound} if ids else {},
     )
-    monkeypatch.setattr("app.services.conversations.assistant_retry_eligible", fake_eligible)
+
+    def fake_eligibility(message, conversation, **kwargs):
+        eligible_calls.append((message.id, conversation.id, kwargs["latest_inbound_at"], kwargs["now"]))
+        assert kwargs["consumer"] == "assistant"
+        return SimpleNamespace(eligible=message.id == 101)
+
+    monkeypatch.setattr("app.services.conversations.retry_eligibility", fake_eligibility)
+    stub_session = SimpleNamespace(
+        get=lambda model, cid: SimpleNamespace(merged_into_customer_id=None, archived_at=None)
+    )
 
     result = execute_tool(
-        SimpleNamespace(),
+        stub_session,
         "conversations.failed_messages",
         {"conversation_id": 11, "customer_id": 21, "limit": 1},
         role="admin",
@@ -464,7 +473,7 @@ def test_failed_messages_projects_rows_uses_attempt_fallback_and_flags_has_more(
     }
 
     second = execute_tool(
-        SimpleNamespace(),
+        stub_session,
         "conversations.failed_messages",
         {"limit": 2},
         role="admin",
@@ -857,12 +866,17 @@ def test_failed_messages_max_rows_and_values_fit_the_listing_share(monkeypatch):
         lambda session, ids: {},
     )
     monkeypatch.setattr(
-        "app.services.conversations.assistant_retry_eligible",
-        lambda **kwargs: False,
+        "app.services.conversations.retry_eligibility",
+        lambda *args, **kwargs: SimpleNamespace(eligible=False),
     )
     arguments = {"limit": MAX_ITEMS}
     result = execute_tool(
-        SimpleNamespace(), "conversations.failed_messages", arguments, role="admin"
+        SimpleNamespace(
+            get=lambda model, cid: SimpleNamespace(merged_into_customer_id=None, archived_at=None)
+        ),
+        "conversations.failed_messages",
+        arguments,
+        role="admin",
     )["result"]
 
     assert len(result["rows"]) == MAX_ITEMS

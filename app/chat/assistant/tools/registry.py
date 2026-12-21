@@ -1558,8 +1558,20 @@ def _failed_messages(session, args: FailedMessagesArgs):
     inbound_times = conversations.latest_inbound_times(
         session, [conversation.id for _message, conversation in rows]
     )
+    customers_by_id = {
+        conversation.customer_id: session.get(customers.Customer, conversation.customer_id)
+        for _message, conversation in rows
+    }
     projected_rows = []
     for message, conversation in rows:
+        verdict = conversations.retry_eligibility(
+            message,
+            conversation,
+            customer=customers_by_id[conversation.customer_id],
+            latest_inbound_at=inbound_times.get(conversation.id),
+            now=now,
+            consumer="assistant",
+        )
         projected_rows.append([
             message.id,
             message.conversation_id,
@@ -1570,12 +1582,7 @@ def _failed_messages(session, args: FailedMessagesArgs):
             _preview_text(message.delivery_error, FAILED_MESSAGE_ERROR_PREVIEW_CHARS),
             message.delivery_attempts,
             _conversation_stamp(message.last_attempt_at or message.created_at),
-            conversations.assistant_retry_eligible(
-                message=message,
-                conversation=conversation,
-                latest_inbound_at=inbound_times.get(conversation.id),
-                now=now,
-            ),
+            verdict.eligible,
         ])
     return {
         "timezone": timezone_name,

@@ -351,6 +351,7 @@ def test_mcp_failed_messages_projection_through_the_adapter():
             delivery_error="E" * 100,
             delivery_attempts=2,
             last_attempt_at=now - timedelta(minutes=5),
+            recipient_phone=conversation.wa_phone,
         )
         session.add(failed)
         session.commit()
