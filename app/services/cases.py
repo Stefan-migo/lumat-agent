@@ -832,6 +832,7 @@ def update_case(
             "unchanged" if responsible_id is _UNSET else responsible_id
         ),
         "amount": "unchanged" if amount is _UNSET else amount,
+        "priority": "unchanged" if priority is _UNSET else priority,
         **(request_args or {}),
     }
     success_digest = idempotency.success_args_digest({

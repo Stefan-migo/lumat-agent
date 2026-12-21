@@ -11,6 +11,7 @@ send_template/send_email); no external call ever leaves the test process.
 
 from __future__ import annotations
 
+import smtplib
 import threading
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -44,6 +45,7 @@ ADMIN_DB_URL = admin_database_url()
 OWNER_WHATSAPP = "+56911112222"
 OWNER_EMAIL = "owner@example.com"
 EMERGENCY_TEXT = "hay una fuga de gas en el calefont"
+_REAL_SEND_EMAIL = notify.send_email
 
 
 @pytest.fixture(autouse=True)
@@ -546,6 +548,70 @@ def test_provider_and_email_failure_stays_retryable_then_sweep_recovers_once(pro
     assert notifications.sweep_due_operations(limit=10) == 0
     assert len(provider["template_calls"]) == 2
     assert len(provider["email_calls"]) == 1
+
+
+def test_smtp_greeting_disconnect_stays_retryable_then_sweep_recovers_once(
+    provider, monkeypatch
+):
+    """R3-001: SMTP disconnect before the body is sent is a definitive failure."""
+    _configure_delivery()
+    world = _seed_world(closed=True)
+    provider["template_outcome"] = RuntimeError("meta rejected emergency_alert")
+    simulated_send_email = notify.send_email
+
+    class _GreetingDisconnectSMTP:
+        def __init__(self, host, port):
+            raise smtplib.SMTPServerDisconnected("connection closed during greeting")
+
+    monkeypatch.setattr(notify, "send_email", _REAL_SEND_EMAIL)
+    monkeypatch.setattr(notify.smtplib, "SMTP", _GreetingDisconnectSMTP)
+
+    emergency_node.emergency(_state(world))
+
+    with SessionLocal() as session:
+        case = _case_for_conversation(session, world["conversation_id"])
+        assert case.notified_at is None
+        operation = _emergency_operation(session, case.id)
+        assert operation.status == "retryable"
+        assert operation.status != "permanently_failed"
+        assert operation.attempts == 1
+        assert operation.error is not None
+        assert "Unknown delivery outcome" not in operation.error
+        assert operation.next_attempt_at > datetime.now(timezone.utc)
+        attempts = _attempts(session, operation.id)
+        assert [a.status for a in attempts] == ["failed"]
+        assert _audits(session, "notification.outcome_unknown") == []
+        assert _audits(session, "notification.sent") == []
+        failed = _audits(session, "notification.failed")
+        assert {row.after["channel"] for row in failed} == {"whatsapp", "email"}
+        next_attempt_at = operation.next_attempt_at
+
+    provider["template_outcome"] = None
+    monkeypatch.setattr(notify, "send_email", simulated_send_email)
+    assert notifications.sweep_due_operations(
+        limit=10, now=next_attempt_at + timedelta(seconds=1)
+    ) == 1
+
+    with SessionLocal() as session:
+        case = _case_for_conversation(session, world["conversation_id"])
+        assert case.notified_at is not None
+        operation = _emergency_operation(session, case.id)
+        assert (operation.status, operation.attempts) == ("sent", 2)
+        assert [a.status for a in _attempts(session, operation.id)] == ["failed", "sent"]
+        sent = _audits(session, "notification.sent")
+        assert len(sent) == 1
+        assert sent[0].after["channel"] == "whatsapp"
+        assert len(
+            session.scalars(
+                select(NotificationOperation).where(
+                    NotificationOperation.source_entity == "case"
+                )
+            ).all()
+        ) == 1
+
+    assert notifications.sweep_due_operations(limit=10) == 0
+    assert len(provider["template_calls"]) == 2
+    assert len(provider["email_calls"]) == 0
 
 
 # ---------------------------------------------------------------------------

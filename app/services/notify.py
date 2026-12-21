@@ -141,11 +141,22 @@ def send_email(
     msg["To"] = to
     msg.set_content(body)
     server_cls = smtplib.SMTP_SSL if config.tls == "ssl" else smtplib.SMTP
-    with server_cls(config.host, config.port) as server:
-        if config.tls == "starttls":
-            server.starttls()
-        if config.user and config.password:
-            server.login(config.user, config.password)
+    try:
+        connection = server_cls(config.host, config.port)
+    except Exception as error:
+        # Connection/connect/greeting failed before the body was handed over.
+        error.outcome_unknown = False
+        raise
+    with connection as server:
+        try:
+            if config.tls == "starttls":
+                server.starttls()
+            if config.user and config.password:
+                server.login(config.user, config.password)
+        except Exception as error:
+            # STARTTLS/LOGIN failed before sendmail wrote any body bytes.
+            error.outcome_unknown = False
+            raise
         server.sendmail(config.from_address, [to], msg.as_string())
 
 
@@ -258,10 +269,18 @@ def outcome_is_unknown(error: BaseException) -> bool:
     Mirrors the classification in `process_operation` so the operation never
     looks delivered on uncertainty.
     """
+    marker = getattr(error, "outcome_unknown", None)
+    if isinstance(marker, bool):
+        return marker
     if isinstance(
         error,
         (
             httpx.HTTPStatusError,
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.PoolTimeout,
+            httpx.ProxyError,
+            httpx.UnsupportedProtocol,
             smtplib.SMTPConnectError,
             smtplib.SMTPHeloError,
             smtplib.SMTPAuthenticationError,

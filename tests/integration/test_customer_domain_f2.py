@@ -1242,6 +1242,65 @@ def test_request_id_incompatible_args_raises_request_id_reused(migrated_db):
         assert reader.get(Case, case_id) is not None
 
 
+def test_update_case_priority_is_part_of_the_request_id_digest(migrated_db):
+    with SessionLocal() as session:
+        customer = _seed_customer(session, state=CustomerState.PENDIENTE)
+        case = _seed_case(session, customer=customer, status="abierto")
+        session.commit()
+        case_id = case.id
+        request_id = f"req-{uuid4().hex[:12]}"
+
+        updated = cases.update_case(
+            session,
+            case,
+            priority="alta",
+            actor="operator1",
+            actor_id=7,
+            operation="cases.update",
+            request_id=request_id,
+        )
+        assert updated.id == case_id
+        session.commit()
+
+    with SessionLocal() as reader:
+        assert reader.get(Case, case_id).priority == "alta"
+        audits_after_first = len(_audits(reader, "case.updated"))
+
+    with SessionLocal() as session:
+        replayed = cases.update_case(
+            session,
+            session.get(Case, case_id),
+            priority="alta",
+            actor="operator1",
+            actor_id=7,
+            operation="cases.update",
+            request_id=request_id,
+        )
+        assert replayed.id == case_id
+        session.commit()
+
+    with SessionLocal() as reader:
+        assert reader.get(Case, case_id).priority == "alta"
+        assert len(_audits(reader, "case.updated")) == audits_after_first
+
+    with SessionLocal() as session:
+        with pytest.raises(customers.RequestIdReusedError):
+            cases.update_case(
+                session,
+                session.get(Case, case_id),
+                priority="baja",
+                actor="operator1",
+                actor_id=7,
+                operation="cases.update",
+                request_id=request_id,
+            )
+        session.rollback()
+
+    with SessionLocal() as reader:
+        assert reader.get(Case, case_id).priority == "alta"
+        assert len(_audits(reader, "case.updated")) == audits_after_first
+
+
 def test_request_id_prompt_incompatible_args_raises_request_id_reused(migrated_db):
     with SessionLocal() as session:
         customer = _seed_customer(session, state=CustomerState.FINALIZADO)

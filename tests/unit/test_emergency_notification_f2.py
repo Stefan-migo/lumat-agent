@@ -134,8 +134,12 @@ def test_emergency_params_from_content_parses_legacy_pipe_rows():
     "error, expected",
     [
         (httpx.ReadTimeout("timed out"), True),
-        (httpx.ConnectTimeout("connect timed out"), True),
-        (httpx.ConnectError("connection reset"), True),
+        (httpx.RemoteProtocolError("peer closed connection"), True),
+        (httpx.ConnectTimeout("connect timed out"), False),
+        (httpx.ConnectError("connection reset"), False),
+        (httpx.PoolTimeout("pool timed out"), False),
+        (httpx.ProxyError("proxy failed"), False),
+        (httpx.UnsupportedProtocol("unsupported protocol"), False),
         (TimeoutError("smtp timeout"), True),
         (
             httpx.HTTPStatusError(
@@ -177,3 +181,108 @@ def test_emergency_alert_delivery_error_carries_outcome_flag():
 )
 def test_outcome_is_unknown_classifies_smtp_disconnection_as_ambiguous(error, expected):
     assert notify.outcome_is_unknown(error) is expected
+
+
+def _smtp_config(**overrides):
+    config = SimpleNamespace(
+        host="smtp.example.test",
+        port=25,
+        from_address="owner@example.test",
+        user="",
+        password=None,
+        tls="none",
+    )
+    for key, value in overrides.items():
+        setattr(config, key, value)
+    return config
+
+
+class _BaseFakeSMTP:
+    def __init__(self, host, port):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def starttls(self):
+        pass
+
+    def login(self, user, password):
+        pass
+
+    def sendmail(self, from_addr, to_addrs, msg):
+        raise AssertionError("sendmail should not be reached")
+
+
+def test_send_email_connect_phase_disconnect_is_definitively_not_sent(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.smtp.load_smtp_config", lambda session: _smtp_config()
+    )
+
+    class _DisconnectingSMTP(_BaseFakeSMTP):
+        def __init__(self, host, port):
+            raise smtplib.SMTPServerDisconnected("connection closed during greeting")
+
+    monkeypatch.setattr(notify.smtplib, "SMTP", _DisconnectingSMTP)
+
+    with pytest.raises(smtplib.SMTPServerDisconnected) as excinfo:
+        notify.send_email(None, "owner@example.test", "Asunto", "Cuerpo")
+
+    assert excinfo.value.outcome_unknown is False
+    assert notify.outcome_is_unknown(excinfo.value) is False
+
+
+@pytest.mark.parametrize(
+    ("phase", "config_overrides"),
+    [
+        ("starttls", {"tls": "starttls"}),
+        ("login", {"user": "smtp-user", "password": "smtp-pass"}),
+    ],
+)
+def test_send_email_pre_body_phase_failure_is_definitively_not_sent(
+    monkeypatch, phase, config_overrides
+):
+    monkeypatch.setattr(
+        "app.services.smtp.load_smtp_config",
+        lambda session: _smtp_config(**config_overrides),
+    )
+
+    class _FailingSMTP(_BaseFakeSMTP):
+        def starttls(self):
+            if phase == "starttls":
+                raise smtplib.SMTPServerDisconnected(
+                    "connection closed during STARTTLS"
+                )
+
+        def login(self, user, password):
+            if phase == "login":
+                raise smtplib.SMTPServerDisconnected("connection closed during LOGIN")
+
+    monkeypatch.setattr(notify.smtplib, "SMTP", _FailingSMTP)
+
+    with pytest.raises(smtplib.SMTPServerDisconnected) as excinfo:
+        notify.send_email(None, "owner@example.test", "Asunto", "Cuerpo")
+
+    assert excinfo.value.outcome_unknown is False
+    assert notify.outcome_is_unknown(excinfo.value) is False
+
+
+def test_send_email_sendmail_disconnect_stays_ambiguous(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.smtp.load_smtp_config", lambda session: _smtp_config()
+    )
+
+    class _DisconnectingSMTP(_BaseFakeSMTP):
+        def sendmail(self, from_addr, to_addrs, msg):
+            raise smtplib.SMTPServerDisconnected("connection closed after DATA")
+
+    monkeypatch.setattr(notify.smtplib, "SMTP", _DisconnectingSMTP)
+
+    with pytest.raises(smtplib.SMTPServerDisconnected) as excinfo:
+        notify.send_email(None, "owner@example.test", "Asunto", "Cuerpo")
+
+    assert not hasattr(excinfo.value, "outcome_unknown")
+    assert notify.outcome_is_unknown(excinfo.value) is True
