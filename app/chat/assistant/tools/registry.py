@@ -74,6 +74,10 @@ _CUSTOMER_ENTITY_PATTERN = r"^(?:customer:\d+|\d+)$"
 class ToolValidationError(ValueError):
     """The tool name, arguments, or approval was unsafe."""
 
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = code
+
 
 class ToolExecutionError(RuntimeError):
     """A declared tool failed without authorizing another tool call."""
@@ -2303,6 +2307,11 @@ def _messaging_conversation_preconditions(session, conversation) -> dict:
     return {"conversation": _conversation_snapshot(session, conversation)}
 
 
+def _recipient_phone_digest(phone: str | None) -> str:
+    """Bind the approved recipient without exposing the raw phone in preconditions."""
+    return hashlib.sha256((phone or "").encode("utf-8")).hexdigest()
+
+
 def _retry_message_preconditions(session, conversation, message) -> dict:
     preconditions = _messaging_conversation_preconditions(session, conversation)
     preconditions["message"] = {
@@ -2311,6 +2320,8 @@ def _retry_message_preconditions(session, conversation, message) -> dict:
         "delivery_status": _enum_value(message.delivery_status),
         "msg_type": _enum_value(message.msg_type),
         "text_sha256": hashlib.sha256((message.text or "").encode("utf-8")).hexdigest(),
+        "delivery_attempts": message.delivery_attempts,
+        "recipient_phone_sha256": _recipient_phone_digest(message.recipient_phone),
     }
     return preconditions
 
@@ -2410,7 +2421,7 @@ def _conversations_retry_message_context(session, arguments, *, actor=None, scop
         session, message, conversation, consumer="assistant"
     )
     if not verdict.eligible:
-        raise ToolValidationError(verdict.detail)
+        raise ToolValidationError(verdict.detail, code=verdict.code)
     return {
         "preconditions": _retry_message_preconditions(session, conversation, message),
         "effects": {
@@ -2867,10 +2878,10 @@ def _retry_conversation_message_tool(
         )
     except conversations.RetryRejectedError as exc:
         if exc.code == "retry_outcome_unavailable":
-            raise ToolValidationError(RETRY_OUTCOME_MISSING_ERROR) from exc
-        raise ToolValidationError(exc.detail) from exc
+            raise ToolValidationError(RETRY_OUTCOME_MISSING_ERROR, code=exc.code) from exc
+        raise ToolValidationError(exc.detail, code=exc.code) from exc
     except conversations.ConversationValidationError as exc:
-        raise ToolValidationError(str(exc)) from exc
+        raise ToolValidationError(str(exc), code=getattr(exc, "code", None)) from exc
     except HTTPException as exc:
         raise ToolValidationError(_http_error_detail(exc)) from exc
     if not claim.created:

@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -579,6 +580,84 @@ def test_conversations_retry_message_happy_path_sends_once_and_replay_returns_re
         assert len(_audits(reader, "message.retry_requested", str(failed_id))) == 1
         assert len(_audits(reader, "message.delivery_sent", str(failed_id))) == 1
 
+    # The approval binds the attempt generation and recipient without exposing the phone.
+    assert approved_phone not in json.dumps(approval["arguments"])
+    assert approved_phone not in json.dumps(approval["execution_context"]["preconditions"])
+    with SessionLocal() as reader:
+        for entry in reader.scalars(select(AuditLog).order_by(AuditLog.id)).all():
+            serialized = json.dumps(
+                {"action": entry.action, "before": entry.before, "after": entry.after},
+                default=str,
+            )
+            assert approved_phone not in serialized
+
+
+def test_conversations_retry_message_rejects_stored_template_without_offering_approval(
+    migrated_db, provider
+):
+    with SessionLocal() as session:
+        actor = _user(session, role="admin")
+        customer = _seed_customer(session)
+        conversation = _seed_conversation(session, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            session, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        template = _seed_outbound(
+            session, conversation, text="Plantilla renderizada como texto"
+        )
+        template.payload = {
+            "template": {"name": "recordatorio", "language": {"code": "es"}}
+        }
+        session.commit()
+        arguments = {"conversation_id": conversation.id, "message_id": template.id}
+
+        with pytest.raises(
+            ToolValidationError,
+            match=(
+                "^Las plantillas fallidas se reenvían desde el flujo de "
+                "plantillas aprobadas\\.$"
+            ),
+        ) as rejected_template:
+            execution_context_inputs(
+                session,
+                "conversations.retry_message",
+                arguments,
+                actor=actor,
+                actor_role="admin",
+                scope=SCOPE,
+            )
+        assert rejected_template.value.code == "template_requires_template_flow"
+        session.rollback()
+        with pytest.raises(
+            ToolValidationError,
+            match=(
+                "^Las plantillas fallidas se reenvían desde el flujo de "
+                "plantillas aprobadas\\.$"
+            ),
+        ):
+            execute_tool(
+                session,
+                "conversations.retry_message",
+                arguments,
+                whitelist=_whitelist(),
+                role="admin",
+                owner_id=actor.id,
+                trusted_thread_id=1,
+            )
+        template_id = template.id
+
+    assert provider == []
+    with SessionLocal() as reader:
+        row = reader.get(Message, template_id)
+        assert row.delivery_status == DeliveryStatus.FAILED
+        assert row.delivery_attempts == 0
+        assert row.payload == {
+            "template": {"name": "recordatorio", "language": {"code": "es"}}
+        }
+        assert _audits(reader, "message.retry_requested", str(template_id)) == []
+        assert _audits(reader, "message.delivery_sent", str(template_id)) == []
+
 
 def test_conversations_retry_message_rejects_media_message(migrated_db, provider):
     with SessionLocal() as session:
@@ -601,7 +680,7 @@ def test_conversations_retry_message_rejects_media_message(migrated_db, provider
         with pytest.raises(
             ToolValidationError,
             match="^El asistente solo puede reintentar mensajes de texto\\.$",
-        ):
+        ) as rejected_media:
             execution_context_inputs(
                 session,
                 "conversations.retry_message",
@@ -610,6 +689,7 @@ def test_conversations_retry_message_rejects_media_message(migrated_db, provider
                 actor_role="admin",
                 scope=SCOPE,
             )
+        assert rejected_media.value.code == "media_not_supported"
         session.rollback()
         with pytest.raises(
             ToolValidationError,
@@ -853,6 +933,130 @@ def test_retry_rejects_stale_message_preconditions_detected_under_lock(
         assert _audits(reader, "message.delivery_sent", str(failed_id)) == []
 
 
+@pytest.mark.parametrize("mutation", ["delivery_attempts", "recipient_phone"])
+def test_retry_rejects_stale_attempt_generation_or_recipient_digest_under_lock(
+    migrated_db, provider, mutation
+):
+    with SessionLocal() as seed:
+        actor = _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        failed = _seed_outbound(seed, conversation, text="Texto con intento aprobado")
+        seed.commit()
+        actor_id = actor.id
+        conversation_id = conversation.id
+        failed_id = failed.id
+        approved_phone = conversation.wa_phone
+        assert failed.delivery_attempts == 0
+
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        arguments = {"conversation_id": conversation_id, "message_id": failed_id}
+        approval = _approve(session, "conversations.retry_message", arguments, actor=actor)
+        stale_message = session.get(Message, failed_id)
+        assert stale_message.delivery_attempts == 0
+        assert stale_message.recipient_phone == approved_phone
+
+        with SessionLocal() as concurrent:
+            row = concurrent.get(Message, failed_id)
+            if mutation == "delivery_attempts":
+                row.delivery_attempts = 1
+            else:
+                row.recipient_phone = "+56990000777"
+            concurrent.commit()
+
+        # The handler reloads the message under lock; the stale identity map hides the change.
+        assert session.get(Message, failed_id).delivery_attempts == 0
+        with pytest.raises(
+            ToolValidationError, match="^preconditions are no longer satisfied$"
+        ) as rejected:
+            _run(session, "conversations.retry_message", arguments, approval, actor=actor)
+        assert approved_phone not in str(rejected.value)
+        assert "+56990000777" not in str(rejected.value)
+
+    assert provider == []
+    with SessionLocal() as reader:
+        row = reader.get(Message, failed_id)
+        assert row.delivery_status == DeliveryStatus.FAILED
+        assert row.delivery_attempts == (1 if mutation == "delivery_attempts" else 0)
+        assert _audits(reader, "message.retry_requested", str(failed_id)) == []
+        assert _audits(reader, "message.delivery_sent", str(failed_id)) == []
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_detail"),
+    [
+        (
+            "wa_phone",
+            "El destinatario cambió desde el intento anterior. "
+            "Iniciá un nuevo envío verificado.",
+        ),
+        ("state", "Tomá el control de la conversación para reintentar."),
+        (
+            "window",
+            "La ventana de atención de 24 horas venció. Utilizá una plantilla aprobada "
+            "para volver a contactar al cliente.",
+        ),
+        ("archived", "El cliente está archivado. Desarchivalo antes de reintentar el envío."),
+    ],
+)
+def test_retry_rejects_stale_conversation_or_customer_after_approval(
+    migrated_db, provider, mutation, expected_detail
+):
+    with SessionLocal() as seed:
+        actor = _user(seed, role="operador")
+        customer = _seed_customer(seed)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        inbound = _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        failed = _seed_outbound(seed, conversation, text="Texto antes del cambio")
+        seed.commit()
+        actor_id = actor.id
+        customer_id = customer.id
+        conversation_id = conversation.id
+        failed_id = failed.id
+        inbound_id = inbound.id
+
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        arguments = {"conversation_id": conversation_id, "message_id": failed_id}
+        approval = _approve(session, "conversations.retry_message", arguments, actor=actor)
+
+    with SessionLocal() as concurrent:
+        conversation = concurrent.get(Conversation, conversation_id)
+        if mutation == "wa_phone":
+            conversation.wa_phone = "+56990000888"
+        elif mutation == "state":
+            conversation.state = ConversationState.BOT
+        elif mutation == "window":
+            concurrent.get(Message, inbound_id).created_at = (
+                datetime.now(timezone.utc) - timedelta(hours=25)
+            )
+        else:
+            concurrent.get(Customer, customer_id).archived_at = datetime.now(timezone.utc)
+        concurrent.commit()
+
+    with SessionLocal() as fresh:
+        actor = fresh.get(User, actor_id)
+        with pytest.raises(ToolValidationError) as rejected:
+            _run(fresh, "conversations.retry_message", arguments, approval, actor=actor)
+        assert str(rejected.value) == expected_detail
+
+    assert provider == []
+    with SessionLocal() as reader:
+        row = reader.get(Message, failed_id)
+        assert row.delivery_status == DeliveryStatus.FAILED
+        assert row.delivery_attempts == 0
+        assert _audits(reader, "message.retry_requested", str(failed_id)) == []
+        assert _audits(reader, "message.delivery_sent", str(failed_id)) == []
+
+
 # ---------------------------------------------------------------------------
 # T3/S2 — trusted execution-context provider shape
 # ---------------------------------------------------------------------------
@@ -904,6 +1108,7 @@ def test_messaging_provider_context_shape_for_reply_and_retry(migrated_db):
         message_preconditions = retry_inputs["preconditions"]["message"]
         assert list(message_preconditions) == [
             "id", "conversation_id", "delivery_status", "msg_type", "text_sha256",
+            "delivery_attempts", "recipient_phone_sha256",
         ]
         assert message_preconditions == {
             "id": failed_id,
@@ -911,7 +1116,10 @@ def test_messaging_provider_context_shape_for_reply_and_retry(migrated_db):
             "delivery_status": "failed",
             "msg_type": "text",
             "text_sha256": hashlib.sha256(stored_text.encode("utf-8")).hexdigest(),
+            "delivery_attempts": failed.delivery_attempts,
+            "recipient_phone_sha256": hashlib.sha256(phone.encode("utf-8")).hexdigest(),
         }
+        assert phone not in json.dumps(retry_inputs["preconditions"])
         assert retry_inputs["effects"]["entity"] == "message"
         assert retry_inputs["effects"]["operation"] == "retry_message"
         assert retry_inputs["effects"]["conversation_id"] == conversation_id

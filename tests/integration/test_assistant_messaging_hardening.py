@@ -1907,8 +1907,7 @@ def test_retry_response_matches_recorded_outcome_when_later_attempt_changes_mess
     with SessionLocal() as session:
         actor = session.get(User, actor_id)
         approval_a = _approve(session, "conversations.retry_message", arguments, actor=actor)
-        approval_b = _approve(session, "conversations.retry_message", arguments, actor=actor)
-        assert approval_a["operation_id"] != approval_b["operation_id"]
+        approval_a_operation_id = approval_a["operation_id"]
 
     blocker_waiting = Event()
     blocker_release = Event()
@@ -1938,6 +1937,14 @@ def test_retry_response_matches_recorded_outcome_when_later_attempt_changes_mess
     thread_a.start()
     try:
         assert blocker_waiting.wait(timeout=10), "retry A did not pause after finalization"
+        # Attempt B is issued after A's failed attempt is recorded, so its approval binds to
+        # attempt generation 1 instead of the stale generation 0 snapshot.
+        with SessionLocal() as approval_session:
+            actor = approval_session.get(User, actor_id)
+            approval_b = _approve(
+                approval_session, "conversations.retry_message", arguments, actor=actor
+            )
+        assert approval_b["operation_id"] != approval_a_operation_id
         with SessionLocal() as session:
             results["b"] = _run(
                 session, "conversations.retry_message", arguments, approval_b,
