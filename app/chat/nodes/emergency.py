@@ -44,7 +44,10 @@ from app.services.customers import (
     lock_customer,
     recalculate_customer_state,
 )
-from app.services.notify import send_emergency_notification
+from app.services.notify import (
+    enqueue_emergency_notification,
+    send_emergency_notification,
+)
 from app.services.notifications import notify_admins
 from app.services.realtime import record_activity
 from app.services.settings import get_emergency_protocol
@@ -70,9 +73,11 @@ def _protocol_replies(session) -> list[str]:
 def _notify_emergency(*, case_id: int, conversation_id: int, customer_id: int, context: str) -> None:
     """Deliver the EM-4 alert after the safety transaction has committed.
 
-    The customer/case locks are released before this network-capable step, and
-    the delivered marker plus notification-operation dedupe keep retries from
-    duplicating alerts.
+    The pending operation was enqueued inside the safety transaction, so a
+    crash before this call leaves a durable row that the notification sweep
+    recovers. The customer/case locks are released before this network-capable
+    step, and `process_operation` releases its own claim before provider I/O,
+    so no database lock spans an external send.
     """
     with session_scope() as session:
         case = session.get(Case, case_id)
@@ -85,34 +90,14 @@ def _notify_emergency(*, case_id: int, conversation_id: int, customer_id: int, c
             or case.notified_at is not None
         ):
             return
-        try:
-            send_emergency_notification(
-                session, case, customer, conversation, context=context
-            )
-            notify_admins(
-                session,
-                title="Emergencia detectada",
-                content=f"Se detectó una emergencia en el caso #{case.id}.",
-                source="emergencia",
-                event="emergency.detected",
-                source_id=case.id,
-                dedupe_key=f"emergencia:{case.id}",
-                # The notice is about the case, but the place to act on it is the conversation
-                # where it happened: that is where the operator reads it and answers.
-                destination_entity="conversation",
-                destination_id=conversation.id,
-                # `responsible_id` is the assignment the panel already owns: the operator who
-                # took this conversation. No new field, no second notion of ownership.
-                recipient_user_ids=(
-                    [conversation.responsible_id]
-                    if conversation.responsible_id is not None else None
-                ),
-            )
-        except Exception:
-            logger.exception(
-                "emergency notification failed for conversation %s",
-                conversation_id,
-            )
+        send_emergency_notification(
+            session,
+            case,
+            customer,
+            conversation,
+            context=context,
+            yield_transaction=True,
+        )
 
 
 def emergency(state: ConversationState) -> dict:
@@ -187,8 +172,78 @@ def emergency(state: ConversationState) -> dict:
             entity_id=str(state.conversation_id),
             after={"hit": "strong"},
         )
-        replies = _protocol_replies(session)
         case_id = case.id
+        if customer is not None and conversation is not None:
+            # S17 6.4 / L13(a): enqueue the owner alert in this same safety
+            # transaction so a crash after commit cannot silently lose it. The
+            # savepoint keeps the safety state even if the enqueue write fails.
+            try:
+                with session.begin_nested():
+                    enqueue_emergency_notification(
+                        session,
+                        case=case,
+                        customer=customer,
+                        conversation=conversation,
+                        context=context,
+                    )
+            except Exception as exc:
+                logger.exception(
+                    "emergency alert enqueue failed for case %s; safety state kept",
+                    case.id,
+                )
+                try:
+                    with session.begin_nested():
+                        record_audit(
+                            session,
+                            actor="system",
+                            action="notification.enqueue_failed",
+                            entity="case",
+                            entity_id=str(case.id),
+                            after={
+                                "channel": "whatsapp",
+                                "idempotency_key": f"case:{case.id}:emergency",
+                                "error": str(exc)[:1000],
+                            },
+                        )
+                except Exception:
+                    logger.exception(
+                        "emergency enqueue failure audit could not be recorded for case %s",
+                        case.id,
+                    )
+            # The operator panel notice is durable with the safety state as
+            # well (dedupe key `emergencia:{case.id}`); it is DB-only, no
+            # external call happens under the customer/case locks.
+            try:
+                with session.begin_nested():
+                    notify_admins(
+                        session,
+                        title="Emergencia detectada",
+                        content=f"Se detectó una emergencia en el caso #{case.id}.",
+                        source="emergencia",
+                        event="emergency.detected",
+                        source_id=case.id,
+                        dedupe_key=f"emergencia:{case.id}",
+                        # The notice is about the case, but the place to act on it is the conversation
+                        # where it happened: that is where the operator reads it and answers.
+                        destination_entity="conversation",
+                        destination_id=conversation.id,
+                        # `responsible_id` is the assignment the panel already owns: the operator who
+                        # took this conversation. No new field, no second notion of ownership.
+                        recipient_user_ids=(
+                            [conversation.responsible_id]
+                            if conversation.responsible_id is not None else None
+                        ),
+                    )
+            except Exception:
+                logger.exception(
+                    "emergency panel notice failed for case %s", case.id
+                )
+        else:
+            logger.error(
+                "emergency alert skipped: missing customer or conversation for case %s",
+                case.id,
+            )
+        replies = _protocol_replies(session)
 
     # EM-4: notify the owner/technician (WhatsApp template, email fallback)
     # after the safety state is durable. A notification failure, including a
