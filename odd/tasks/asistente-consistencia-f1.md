@@ -501,16 +501,320 @@ Alcance: política y elegibilidad de reintento de WhatsApp consistentes entre pa
 > 21. Conversación cerrada o archivada, si aplica al modelo.
 > 22. Mensaje multimedia cuyo recurso ya no está disponible."
 
+### S19 — D1: plantillas fallidas (Opción B, aprobada)
+
+> "APRUEBO LA OPCIÓN B.
+>
+> Separar explícitamente el reintento ordinario del flujo
+> de envío de plantillas aprobadas.
+>
+> Una plantilla no debe tratarse como un mensaje de texto
+> ordinario, aunque internamente se almacene como TEXT.
+>
+> ### Reglas
+>
+> - Identificar correctamente las plantillas mediante su
+>   representación real, incluyendo payload.template.
+> - Bloquear el reintento genérico de plantillas.
+> - Devolver un código de dominio específico:
+>   template_requires_template_flow.
+> - Orientar al operador hacia el flujo existente de plantillas
+>   aprobadas.
+> - Reutilizar el endpoint y componentes específicos existentes
+>   cuando resuelvan correctamente el caso.
+> - No crear un endpoint adicional si no es necesario.
+> - Nunca convertir una plantilla fallida en texto libre.
+> - Nunca transformar automáticamente un texto fallido
+>   en una plantilla.
+> - No reenviar automáticamente una plantilla.
+> - No habilitar reintentos de plantillas en el asistente.
+>
+> El operador deberá iniciar explícitamente el nuevo envío
+> mediante el flujo autorizado de plantillas.
+>
+> Validar nuevamente:
+> - Disponibilidad y aprobación vigente de la plantilla.
+> - Identidad e idioma.
+> - Parámetros.
+> - Destinatario.
+> - Permisos.
+> - Consentimiento aplicable.
+> - Elegibilidad según las reglas del negocio.
+>
+> Preservar las diferencias legítimas entre plantillas
+> y mensajes ordinarios respecto de la ventana de atención.
+>
+> El flujo debe conservar la trazabilidad del mensaje original
+> sin sobrescribir ni falsificar su resultado de entrega.
+>
+> Si la entrega anterior tiene resultado desconocido, no
+> presentar el nuevo envío como un reintento seguro ni ofrecer
+> una vía que eluda la reconciliación requerida."
+
+### S20 — D2: persistencia del destinatario original (Opción B, aprobada)
+
+> "APRUEBO LA OPCIÓN B.
+>
+> Autorizo específicamente una migración de base de datos
+> para conservar el destinatario original de los mensajes
+> salientes cuando corresponda.
+>
+> Nombre propuesto: recipient_phone
+>
+> Utilizar un tipo compatible con la representación canónica
+> de teléfonos del proyecto.
+>
+> ### Requisitos de migración
+> - Campo nullable para compatibilidad histórica.
+> - Migración aditiva y compatible con despliegues progresivos.
+> - Sin eliminación ni transformación destructiva de datos.
+> - No rellenar registros históricos con el teléfono actual.
+> - No inventar información histórica.
+> - No modificar mensajes entrantes innecesariamente.
+> - No agregar índices sin justificar su utilización.
+> - Respetar las convenciones existentes de migraciones.
+> - Verificar compatibilidad con instalaciones nuevas y bases
+>   de datos ya migradas.
+> - Coordinar la numeración de la migración con las referencias
+>   locales disponibles de automatizaciones-notificaciones y
+>   otras iniciativas concurrentes.
+> - No modificar migraciones ajenas.
+> - No aplicar migraciones en producción.
+>
+> ### Persistencia del destinatario
+> - Registrar el destinatario efectivo del intento original
+>   antes de realizar la llamada externa, dentro del mecanismo
+>   transaccional correspondiente.
+> - La captura debe ser consistente con el destinatario que
+>   efectivamente se enviará al proveedor.
+> - No sobrescribir el destinatario original en reintentos
+>   posteriores.
+> - Cubrir texto, multimedia, plantillas, mensajería del
+>   asistente y otros mensajes salientes gestionados por la
+>   misma infraestructura cuando corresponda.
+> - No ampliar innecesariamente el alcance a sistemas de
+>   notificaciones independientes.
+>
+> ### Política de reintento
+> - Destinatario original conocido y coincidente con el actual:
+>   permitir continuar con las demás validaciones.
+> - Destinatario modificado: bloquear con recipient_changed.
+> - Destinatario original desconocido: bloquear con
+>   original_recipient_unknown.
+> - Cliente fusionado: revalidar identidad, conversación y
+>   destinatario.
+> - Destinatario incompatible o inválido: impedir el envío.
+> - Para mensajes históricos sin destinatario verificable,
+>   permitir al operador iniciar un nuevo envío explícito
+>   mediante el flujo normal, no un replay automático del
+>   mensaje anterior.
+> - No confundir un nuevo envío con un reintento idempotente.
+>
+> ### Privacidad
+> - No exponer recipient_phone en respuestas públicas,
+>   auditorías, logs o argumentos del LLM si no es necesario.
+> - No incluir teléfonos completos en mensajes de error.
+> - Respetar los mecanismos de protección y tratamiento
+>   de datos personales existentes.
+> - Verificar permisos y aislamiento entre usuarios.
+>
+> Esta autorización se limita a la migración necesaria para
+> persistir el destinatario original. Cualquier cambio de
+> esquema adicional requiere justificación y aprobación."
+
+### S21 — D3: clientes archivados
+
+> "NO apruebo mantener habilitados los reintentos manuales
+> sobre clientes archivados.
+>
+> Decisión de producto:
+> - Bloquear reintentos desde el panel.
+> - Bloquear reintentos desde el asistente.
+> - Utilizar customer_archived como motivo de dominio,
+>   reutilizando el contrato de F2 cuando corresponda.
+> - Permitir consultar el historial.
+> - Exigir desarchivo explícito antes de volver a evaluar
+>   la elegibilidad.
+> - Nunca desarchivar automáticamente como efecto secundario
+>   de un reintento.
+> - Desarchivar no implica iniciar un nuevo ciclo comercial
+>   ni reabrir automáticamente la conversación.
+> - Una vez desarchivado, deberán cumplirse igualmente todas
+>   las demás reglas de elegibilidad.
+> - Mantener separados cliente archivado, ciclo comercial
+>   cerrado, conversación BOT, HUMAN y cerrada.
+> - No bloquear automáticamente los reintentos por el solo
+>   hecho de que el ciclo comercial esté finalizado, salvo
+>   que otra regla vigente lo requiera.
+>
+> ### Fuera del alcance
+> No modifica automáticamente envíos manuales nuevos,
+> recepción de mensajes entrantes, desarchivo automático por
+> contacto entrante, alertas de emergencia, automatizaciones
+> ni notificaciones administrativas. Documentar cualquier
+> inconsistencia adicional detectada como follow-up independiente."
+
+### S22 — D4: contrato HTTP (aprobado)
+
+> "APRUEBO alinear los fallos de entrega multimedia con el
+> comportamiento de mensajería de texto y reintentos.
+>
+> Contrato general aprobado:
+> - 200: operación aceptada correctamente según el contrato
+>   de entrega; no equivale necesariamente a lectura o
+>   entrega final al dispositivo.
+> - 409: conflicto con el estado actual, operación en curso,
+>   replay incompatible, cliente archivado u otra condición
+>   de conflicto.
+> - 422: operación no elegible o regla de negocio incumplida.
+> - 502: fallo confirmado de comunicación o rechazo del
+>   proveedor cuando corresponda.
+> - UNKNOWN: resultado de entrega explícitamente desconocido,
+>   diferenciado de un fallo confirmado y sin reintento
+>   automático.
+>
+> Mantener los contratos existentes de autenticación,
+> autorización y recursos inexistentes. Utilizar reason
+> estructurado y detail legible cuando sea compatible con los
+> patrones existentes. No depender exclusivamente del código
+> HTTP para determinar si un mensaje puede reenviarse. No
+> devolver un error que provoque reintentos automáticos
+> inseguros desde el frontend cuando la entrega sea incierta.
+> Actualizar conjuntamente los consumidores frontend, tipos,
+> pruebas y documentación correspondientes."
+
+### S23 — Reglas comunes, revalidación, clasificación, idempotencia, asistente, UX y verificación (secciones 6–16 del pedido)
+
+> "Centralizar estas reglas en el dominio compartido. El backend será la autoridad definitiva."
+
+> "Revalidar en la última etapa transaccional segura anterior a la llamada al proveedor: Estado del mensaje, Estado de la conversación, Ventana de atención, Destinatario, Cliente y archivado, Permisos relevantes, Condiciones de aprobación del asistente. Mantener los locks únicamente durante las operaciones transaccionales necesarias. No mantener locks de negocio durante llamadas externas. Preservar el orden global de locks establecido por F2. No realizar una llamada al proveedor si alguna de las precondiciones dejó de cumplirse."
+
+> "Corregir el comportamiento identificado en deliver_template_message. No convertir indiscriminadamente cualquier excepción en DeliveryStatus.FAILED. (…) Cuando no exista certeza suficiente sobre la entrega, clasificar conservadoramente como UNKNOWN."
+
+> "Garantizar: Mismo request_id y argumentos compatibles: devolver el resultado persistido del intento original sin repetir el envío. Mismo request_id y argumentos incompatibles: HTTP 409 request_id_reused. Dos operadores intentando simultáneamente el mismo mensaje: un único intento efectivo para el mismo estado de fallo observado. Panel y asistente compitiendo por el mismo mensaje: evitar entregas duplicadas. Un intento posterior legítimo debe ser posible después de un nuevo fallo confirmado. Un replay no puede devolver el estado de un intento posterior como si fuera el resultado original. No duplicar auditorías de éxito ni efectos externos."
+
+> "Mantener conversations.retry_message como escritura aprobada de los tipos actualmente permitidos. Corregir la posibilidad de reintentar plantillas almacenadas como mensajes TEXT. La autorización tiene que quedar vinculada a: Actor, Conversación, Mensaje, Intento o generación de entrega correspondiente, Destinatario, Estado y precondiciones relevantes."
+
+> "Implementar una proyección estructurada de elegibilidad por mensaje desde el backend, evitando duplicar reglas de negocio en TypeScript. La interfaz debe indicar qué acción está disponible y explicar los bloqueos conocidos."
+
+> "Aplicar TDD RED → GREEN → REFACTOR. Usar PostgreSQL real en un entorno local aislado del worktree de F1. Preparar un mecanismo seguro de configuración de pruebas similar al utilizado en F2, sin copiar secretos ni archivos de producción. Cubrir como mínimo los 22 escenarios del diagnóstico inicial y las decisiones D1–D4 aprobadas. (…) No utilizar sleep como única prueba de concurrencia. No efectuar envíos reales de WhatsApp, correo o notificaciones."
+
+> "Ejecutar los gates del proyecto: bash scripts/test.sh quick; bash scripts/test.sh shape contra la base correspondiente; bash scripts/test.sh full; npm ci; npm run build; npm test; git diff --check. (…) Si el runner oficial queda bloqueado exclusivamente por infra/.env, se permite la ejecución equivalente documentada en F2 mediante tests/_testdb.py y pytest completo sobre PostgreSQL aislado. No excluir pruebas para obtener resultados verdes. No reducir los timeouts del proyecto. No modificar el runner para eludir controles."
+
+> "F1 tiene riesgos explícitos relacionados con: Migraciones e integridad de datos. Privacidad del destinatario. Concurrencia. Autorizaciones. Contratos HTTP. Envíos externos. Idempotencia. Aplicar verificación independiente sobre estos riesgos. Mantener RDD activo según la configuración vigente. Planificar revisiones nativas por unidades funcionales desde el comienzo, evitando acumular una única revisión gigante como ocurrió inicialmente con F2."
+
+> "No autorizo: Push. Creación de PR. Merge hacia main. Fetch ni operaciones remotas. Acceso a producción. Aplicación de migraciones fuera del entorno local aislado. Modificación de datos históricos. Migraciones adicionales. Dependencias nuevas sin aprobación. Envíos reales. Reescritura de historial. Eliminación de worktrees. Intervención en otras iniciativas. Desactivación de RDD. Inicio de F3, F4, F5, F6 o F7."
+
+## Diseño técnico y contrato F1 (aprobado — autoridad para U1–U7)
+
+### D1 — Plantillas
+- Detección de plantilla: `payload.template` presente ⇒ es plantilla aunque `msg_type = TEXT`. Una plantilla nunca se reintenta como texto.
+- Reintento genérico (panel y asistente) rechaza con código `template_requires_template_flow`.
+- El nuevo envío se hace por el flujo existente `POST /panel/api/conversations/{id}/messages/template` (HUMAN, sin ventana, plantilla aprobada vigente, idioma/variables, permiso de operador); crea un mensaje nuevo y preserva el fallido original. No se agrega endpoint nuevo.
+- El asistente nunca reintenta plantillas (ni como texto).
+
+### D2 — recipient_phone
+- Migración `db/migrations/090_message_recipient_phone.sql`: `ALTER TABLE messages ADD COLUMN IF NOT EXISTS recipient_phone VARCHAR(20);` (mismo tipo que `Conversation.wa_phone`; nullable; sin backfill; sin índice).
+- Modelo: `Message.recipient_phone: Mapped[str | None] = mapped_column(String(20))`.
+- Persistencia: en la transacción de claim de `send.deliver_message`, `send.deliver_template_message` y `send.deliver_outbound`, solo si es NULL, con el teléfono efectivo que se envía al proveedor (`recipient` si viene; si no, `Conversation.wa_phone`). Nunca se sobrescribe. Privacidad: nunca exponer `recipient_phone` en respuestas públicas, dicts de mensaje, auditorías, logs, mensajes de error ni argumentos del LLM (en aprobaciones usar digest SHA-256 si hace falta).
+- Reglas de retry: NULL ⇒ `original_recipient_unknown` (422); distinto de `Conversation.wa_phone` ⇒ `recipient_changed` (409); `Customer.merged_into_customer_id` no NULL ⇒ `customer_merged` (409).
+
+### D3 — Archivado
+- `Customer.archived_at IS NOT NULL` ⇒ `customer_archived` (409) en panel y asistente. Nunca desarchivar; desarchivar no reabre ciclo ni cambia la conversación. No bloquear por ciclo comercial cerrado ni por `CustomerState`. No cambia envíos nuevos, recepción, desarchivo automático, emergencias, automatizaciones ni notificaciones.
+
+### D4 — Contrato HTTP y proyección
+Formato de error estructurado (patrón `app/panel/api/routes/notifications.py:272`): `HTTPException(status_code=..., detail={"code": <code>, "message": <detalle legible>})` en rechazos de retry y en el mapeo de resultado de entrega. 400/401/403/404 conservan su contrato actual.
+
+Mapeo de resultado de entrega en rutas del panel (send texto, media, template, retry):
+- SENT ⇒ 200 `{"ok": true, "message": <proyección>}`
+- FAILED ⇒ 502 `{"code": "delivery_failed", "message": "No pudimos entregar el mensaje."}`
+- UNKNOWN ⇒ 409 `{"code": "message_outcome_unknown", "message": "No pudimos confirmar si el mensaje fue entregado. Revisá su estado antes de volver a enviarlo."}`
+- PENDING/SENDING ⇒ 409 `{"code": "message_in_progress", "message": "El mensaje se está enviando. Esperá a que termine antes de reintentarlo."}`
+
+Códigos de elegibilidad (precedencia: se devuelve el primero que aplica):
+| # | code | condición | HTTP | next_step |
+|---|---|---|---|---|
+| 1 | `message_outcome_unknown` | `delivery_status == UNKNOWN` | 409 | `reconcile_delivery` |
+| 2 | `message_in_progress` | `delivery_status in (PENDING, SENDING)` | 409 | `wait_in_progress` |
+| 3 | `message_not_failed` | `delivery_status != FAILED` | 409 | `none` |
+| 4 | `template_requires_template_flow` | `payload.template` presente | 422 | `use_approved_template` |
+| 5 | `customer_merged` | `customer.merged_into_customer_id` no NULL | 409 | `new_send_required` |
+| 6 | `customer_archived` | `customer.archived_at` no NULL | 409 | `unarchive_customer` |
+| 7 | `conversation_closed` | `conversation.state == CLOSED` | 422 | `reactivate_attention` |
+| 8 | `conversation_not_human` | `conversation.state != HUMAN` | 422 | `take_control` |
+| 9 | `reply_window_expired` | ventana 24 h vencida o sin inbound | 422 | `use_approved_template` |
+| 10 | `original_recipient_unknown` | `message.recipient_phone` NULL | 422 | `new_send_required` |
+| 11 | `recipient_changed` | `message.recipient_phone != conversation.wa_phone` | 409 | `new_send_required` |
+| 12 | `media_not_supported` | consumidor `assistant` y `msg_type != TEXT` | 422 | `none` |
+| 13 | `media_unavailable` | `msg_type != TEXT` y (`stored_path` nulo o archivo inexistente/ilegible) | 422 | `attach_media_again` |
+
+Otros códigos: `request_id_reused` (409), `expected_status_mismatch` (409), `retry_outcome_unavailable` (409), `delivery_failed` (502).
+
+Detalles legibles (español profesional, consistentes con el panel):
+- `message_outcome_unknown`: "No pudimos confirmar si el mensaje fue entregado. Revisá su estado antes de volver a enviarlo."
+- `message_in_progress`: "El mensaje se está enviando. Esperá a que termine antes de reintentarlo."
+- `message_not_failed`: "Solo se pueden reintentar mensajes con entrega fallida."
+- `template_requires_template_flow`: "Las plantillas fallidas se reenvían desde el flujo de plantillas aprobadas."
+- `customer_merged`: "El cliente fue fusionado con otro registro. Iniciá un nuevo envío verificado."
+- `customer_archived`: "El cliente está archivado. Desarchivalo antes de reintentar el envío."
+- `conversation_closed`: "La conversación está cerrada. Reactivá la atención desde el flujo correspondiente antes de reintentar."
+- `conversation_not_human`: "Tomá el control de la conversación para reintentar."
+- `reply_window_expired`: "La ventana de atención de 24 horas venció. Utilizá una plantilla aprobada para volver a contactar al cliente."
+- `original_recipient_unknown`: "No podemos verificar el destinatario del mensaje anterior. Iniciá un nuevo envío verificado."
+- `recipient_changed`: "El destinatario cambió desde el intento anterior. Iniciá un nuevo envío verificado."
+- `media_not_supported`: "El asistente solo puede reintentar mensajes de texto."
+- `media_unavailable`: "El archivo original ya no está disponible. Adjuntalo nuevamente para enviar el mensaje."
+- `request_id_reused`: "El identificador de solicitud ya se usó para otra operación."
+- `expected_status_mismatch`: "El estado esperado del mensaje no coincide."
+- `retry_outcome_unavailable`: "No pudimos recuperar el resultado del reintento anterior. Revisá el estado del mensaje."
+- `delivery_failed`: "No pudimos entregar el mensaje."
+
+Proyección aditiva en `GET /panel/api/conversations/{id}`: por cada mensaje `retry_eligible: bool`, `retry_reason: str|null`, `retry_detail: str|null`, `retry_next_step: str|null` (consumidor panel); en la conversación `reply_window_expires_at: ISO|null`. `recipient_phone` NO se expone.
+
+### Revalidación, idempotencia y concurrencia
+- Retry atómico: la transacción de retry (bajo lock fila Message → Conversación, orden existente) valida elegibilidad, verifica dedupe/`request_id`, audita `message.retry_requested` y **reclama el intento** (`delivery_status = SENDING`, `delivery_attempts += 1`, `last_attempt_at`, sin tocar `recipient_phone`), luego commit; después ejecuta el I/O con `deliver_message(..., preclaimed_attempt=attempt, recipient=<teléfono aprobado>, on_finalized=record_retry_outcome)`.
+- Segundo retry concurrente con otro `request_id` encuentra SENDING ⇒ `message_in_progress` (409), sin auditoría ni envío.
+- Mismo `request_id` en el mismo mensaje: replay sin auditoría ni envío; devuelve el outcome grabado (`message.retry_outcome`) mapeado a HTTP; si no hay outcome y el estado no concluye, `retry_outcome_unavailable` (409). Mismo `request_id` para otro mensaje ⇒ `request_id_reused` (409). `expected_status != "failed"` ⇒ `expected_status_mismatch` (409).
+- `message.retry_outcome` se graba atómicamente con la finalización (callback `on_finalized`) en panel y asistente, con la proyección de escritura del asistente: `id, conversation_id, direction, msg_type, text, delivery_status, delivery_error, delivery_attempts, last_attempt_at, delivered_at`.
+- Tras un nuevo FAILED confirmado, un `request_id` nuevo reintenta normalmente.
+- Claim de envío directo (no retry, no preclaimed): dentro de la transacción de claim revalidar HUMAN, ventana (no plantilla), cliente no archivado/no fusionado, destinatario igual al aprobado si se pasó, archivo multimedia existente, aprobación de plantilla vigente (re-resolver `resolve_stored_template_retry`). Si falla: persistir FAILED con `delivery_error` claro y auditoría, sin llamada al proveedor. Los servicios de envío manual pasan `recipient=<wa_phone capturado bajo lock>` a `deliver_message`/`deliver_template_message`.
+- Orden de locks permitido: Message → Conversation (el existente). No mantener locks durante el I/O externo. Documentar la ventana inevitable commit→I/O.
+- Limitación conocida a documentar (no implementar recuperación nueva): un crash tras el commit del claim deja el mensaje en SENDING sin sweep de recuperación.
+
+### Clasificación de errores (`send.py`)
+- Pre-I/O local (sin `stored_path`, archivo inexistente/ilegible): `ValueError` ⇒ FAILED con error legible; nunca UNKNOWN.
+- Proveedor (texto, multimedia y plantilla): `httpx.HTTPStatusError` o `ValueError` ⇒ FAILED; `httpx.HTTPError` (timeouts/transporte) ⇒ UNKNOWN; cualquier otra `Exception` ⇒ UNKNOWN. Aplicar también en `deliver_template_message`.
+- Preservar attempt fencing, auditoría, estado persistido y la contención de errores post-commit.
+- No tocar `NotificationOperation` ni `notify.py` (salvo reutilizar `notify.send_template` tal cual).
+
+### Asistente
+- `conversations.retry_message`: contexto y ejecución usan `retry_eligibility(consumer="assistant")`; plantilla ⇒ `template_requires_template_flow`; sin multimedia; conserva aprobaciones exactas, `ApprovalStaleError` → 409, replay con outcome, no consumo indebido, permisos, aislamiento.
+- Preconditions de aprobación incluyen `delivery_attempts` (generación del intento) y digest SHA-256 de `recipient_phone` (nunca el teléfono en claro en el contexto de aprobación ni en argumentos del LLM); el `precondition_check` bajo lock rechaza si cambiaron.
+- Handler: domain claim con `commit=False` → flush → `session.commit()` → `deliver_message(..., preclaimed_attempt=attempt, recipient=approved_phone, on_finalized=record_retry_outcome)`.
+- Sin nuevas tools; catálogo MCP sin cambios.
+
+### Frontend
+- `web/src/types.ts`: `Message` gana campos aditivos `retry_eligible?`, `retry_reason?`, `retry_detail?`, `retry_next_step?`; `Conversation` gana `reply_window_expires_at?`.
+- `web/src/api.ts`: parsear `detail` objeto `{code, message}` y string; error con `code` opcional.
+- `ConversationThread.tsx`: mostrar "Reintentar entrega" solo si `retry_eligible`; si no y el mensaje es saliente con `delivery_status` `failed` o `unknown`, mostrar motivo y siguiente paso según `retry_reason`/`retry_next_step`: BOT ⇒ tomar control; CLOSED ⇒ reactivar atención; ventana ⇒ flujo de plantillas; archivado ⇒ desarchivar; plantilla ⇒ flujo de plantillas existente; destinatario cambiado/desconocido/fusión ⇒ nuevo envío; UNKNOWN ⇒ reconciliación; PENDING/SENDING ⇒ envío en curso; multimedia no disponible ⇒ adjuntar nuevamente. No mostrar errores internos del proveedor ni datos sensibles.
+- Doble clic: ref + estado busy; operación pendiente; refrescar la conversación tras 409/422 (invalidar query); 502 con error genérico legible; UNKNOWN tratado como incierto; refresco al vencer `reply_window_expires_at` mientras el hilo está abierto; accesibilidad (`aria-disabled`, foco, `role="alert"`, teclado); responsive.
+- Respetar `web/DESIGN_SYSTEM.md` (leer antes de tocar y actualizar la entrada del hilo); stories y tests actualizados.
+
+### Consentimiento y opt_in
+- `opt_in` del asistente = elegibilidad de tool en `project_config` (ya vigente). `Customer.consent_status` no es hoy compuerta de mensajería manual; F1 no inventa una regla nueva: preservar los mecanismos existentes y registrar como follow-up cualquier brecha detectada.
+
 ## Tasks
 
-- T0 — S16 · Recuperación de contexto, verificación Git y worktree F1 sobre origin/main 806a06074 · inline · (commit de la ficha)
-- T1 — S17, S18 · Diagnóstico del código integrado (panel, asistente, dominio, Automatizaciones, UI) y matriz comparativa de 22 escenarios · explorer
-- T2 — S13, S17 · Propuesta de reglas centralizadas, contratos HTTP, UX e impacto en notificaciones · inline
-- T3 — S10, S2, S3, S4 · Implementación de reglas de dominio centralizadas de elegibilidad de reintento · pending (requiere aprobación del owner)
-- T4 — S2–S10 · Implementación panel + asistente homologados reutilizando las reglas de dominio · pending (requiere aprobación del owner)
-- T5 — S11 · Experiencia del operador en ConversationThread y componentes relacionados · pending (requiere aprobación del owner)
-- T6 — S14 · Pruebas RED→GREEN→REFACTOR y gates (quick, shape, full en límites, frontend si aplica) · pending
-- T7 — S15 · Cierre ODD, verificación independiente y revisión RDD aplicable · pending
+- T0 — S16 · Recuperación de contexto, verificación Git y worktree F1 sobre origin/main 806a06074 · inline · ba55b42d3
+- T1 — S17, S18 · Diagnóstico del código integrado y matriz comparativa de 22 escenarios · explorer · b91276448
+- T2 — S13, S17 · Propuesta de reglas centralizadas, contratos HTTP, UX e impacto en notificaciones · inline · b91276448
+- T3 (U1) — S1–S3, S6, S23 · Dominio de elegibilidad `RetryEligibility` + unificación ventana · pending
+- T4 (U2) — S20 · Migración 090 `recipient_phone` + modelo + persistencia en claims · pending
+- T5 (U3) — S23 · Entrega, clasificación de resultados, revalidación en claim, idempotencia · pending
+- T6 (U4) — S22, S23 · Flujo retry atómico, replay/outcome, panel routes, proyección de elegibilidad · pending
+- T7 (U5) — S23 · Asistente y aprobaciones (plantillas bloqueadas, preconditions de intento/destinatario) · pending
+- T8 (U6) — S23, S11 · Frontend, estados, accesibilidad, stories, DESIGN_SYSTEM · pending
+- T9 (U7) — S14, S23 · Verificación integral (quick, shape, full, frontend, diff-check), verificación independiente, RDD, cierre · pending
 
 ## Log
 
@@ -589,3 +893,25 @@ Reproducciones aisladas (sin tocar código de producción):
 Hallazgos confirmados (detalle en la entrega de la etapa): (1) panel permite retry en BOT/CLOSED/fuera de ventana y multimedia en esos estados; (2) panel no revalida destinatario aprobado (recipient=None → teléfono actual); (3) asistente puede reintentar plantilla almacenada pese a `text_only`; (4) `deliver_template_message` clasifica todo error como FAILED (pierde UNKNOWN); (5) ni panel ni asistente revalidan HUMAN/ventana en el último paso seguro (claim); (6) media faltante o error inesperado previo al I/O se clasifica UNKNOWN; (7) panel replay devuelve fila viva; (8) media send duplica la regla 24h inline; (9) media route 200 vs 502; (10) docstring falso "reopens the window" en routes:324.
 
 Estado: T1 y T2 cerrados en diagnóstico; T3–T7 pendientes de aprobación explícita del owner.
+
+### L4 — Aprobación del owner: D1–D4 y autorización de implementación (2026-12-22)
+
+Decisión del owner (textual):
+
+> "Apruebo el diagnóstico inicial y autorizo comenzar la implementación funcional con las decisiones D1–D4 detalladas a continuación."
+>
+> "D1 — Plantillas fallidas: APRUEBO LA OPCIÓN B. Separar explícitamente el reintento ordinario del flujo de envío de plantillas aprobadas. (…) Bloquear el reintento genérico de plantillas. Devolver un código de dominio específico: template_requires_template_flow. Orientar al operador hacia el flujo existente de plantillas aprobadas. Reutilizar el endpoint y componentes específicos existentes cuando resuelvan correctamente el caso. No crear un endpoint adicional si no es necesario. (…) No habilitar reintentos de plantillas en el asistente."
+>
+> "D2 — Persistencia del destinatario original: APRUEBO LA OPCIÓN B. Autorizo específicamente una migración de base de datos para conservar el destinatario original de los mensajes salientes cuando corresponda. Nombre propuesto: recipient_phone. (…) Campo nullable para compatibilidad histórica. Migración aditiva y compatible con despliegues progresivos. (…) No rellenar registros históricos con el teléfono actual. (…) Coordinar la numeración de la migración con las referencias locales disponibles de automatizaciones-notificaciones y otras iniciativas concurrentes. (…) Destinatario original conocido y coincidente con el actual: permitir continuar. Destinatario modificado: bloquear con recipient_changed. Destinatario original desconocido: bloquear con original_recipient_unknown. (…) No exponer recipient_phone en respuestas públicas, auditorías, logs o argumentos del LLM si no es necesario."
+>
+> "D3 — Clientes archivados: NO apruebo mantener habilitados los reintentos manuales sobre clientes archivados. (…) Bloquear reintentos desde el panel. Bloquear reintentos desde el asistente. Utilizar customer_archived como motivo de dominio, reutilizando el contrato de F2 cuando corresponda. (…) Exigir desarchivo explícito antes de volver a evaluar la elegibilidad. Nunca desarchivar automáticamente como efecto secundario de un reintento. (…) No bloquear automáticamente los reintentos por el solo hecho de que el ciclo comercial esté finalizado, salvo que otra regla vigente lo requiera."
+>
+> "D4 — Contrato HTTP de multimedia: APRUEBO alinear los fallos de entrega multimedia con el comportamiento de mensajería de texto y reintentos. (…) 200: operación aceptada; 409: conflicto con el estado actual, operación en curso, replay incompatible, cliente archivado u otra condición de conflicto; 422: operación no elegible o regla de negocio incumplida; 502: fallo confirmado de comunicación o rechazo del proveedor; UNKNOWN: resultado de entrega explícitamente desconocido, diferenciado de un fallo confirmado y sin reintento automático. (…) Utilizar reason estructurado y detail legible cuando sea compatible con los patrones existentes. (…) Actualizar conjuntamente los consumidores frontend, tipos, pruebas y documentación correspondientes."
+>
+> "Unidades: U1 Dominio de elegibilidad y ventana; U2 Migración y persistencia del destinatario original; U3 Entrega, clasificación de resultados e idempotencia; U4 Contratos y endpoints del panel; U5 Asistente y aprobaciones; U6 Frontend, UX y accesibilidad; U7 Verificación integral, revisión y cierre técnico."
+>
+> "Verificación obligatoria: (…) PostgreSQL real en un entorno local aislado del worktree de F1. Preparar un mecanismo seguro de configuración de pruebas similar al utilizado en F2, sin copiar secretos ni archivos de producción. (…) La migración y app/models.py hacen obligatoria la evaluación de forma y la suite completa. Si el runner oficial queda bloqueado exclusivamente por infra/.env, se permite la ejecución equivalente documentada en F2 mediante tests/_testdb.py y pytest completo sobre PostgreSQL aislado. No excluir pruebas para obtener resultados verdes."
+>
+> "Autorizo: Implementación funcional completa de F1. Modificaciones necesarias de backend y frontend. Migración aditiva específica de recipient_phone. Pruebas locales aisladas. Verificación visual local. Correcciones dentro del alcance aprobado. Commits locales convencionales. Actualización de la ficha ODD y Engram. Verificación independiente. Revisiones RDD sujetas al consentimiento nativo. No autorizo: Push. Creación de PR. Merge hacia main. Fetch ni operaciones remotas. Acceso a producción. Aplicación de migraciones fuera del entorno local aislado. Modificación de datos históricos. Migraciones adicionales. Dependencias nuevas sin aprobación. Envíos reales. Reescritura de historial. Eliminación de worktrees. Intervención en otras iniciativas. Desactivación de RDD. Inicio de F3, F4, F5, F6 o F7."
+
+Hechos operativos de la sesión: worktree sin recrear; HEAD previo `b91276448`; `.venv` enlazado al venv local y contenedor PostgreSQL aislado `lumat-test-lumat-agent-odd-asistente-consistencia-f1-db-test-1` en puerto derivado 5520 (credenciales efímeras generadas para el test, sin leer ni copiar archivos de entorno; se limpia al cerrar). Numeración de migración: 087–088 usadas por automatizaciones-notificaciones y 089 por panel-respaldos-f2 ⇒ F1 usa **090**.
