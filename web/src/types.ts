@@ -451,6 +451,8 @@ export interface Conversation {
   version?: number;
   latest_inbound_at: string | null;
   reply_window_open: boolean;
+  /** F1 (S22/D4): ISO deadline of the 24-hour reply window, projected by the backend. */
+  reply_window_expires_at?: string | null;
   delivery_summary: Record<DeliveryStatus, number>;
   summary: string | null;
   last_message_at: string | null;
@@ -532,6 +534,12 @@ export interface Message {
   delivery_error?: string | null;
   delivery_attempts?: number;
   delivered_at?: string | null;
+  /** F1 retry projection (S11/S23). The backend owns eligibility; the panel only renders it.
+   *  `retry_next_step` names the permitted next action (`take_control`, `use_approved_template`, …). */
+  retry_eligible?: boolean;
+  retry_reason?: string | null;
+  retry_detail?: string | null;
+  retry_next_step?: string | null;
 }
 
 export type ConversationState = 'bot' | 'human' | 'closed';

@@ -10,6 +10,8 @@ export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
   readonly structuredDetail?: { code?: string; message?: string; customer_id?: number; [key: string]: unknown };
+  /** F1 (S22/D4): the structured refusal code, e.g. `message_outcome_unknown`. */
+  readonly code?: string;
 
   constructor(status: number, detail: string, structuredDetail?: ApiError['structuredDetail']) {
     super(detail);
@@ -17,7 +19,31 @@ export class ApiError extends Error {
     this.status = status;
     this.detail = detail;
     this.structuredDetail = structuredDetail;
+    this.code = typeof structuredDetail?.code === 'string' ? structuredDetail.code : undefined;
   }
+}
+
+/** Operator-facing message for any failed request.
+ *
+ * F1 (S22/D4) retry and delivery refusals answer `{"detail": {"code", "message"}}`, while
+ * authentication and not-found failures keep a string `detail`. Both shapes resolve here so a
+ * caller never prints the raw JSON body; `ApiError.detail` keeps its previous value so existing
+ * consumers of the structured payload are untouched. */
+export function apiErrorMessage(error: unknown, fallback = 'No se pudo completar la acción'): string {
+  if (error instanceof ApiError) {
+    const message = error.structuredDetail?.message;
+    if (typeof message === 'string' && message.trim()) return message;
+    return error.detail || fallback;
+  }
+  if (error && typeof error === 'object') {
+    const detail = (error as { detail?: unknown }).detail;
+    if (typeof detail === 'string' && detail.trim()) return detail;
+    if (detail && typeof detail === 'object') {
+      const message = (detail as { message?: unknown }).message;
+      if (typeof message === 'string' && message.trim()) return message;
+    }
+  }
+  return fallback;
 }
 
 export async function apiFetch<T>(
@@ -76,13 +102,17 @@ async function apiFetchBlobResponse(path: string): Promise<Response> {
       throw new ApiError(res.status, 'El archivo supera el límite de subida del panel (100 MB).');
     }
     let detail = raw.trim();
+    let structuredDetail: ApiError['structuredDetail'];
     try {
       const payload = JSON.parse(raw) as { detail?: unknown };
       if (typeof payload.detail === 'string') detail = payload.detail;
+      else if (payload.detail && typeof payload.detail === 'object' && !Array.isArray(payload.detail)) {
+        structuredDetail = payload.detail as NonNullable<ApiError['structuredDetail']>;
+      }
     } catch {
       // Keep the raw text when the body is not JSON.
     }
-    throw new ApiError(res.status, detail || `${res.status} ${res.statusText}`.trim());
+    throw new ApiError(res.status, detail || `${res.status} ${res.statusText}`.trim(), structuredDetail);
   }
   return res;
 }
