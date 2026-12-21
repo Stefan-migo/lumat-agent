@@ -131,16 +131,24 @@ def test_status_and_priority_together_keep_both_partial_updates(service_calls, o
         2, cases_route.CaseUpdateBody(status="cerrado", priority="media"), session=session, current=operator
     )
 
-    # The existing status path still receives the same sentinels, so an omitted field stays omitted.
+    # The existing status path still receives the same sentinels, so an omitted field stays
+    # omitted, and the priority travels into the same service call (one idempotent gate).
     assert service_calls == [
         {
             "status": "cerrado",
             "responsible_id": cases_route._UNSET,
             "amount": cases_route._UNSET,
             "actor": "operador",
+            "actor_id": 1,
+            "operation": "panel.cases.update",
+            "request_id": None,
+            "confirm_new_cycle": False,
+            "request_args": {"priority": "media"},
+            "priority": "media",
         }
     ]
-    assert case.priority == "media"
+    # The handler delegates the priority write to the service, inside the same gate.
+    assert case.priority == "alta"
 
 
 def test_a_request_without_priority_keeps_the_stored_priority(service_calls, operator):

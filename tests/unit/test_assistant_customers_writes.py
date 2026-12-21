@@ -181,11 +181,17 @@ def test_customer_merge_provider_captures_both_customers_and_resolution():
         "first": _customer_snapshot(1),
         "second": _customer_snapshot(2),
         "resolution": {"survivor_id": 1, "loser_id": 2},
+        "survivor": {"id": 1, "archived": False, "state": "nuevo"},
+        "incoming_open_work": {
+            "open_cases": [], "booked_visits": [], "has_open_work": False,
+        },
     }
     assert captured["effects"]["entity"] == "customer"
     assert captured["effects"]["operation"] == "merge"
     assert captured["effects"]["survivor_id"] == 1
     assert captured["effects"]["loser_id"] == 2
+    assert captured["effects"]["new_cycle"] is False
+    assert captured["effects"]["new_cycle_message"] is None
 
 
 def test_customer_write_approval_context_round_trip_uses_preconditions():

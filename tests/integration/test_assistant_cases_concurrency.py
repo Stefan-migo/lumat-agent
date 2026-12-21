@@ -611,7 +611,7 @@ def test_cases_create_rejects_concurrent_customer_archive_without_effect(migrate
         arguments = {"customer_id": customer_id, "service": "reparacion", "summary": "manual"}
         approval = _approve(session, "cases.create", arguments, actor=actor)
         assert approval["execution_context"]["preconditions"] == {
-            "customer": {"id": customer_id, "archived": False}
+            "customer": {"id": customer_id, "archived": False, "state": "nuevo"}
         }
 
         with SessionLocal() as concurrent:

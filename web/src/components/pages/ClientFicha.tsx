@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Archive, ArrowLeftRight, BriefcaseBusiness, CalendarDays, CalendarX, CircleAlert, Clock3, Copy, Check, ChevronDown, ChevronRight, FileText, Home, Mail, MapPin, MessageSquare, NotebookPen, Pencil, Phone, ShieldCheck, Smartphone, Thermometer, UserRound, Trash2, X, Bot, ArrowDownLeft, ArrowUpRight } from "lucide-react";
-import { addClientNote, ApiError, apiFetch, archiveCase, archiveCustomer, cancelAppointment, changeClientState, closeAppointment, createClientEquipment, confirmClientEquipment, deleteClientNote, fetchClients, getConversation, listClientEquipment, listLinkedEquipmentMentions, linkClientEquipment, mergeClient, postJson, previewClientMerge, resolveMemoryRelation, unarchiveCase, unarchiveCustomer, updateCaseAmount, updateClientEquipment, updateClientNote, updateCustomerConsent, updateCustomerProfile, type CustomerEquipmentUpdate } from "../../api";
+import { addClientNote, ApiError, apiFetch, archiveCase, archiveCustomer, cancelAppointment, changeClientState, closeAppointment, createClientEquipment, confirmClientEquipment, deleteClientNote, fetchClients, getConversation, listClientEquipment, listLinkedEquipmentMentions, linkClientEquipment, mergeClient, postJson, previewClientMerge, requestId, resolveMemoryRelation, unarchiveCase, unarchiveCustomer, updateCaseAmount, updateClientEquipment, updateClientNote, updateCustomerConsent, updateCustomerProfile, type CustomerEquipmentUpdate } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
 import type { Appointment, ClientFichaResponse, ClientMergePreview, Customer, CustomerEquipment, CustomerProfileUpdateRequest, CustomerState, Memory, MemoryRelation, MemoryRelationKind, MemoriesResponse, PendingMemoryRelationsResponse } from "../../types";
 import { ClientMemories } from "../domain/ClientMemories";
@@ -29,6 +29,7 @@ import { ConversationSummary, parseSummary, withoutClientIdentity } from "../sha
 import { capturedDifferenceRows, capturedUpdatePayload, type CapturedDifferenceRow } from "../shared/capturedFields";
 import { plainSummary } from "../shared/markdownText";
 import { AppointmentClosureDialog, type AppointmentClosureOutcome } from "../shared/AppointmentClosureDialog";
+import { NewCycleConfirmationDialog, apiErrorInfo } from "../shared/NewCycleConfirmationDialog";
 import {
   appointmentStatusLabel,
   appointmentStatusTone,
@@ -47,6 +48,7 @@ const MESSAGE_PREVIEW = 10;
 const HISTORY_PAGE_SIZE = 10;
 const EQUIPMENT_PREVIEW_LIMIT = 5;
 const INVALID_AMOUNT_MESSAGE = "Ingresa un monto CLP válido y no negativo";
+const ARCHIVED_CASE_REOPEN_COPY = "Para reabrir este caso debes desarchivar el cliente desde su ficha. Desarchivar no reabre el ciclo de atención.";
 /** `undefined` = the typed text is not a non-negative CLP amount; `null` = clear the stored amount. */
 const parseCaseAmount = (raw: string): number | null | undefined => {
   const text = raw.trim();
@@ -67,6 +69,7 @@ const equipmentTypeLabel = (value: string) => {
   return EQUIPMENT_TYPE_LABELS[EQUIPMENT_TYPE_ALIASES[normalized] ?? normalized] ?? value;
 };
 const MERGE_COUNT_LABELS: Record<keyof ClientMergePreview["moved"], string> = { conversations: "conversaciones", cases: "casos", customer_notes: "notas", customer_equipment: "equipos", appointments: "visitas" };
+const ARCHIVED_MERGE_COPY = "Uno de los clientes está archivado. Debes desarchivar explícitamente el cliente desde su ficha antes de fusionar; desarchivarlo no reabre el ciclo de atención.";
 const FICHA_TABS = [{ id: "summary", label: "Resumen" }, { id: "cases", label: "Casos" }, { id: "visits", label: "Visitas" }, { id: "conversations", label: "Conversaciones" }];
 
 const formatDate = (value: string | null | undefined) => (value ? DATE_FORMAT.format(new Date(value)) : "—");
@@ -114,6 +117,11 @@ export interface ClientFichaProps {
 type FichaState = AsyncDataState | "fatal-error";
 type Feedback = { tone: "success" | "danger"; title: string; detail?: string };
 type FichaCase = ClientFichaResponse["history"]["cases"][number];
+type CaseEditBody = { status: string; responsible_id: number | null; amount?: number | null };
+type CaseEditRequest = { caseId: number; payloadKey: string; requestId: string };
+type CaseReopenConfirmation = { caseId: number; requestId: string; body: CaseEditBody; message?: string; customerState?: string };
+type MergeConfirmation = { currentId: number; otherId: number; requestId: string; message?: string; customerState?: string };
+type MergeRequest = { currentId: number; otherId: number; requestId: string };
 
 function stateMessage(state: FichaState) {
   if (state === "loading") return <StateMessage tone="info" role="status" spinner title="Cargando ficha" />;
@@ -273,6 +281,11 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [profile, setProfile] = useState({ name: "", email: "", comuna: "", address: "" });
   const [caseEdit, setCaseEdit] = useState({ status: "", responsibleId: "", amount: "" });
+  const [caseEditBusy, setCaseEditBusy] = useState(false);
+  const [caseReopenConfirmation, setCaseReopenConfirmation] = useState<CaseReopenConfirmation | null>(null);
+  const [caseReopenFeedback, setCaseReopenFeedback] = useState<{ title: string; detail?: string } | null>(null);
+  const caseEditBusyRef = useRef(false);
+  const caseEditRequestRef = useRef<CaseEditRequest | null>(null);
   const [profileFeedback, setProfileFeedback] = useState<Feedback | null>(null);
   const [consentFeedback, setConsentFeedback] = useState<Feedback | null>(null);
   const [archiveFeedback, setArchiveFeedback] = useState<Feedback | null>(null);
@@ -295,6 +308,10 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [mergePreview, setMergePreview] = useState<ClientMergePreview | null>(null);
   const [mergeFeedback, setMergeFeedback] = useState<Feedback | null>(null);
   const [mergeLoading, setMergeLoading] = useState(false);
+  const [mergeConfirmation, setMergeConfirmation] = useState<MergeConfirmation | null>(null);
+  const [mergeConfirmationFeedback, setMergeConfirmationFeedback] = useState<{ title: string; detail?: string } | null>(null);
+  const mergeBusyRef = useRef(false);
+  const mergeRequestRef = useRef<MergeRequest | null>(null);
   const [mergedCustomerId, setMergedCustomerId] = useState<number | null>(null);
   const fichaCustomerId = mergedCustomerId ?? customerId;
   // S6 (F3) — the case card edits one field at a time, in position: the responsible is the
@@ -464,6 +481,9 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   };
   const openMerge = async () => {
     if (fichaCustomerId === undefined) return;
+    mergeRequestRef.current = null;
+    setMergeConfirmation(null);
+    setMergeConfirmationFeedback(null);
     setMergeOpen(true);
     setMergeFeedback(null);
     setMergePreview(null);
@@ -472,23 +492,123 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     catch (error) { setMergeFeedback({ tone: "danger", title: error instanceof ApiError ? error.detail : "No pudimos cargar los clientes" }); }
   };
   const selectMergeClient = async (otherId: string) => {
+    mergeRequestRef.current = null;
     setMergeOtherId(otherId);
     setMergePreview(null);
     setMergeFeedback(null);
+    setMergeConfirmation(null);
+    setMergeConfirmationFeedback(null);
     if (!otherId || fichaCustomerId === undefined) return;
     try { setMergePreview(await previewClientMerge(fichaCustomerId, Number(otherId))); }
-    catch (error) { setMergeFeedback({ tone: "danger", title: error instanceof ApiError ? error.detail : "No pudimos cargar la vista previa" }); }
+    catch (error) {
+      const info = apiErrorInfo(error);
+      const code = info?.code ?? "";
+      if (info?.status === 409 && code === "customer_archived") {
+        setMergeFeedback({ tone: "danger", title: "Cliente archivado", detail: info.message ?? ARCHIVED_MERGE_COPY });
+        return;
+      }
+      if (info?.status === 409 && code === "request_id_reused") {
+        setMergeFeedback({ tone: "danger", title: "La solicitud ya fue usada con otros datos", detail: info.message ?? "Actualiza la selección e inténtalo nuevamente." });
+        return;
+      }
+      setMergeFeedback({ tone: "danger", title: error instanceof ApiError ? (info?.message ?? error.detail) : "No pudimos cargar la vista previa" });
+    }
+  };
+  const mergeAttemptRequestId = (currentId: number, otherId: number): string => {
+    const pending = mergeRequestRef.current;
+    const value = pending && pending.currentId === currentId && pending.otherId === otherId
+      ? pending.requestId
+      : requestId();
+    mergeRequestRef.current = { currentId, otherId, requestId: value };
+    return value;
+  };
+  const submitMerge = async (currentId: number, otherId: number, confirmNewCycle: boolean, operation: "initial" | "confirm", requestIdValue: string) => {
+    try {
+      const { survivor } = await mergeClient(currentId, otherId, confirmNewCycle
+        ? { confirm_new_cycle: true, request_id: requestIdValue }
+        : { request_id: requestIdValue });
+      mergeRequestRef.current = null;
+      setMergeConfirmation(null);
+      setMergeConfirmationFeedback(null);
+      setMergeFeedback(null);
+      if (mergePreview?.survivor_id === currentId) { await refresh(); setEquipmentRefresh((value) => value + 1); setMergeOpen(false); }
+      else { setMergedCustomerId(survivor.id); setRefreshed(null); setMergeOpen(false); }
+    } catch (error) {
+      const info = apiErrorInfo(error);
+      const code = info?.code ?? "";
+      if (info?.status === 409 && code === "new_cycle_confirmation_required") {
+        if (info.survivorId !== undefined && mergePreview?.survivor_id !== info.survivorId) {
+          mergeRequestRef.current = null;
+          setMergeConfirmation(null);
+          setMergeConfirmationFeedback(null);
+          setMergeFeedback({ tone: "danger", title: "La resolución de la fusión cambió", detail: info.message ?? "Revisa la vista previa actualizada y confirma nuevamente." });
+          try { setMergePreview(await previewClientMerge(currentId, otherId)); }
+          catch (previewError) {
+            const previewInfo = apiErrorInfo(previewError);
+            setMergeFeedback({ tone: "danger", title: previewError instanceof ApiError ? (previewInfo?.message ?? previewError.detail) : "No pudimos actualizar la vista previa" });
+          }
+          return;
+        }
+        setMergeConfirmation((pending) => pending && pending.currentId === currentId && pending.otherId === otherId
+          ? { ...pending, requestId: pending.requestId || requestIdValue, message: info.message ?? pending.message, customerState: info.customerState ?? pending.customerState }
+          : { currentId, otherId, requestId: requestIdValue, message: info.message, customerState: info.customerState });
+        if (operation === "confirm") {
+          setMergeConfirmationFeedback({ title: "No se pudo completar la fusión", detail: info.message ?? "Vuelve a intentarlo." });
+        } else {
+          setMergeConfirmationFeedback(null);
+        }
+        return;
+      }
+      if (info?.status === 409 && code === "customer_archived") {
+        setMergeConfirmation(null);
+        setMergeConfirmationFeedback(null);
+        setMergeFeedback({ tone: "danger", title: "Cliente archivado", detail: info.message ?? ARCHIVED_MERGE_COPY });
+        return;
+      }
+      if (info?.status === 409 && code === "request_id_reused") {
+        mergeRequestRef.current = null;
+        setMergeConfirmation(null);
+        setMergeConfirmationFeedback(null);
+        setMergeFeedback({ tone: "danger", title: "La solicitud ya fue usada con otros datos", detail: info.message ?? "Actualiza la selección e inténtalo nuevamente." });
+        return;
+      }
+      if (operation === "confirm") {
+        setMergeConfirmationFeedback({ title: "No se pudo fusionar los clientes", detail: info?.message ?? (error instanceof Error ? error.message : "Intenta nuevamente.") });
+        return;
+      }
+      setMergeFeedback({ tone: "danger", title: error instanceof ApiError ? (info?.message ?? error.detail) : "No pudimos fusionar los clientes" });
+    }
   };
   const confirmMerge = async () => {
-    if (!mergePreview || fichaCustomerId === undefined || mergeLoading) return;
+    if (!mergePreview || fichaCustomerId === undefined || mergeBusyRef.current) return;
+    const otherId = Number(mergeOtherId);
+    const requestIdValue = mergeAttemptRequestId(fichaCustomerId, otherId);
+    mergeBusyRef.current = true;
     setMergeLoading(true);
     setMergeFeedback(null);
-    try {
-      const { survivor } = await mergeClient(fichaCustomerId, Number(mergeOtherId));
-      if (mergePreview.survivor_id === fichaCustomerId) { await refresh(); setEquipmentRefresh((value) => value + 1); setMergeOpen(false); }
-      else { setMergedCustomerId(survivor.id); setRefreshed(null); setMergeOpen(false); }
-    } catch (error) { setMergeFeedback({ tone: "danger", title: error instanceof ApiError ? error.detail : "No pudimos fusionar los clientes" }); }
-    finally { setMergeLoading(false); }
+    try { await submitMerge(fichaCustomerId, otherId, false, "initial", requestIdValue); }
+    finally { mergeBusyRef.current = false; setMergeLoading(false); }
+  };
+  const confirmNewCycleMerge = async () => {
+    const pending = mergeConfirmation;
+    if (!pending || mergeBusyRef.current) return;
+    mergeBusyRef.current = true;
+    setMergeLoading(true);
+    setMergeConfirmationFeedback(null);
+    try { await submitMerge(pending.currentId, pending.otherId, true, "confirm", pending.requestId); }
+    finally { mergeBusyRef.current = false; setMergeLoading(false); }
+  };
+  const cancelNewCycleMerge = () => {
+    if (mergeBusyRef.current) return;
+    setMergeConfirmation(null);
+    setMergeConfirmationFeedback(null);
+  };
+  const closeMergeDialog = () => {
+    if (mergeBusyRef.current) return;
+    mergeRequestRef.current = null;
+    setMergeConfirmation(null);
+    setMergeConfirmationFeedback(null);
+    setMergeOpen(false);
   };
   const safeError = (error: unknown, action: "estado" | "nota" | "caso" | "identidad" | "consentimiento" | "archivo" | "equipo") => {
     const labels = { estado: "el estado", nota: "la nota", caso: "el caso", identidad: "la identidad", consentimiento: "el consentimiento", archivo: "el archivo", equipo: "el equipo" };
@@ -552,16 +672,83 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     } catch (error) { setEquipmentFeedback({ tone: "danger", ...safeError(error, "equipo") }); }
     finally { setEquipmentMutation(false); }
   };
-  const updateCase = async (caseId: number, body: Record<string, unknown>) => {
+  /**
+   * L9 — saving the whole-record dialog always carries a request_id: one id per payload, kept
+   * across the 409 -> confirm roundtrip and across a cancel of the confirmation, rotated when the
+   * form changes and cleared after a successful save or a reused-request reset.
+   */
+  const submitCaseEdit = async (caseId: number, body: CaseEditBody, requestIdValue: string, confirmNewCycle: boolean, operation: "initial" | "confirm") => {
+    try {
+      await postJson(`/panel/api/cases/${caseId}/update`, {
+        ...body,
+        request_id: requestIdValue,
+        ...(confirmNewCycle ? { confirm_new_cycle: true } : {}),
+      });
+    } catch (error) {
+      const info = apiErrorInfo(error);
+      const code = info?.code ?? "";
+      if (info?.status === 409 && code === "new_cycle_confirmation_required") {
+        setCaseReopenConfirmation((pending) => pending
+          ? { ...pending, message: info.message ?? pending.message, customerState: info.customerState ?? pending.customerState }
+          : { caseId, requestId: requestIdValue, body, message: info.message, customerState: info.customerState });
+        if (operation === "confirm") {
+          setCaseReopenFeedback({ title: "No se pudo reabrir el caso", detail: info.message ?? "Vuelve a intentarlo." });
+        } else {
+          setCaseReopenFeedback(null);
+        }
+        return;
+      }
+      if (info?.status === 409 && code === "customer_archived") {
+        setCaseReopenConfirmation(null);
+        setCaseReopenFeedback(null);
+        setCaseFeedback({ tone: "danger", title: "Cliente archivado", detail: info.message ?? ARCHIVED_CASE_REOPEN_COPY });
+        return;
+      }
+      if (info?.status === 409 && code === "request_id_reused") {
+        caseEditRequestRef.current = null;
+        setCaseReopenConfirmation(null);
+        setCaseReopenFeedback(null);
+        setCaseFeedback({ tone: "danger", title: "La solicitud ya fue usada con otros datos", detail: info.message ?? "Actualiza los datos e inténtalo nuevamente." });
+        return;
+      }
+      if (operation === "confirm") {
+        setCaseReopenFeedback({ title: "No se pudo reabrir el caso", detail: info?.message ?? (error instanceof Error ? error.message : "Intenta nuevamente.") });
+        return;
+      }
+      setCaseFeedback({ tone: "danger", ...safeError(error, "caso") });
+      return;
+    }
+    caseEditRequestRef.current = null;
+    setCaseReopenConfirmation(null);
+    setCaseReopenFeedback(null);
     setCaseFeedback(null);
-    try { await postJson(`/panel/api/cases/${caseId}/update`, body); await refresh(); return true; }
-    catch (error) { setCaseFeedback({ tone: "danger", ...safeError(error, "caso") }); return false; }
+    setCaseEditTarget(null);
+    try { await refresh(); } catch { /* the save already succeeded; the next read will recover */ }
   };
   const openCaseEditor = (target: FichaCase | null = activeCase) => {
     if (!target) return;
+    caseEditRequestRef.current = null;
     setCaseEditTarget(target);
     setCaseEdit({ status: target.status, responsibleId: target.responsible_id === null ? "" : String(target.responsible_id), amount: target.amount === null ? "" : String(target.amount) });
     setCaseFeedback(null);
+    setCaseReopenConfirmation(null);
+    setCaseReopenFeedback(null);
+  };
+  const updateCaseEdit = (patch: Partial<typeof caseEdit>) => {
+    caseEditRequestRef.current = null;
+    setCaseEdit((current) => ({ ...current, ...patch }));
+  };
+  const closeCaseEditDialog = () => {
+    if (caseEditBusyRef.current) return;
+    caseEditRequestRef.current = null;
+    setCaseReopenConfirmation(null);
+    setCaseReopenFeedback(null);
+    setCaseEditTarget(null);
+  };
+  const cancelNewCycleCaseReopen = () => {
+    if (caseEditBusyRef.current) return;
+    setCaseReopenConfirmation(null);
+    setCaseReopenFeedback(null);
   };
   /** The amount the card currently shows for a case, including an assignment still in flight. */
   const currentResponsibleId = (caseId: number) => responsibleOverride && responsibleOverride.caseId === caseId
@@ -670,9 +857,9 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     finally { setCapturedMutation(false); }
   };
   const saveCaseEdit = async () => {
-    if (!caseEditTarget || !caseEdit.status) return;
+    if (!caseEditTarget || !caseEdit.status || caseEditBusyRef.current) return;
     const storedAmount = caseEditTarget.amount === null ? "" : String(caseEditTarget.amount);
-    const body: { status: string; responsible_id: number | null; amount?: number | null } = {
+    const body: CaseEditBody = {
       status: caseEdit.status,
       responsible_id: caseEdit.responsibleId ? Number(caseEdit.responsibleId) : null,
     };
@@ -682,7 +869,35 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
       if (parsedAmount === undefined) { setCaseFeedback({ tone: "danger", title: INVALID_AMOUNT_MESSAGE }); return; }
       body.amount = parsedAmount;
     }
-    if (await updateCase(caseEditTarget.id, body)) setCaseEditTarget(null);
+    const payloadKey = JSON.stringify([caseEditTarget.id, body.status, body.responsible_id, "amount" in body, body.amount]);
+    const pending = caseEditRequestRef.current;
+    const requestIdValue = pending && pending.caseId === caseEditTarget.id && pending.payloadKey === payloadKey
+      ? pending.requestId
+      : requestId();
+    caseEditRequestRef.current = { caseId: caseEditTarget.id, payloadKey, requestId: requestIdValue };
+    caseEditBusyRef.current = true;
+    setCaseEditBusy(true);
+    setCaseFeedback(null);
+    setCaseReopenFeedback(null);
+    try {
+      await submitCaseEdit(caseEditTarget.id, body, requestIdValue, false, "initial");
+    } finally {
+      caseEditBusyRef.current = false;
+      setCaseEditBusy(false);
+    }
+  };
+  const confirmNewCycleCaseReopen = async () => {
+    const pending = caseReopenConfirmation;
+    if (!pending || caseEditBusyRef.current) return;
+    caseEditBusyRef.current = true;
+    setCaseEditBusy(true);
+    setCaseReopenFeedback(null);
+    try {
+      await submitCaseEdit(pending.caseId, pending.body, pending.requestId, true, "confirm");
+    } finally {
+      caseEditBusyRef.current = false;
+      setCaseEditBusy(false);
+    }
   };
   const startEvaluation = async (caseId: number) => {
     if (evaluationMutation) return;
@@ -1088,26 +1303,49 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
         <footer><Button variant="secondary" onClick={() => setArchiveOpen(false)}>Cancelar</Button><Button variant="danger" disabled={customerMutation !== null} onClick={() => void saveArchive()}>{customerMutation === "archive" ? "Guardando…" : "Archivar cliente"}</Button></footer>
       </div>
     </Dialog>
-    <Dialog open={mergeOpen} onClose={() => setMergeOpen(false)} title="Fusionar clientes" icon={ArrowLeftRight} description="Revisa las fichas antes de confirmar.">
+    <Dialog open={mergeOpen} onClose={closeMergeDialog} title="Fusionar clientes" icon={ArrowLeftRight} description="Revisa las fichas antes de confirmar.">
       <div className="client-ficha-dialog client-ficha-dialog__merge">
         <div className="client-ficha-dialog__merge-current"><strong>Cliente actual</strong><div><Avatar name={customer.name ?? customer.phone_e164 ?? "Cliente"} /><span><b>{customer.name ?? customer.phone_e164 ?? "Cliente"}</b><small>Cliente desde el {formatIdentityDate(customer.created_at)}</small></span><span className="client-ficha-dialog__merge-phone"><Phone />{customer.phone_e164 ?? "—"}</span></div></div>
-        <Combobox id="merge-other-client" label="Otro cliente" placeholder="Buscar por nombre o teléfono…" value={mergeOtherId || null} onChange={(value) => void selectMergeClient(value)} options={mergeClients.map((client) => ({ value: String(client.id), label: `${client.name ?? "Sin nombre"} · ${client.phone_e164 ?? "Sin teléfono"}` }))} />
+        <Combobox id="merge-other-client" label="Otro cliente" placeholder="Buscar por nombre o teléfono…" disabled={mergeLoading} value={mergeOtherId || null} onChange={(value) => void selectMergeClient(value)} options={mergeClients.map((client) => ({ value: String(client.id), label: `${client.name ?? "Sin nombre"} · ${client.phone_e164 ?? "Sin teléfono"}` }))} />
         <div className="client-ficha-dialog__merge-cards"><section>{mergePreview ? <strong>{mergePreview.survivor_id === fichaCustomerId ? "Se conserva" : "Se fusiona"}</strong> : <strong>Ficha actual</strong>}<div><Avatar name={customer.name ?? customer.phone_e164 ?? "Cliente"} /><span><b>{customer.name ?? customer.phone_e164 ?? "Cliente"}</b><small>{customer.phone_e164 ?? "—"}</small></span></div></section><section>{mergePreview ? <strong>{mergePreview.survivor_id === Number(mergeOtherId) ? "Se conserva" : "Se fusiona"}</strong> : <strong>Otra ficha</strong>}<div><Avatar name={mergeClients.find((client) => String(client.id) === mergeOtherId)?.name ?? "Sin seleccionar"} /><span><b>{mergeClients.find((client) => String(client.id) === mergeOtherId)?.name ?? "Sin seleccionar"}</b><small>{mergeClients.find((client) => String(client.id) === mergeOtherId)?.phone_e164 ?? "—"}</small></span></div></section></div>
         <p className="client-ficha-dialog__warning"><CircleAlert aria-hidden="true" />Comprueba que ambas fichas correspondan a la misma persona.</p>
         {mergePreview ? <p className="client-ficha-dialog__merge-preview">Vista previa: se moverán {Object.entries(mergePreview.moved).map(([table, count]) => `${MERGE_COUNT_LABELS[table as keyof ClientMergePreview["moved"]]}: ${count}`).join(" · ")}; {mergePreview.memory_conflicts} conflictos de memoria{mergePreview.scalar_conflicts.length ? `; se conservan los datos del cliente superviviente en ${mergePreview.scalar_conflicts.join(", ")}` : ""}.</p> : null}
         <LocalFeedback feedback={mergeFeedback} />
-        <footer><Button variant="secondary" onClick={() => setMergeOpen(false)}>Cancelar</Button><Button variant="danger" disabled={!mergePreview || mergeLoading} onClick={() => void confirmMerge()}>{mergeLoading ? "Fusionando…" : "Confirmar fusión"}</Button></footer>
+        <footer><Button variant="secondary" disabled={mergeLoading} onClick={closeMergeDialog}>Cancelar</Button><Button variant="danger" disabled={!mergePreview || mergeLoading} onClick={() => void confirmMerge()}>{mergeLoading ? "Fusionando…" : "Confirmar fusión"}</Button></footer>
       </div>
     </Dialog>
-    <Dialog open={caseEditTarget !== null} onClose={() => setCaseEditTarget(null)} title="Editar caso" icon={BriefcaseBusiness} description="Actualiza el estado y el responsable.">
+    <NewCycleConfirmationDialog
+      open={mergeConfirmation !== null}
+      operation="merge"
+      serverMessage={mergeConfirmation?.message}
+      customerName={customer.name ?? customer.phone_e164 ?? null}
+      customerState={mergeConfirmation?.customerState}
+      busy={mergeLoading}
+      feedback={mergeConfirmationFeedback}
+      onCancel={cancelNewCycleMerge}
+      onConfirm={() => void confirmNewCycleMerge()}
+    />
+    <Dialog open={caseEditTarget !== null} onClose={closeCaseEditDialog} title="Editar caso" icon={BriefcaseBusiness} description="Actualiza el estado y el responsable.">
       {caseEditTarget ? <div className="client-ficha-dialog client-ficha-dialog__case-edit">
         <div className="client-ficha-dialog__case-context"><Avatar name={customer.name ?? customer.phone_e164 ?? "Cliente"}/><div><strong>{customer.name ?? customer.phone_e164 ?? "Cliente"}</strong><span>#{caseEditTarget.id} · {caseEditTarget.service}</span></div></div>
-        <Select label="Estado" value={caseEdit.status} onChange={(event) => setCaseEdit({ ...caseEdit, status: event.target.value })} options={[{value:"abierto",label:"Abierto"},{value:"en_evaluacion",label:"En evaluación"},{value:"escalado",label:"Escalado"},{value:"cerrado",label:"Cerrado"}]}/>
-        <Select label="Responsable" value={caseEdit.responsibleId} onChange={(event) => setCaseEdit({ ...caseEdit, responsibleId: event.target.value })} options={[{value:"",label:"Sin asignar"},...data.users.map((user) => ({value:String(user.id),label:user.username}))]}/>
-        <Input label="Monto del servicio (CLP)" size="sm" type="number" min={0} step={1} suffix="CLP" value={caseEdit.amount} onChange={(event) => setCaseEdit({ ...caseEdit, amount: event.target.value })} helper="Déjalo en blanco para dejar el caso sin monto registrado." />
-        <LocalFeedback feedback={caseFeedback}/><footer><Button variant="secondary" onClick={() => setCaseEditTarget(null)}>Cancelar</Button>{caseEditTarget.emergency && caseEditTarget.ack_by === null ? <Button variant="secondary" onClick={() => void acknowledgeCase(caseEditTarget.id)}>Reconocer</Button> : null}<Button onClick={() => void saveCaseEdit()}>Guardar cambios</Button></footer>
+        <Select label="Estado" value={caseEdit.status} onChange={(event) => updateCaseEdit({ status: event.target.value })} options={[{value:"abierto",label:"Abierto"},{value:"en_evaluacion",label:"En evaluación"},{value:"escalado",label:"Escalado"},{value:"cerrado",label:"Cerrado"}]}/>
+        <Select label="Responsable" value={caseEdit.responsibleId} onChange={(event) => updateCaseEdit({ responsibleId: event.target.value })} options={[{value:"",label:"Sin asignar"},...data.users.map((user) => ({value:String(user.id),label:user.username}))]}/>
+        <Input label="Monto del servicio (CLP)" size="sm" type="number" min={0} step={1} suffix="CLP" value={caseEdit.amount} onChange={(event) => updateCaseEdit({ amount: event.target.value })} helper="Déjalo en blanco para dejar el caso sin monto registrado." />
+        <LocalFeedback feedback={caseFeedback}/><footer><Button variant="secondary" disabled={caseEditBusy} onClick={closeCaseEditDialog}>Cancelar</Button>{caseEditTarget.emergency && caseEditTarget.ack_by === null ? <Button variant="secondary" onClick={() => void acknowledgeCase(caseEditTarget.id)}>Reconocer</Button> : null}<Button disabled={caseEditBusy} onClick={() => void saveCaseEdit()}>Guardar cambios</Button></footer>
       </div> : null}
     </Dialog>
+    <NewCycleConfirmationDialog
+      open={caseReopenConfirmation !== null}
+      operation="case_reopen"
+      serverMessage={caseReopenConfirmation?.message}
+      customerName={customer.name ?? customer.phone_e164 ?? null}
+      caseLabel={caseEditTarget ? `#${caseEditTarget.id} · ${caseEditTarget.service}` : null}
+      customerState={caseReopenConfirmation?.customerState}
+      busy={caseEditBusy}
+      feedback={caseReopenFeedback}
+      onCancel={cancelNewCycleCaseReopen}
+      onConfirm={() => void confirmNewCycleCaseReopen()}
+    />
   </>;
 
   return (

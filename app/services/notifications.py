@@ -660,21 +660,33 @@ def process_operation(
         # Release the installation and operation locks before provider I/O.
         session.commit()
     try:
-        template_event = _operation_template_event(session, operation)
-        if template_event is not None and operation.channel == "whatsapp":
-            renderer = _TEMPLATE_RENDERERS.get(template_event)
-            if renderer is None:
-                from app.services.templates import TemplatePolicyError
-                raise TemplatePolicyError(f"no renderer registered for template event {template_event}")
-            external_id = renderer(session, operation)
-        elif operation.channel == "push":
-            external_id = (deliver or send_push)(operation.recipient, operation.content)
-        elif deliver is not None:
-            external_id = deliver(operation.recipient, operation.content)
-        elif operation.channel == "whatsapp":
-            external_id = send_whatsapp(operation.recipient, operation.content)
+        from app.services.notify import (
+            deliver_emergency_operation,
+            is_emergency_operation,
+        )
+
+        if is_emergency_operation(operation):
+            # Emergency owner alerts reuse this claim/attempt lifecycle with
+            # their own two-channel delivery (WhatsApp template -> email
+            # fallback). The same status transition guards immediate delivery
+            # and the recovery sweep, so only one of them can deliver the row.
+            external_id = deliver_emergency_operation(session, operation)
         else:
-            external_id = _send_operation_email(session, operation)
+            template_event = _operation_template_event(session, operation)
+            if template_event is not None and operation.channel == "whatsapp":
+                renderer = _TEMPLATE_RENDERERS.get(template_event)
+                if renderer is None:
+                    from app.services.templates import TemplatePolicyError
+                    raise TemplatePolicyError(f"no renderer registered for template event {template_event}")
+                external_id = renderer(session, operation)
+            elif operation.channel == "push":
+                external_id = (deliver or send_push)(operation.recipient, operation.content)
+            elif deliver is not None:
+                external_id = deliver(operation.recipient, operation.content)
+            elif operation.channel == "whatsapp":
+                external_id = send_whatsapp(operation.recipient, operation.content)
+            else:
+                external_id = _send_operation_email(session, operation)
     except Exception as exc:
         error = str(exc)[:2000]
         if isinstance(exc, MissingReminderEmail):
@@ -701,6 +713,7 @@ def process_operation(
             (isinstance(exc, httpx.TransportError) and not isinstance(exc, httpx.HTTPStatusError))
             or "outcome is unknown" in error.lower()
             or "delivery outcome unknown" in error.lower()
+            or bool(getattr(exc, "outcome_unknown", False))
         )
         if outcome_unknown:
             operation.status = "permanently_failed"

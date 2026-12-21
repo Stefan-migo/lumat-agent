@@ -210,11 +210,51 @@ def test_case_update_reopening_clears_close_time_and_restores_case(client, make_
 
     closed = client.post(f"/panel/api/cases/{case_id}/update", json={"status": "cerrado"})
     assert closed.status_code == 200
-    assert _case_row(case_id).closed_at is not None
-    reopened = client.post(f"/panel/api/cases/{case_id}/update", json={"status": "abierto"})
+    closed_at = _case_row(case_id).closed_at
+    assert closed_at is not None
+    with SessionLocal() as session:
+        customer_id = session.get(Case, case_id).customer_id
+        assert session.get(Customer, customer_id).state is CustomerState.FINALIZADO
 
-    assert reopened.status_code == 200
-    assert _case_row(case_id).closed_at is None
+    request_id = f"reopen-{uuid4().hex}"
+    unconfirmed = client.post(
+        f"/panel/api/cases/{case_id}/update",
+        json={"status": "abierto", "request_id": request_id},
+    )
+
+    assert unconfirmed.status_code == 409, unconfirmed.text
+    assert unconfirmed.json()["detail"]["code"] == "new_cycle_confirmation_required"
+    with SessionLocal() as session:
+        case = session.get(Case, case_id)
+        assert case.status == "cerrado"
+        assert case.closed_at is not None
+        assert len(session.scalars(select(Case).where(Case.customer_id == customer_id)).all()) == 1
+        assert session.get(Customer, customer_id).state is CustomerState.FINALIZADO
+        success_audits = [
+            entry
+            for entry in session.scalars(
+                select(AuditLog).where(AuditLog.action == "case.updated")
+            ).all()
+            if (entry.after or {}).get("request")
+        ]
+        assert success_audits == []
+
+    reopened = client.post(
+        f"/panel/api/cases/{case_id}/update",
+        json={"status": "abierto", "request_id": request_id, "confirm_new_cycle": True},
+    )
+
+    assert reopened.status_code == 200, reopened.text
+    assert reopened.json()["case"]["id"] == case_id
+    reopened_row = _case_row(case_id)
+    assert reopened_row.status == "abierto"
+    assert reopened_row.closed_at is None
+    with SessionLocal() as session:
+        cases_for_customer = session.scalars(
+            select(Case).where(Case.customer_id == customer_id)
+        ).all()
+        assert [case.id for case in cases_for_customer] == [case_id]
+        assert session.get(Customer, customer_id).state is CustomerState.PENDIENTE
     cases = client.get("/panel/api/cases").json()["cases"]
     assert any(case["id"] == case_id for case in cases)
 

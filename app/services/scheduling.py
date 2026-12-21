@@ -413,11 +413,115 @@ def open_slots_for_assignment(
     ]
 
 
-def book(session: Session, *, service: str, customer_id: int, case_id: int, technician_id: int, local_date: date, local_time: time, timezone_name: str, duration_minutes: int, actor: str) -> Appointment:
-    customer = session.get(Customer, customer_id)
-    case = session.get(Case, case_id)
-    if customer is None or case is None or case.customer_id != customer_id:
+def book(
+    session: Session,
+    *,
+    service: str,
+    customer_id: int,
+    case_id: int,
+    technician_id: int,
+    local_date: date,
+    local_time: time,
+    timezone_name: str,
+    duration_minutes: int,
+    actor: str,
+    actor_id: str | int | None = None,
+    operation: str | None = None,
+    request_id: str | None = None,
+    confirm_new_cycle: bool = False,
+    new_cycle=None,
+    request_meta: dict | None = None,
+) -> Appointment:
+    from app.services import cases as cases_service
+    from app.services import customers as customers_service
+    from app.services import idempotency
+
+    if request_meta:
+        request_id = request_id or request_meta.get("request_id")
+        if actor_id is None:
+            actor_id = request_meta.get("actor_id")
+        if request_meta.get("operation"):
+            operation = request_meta["operation"]
+    operation = operation or "appointments.book"
+    effective_actor = actor or (
+        new_cycle.actor if new_cycle is not None else "system"
+    )
+    actor_key = actor_id if actor_id is not None else effective_actor
+    base_args = {
+        "service": service,
+        "customer_id": customer_id,
+        "case_id": case_id,
+        "technician_id": technician_id,
+        "local_date": local_date,
+        "local_time": local_time,
+        "timezone_name": timezone_name,
+        "duration_minutes": duration_minutes,
+    }
+    success_digest = idempotency.success_args_digest({
+        **base_args, "confirm_new_cycle": confirm_new_cycle,
+    })
+    challenge_digest = idempotency.challenge_args_digest(base_args)
+    if request_id:
+        idempotency.acquire_panel_operation_lock(
+            session,
+            actor_id=actor_key,
+            operation=operation,
+            request_id=request_id,
+        )
+        replay = idempotency.find_success_audit(
+            session,
+            actor_id=actor_key,
+            operation=operation,
+            request_id=request_id,
+            args_digest=success_digest,
+            success_actions=("appointment.booked",),
+        )
+        if replay is not None:
+            replay_appointment_id = (replay.after or {}).get("appointment_id")
+            if replay_appointment_id is None and replay.entity_id is not None:
+                replay_appointment_id = int(replay.entity_id)
+            existing = session.get(Appointment, int(replay_appointment_id))
+            if existing is not None:
+                return existing
+            raise UnlinkedAppointment("replayed appointment not found")
+        idempotency.assert_challenge_args_compatible(
+            session,
+            actor_id=actor_key,
+            operation=operation,
+            request_id=request_id,
+            base_args_digest=challenge_digest,
+        )
+
+    customer = customers_service.lock_customer(session, customer_id)
+    if customer is None:
         raise UnlinkedAppointment("appointment requires a valid customer and matching case")
+    case = cases_service.lock_case(session, case_id)
+    if case is None or case.customer_id != customer_id:
+        raise UnlinkedAppointment("appointment requires a valid customer and matching case")
+    authorization = None
+    if new_cycle is not None:
+        authorization = customers_service.authorize_closed_customer_work(
+            customer, operation=operation, authorization=new_cycle
+        )
+    elif customer.archived_at is not None:
+        raise customers_service.CustomerArchivedError(
+            customer_id=customer.id,
+            state=customer.state,
+            operation=operation,
+            archived_at=customer.archived_at,
+        )
+    elif customer.state in customers_service.CLOSED_CUSTOMER_STATES:
+        authorization = idempotency.authorize_panel_new_cycle(
+            session,
+            actor_id=actor_key,
+            actor=effective_actor,
+            operation=operation,
+            request_id=request_id,
+            confirm_new_cycle=confirm_new_cycle,
+            base_args_digest=challenge_digest,
+            customer=customer,
+        )
+
     starts, ends = _validate_slot(session, customer_id=customer_id, technician_id=technician_id, local_date=local_date, local_time=local_time, timezone_name=timezone_name, duration_minutes=duration_minutes)
     appointment = Appointment(service=service, customer_id=customer_id, case_id=case_id, technician_id=technician_id, local_start=datetime.combine(local_date, local_time), timezone=timezone_name, starts_at=starts, ends_at=ends, duration_minutes=duration_minutes)
     session.add(appointment)
@@ -428,20 +532,65 @@ def book(session: Session, *, service: str, customer_id: int, case_id: int, tech
         if _is_overlap_violation(exc):
             raise AppointmentConflict("technician or customer has an overlapping booking") from exc
         raise
-    _history(session, appointment, actor=actor, action="booked", previous=None)
-    record_audit(session, actor=actor, action="appointment.booked", entity="appointment", entity_id=str(appointment.id), after={"customer_id": customer_id, "case_id": case_id, "technician_id": technician_id})
+    _history(session, appointment, actor=effective_actor, action="booked", previous=None)
+    audit_after = {
+        "customer_id": customer_id,
+        "case_id": case_id,
+        "technician_id": technician_id,
+    }
+    if request_id:
+        audit_after["request"] = idempotency.request_metadata(
+            actor_id=actor_key,
+            actor=effective_actor,
+            operation=operation,
+            request_id=request_id,
+            args_digest=success_digest,
+        )
+    record_audit(session, actor=effective_actor, action="appointment.booked", entity="appointment", entity_id=str(appointment.id), after=audit_after)
     dedupe_key = f"appointment:{appointment.id}:booked"
     # ponytail: only the chat node books as "assistant" (it confirms in-channel); every
     # other caller is the panel. Revisit if a third booking origin appears.
-    origin = "assistant" if actor == "assistant" else "panel"
+    origin = "assistant" if effective_actor == "assistant" else "panel"
     publish_event(session, event_type="appointment.booked", entity_type="appointment", entity_id=appointment.id, payload={"customer_id": customer_id, "case_id": case_id, "recipient": customer.phone_e164, "service": service, "origin": origin}, dedupe_key=dedupe_key)
     notify_admins(session, title="Nueva visita agendada", content=f"Se agendó una visita de {service}.", source="appointment", event="visits.booked", source_id=appointment.id, dedupe_key=dedupe_key, recipient_user_ids=[appointment.technician_id], destination_entity="appointment", destination_id=appointment.id)
-    from app.services.customers import recalculate_customer_state
-    recalculate_customer_state(session, customer, actor=actor)
+    if authorization is not None:
+        authorization = customers_service.authorization_with_relation(
+            authorization, appointment_id=appointment.id, case_id=case_id
+        )
+    customers_service.recalculate_customer_state(
+        session,
+        customer,
+        actor=authorization.actor if authorization is not None else effective_actor,
+        new_cycle=authorization,
+    )
     return appointment
 
 
+def _lock_appointment_and_customer(session: Session, appointment: Appointment):
+    from app.services import customers as customers_service
+
+    customer = customers_service.lock_customer(session, appointment.customer_id)
+    existing = session.identity_map.get((Appointment, (appointment.id,), None))
+    if existing is None:
+        existing = session.identity_map.get((Appointment, (appointment.id,)))
+    dirty = existing is not None and session.is_modified(
+        existing, include_collections=False
+    )
+    statement = (
+        select(Appointment)
+        .where(Appointment.id == appointment.id)
+        .with_for_update()
+    )
+    if not dirty:
+        statement = statement.execution_options(populate_existing=True)
+    locked = session.scalar(statement)
+    if locked is not None:
+        appointment = locked
+    return customer, appointment
+
+
 def cancel(session: Session, appointment: Appointment, *, actor: str, reason: str | None = None) -> Appointment:
+    customer, appointment = _lock_appointment_and_customer(session, appointment)
     if appointment.status is not AppointmentStatus.BOOKED:
         raise ValueError("only booked appointments can be cancelled")
     previous = appointment.status
@@ -450,7 +599,6 @@ def cancel(session: Session, appointment: Appointment, *, actor: str, reason: st
     _history(session, appointment, actor=actor, action="cancelled", previous=previous, details={"reason": reason} if reason else None)
     record_audit(session, actor=actor, action="appointment.cancelled", entity="appointment", entity_id=str(appointment.id), after={"reason": reason})
     _sync_existing_calendar(session, appointment, actor=actor)
-    customer = session.get(Customer, appointment.customer_id)
     dedupe_key = f"appointment:{appointment.id}:cancelled"
     # Same origin rule as book(): only the chat node cancels as "assistant" (it
     # confirms the cancellation in-channel); every other caller is the panel.
@@ -467,6 +615,7 @@ def cancel(session: Session, appointment: Appointment, *, actor: str, reason: st
 
 
 def close(session: Session, appointment: Appointment, *, outcome: AppointmentStatus, actor: str, reason: str | None = None) -> Appointment:
+    customer, appointment = _lock_appointment_and_customer(session, appointment)
     if appointment.status is not AppointmentStatus.BOOKED:
         raise ValueError("only booked appointments can be closed")
     if outcome not in (AppointmentStatus.COMPLETED, AppointmentStatus.NO_SHOW):
@@ -476,7 +625,6 @@ def close(session: Session, appointment: Appointment, *, outcome: AppointmentSta
     session.flush()
     _history(session, appointment, actor=actor, action=outcome.value, previous=previous, details={"reason": reason} if reason else None)
     record_audit(session, actor=actor, action=f"appointment.{outcome.value}", entity="appointment", entity_id=str(appointment.id), after={"outcome": outcome.value, "reason": reason})
-    customer = session.get(Customer, appointment.customer_id)
     dedupe_key = f"appointment:{appointment.id}:{outcome.value}"
     publish_event(
         session,

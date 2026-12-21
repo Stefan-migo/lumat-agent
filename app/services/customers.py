@@ -17,13 +17,14 @@ app/services/audit.py style).
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, inspect as sa_inspect, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models import (
+    AuditLog,
     Case,
     Conversation,
     Customer,
@@ -66,6 +67,224 @@ CLOSED_CUSTOMER_STATES = frozenset({
     CustomerState.POSTVENTA,
     CustomerState.CANCELADO,
 })
+
+
+# ---------------------------------------------------------------------------
+# F2 domain contract: typed errors, explicit new-cycle authorization
+# ---------------------------------------------------------------------------
+
+
+class CustomerArchivedError(ValueError):
+    """New work cannot be created on an archived customer (S2)."""
+
+    code = "customer_archived"
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        customer_id: int | None = None,
+        state: CustomerState | None = None,
+        operation: str | None = None,
+        archived_at: datetime | None = None,
+    ) -> None:
+        self.customer_id = customer_id
+        self.state = state
+        self.operation = operation
+        self.archived_at = archived_at
+        self.code = type(self).code
+        super().__init__(
+            message
+            or (
+                f"customer {customer_id} is archived; unarchive it explicitly before new work"
+                + (f" ({operation})" if operation else "")
+            )
+        )
+
+
+class NewCycleConfirmationRequired(ValueError):
+    """A closed customer needs an explicit new-cycle confirmation (S1/S12)."""
+
+    code = "new_cycle_confirmation_required"
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        customer_id: int | None = None,
+        state: CustomerState | None = None,
+        operation: str | None = None,
+        request_id: str | None = None,
+        stale: bool = False,
+        code: str | None = None,
+    ) -> None:
+        self.customer_id = customer_id
+        self.state = state
+        self.operation = operation
+        self.request_id = request_id
+        self.stale = stale
+        self.code = code or type(self).code
+        state_label = state.value if hasattr(state, "value") else state
+        super().__init__(
+            message
+            or (
+                f"customer {customer_id} cycle is {state_label}; "
+                "explicit new-cycle confirmation is required"
+                + (f" ({operation})" if operation else "")
+            )
+        )
+
+
+class NewCycleAuthorizationInvalid(NewCycleConfirmationRequired):
+    """The supplied new-cycle authorization does not match the locked customer."""
+
+    code = "new_cycle_authorization_invalid"
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        customer_id: int | None = None,
+        state: CustomerState | None = None,
+        operation: str | None = None,
+        reason: str | None = None,
+        **kwargs,
+    ) -> None:
+        self.reason = reason
+        super().__init__(
+            message
+            or (
+                "new-cycle authorization is invalid"
+                + (f": {reason}" if reason else "")
+                + (f" (customer {customer_id}, operation {operation})" if customer_id is not None else "")
+            ),
+            customer_id=customer_id,
+            state=state,
+            operation=operation,
+            code=type(self).code,
+            **kwargs,
+        )
+
+
+class RequestIdReusedError(ValueError):
+    """A panel request_id was reused with incompatible arguments (S13)."""
+
+    code = "request_id_reused"
+
+    def __init__(
+        self,
+        message: str = "request_id has already been used with incompatible arguments",
+        *,
+        actor_id: str | int | None = None,
+        operation: str | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        self.actor_id = actor_id
+        self.operation = operation
+        self.request_id = request_id
+        self.code = type(self).code
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class NewCycleAuthorization:
+    """Explicit, bounded authorization to start a new cycle on a closed customer.
+
+    It is bound to the observed customer state, the exact operation and the actor
+    that authorized the reopen. Services validate it against the locked customer
+    before writing anything; there is no generic boolean bypass.
+    """
+
+    expected_state: CustomerState
+    actor: str
+    channel: str
+    reason: str
+    operation: str
+    approved_customer_id: int | None = None
+    relation: dict | None = None
+
+
+def validate_new_cycle_authorization(
+    customer: Customer,
+    authorization: NewCycleAuthorization | None,
+    *,
+    operation: str | None = None,
+) -> NewCycleAuthorization:
+    """Validate a supplied authorization against the locked customer state/identity."""
+    if authorization is None or not isinstance(authorization, NewCycleAuthorization):
+        raise NewCycleConfirmationRequired(
+            customer_id=customer.id,
+            state=customer.state,
+            operation=operation,
+        )
+    if authorization.expected_state != customer.state:
+        raise NewCycleAuthorizationInvalid(
+            customer_id=customer.id,
+            state=customer.state,
+            operation=operation or authorization.operation,
+            reason="expected_state_mismatch",
+        )
+    if (
+        authorization.approved_customer_id is not None
+        and authorization.approved_customer_id != customer.id
+    ):
+        raise NewCycleAuthorizationInvalid(
+            customer_id=customer.id,
+            state=customer.state,
+            operation=operation or authorization.operation,
+            reason="approved_customer_id_mismatch",
+        )
+    if operation is not None and authorization.operation != operation:
+        raise NewCycleAuthorizationInvalid(
+            customer_id=customer.id,
+            state=customer.state,
+            operation=operation,
+            reason="operation_mismatch",
+        )
+    return authorization
+
+
+def authorize_closed_customer_work(
+    customer: Customer,
+    *,
+    operation: str,
+    authorization: NewCycleAuthorization | None = None,
+) -> NewCycleAuthorization | None:
+    """Authorize new work on a locked customer: archived blocks, closed needs auth.
+
+    Active customers proceed unchanged (None). Closed customers without a valid
+    authorization raise NewCycleConfirmationRequired / NewCycleAuthorizationInvalid.
+    """
+    if customer.archived_at is not None:
+        raise CustomerArchivedError(
+            customer_id=customer.id,
+            state=customer.state,
+            operation=operation,
+            archived_at=customer.archived_at,
+        )
+    if customer.state not in CLOSED_CUSTOMER_STATES:
+        return None
+    if authorization is None:
+        raise NewCycleConfirmationRequired(
+            customer_id=customer.id,
+            state=customer.state,
+            operation=operation,
+        )
+    return validate_new_cycle_authorization(
+        customer, authorization, operation=operation
+    )
+
+
+validate_new_work = authorize_closed_customer_work
+
+
+def authorization_with_relation(
+    authorization: NewCycleAuthorization, **relation
+) -> NewCycleAuthorization:
+    """Return a copy of an authorization carrying the concrete relation ids."""
+    merged = dict(authorization.relation or {})
+    merged.update({key: value for key, value in relation.items() if value is not None})
+    return replace(authorization, relation=merged)
 
 
 @dataclass(frozen=True)
@@ -272,21 +491,90 @@ def validate_customer_transition(
     return new_state
 
 
+def new_cycle_authorization_identity(
+    authorization: NewCycleAuthorization | None,
+) -> dict | None:
+    """Stable digest payload binding a replay to the exact explicit authorization."""
+    if authorization is None:
+        return None
+    return {
+        "expected_state": authorization.expected_state,
+        "actor": authorization.actor,
+        "channel": authorization.channel,
+        "reason": authorization.reason,
+        "operation": authorization.operation,
+        "approved_customer_id": authorization.approved_customer_id,
+        "relation": authorization.relation,
+    }
+
+
+def _capture_pending_column_values(session: Session, model, object_id) -> dict:
+    """Snapshot this session's unflushed column edits for one identity.
+
+    `autoflush=False` in this project means a caller may hold pending in-memory
+    edits on the row a lock is about to take. Only column attributes whose
+    history carries an added value are captured, so the locked refresh can reload
+    committed state for every other attribute without dropping local intent.
+    """
+    if object_id is None:
+        return {}
+    existing = session.identity_map.get((model, (object_id,), None))
+    if existing is None:
+        existing = session.identity_map.get((model, (object_id,)))
+    if existing is None or not session.is_modified(
+        existing, include_collections=False
+    ):
+        return {}
+    state = sa_inspect(existing)
+    pending: dict = {}
+    for attribute in state.mapper.column_attrs:
+        history = state.attrs[attribute.key].history
+        if history.has_changes() and history.added:
+            pending[attribute.key] = history.added[-1]
+    return pending
+
+
+def _reapply_pending_column_values(instance, pending: dict) -> None:
+    for key, value in pending.items():
+        setattr(instance, key, value)
+
+
 def lock_customer(session: Session, customer_id: int) -> Customer | None:
-    """Lock one customer row and reload it from the database."""
-    return session.scalar(
+    """Lock one customer row and refresh it from current committed data.
+
+    Every locked row reflects committed state for all attributes except the ones
+    this same session explicitly edited before the lock: those pending local
+    values are caller intent, are re-applied after the refresh, and win any
+    conflict on the same attribute. The `FOR UPDATE` lock still serializes
+    against concurrent writers; global lock order stays Customer -> Case -> User.
+    """
+    pending = _capture_pending_column_values(session, Customer, customer_id)
+    customer = session.scalar(
         select(Customer)
         .where(Customer.id == customer_id)
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    if customer is not None:
+        _reapply_pending_column_values(customer, pending)
+    return customer
 
 
 def lock_customers(session: Session, customer_ids) -> dict[int, Customer]:
-    """Lock customer rows in ascending id order (the global merge order)."""
+    """Lock customer rows in ascending id order (the global merge order) and refresh.
+
+    Every row reflects committed state for all attributes except attributes this
+    session explicitly edited on that same row; each row's own pending values are
+    re-applied after the single multi-row refresh. `FOR UPDATE` still serializes
+    against concurrent writers, and no extra per-row query is issued.
+    """
     ordered = sorted(set(customer_ids))
     if not ordered:
         return {}
+    pending = {
+        customer_id: _capture_pending_column_values(session, Customer, customer_id)
+        for customer_id in ordered
+    }
     rows = session.scalars(
         select(Customer)
         .where(Customer.id.in_(ordered))
@@ -294,7 +582,12 @@ def lock_customers(session: Session, customer_ids) -> dict[int, Customer]:
         .with_for_update()
         .execution_options(populate_existing=True)
     ).all()
-    return {row.id: row for row in rows}
+    locked = {row.id: row for row in rows}
+    for customer_id, values in pending.items():
+        row = locked.get(customer_id)
+        if row is not None and values:
+            _reapply_pending_column_values(row, values)
+    return locked
 
 
 def set_customer_state(
@@ -308,8 +601,13 @@ def set_customer_state(
     """Transition a customer to `new_state`; reject invalid CR-3 transitions.
 
     Records who changed it and when (audit_log before/after snapshot). The
-    caller commits.
+    caller commits. Locks the customer row first so close-vs-create races
+    serialize in the global Customer -> Case -> User order.
     """
+    if customer.id is not None:
+        locked = lock_customer(session, customer.id)
+        if locked is not None:
+            customer = locked
     validate_customer_transition(session, customer, new_state, reason=reason)
     before = {"state": customer.state.value}
     customer.state = new_state
@@ -326,11 +624,19 @@ def set_customer_state(
 
 
 def recalculate_customer_state(
-    session: Session, customer: Customer, *, actor: str = "system",
-    confirmed_new_cycle: bool = False,
+    session: Session,
+    customer: Customer,
+    *,
+    actor: str = "system",
+    new_cycle: NewCycleAuthorization | None = None,
 ) -> CustomerStateDerivation:
-    """Derive and audit state from current cases, visits, and accepted replies."""
-    from app.services.cases import case_is_open_expr
+    """Derive and audit state from current cases, visits, and accepted replies.
+
+    Closed customers stay sticky without a valid `new_cycle` authorization. With
+    one, the state is derived from the resulting work and a single reopen
+    `customer.state_derived` audit records actor/channel/reason/operation/relation.
+    """
+    from app.services.cases import CLOSING_CASE_STATUSES, case_is_open_expr
 
     now = datetime.now(timezone.utc)
     cases = list(session.scalars(
@@ -338,7 +644,7 @@ def recalculate_customer_state(
         .order_by(Case.created_at.desc(), Case.id.desc())
     ))
     latest_case = cases[0] if cases else None
-    open_case = any(case.status is None or case.status not in {"closed", "cerrado", "finalizado", "cancelado"} for case in cases)
+    open_case = any(case.status is None or case.status not in CLOSING_CASE_STATUSES for case in cases)
     booked_visits = list(session.scalars(select(Appointment).where(
         Appointment.customer_id == customer.id,
         Appointment.status == AppointmentStatus.BOOKED,
@@ -352,13 +658,13 @@ def recalculate_customer_state(
     ) is not None
     closure = bool(
         latest_case is not None
-        and latest_case.status in {"closed", "cerrado", "finalizado", "cancelado"}
+        and latest_case.status in CLOSING_CASE_STATUSES
         and not open_case and not booked_visits
     )
     facts = {
         "visita_futura": any(visit.starts_at > now for visit in booked_visits),
         "evaluacion_iniciada": any(
-            case.status not in {"closed", "cerrado", "finalizado", "cancelado"}
+            case.status not in CLOSING_CASE_STATUSES
             and case.evaluation_started_at is not None for case in cases
         ),
         "caso_abierto": open_case,
@@ -367,16 +673,39 @@ def recalculate_customer_state(
         "respuesta_aceptada": accepted_reply,
     }
     result = derive_customer_state(facts, closing_case_id=latest_case.id if closure else None)
-    if customer.state in CLOSED_CUSTOMER_STATES and not confirmed_new_cycle:
-        return result
+    was_closed = customer.state in CLOSED_CUSTOMER_STATES
+    if was_closed:
+        if new_cycle is None:
+            return result
+        validate_new_cycle_authorization(customer, new_cycle)
     if customer.state != result.state:
         before = {"state": customer.state.value}
         customer.state = result.state
+        after: dict = {
+            "state": result.state.value,
+            "facts": result.facts,
+            "closing_case_id": result.closing_case_id,
+        }
+        effective_actor = actor
+        if was_closed and new_cycle is not None:
+            effective_actor = new_cycle.actor
+            after.update({
+                "channel": new_cycle.channel,
+                "reason": new_cycle.reason,
+                "operation": new_cycle.operation,
+                "trigger_operation": new_cycle.operation,
+                "relation": new_cycle.relation,
+                "before_state": before["state"],
+                "after_state": result.state.value,
+            })
         record_audit(
-            session, actor=actor, action="customer.state_derived", entity="customer",
-            entity_id=str(customer.id), before=before,
-            after={"state": result.state.value, "facts": result.facts,
-                   "closing_case_id": result.closing_case_id},
+            session,
+            actor=effective_actor,
+            action="customer.state_derived",
+            entity="customer",
+            entity_id=str(customer.id),
+            before=before,
+            after=after,
         )
     return result
 
@@ -449,6 +778,171 @@ def preview_customer_merge(session: Session, first: Customer, second: Customer) 
             "memory_conflicts": conflicts, "scalar_conflicts": scalar_conflicts}
 
 
+def _open_work_fingerprint(session: Session, customer_id: int) -> dict:
+    """Exact fingerprint of open work currently owned by one customer."""
+    from app.services.cases import case_is_open_expr
+
+    case_rows = session.execute(
+        select(Case.id, Case.status)
+        .where(Case.customer_id == customer_id, case_is_open_expr())
+        .order_by(Case.id)
+    ).all()
+    visit_rows = session.execute(
+        select(Appointment.id, Appointment.starts_at)
+        .where(
+            Appointment.customer_id == customer_id,
+            Appointment.status == AppointmentStatus.BOOKED,
+        )
+        .order_by(Appointment.id)
+    ).all()
+    return {
+        "open_cases": [
+            {"id": row[0], "status": row[1]} for row in case_rows
+        ],
+        "booked_visits": [
+            {
+                "id": row[0],
+                "starts_at": row[1].isoformat() if row[1] is not None else None,
+            }
+            for row in visit_rows
+        ],
+        "has_open_work": bool(case_rows or visit_rows),
+    }
+
+
+def _merge_request_identity(
+    *,
+    actor: str,
+    actor_id: str | int | None,
+    operation: str,
+    request_id: str | None,
+    request_meta: dict | None,
+) -> tuple[str | None, str | int, str]:
+    if request_meta:
+        request_id = request_id or request_meta.get("request_id")
+        if actor_id is None:
+            actor_id = request_meta.get("actor_id")
+        if request_meta.get("operation"):
+            operation = request_meta["operation"]
+    return request_id, actor_id if actor_id is not None else actor, operation
+
+
+def _merge_operation_digests(
+    first_id: int,
+    second_id: int,
+    *,
+    expected_survivor_id: int | None,
+    confirm_new_cycle: bool,
+    new_cycle: NewCycleAuthorization | None,
+) -> tuple[list[int], str, str]:
+    from app.services import idempotency
+
+    pair = sorted((first_id, second_id))
+    base_digest = idempotency.challenge_args_digest({
+        "customer_ids": pair,
+        "expected_survivor_id": expected_survivor_id,
+    })
+    success_digest = idempotency.success_args_digest({
+        "customer_ids": pair,
+        "expected_survivor_id": expected_survivor_id,
+        "confirm_new_cycle": confirm_new_cycle,
+        "new_cycle": new_cycle_authorization_identity(new_cycle),
+    })
+    return pair, base_digest, success_digest
+
+
+def find_merge_replay(
+    session: Session,
+    first: Customer,
+    second: Customer,
+    *,
+    actor: str,
+    expected_survivor_id: int | None = None,
+    new_cycle: NewCycleAuthorization | None = None,
+    confirm_new_cycle: bool = False,
+    request_id: str | None = None,
+    actor_id: str | int | None = None,
+    operation: str = "customers.merge",
+    request_meta: dict | None = None,
+) -> tuple[Customer, dict] | None:
+    """Return the committed survivor and success audit for a merge replay.
+
+    Acquires the same transaction-scoped advisory lock as `merge_customers` before
+    looking up the audit, so a simultaneous retry waits for the first commit and
+    then replays. Incompatible argument reuse raises `RequestIdReusedError` from
+    `find_success_audit`. Callers run this before any tombstone/preview rejection.
+    """
+    request_id, actor_key, operation = _merge_request_identity(
+        actor=actor,
+        actor_id=actor_id,
+        operation=operation,
+        request_id=request_id,
+        request_meta=request_meta,
+    )
+    if not request_id:
+        return None
+    pair, base_digest, success_digest = _merge_operation_digests(
+        first.id,
+        second.id,
+        expected_survivor_id=expected_survivor_id,
+        confirm_new_cycle=confirm_new_cycle,
+        new_cycle=new_cycle,
+    )
+    from app.services import idempotency
+
+    idempotency.acquire_panel_operation_lock(
+        session, actor_id=actor_key, operation=operation, request_id=request_id
+    )
+    replay = idempotency.find_success_audit(
+        session,
+        actor_id=actor_key,
+        operation=operation,
+        request_id=request_id,
+        args_digest=success_digest,
+        success_actions=("customer.merged",),
+    )
+    if replay is None:
+        # A challenge already issued for this request_id binds it to one merge
+        # resolution/argument set even before a success audit exists.
+        challenge_rows = session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == idempotency.CONFIRMATION_CHALLENGE_ACTION,
+                AuditLog.after["challenge"]["scope"].as_string() == "merge",
+                AuditLog.after["challenge"]["actor_id"].as_string()
+                == str(actor_key),
+                AuditLog.after["challenge"]["operation"].as_string() == operation,
+                AuditLog.after["challenge"]["request_id"].as_string() == request_id,
+            )
+        ).all()
+        for entry in challenge_rows:
+            challenge = (entry.after or {}).get("challenge") or {}
+            if challenge.get("base_args_digest") != base_digest:
+                raise RequestIdReusedError(
+                    actor_id=actor_key,
+                    operation=operation,
+                    request_id=request_id,
+                )
+        return None
+    after = dict(replay.after or {})
+    survivor_id = after.get("survivor_id")
+    if survivor_id is None and replay.entity_id is not None:
+        survivor_id = replay.entity_id
+    try:
+        survivor_id = int(survivor_id)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("merge replay is missing its survivor") from exc
+    if survivor_id not in pair:
+        raise ValueError("merge replay survivor does not belong to the merged pair")
+    survivor_row = session.scalar(
+        select(Customer)
+        .where(Customer.id == survivor_id)
+        .execution_options(populate_existing=True)
+    )
+    if survivor_row is None:
+        raise ValueError("customer not found")
+    return survivor_row, after
+
+
 def merge_customers(
     session: Session,
     first: Customer,
@@ -456,14 +950,59 @@ def merge_customers(
     *,
     actor: str,
     expected_survivor_id: int | None = None,
+    new_cycle: NewCycleAuthorization | None = None,
+    confirm_new_cycle: bool = False,
+    request_id: str | None = None,
+    actor_id: str | int | None = None,
+    operation: str = "customers.merge",
+    request_meta: dict | None = None,
 ) -> Customer:
     """Merge two customer records into the activity-selected survivor; caller commits.
 
     When the caller holds an approved resolution, `expected_survivor_id` makes the write
-    use that resolution instead of recomputing it from live activity.
+    use that resolution instead of recomputing it from live activity. If a closed
+    survivor receives open work, an explicit `new_cycle` authorization or a valid panel
+    merge confirmation challenge is required before any mutation; the reopen and merge
+    form one transaction.
     """
     if first.id == second.id:
         raise ValueError("cannot merge a customer into itself")
+    request_id, actor_key, operation = _merge_request_identity(
+        actor=actor,
+        actor_id=actor_id,
+        operation=operation,
+        request_id=request_id,
+        request_meta=request_meta,
+    )
+    pair, merge_base_digest, merge_success_digest = _merge_operation_digests(
+        first.id,
+        second.id,
+        expected_survivor_id=expected_survivor_id,
+        confirm_new_cycle=confirm_new_cycle,
+        new_cycle=new_cycle,
+    )
+    if request_id:
+        replay = find_merge_replay(
+            session,
+            first,
+            second,
+            actor=actor,
+            expected_survivor_id=expected_survivor_id,
+            new_cycle=new_cycle,
+            confirm_new_cycle=confirm_new_cycle,
+            request_id=request_id,
+            actor_id=actor_key,
+            operation=operation,
+        )
+        if replay is not None:
+            return replay[0]
+
+    from app.services import idempotency
+
+    pending = {
+        customer_id: _capture_pending_column_values(session, Customer, customer_id)
+        for customer_id in pair
+    }
     rows = session.scalars(
         select(Customer).where(Customer.id.in_((first.id, second.id)))
         .order_by(Customer.id).with_for_update()
@@ -472,6 +1011,9 @@ def merge_customers(
     locked = {row.id: row for row in rows}
     if len(locked) != 2:
         raise ValueError("customer not found")
+    for customer_id, values in pending.items():
+        if values:
+            _reapply_pending_column_values(locked[customer_id], values)
     first, second = locked[first.id], locked[second.id]
     if first.merged_into_customer_id is not None or second.merged_into_customer_id is not None:
         raise ValueError("cannot merge a customer tombstone")
@@ -486,6 +1028,46 @@ def merge_customers(
         counts = _customer_activity_counts(session, first, second)
     if survivor.merged_into_customer_id is not None:
         raise ValueError("cannot merge into a customer tombstone")
+
+    incoming_open_work = _open_work_fingerprint(session, loser.id)
+    needs_reopen = (
+        survivor.state in CLOSED_CUSTOMER_STATES
+        and incoming_open_work["has_open_work"]
+    )
+    reopen_authorization: NewCycleAuthorization | None = None
+    if needs_reopen:
+        relation = {
+            "customer_ids": pair,
+            "survivor_id": survivor.id,
+            "loser_id": loser.id,
+        }
+        if new_cycle is not None:
+            validate_new_cycle_authorization(
+                survivor, new_cycle, operation=operation
+            )
+            reopen_authorization = authorization_with_relation(
+                new_cycle, **relation
+            )
+        else:
+            reopen_authorization = idempotency.authorize_panel_merge_new_cycle(
+                session,
+                actor_id=actor_key,
+                actor=actor,
+                operation=operation,
+                request_id=request_id,
+                confirm_new_cycle=confirm_new_cycle,
+                base_args_digest=merge_base_digest,
+                survivor=survivor,
+                resolution={
+                    "survivor_id": survivor.id,
+                    "loser_id": loser.id,
+                },
+                incoming_open_work=incoming_open_work,
+                customer_ids=pair,
+                channel="panel",
+                reason="operator_confirmed_merge_new_cycle",
+                relation=relation,
+            )
 
     before = {"customer_ids": [first.id, second.id], "activity_counts": counts}
     scalar_conflicts = []
@@ -565,17 +1147,37 @@ def merge_customers(
     loser.merged_into_customer_id = survivor.id
     loser.archived_at = archived_at
     session.flush()
+    merge_after = {
+        "customer_ids": [first.id, second.id],
+        "survivor_id": survivor.id,
+        "loser_id": loser.id,
+        "moved": moved,
+        "scalar_conflicts": scalar_conflicts,
+        "memory_conflicts": memory_conflicts,
+        "merged_into_customer_id": survivor.id,
+        "archived_at": archived_at.isoformat(),
+    }
+    if request_id:
+        merge_after["request"] = idempotency.request_metadata(
+            actor_id=actor_key,
+            actor=actor,
+            operation=operation,
+            request_id=request_id,
+            args_digest=merge_success_digest,
+        )
     record_audit(
         session, actor=actor, action="customer.merged", entity="customer",
         entity_id=str(survivor.id),
         before=before,
-        after={"customer_ids": [first.id, second.id], "survivor_id": survivor.id,
-               "loser_id": loser.id, "moved": moved,
-               "scalar_conflicts": scalar_conflicts,
-               "memory_conflicts": memory_conflicts,
-               "merged_into_customer_id": survivor.id,
-               "archived_at": archived_at.isoformat()},
+        after=merge_after,
     )
+    if reopen_authorization is not None:
+        recalculate_customer_state(
+            session,
+            survivor,
+            actor=reopen_authorization.actor,
+            new_cycle=reopen_authorization,
+        )
     return survivor
 
 
@@ -939,6 +1541,10 @@ def search_customers(
 
 def archive_customer(session: Session, customer: Customer, *, actor: str) -> Customer:
     """Archive a customer record once, retaining its first archive timestamp."""
+    if customer.id is not None:
+        locked = lock_customer(session, customer.id)
+        if locked is not None:
+            customer = locked
     if customer.archived_at is None:
         customer.archived_at = datetime.now(timezone.utc)
         record_audit(
@@ -955,6 +1561,10 @@ def archive_customer(session: Session, customer: Customer, *, actor: str) -> Cus
 
 def unarchive_customer(session: Session, customer: Customer, *, actor: str) -> Customer:
     """Restore a customer record once; an active record is left unchanged."""
+    if customer.id is not None:
+        locked = lock_customer(session, customer.id)
+        if locked is not None:
+            customer = locked
     if customer.archived_at is not None:
         archived_at = customer.archived_at
         customer.archived_at = None

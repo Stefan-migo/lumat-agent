@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session, aliased
 
@@ -62,6 +62,71 @@ class StateBody(BaseModel):
 
 class MergeBody(BaseModel):
     other_id: int
+    confirm_new_cycle: bool = False
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("request_id")
+    @classmethod
+    def _request_id_not_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("request_id must not be empty")
+        return value
+
+
+def _state_value(state) -> str | None:
+    return state.value if hasattr(state, "value") else state
+
+
+def _archived_detail(operation: str) -> dict:
+    action = {
+        "panel.cases.create": "crear un caso nuevo",
+        "panel.appointments.create": "agendar una nueva visita",
+        "panel.customers.merge": "fusionar clientes",
+    }.get(operation, "iniciar trabajo nuevo")
+    return {
+        "code": "customer_archived",
+        "message": f"Este cliente está archivado. Desarchívalo explícitamente antes de {action}.",
+    }
+
+
+def _new_cycle_detail(operation: str, exc) -> dict:
+    state = _state_value(exc.state) or "cerrado"
+    action = {
+        "panel.cases.create": "crear un nuevo caso",
+        "panel.appointments.create": "agendar una nueva visita",
+        "panel.customers.merge": "completar la fusión",
+    }.get(operation, "realizar la operación")
+    if getattr(exc, "stale", False):
+        message = (
+            "La situación del cliente cambió desde que se mostró la confirmación. "
+            f"Para {action} se iniciará un nuevo ciclo de atención sobre su estado actual "
+            f"({state}). ¿Desea continuar?"
+        )
+    elif operation == "panel.customers.merge":
+        message = (
+            f"El cliente superviviente tiene su ciclo de atención {state} y recibirá "
+            f"trabajo abierto. Para {action} se iniciará un nuevo ciclo de atención. "
+            "¿Desea continuar?"
+        )
+    else:
+        message = (
+            f"Este cliente tiene su ciclo de atención {state}. Para {action} se iniciará "
+            "un nuevo ciclo de atención. ¿Desea continuar?"
+        )
+    detail = {"code": "new_cycle_confirmation_required", "message": message}
+    if state:
+        detail["customer_state"] = state
+    return detail
+
+
+def _request_id_reused_detail() -> dict:
+    return {
+        "code": "request_id_reused",
+        "message": (
+            "Ya se procesó una solicitud con este identificador pero con datos distintos. "
+            "Actualiza los datos e inténtalo nuevamente."
+        ),
+    }
 
 
 class NoteBody(BaseModel):
@@ -376,9 +441,56 @@ def client_merge(
 ) -> dict:
     first = _customer_or_404(session, customer_id)
     second = _customer_or_404(session, body.other_id)
+    operation = "panel.customers.merge"
     try:
+        replay = customers.find_merge_replay(
+            session,
+            first,
+            second,
+            actor=current.username,
+            actor_id=current.id,
+            operation=operation,
+            request_id=body.request_id,
+            confirm_new_cycle=body.confirm_new_cycle,
+        )
+        if replay is not None:
+            replay_survivor, replay_after = replay
+            result = {
+                "survivor": to_customer_dict(replay_survivor),
+                "moved": dict(replay_after.get("moved") or {}),
+            }
+            session.commit()
+            return result
         preview = customers.preview_customer_merge(session, first, second)
-        survivor = customers.merge_customers(session, first, second, actor=current.username)
+        survivor = customers.merge_customers(
+            session,
+            first,
+            second,
+            actor=current.username,
+            actor_id=current.id,
+            operation=operation,
+            request_id=body.request_id,
+            confirm_new_cycle=body.confirm_new_cycle,
+        )
+    except customers.CustomerArchivedError as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=_archived_detail(operation)) from exc
+    except customers.NewCycleConfirmationRequired as exc:
+        session.commit()
+        detail = _new_cycle_detail(operation, exc)
+        survivor_id = exc.customer_id
+        if survivor_id is not None:
+            detail["survivor_id"] = survivor_id
+            if survivor_id == customer_id:
+                detail["loser_id"] = body.other_id
+            elif survivor_id == body.other_id:
+                detail["loser_id"] = customer_id
+        raise HTTPException(status_code=409, detail=detail) from exc
+    except customers.RequestIdReusedError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=409, detail=_request_id_reused_detail()
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     session.commit()

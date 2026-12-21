@@ -4,7 +4,7 @@ from datetime import date, datetime, time
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -16,7 +16,7 @@ from app.panel.api.serializers import (
     to_appointment_dict,
 )
 from app.panel.deps import get_db
-from app.services import scheduling
+from app.services import customers, scheduling
 from app.services import technician_schedule
 
 router = APIRouter(tags=["panel-api-appointments"])
@@ -31,6 +31,71 @@ class AppointmentBody(BaseModel):
     local_time: time
     timezone: str
     duration_minutes: int = Field(gt=0)
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
+    confirm_new_cycle: bool = False
+
+    @field_validator("request_id")
+    @classmethod
+    def _request_id_not_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("request_id must not be empty")
+        return value
+
+
+def _state_value(state) -> str | None:
+    return state.value if hasattr(state, "value") else state
+
+
+def _archived_detail(operation: str) -> dict:
+    action = {
+        "panel.cases.create": "crear un caso nuevo",
+        "panel.appointments.create": "agendar una nueva visita",
+        "panel.customers.merge": "fusionar clientes",
+    }.get(operation, "iniciar trabajo nuevo")
+    return {
+        "code": "customer_archived",
+        "message": f"Este cliente está archivado. Desarchívalo explícitamente antes de {action}.",
+    }
+
+
+def _new_cycle_detail(operation: str, exc) -> dict:
+    state = _state_value(exc.state) or "cerrado"
+    action = {
+        "panel.cases.create": "crear un nuevo caso",
+        "panel.appointments.create": "agendar una nueva visita",
+        "panel.customers.merge": "completar la fusión",
+    }.get(operation, "realizar la operación")
+    if getattr(exc, "stale", False):
+        message = (
+            "La situación del cliente cambió desde que se mostró la confirmación. "
+            f"Para {action} se iniciará un nuevo ciclo de atención sobre su estado actual "
+            f"({state}). ¿Desea continuar?"
+        )
+    elif operation == "panel.customers.merge":
+        message = (
+            f"El cliente superviviente tiene su ciclo de atención {state} y recibirá "
+            f"trabajo abierto. Para {action} se iniciará un nuevo ciclo de atención. "
+            "¿Desea continuar?"
+        )
+    else:
+        message = (
+            f"Este cliente tiene su ciclo de atención {state}. Para {action} se iniciará "
+            "un nuevo ciclo de atención. ¿Desea continuar?"
+        )
+    detail = {"code": "new_cycle_confirmation_required", "message": message}
+    if state:
+        detail["customer_state"] = state
+    return detail
+
+
+def _request_id_reused_detail() -> dict:
+    return {
+        "code": "request_id_reused",
+        "message": (
+            "Ya se procesó una solicitud con este identificador pero con datos distintos. "
+            "Actualiza los datos e inténtalo nuevamente."
+        ),
+    }
 
 
 class CancelBody(BaseModel):
@@ -160,8 +225,37 @@ def put_technician_schedule(technician_id: int, body: TechnicianScheduleBody, se
 
 @router.post("/appointments")
 def create_appointment(body: AppointmentBody, session: Session = Depends(get_db), current: User = Depends(require_operator_json)) -> dict:
+    operation = "panel.appointments.create"
     try:
-        appointment = scheduling.book(session, service=body.service, customer_id=body.customer_id, case_id=body.case_id, technician_id=body.technician_id, local_date=body.local_date, local_time=body.local_time, timezone_name=body.timezone, duration_minutes=body.duration_minutes, actor=current.username)
+        appointment = scheduling.book(
+            session,
+            service=body.service,
+            customer_id=body.customer_id,
+            case_id=body.case_id,
+            technician_id=body.technician_id,
+            local_date=body.local_date,
+            local_time=body.local_time,
+            timezone_name=body.timezone,
+            duration_minutes=body.duration_minutes,
+            actor=current.username,
+            actor_id=current.id,
+            operation=operation,
+            request_id=body.request_id,
+            confirm_new_cycle=body.confirm_new_cycle,
+        )
+    except customers.CustomerArchivedError as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=_archived_detail(operation)) from exc
+    except customers.NewCycleConfirmationRequired as exc:
+        session.commit()
+        raise HTTPException(
+            status_code=409, detail=_new_cycle_detail(operation, exc)
+        ) from exc
+    except customers.RequestIdReusedError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=409, detail=_request_id_reused_detail()
+        ) from exc
     except scheduling.UnlinkedAppointment as exc:
         raise HTTPException(status_code=400, detail={"code": "unlinked_appointment", "message": str(exc)}) from exc
     except scheduling.AppointmentConflict as exc:

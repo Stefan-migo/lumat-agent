@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import or_, select
+from sqlalchemy import inspect as sa_inspect, or_, select
 from sqlalchemy.orm import Session
 
 from app.chat.state import ConversationState
@@ -118,28 +118,76 @@ def get_current_case(session: Session, case_id: int) -> Case | None:
     )
 
 
+def _capture_pending_column_values(session: Session, model, object_id) -> dict:
+    """Snapshot this session's unflushed column edits for one identity.
+
+    Only column attributes whose history already carries an added value are
+    captured. With `autoflush=False` this lets a locked refresh reload committed
+    state for every other attribute without dropping local caller intent.
+    """
+    if object_id is None:
+        return {}
+    existing = session.identity_map.get((model, (object_id,), None))
+    if existing is None:
+        existing = session.identity_map.get((model, (object_id,)))
+    if existing is None or not session.is_modified(
+        existing, include_collections=False
+    ):
+        return {}
+    state = sa_inspect(existing)
+    pending: dict = {}
+    for attribute in state.mapper.column_attrs:
+        history = state.attrs[attribute.key].history
+        if history.has_changes() and history.added:
+            pending[attribute.key] = history.added[-1]
+    return pending
+
+
+def _reapply_pending_column_values(instance, pending: dict) -> None:
+    for key, value in pending.items():
+        setattr(instance, key, value)
+
+
 def lock_customer(session: Session, customer_id: int) -> Customer | None:
-    """Lock one customer row and reload it. Global lock order: customer before case."""
-    return session.scalar(
+    """Lock one customer row and refresh it from current committed data.
+
+    Every locked row reflects committed state for all attributes except the ones
+    this same session explicitly edited before the lock: those pending local
+    values are caller intent, are re-applied after the refresh, and win any
+    conflict on the same attribute. The `FOR UPDATE` lock still serializes
+    against concurrent writers; global lock order stays Customer -> Case -> User.
+    """
+    pending = _capture_pending_column_values(session, Customer, customer_id)
+    customer = session.scalar(
         select(Customer)
         .where(Customer.id == customer_id)
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    if customer is not None:
+        _reapply_pending_column_values(customer, pending)
+    return customer
 
 
 def lock_case(session: Session, case_id: int) -> Case | None:
-    """Lock one case row and reload it so a write revalidates current committed data.
+    """Lock one case row and refresh it from current committed data.
 
-    `populate_existing` refreshes the Session identity map, so a concurrent committed
-    change is seen instead of the copy loaded when the approval was issued.
+    Every locked row reflects committed state for all attributes except the ones
+    this same session explicitly edited before the lock: those pending local
+    values are caller intent, are re-applied after the refresh, and win any
+    conflict on the same attribute. The `FOR UPDATE` lock still serializes
+    against concurrent writers, so a write revalidates current committed data.
     """
-    return session.scalar(
+    pending = _capture_pending_column_values(session, Case, case_id)
+    case = session.scalar(
         select(Case)
         .where(Case.id == case_id)
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    if case is not None:
+        _reapply_pending_column_values(case, pending)
+    return case
 
 
 def current_case_responsible(session: Session, responsible_id, *, actor=None):
@@ -318,33 +366,186 @@ def create_manual_case(
     *,
     summary: str | None = None,
     amount: int | None = None,
+    priority: str | None = None,
+    responsible_id: int | None = None,
+    status: str | None = None,
+    actor: str | None = None,
+    actor_id: str | int | None = None,
+    operation: str | None = None,
+    request_id: str | None = None,
+    confirm_new_cycle: bool = False,
+    new_cycle=None,
+    request_meta: dict | None = None,
 ) -> Case:
-    """Create an open case entered by an operator, without a conversation (T4/S4 lineage)."""
+    """Create an open case entered by an operator, without a conversation (T4/S4 lineage).
+
+    Centralizes the F2 domain contract: advisory request_id lock + success replay
+    before mutations, locked customer, archived block, explicit new-cycle
+    authorization/challenge for closed customers, one `case.created` audit and
+    atomic recalculation of the resulting state.
+    """
+    from app.services import customers, idempotency
+
     amount = validate_case_amount(amount)
+    if priority is not None:
+        validate_case_priority(priority)
+    if status is not None:
+        validate_case_status(status)
+    if request_meta:
+        request_id = request_id or request_meta.get("request_id")
+        if actor_id is None:
+            actor_id = request_meta.get("actor_id")
+        if actor is None:
+            actor = request_meta.get("actor") or request_meta.get("actor_username")
+        if operation is None:
+            operation = request_meta.get("operation")
+    operation = operation or "cases.create"
+    effective_actor = actor or (
+        new_cycle.actor if new_cycle is not None else "system"
+    )
+    actor_key = actor_id if actor_id is not None else effective_actor
+    base_args = {
+        "customer_id": customer_id,
+        "service": service,
+        "summary": summary,
+        "amount": amount,
+        "priority": priority,
+        "responsible_id": responsible_id,
+        "status": status,
+    }
+    success_digest = idempotency.success_args_digest({
+        **base_args, "confirm_new_cycle": confirm_new_cycle,
+    })
+    challenge_digest = idempotency.challenge_args_digest(base_args)
+    if request_id:
+        idempotency.acquire_panel_operation_lock(
+            session,
+            actor_id=actor_key,
+            operation=operation,
+            request_id=request_id,
+        )
+        replay = idempotency.find_success_audit(
+            session,
+            actor_id=actor_key,
+            operation=operation,
+            request_id=request_id,
+            args_digest=success_digest,
+            success_actions=("case.created",),
+        )
+        if replay is not None:
+            replay_case_id = (replay.after or {}).get("case_id")
+            if replay_case_id is None and replay.entity_id is not None:
+                replay_case_id = int(replay.entity_id)
+            existing = session.get(Case, int(replay_case_id))
+            if existing is not None:
+                return existing
+            raise CaseValidationError("replayed case not found")
+        idempotency.assert_challenge_args_compatible(
+            session,
+            actor_id=actor_key,
+            operation=operation,
+            request_id=request_id,
+            base_args_digest=challenge_digest,
+        )
+
+    if responsible_id is not None:
+        responsible_id = validate_case_responsible(
+            session, responsible_id, actor=effective_actor
+        )
+    customer = customers.lock_customer(session, customer_id)
+    if customer is None:
+        raise CaseValidationError("customer not found")
+    authorization = None
+    if new_cycle is not None:
+        authorization = customers.authorize_closed_customer_work(
+            customer, operation=operation, authorization=new_cycle
+        )
+    elif customer.archived_at is not None:
+        raise customers.CustomerArchivedError(
+            customer_id=customer.id,
+            state=customer.state,
+            operation=operation,
+            archived_at=customer.archived_at,
+        )
+    elif customer.state in customers.CLOSED_CUSTOMER_STATES:
+        authorization = idempotency.authorize_panel_new_cycle(
+            session,
+            actor_id=actor_key,
+            actor=effective_actor,
+            operation=operation,
+            request_id=request_id,
+            confirm_new_cycle=confirm_new_cycle,
+            base_args_digest=challenge_digest,
+            customer=customer,
+        )
+
     case = Case(
         conversation_id=None,
         customer_id=customer_id,
         service=service,
         summary=summary,
         amount=amount,
+        priority=priority,
+        status=status,
+        responsible_id=responsible_id,
         origin_case_id=_latest_case_origin(session, customer_id),
     )
     session.add(case)
     session.flush()
-    customer = session.get(Customer, customer_id)
-    if customer is not None:
-        from app.services.customers import recalculate_customer_state
-        # Recalculation needs the persisted customer record, not the event recipient
-        # returned by session.get (which may be a lightweight phone-only proxy).
-        persisted_customer = session.scalar(select(Customer).where(Customer.id == customer_id))
-        if persisted_customer is not None:
-            recalculate_customer_state(session, persisted_customer, confirmed_new_cycle=True)
+    if authorization is not None:
+        authorization = customers.authorization_with_relation(
+            authorization, case_id=case.id
+        )
+    customers.recalculate_customer_state(
+        session,
+        customer,
+        actor=authorization.actor if authorization is not None else effective_actor,
+        new_cycle=authorization,
+    )
+    audit_after = {
+        "customer_id": customer_id,
+        "service": case.service,
+        "summary": case.summary,
+        "status": case.status,
+        "priority": case.priority,
+        "amount": float(case.amount) if case.amount is not None else None,
+        "responsible_id": case.responsible_id,
+    }
+    if authorization is not None:
+        audit_after.update({
+            "channel": authorization.channel,
+            "reason": authorization.reason,
+            "operation": authorization.operation,
+            "approved_customer_id": authorization.approved_customer_id,
+        })
+    if request_id:
+        audit_after["request"] = idempotency.request_metadata(
+            actor_id=actor_key,
+            actor=effective_actor,
+            operation=operation,
+            request_id=request_id,
+            args_digest=success_digest,
+        )
+    record_audit(
+        session,
+        actor=effective_actor,
+        action="case.created",
+        entity="case",
+        entity_id=str(case.id),
+        after=audit_after,
+    )
+    # H4 event-recipient contract: the recipient comes from the `session.get` customer
+    # lookup, so a lookup that carries no phone omits it instead of inventing one.
+    recipient_customer = session.get(Customer, customer_id)
     publish_event(
         session, event_type="case.created", entity_type="case", entity_id=case.id,
         payload={
             "customer_id": customer_id,
             "conversation_id": None,
-            **({"recipient": customer.phone_e164} if customer and customer.phone_e164 else {}),
+            **(
+                {"recipient": recipient_customer.phone_e164}
+                if recipient_customer and recipient_customer.phone_e164 else {}
+            ),
         },
         dedupe_key=f"case:{case.id}:created",
     )
@@ -401,8 +602,32 @@ def create_handoff_case(
     summary_text: str | None,
     reason: str,
 ) -> Case:
-    """Escalate the conversation's case with the deriva bundle (HH-2)."""
+    """Escalate the conversation's case with the deriva bundle (HH-2).
+
+    Locks Customer -> Case; reuses the conversation's existing case (no
+    duplicate cases). A transfer that only updates an already-open case does
+    not start a new cycle. When handoff creates or reopens work for a closed
+    customer, the resulting open case reopens the customer atomically under the
+    explicit auto_handoff authorization and one state-derived audit.
+    """
+    from app.services import customers
+
+    customer = customers.lock_customer(session, state.customer_id)
+    was_closed = bool(
+        customer is not None and customer.state in customers.CLOSED_CUSTOMER_STATES
+    )
+    existing = session.scalar(
+        select(Case)
+        .where(Case.conversation_id == state.conversation_id)
+        .order_by(Case.id.desc())
+        .limit(1)
+    )
+    created = existing is None
     case = get_or_create_case(session, state.conversation_id, state.customer_id)
+    locked_case = lock_case(session, case.id)
+    if locked_case is not None:
+        case = locked_case
+    opened_work = created or not case_is_open(case)
     case.summary = summary_text
     conversation = session.get(Conversation, state.conversation_id)
     if conversation is not None:
@@ -417,14 +642,37 @@ def create_handoff_case(
         session, state, summary_text=summary_text, reason=reason
     )
     session.flush()
-    customer = session.get(Customer, case.customer_id)
+    if was_closed and opened_work and customer is not None:
+        authorization = customers.NewCycleAuthorization(
+            expected_state=customer.state,
+            actor="rule",
+            channel="auto_handoff",
+            reason="handoff_case",
+            operation="chat.handoff",
+            approved_customer_id=customer.id,
+        )
+        authorization = customers.authorization_with_relation(
+            authorization, case_id=case.id
+        )
+        customers.recalculate_customer_state(
+            session,
+            customer,
+            actor=authorization.actor,
+            new_cycle=authorization,
+        )
+    event_customer = customer if customer is not None else session.get(
+        Customer, case.customer_id
+    )
     publish_event(
         session, event_type="case.updated", entity_type="case", entity_id=case.id,
         payload={
             "customer_id": case.customer_id,
             "conversation_id": case.conversation_id,
             "status": case.status,
-            **({"recipient": customer.phone_e164} if customer and customer.phone_e164 else {}),
+            **(
+                {"recipient": event_customer.phone_e164}
+                if event_customer and event_customer.phone_e164 else {}
+            ),
         },
         dedupe_key=f"case:{case.id}:handoff",
     )
@@ -470,7 +718,18 @@ def list_cases_for_customer(session: Session, customer_id: int, limit: int) -> l
 
 
 def start_case_evaluation(session: Session, case: Case, *, actor: str) -> Case:
-    """Record the explicit, audited start of evaluation for an open case."""
+    """Record the explicit, audited start of evaluation for an open case.
+
+    Locks Customer -> Case and revalidates the open status under the lock: the
+    evaluation recalculation writes the customer row, and a concurrent close must
+    not let a stale open read record evaluation on an already-closed case.
+    """
+    from app.services import customers
+
+    customer = customers.lock_customer(session, case.customer_id)
+    locked_case = lock_case(session, case.id)
+    if locked_case is not None:
+        case = locked_case
     if not case_is_open(case):
         raise CaseValidationError("only open cases can start evaluation")
     actor = validate_actor_identifier(actor)
@@ -484,10 +743,8 @@ def start_case_evaluation(session: Session, case: Case, *, actor: str) -> Case:
         entity_id=str(case.id), after={"evaluation_started_at": now.isoformat(),
                                       "evaluation_started_by": actor},
     )
-    customer = session.get(Customer, case.customer_id)
     if customer is not None:
-        from app.services.customers import recalculate_customer_state
-        recalculate_customer_state(session, customer, actor=actor)
+        customers.recalculate_customer_state(session, customer, actor=actor)
     return case
 
 
@@ -525,6 +782,15 @@ def update_case(
     responsible_id: int | None | object = _UNSET,
     amount: float | None | object = _UNSET,
     actor: str = "system",
+    new_cycle=None,
+    operation: str | None = None,
+    actor_id: str | int | None = None,
+    request_id: str | None = None,
+    confirm_new_cycle: bool = False,
+    request_meta: dict | None = None,
+    request_args: dict | None = None,
+    priority: str | None | object = _UNSET,
+    _already_locked: bool = False,
 ) -> Case:
     """AP-5: change case state, responsible user, and/or service amount; audited.
 
@@ -532,7 +798,154 @@ def update_case(
     CLEARS the assignment (the sentinel default means "keep"). Every change
     writes an audit snapshot (SH-5). For `amount`, omission keeps the current
     value and explicit `null` clears it. The caller commits.
+
+    Any transition involving a canonical closing status locks Customer -> Case,
+    recalculates the customer, and rejects a silent closed-case reopen unless an
+    explicit `new_cycle` authorization (or a bound panel confirmation challenge)
+    is supplied. Updates that do not reopen a closing case never ask for a new
+    cycle confirmation.
     """
+    from app.services import customers, idempotency
+
+    if request_meta:
+        request_id = request_id or request_meta.get("request_id")
+        if actor_id is None:
+            actor_id = request_meta.get("actor_id")
+        if actor is None or actor == "system":
+            actor = (
+                request_meta.get("actor")
+                or request_meta.get("actor_username")
+                or actor
+            )
+        if operation is None:
+            operation = request_meta.get("operation")
+    operation = operation or "cases.update"
+    effective_actor = actor or (
+        new_cycle.actor if new_cycle is not None else "system"
+    )
+    actor_key = actor_id if actor_id is not None else effective_actor
+    base_args = {
+        "customer_id": case.customer_id,
+        "case_id": case.id,
+        "status": status,
+        "responsible_id": (
+            "unchanged" if responsible_id is _UNSET else responsible_id
+        ),
+        "amount": "unchanged" if amount is _UNSET else amount,
+        "priority": "unchanged" if priority is _UNSET else priority,
+        **(request_args or {}),
+    }
+    success_digest = idempotency.success_args_digest({
+        **base_args, "confirm_new_cycle": confirm_new_cycle,
+    })
+    challenge_digest = idempotency.challenge_args_digest(base_args)
+    if request_id:
+        idempotency.acquire_panel_operation_lock(
+            session,
+            actor_id=actor_key,
+            operation=operation,
+            request_id=request_id,
+        )
+        replay = idempotency.find_success_audit(
+            session,
+            actor_id=actor_key,
+            operation=operation,
+            request_id=request_id,
+            args_digest=success_digest,
+            success_actions=("case.updated",),
+        )
+        if replay is not None:
+            replay_case_id = (replay.after or {}).get("case_id")
+            if replay_case_id is None and replay.entity_id is not None:
+                replay_case_id = int(replay.entity_id)
+            existing = (
+                session.get(Case, int(replay_case_id))
+                if replay_case_id is not None
+                else None
+            )
+            if existing is None:
+                raise CaseValidationError("replayed case not found")
+            return existing
+        idempotency.assert_challenge_args_compatible(
+            session,
+            actor_id=actor_key,
+            operation=operation,
+            request_id=request_id,
+            base_args_digest=challenge_digest,
+        )
+
+    peeked_status = case.status
+    target_status = status if status is not None else peeked_status
+    needs_lock = (
+        status is not None
+        or peeked_status in CLOSING_CASE_STATUSES
+        or target_status in CLOSING_CASE_STATUSES
+    )
+    preliminary_reopening = (
+        status is not None
+        and peeked_status in CLOSING_CASE_STATUSES
+        and target_status not in CLOSING_CASE_STATUSES
+    )
+    preliminary_recalc = (
+        target_status in CLOSING_CASE_STATUSES
+        or peeked_status in CLOSING_CASE_STATUSES
+    )
+    customer = None
+    if needs_lock:
+        if _already_locked and not (preliminary_reopening or preliminary_recalc):
+            locked_case = case
+        elif _already_locked:
+            customer = customers.lock_customer(session, case.customer_id)
+            locked_case = lock_case(session, case.id)
+        else:
+            customer = customers.lock_customer(session, case.customer_id)
+            locked_case = lock_case(session, case.id)
+        if locked_case is not None:
+            case = locked_case
+
+    old_status = case.status
+    target_status = status if status is not None else case.status
+    reopening_case = (
+        status is not None
+        and old_status in CLOSING_CASE_STATUSES
+        and target_status not in CLOSING_CASE_STATUSES
+    )
+    recalc_needed = (
+        target_status in CLOSING_CASE_STATUSES
+        or old_status in CLOSING_CASE_STATUSES
+    )
+    authorization = None
+    if reopening_case:
+        if customer is None:
+            customer = session.get(Customer, case.customer_id)
+        if customer is not None:
+            if customer.archived_at is not None:
+                raise customers.CustomerArchivedError(
+                    customer_id=customer.id,
+                    state=customer.state,
+                    operation=operation,
+                    archived_at=customer.archived_at,
+                )
+            if new_cycle is not None:
+                authorization = customers.validate_new_cycle_authorization(
+                    customer, new_cycle, operation=operation
+                )
+            elif customer.state in customers.CLOSED_CUSTOMER_STATES:
+                authorization = idempotency.authorize_panel_new_cycle(
+                    session,
+                    actor_id=actor_key,
+                    actor=effective_actor,
+                    operation=operation,
+                    request_id=request_id,
+                    confirm_new_cycle=confirm_new_cycle,
+                    base_args_digest=challenge_digest,
+                    customer=customer,
+                    context={
+                        "case_id": case.id,
+                        "case_status": old_status,
+                    },
+                )
+
     before = {
         "status": case.status,
         "responsible_id": case.responsible_id,
@@ -544,34 +957,70 @@ def update_case(
         case.responsible_id = responsible_id
     if amount is not _UNSET:
         case.amount = amount
+    session.flush()
+    audit_after = {
+        "status": case.status,
+        "responsible_id": case.responsible_id,
+        "amount": float(case.amount) if case.amount is not None else None,
+    }
+    if authorization is not None:
+        audit_after.update({
+            "channel": authorization.channel,
+            "reason": authorization.reason,
+            "operation": authorization.operation,
+            "approved_customer_id": authorization.approved_customer_id,
+            "reopen": True,
+        })
+    if request_id:
+        audit_after["request"] = idempotency.request_metadata(
+            actor_id=actor_key,
+            actor=effective_actor,
+            operation=operation,
+            request_id=request_id,
+            args_digest=success_digest,
+        )
     record_audit(
         session,
-        actor=actor,
+        actor=effective_actor,
         action="case.updated",
         entity="case",
         entity_id=str(case.id),
         before=before,
-        after={
-            "status": case.status,
-            "responsible_id": case.responsible_id,
-            "amount": float(case.amount) if case.amount is not None else None,
-        },
+        after=audit_after,
     )
-    session.flush()
-    customer = session.get(Customer, case.customer_id)
-    if case.status == "cerrado" or case.status == "closed":
-        customer = session.get(Customer, case.customer_id)
-        if customer is not None:
-            from app.services.customers import recalculate_customer_state
-            recalculate_customer_state(session, customer)
+    event_customer = customer or session.get(Customer, case.customer_id)
+    if recalc_needed and customer is not None:
+        effective_auth = authorization if reopening_case else None
+        if effective_auth is not None:
+            effective_auth = customers.authorization_with_relation(
+                effective_auth, case_id=case.id
+            )
+        customers.recalculate_customer_state(
+            session,
+            customer,
+            actor=(
+                effective_auth.actor
+                if effective_auth is not None
+                else effective_actor
+            ),
+            new_cycle=effective_auth,
+        )
     publish_event(
         session, event_type="case.updated", entity_type="case", entity_id=case.id,
         payload={
             "status": case.status,
             "responsible_id": case.responsible_id,
             "amount": float(case.amount) if case.amount is not None else None,
-            **({"recipient": customer.phone_e164} if customer and customer.phone_e164 else {}),
+            **(
+                {"recipient": event_customer.phone_e164}
+                if event_customer and event_customer.phone_e164 else {}
+            ),
         },
         dedupe_key=f"case:{case.id}:updated:{case.status}:{case.responsible_id}:{case.amount}",
     )
+    # The priority writer runs inside the same idempotent gate: a matching
+    # request_id replay returned above before touching the priority or its audit,
+    # so a retried priority-bearing update cannot overwrite a newer priority.
+    if priority is not _UNSET:
+        set_case_priority(session, case, priority, actor=effective_actor)
     return case

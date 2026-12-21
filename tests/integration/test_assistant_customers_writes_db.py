@@ -194,12 +194,24 @@ def test_customer_execution_context_providers_capture_snapshots_deterministicall
                     "first": first_snapshot,
                     "second": second_snapshot,
                     "resolution": {"survivor_id": first_id, "loser_id": second_id},
+                    "survivor": {
+                        "id": first_id,
+                        "archived": False,
+                        "state": "nuevo",
+                    },
+                    "incoming_open_work": {
+                        "open_cases": [],
+                        "booked_visits": [],
+                        "has_open_work": False,
+                    },
                 },
                 {
                     "entity": "customer",
                     "operation": "merge",
                     "survivor_id": first_id,
                     "loser_id": second_id,
+                    "new_cycle": False,
+                    "new_cycle_message": None,
                 },
             ),
         ]

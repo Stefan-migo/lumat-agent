@@ -30,6 +30,7 @@ from app.models import (
     MessageType,
     User,
 )
+from app.services import customers as customers_service
 from app.services import scheduling
 from app.services import technician_schedule
 from app.services.settings import (
@@ -557,15 +558,34 @@ def booking(state: ConversationState) -> dict:
             return {"next_step": "end", "replies": [render_reply(texts, "booking_unclear")]}
 
         selected_slot = slots[selected]
+        # Only a confirmed visit reaches here; lock/read the customer now so the
+        # automatic new-cycle authorization is derived from the locked state and
+        # never written for an availability query or a failed booking.
+        customer = customers_service.lock_customer(session, state.customer_id)
         case = session.scalar(
             select(Case).where(
                 Case.conversation_id == state.conversation_id,
                 Case.customer_id == state.customer_id,
             ).order_by(Case.id.desc()).limit(1)
         )
-        if case is None or conversation is None or conversation.customer_id != state.customer_id:
+        if (
+            customer is None
+            or case is None
+            or conversation is None
+            or conversation.customer_id != state.customer_id
+        ):
             _persist_offer(session, state, None)
             return {"next_step": "handoff", "escalate": True, "escalate_reason": "booking_missing_case"}
+        new_cycle = None
+        if customer.state in customers_service.CLOSED_CUSTOMER_STATES:
+            new_cycle = customers_service.NewCycleAuthorization(
+                expected_state=customer.state,
+                actor="assistant",
+                channel="auto_chat_booking",
+                reason="chat_confirmed_new_visit",
+                operation="chat.booking",
+                approved_customer_id=customer.id,
+            )
         duration = get_service_duration(session, case.service, default=DEFAULT_DURATION_MINUTES)
         timezone_name = get_hours_timezone(session)
         local_date = date.fromisoformat(selected_slot["date"])
@@ -576,6 +596,7 @@ def booking(state: ConversationState) -> dict:
                 technician_id=int(selected_slot["technician_id"]), local_date=local_date,
                 local_time=local_time, timezone_name=timezone_name,
                 duration_minutes=duration, actor="assistant",
+                operation="chat.booking", new_cycle=new_cycle,
             )
         except (scheduling.Unavailable, scheduling.AppointmentConflict):
             _persist_offer(session, state, None)
