@@ -24,6 +24,7 @@ from sqlalchemy import func, inspect as sa_inspect, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models import (
+    AuditLog,
     Case,
     Conversation,
     Customer,
@@ -809,6 +810,139 @@ def _open_work_fingerprint(session: Session, customer_id: int) -> dict:
     }
 
 
+def _merge_request_identity(
+    *,
+    actor: str,
+    actor_id: str | int | None,
+    operation: str,
+    request_id: str | None,
+    request_meta: dict | None,
+) -> tuple[str | None, str | int, str]:
+    if request_meta:
+        request_id = request_id or request_meta.get("request_id")
+        if actor_id is None:
+            actor_id = request_meta.get("actor_id")
+        if request_meta.get("operation"):
+            operation = request_meta["operation"]
+    return request_id, actor_id if actor_id is not None else actor, operation
+
+
+def _merge_operation_digests(
+    first_id: int,
+    second_id: int,
+    *,
+    expected_survivor_id: int | None,
+    confirm_new_cycle: bool,
+    new_cycle: NewCycleAuthorization | None,
+) -> tuple[list[int], str, str]:
+    from app.services import idempotency
+
+    pair = sorted((first_id, second_id))
+    base_digest = idempotency.challenge_args_digest({
+        "customer_ids": pair,
+        "expected_survivor_id": expected_survivor_id,
+    })
+    success_digest = idempotency.success_args_digest({
+        "customer_ids": pair,
+        "expected_survivor_id": expected_survivor_id,
+        "confirm_new_cycle": confirm_new_cycle,
+        "new_cycle": new_cycle_authorization_identity(new_cycle),
+    })
+    return pair, base_digest, success_digest
+
+
+def find_merge_replay(
+    session: Session,
+    first: Customer,
+    second: Customer,
+    *,
+    actor: str,
+    expected_survivor_id: int | None = None,
+    new_cycle: NewCycleAuthorization | None = None,
+    confirm_new_cycle: bool = False,
+    request_id: str | None = None,
+    actor_id: str | int | None = None,
+    operation: str = "customers.merge",
+    request_meta: dict | None = None,
+) -> tuple[Customer, dict] | None:
+    """Return the committed survivor and success audit for a merge replay.
+
+    Acquires the same transaction-scoped advisory lock as `merge_customers` before
+    looking up the audit, so a simultaneous retry waits for the first commit and
+    then replays. Incompatible argument reuse raises `RequestIdReusedError` from
+    `find_success_audit`. Callers run this before any tombstone/preview rejection.
+    """
+    request_id, actor_key, operation = _merge_request_identity(
+        actor=actor,
+        actor_id=actor_id,
+        operation=operation,
+        request_id=request_id,
+        request_meta=request_meta,
+    )
+    if not request_id:
+        return None
+    pair, base_digest, success_digest = _merge_operation_digests(
+        first.id,
+        second.id,
+        expected_survivor_id=expected_survivor_id,
+        confirm_new_cycle=confirm_new_cycle,
+        new_cycle=new_cycle,
+    )
+    from app.services import idempotency
+
+    idempotency.acquire_panel_operation_lock(
+        session, actor_id=actor_key, operation=operation, request_id=request_id
+    )
+    replay = idempotency.find_success_audit(
+        session,
+        actor_id=actor_key,
+        operation=operation,
+        request_id=request_id,
+        args_digest=success_digest,
+        success_actions=("customer.merged",),
+    )
+    if replay is None:
+        # A challenge already issued for this request_id binds it to one merge
+        # resolution/argument set even before a success audit exists.
+        challenge_rows = session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == idempotency.CONFIRMATION_CHALLENGE_ACTION,
+                AuditLog.after["challenge"]["scope"].as_string() == "merge",
+                AuditLog.after["challenge"]["actor_id"].as_string()
+                == str(actor_key),
+                AuditLog.after["challenge"]["operation"].as_string() == operation,
+                AuditLog.after["challenge"]["request_id"].as_string() == request_id,
+            )
+        ).all()
+        for entry in challenge_rows:
+            challenge = (entry.after or {}).get("challenge") or {}
+            if challenge.get("base_args_digest") != base_digest:
+                raise RequestIdReusedError(
+                    actor_id=actor_key,
+                    operation=operation,
+                    request_id=request_id,
+                )
+        return None
+    after = dict(replay.after or {})
+    survivor_id = after.get("survivor_id")
+    if survivor_id is None and replay.entity_id is not None:
+        survivor_id = replay.entity_id
+    try:
+        survivor_id = int(survivor_id)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("merge replay is missing its survivor") from exc
+    if survivor_id not in pair:
+        raise ValueError("merge replay survivor does not belong to the merged pair")
+    survivor_row = session.scalar(
+        select(Customer)
+        .where(Customer.id == survivor_id)
+        .execution_options(populate_existing=True)
+    )
+    if survivor_row is None:
+        raise ValueError("customer not found")
+    return survivor_row, after
+
+
 def merge_customers(
     session: Session,
     first: Customer,
@@ -833,47 +967,37 @@ def merge_customers(
     """
     if first.id == second.id:
         raise ValueError("cannot merge a customer into itself")
-    if request_meta:
-        request_id = request_id or request_meta.get("request_id")
-        if actor_id is None:
-            actor_id = request_meta.get("actor_id")
-        if request_meta.get("operation"):
-            operation = request_meta["operation"]
-    actor_key = actor_id if actor_id is not None else actor
-
-    from app.services import idempotency
-
-    pair = sorted((first.id, second.id))
-    merge_base_digest = idempotency.challenge_args_digest({
-        "customer_ids": pair,
-        "expected_survivor_id": expected_survivor_id,
-    })
-    merge_success_digest = idempotency.success_args_digest({
-        "customer_ids": pair,
-        "expected_survivor_id": expected_survivor_id,
-        "confirm_new_cycle": confirm_new_cycle,
-        "new_cycle": new_cycle_authorization_identity(new_cycle),
-    })
+    request_id, actor_key, operation = _merge_request_identity(
+        actor=actor,
+        actor_id=actor_id,
+        operation=operation,
+        request_id=request_id,
+        request_meta=request_meta,
+    )
+    pair, merge_base_digest, merge_success_digest = _merge_operation_digests(
+        first.id,
+        second.id,
+        expected_survivor_id=expected_survivor_id,
+        confirm_new_cycle=confirm_new_cycle,
+        new_cycle=new_cycle,
+    )
     if request_id:
-        idempotency.acquire_panel_operation_lock(
-            session, actor_id=actor_key, operation=operation, request_id=request_id
-        )
-        replay = idempotency.find_success_audit(
+        replay = find_merge_replay(
             session,
+            first,
+            second,
+            actor=actor,
+            expected_survivor_id=expected_survivor_id,
+            new_cycle=new_cycle,
+            confirm_new_cycle=confirm_new_cycle,
+            request_id=request_id,
             actor_id=actor_key,
             operation=operation,
-            request_id=request_id,
-            args_digest=merge_success_digest,
-            success_actions=("customer.merged",),
         )
         if replay is not None:
-            replay_survivor_id = (replay.after or {}).get("survivor_id")
-            if replay_survivor_id is None and replay.entity_id is not None:
-                replay_survivor_id = int(replay.entity_id)
-            survivor_row = session.get(Customer, int(replay_survivor_id))
-            if survivor_row is None:
-                raise ValueError("customer not found")
-            return survivor_row
+            return replay[0]
+
+    from app.services import idempotency
 
     pending = {
         customer_id: _capture_pending_column_values(session, Customer, customer_id)

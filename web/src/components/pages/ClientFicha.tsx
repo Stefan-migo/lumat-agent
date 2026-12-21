@@ -120,6 +120,8 @@ type FichaCase = ClientFichaResponse["history"]["cases"][number];
 type CaseEditBody = { status: string; responsible_id: number | null; amount?: number | null };
 type CaseEditRequest = { caseId: number; payloadKey: string; requestId: string };
 type CaseReopenConfirmation = { caseId: number; requestId: string; body: CaseEditBody; message?: string; customerState?: string };
+type MergeConfirmation = { currentId: number; otherId: number; requestId: string; message?: string; customerState?: string };
+type MergeRequest = { currentId: number; otherId: number; requestId: string };
 
 function stateMessage(state: FichaState) {
   if (state === "loading") return <StateMessage tone="info" role="status" spinner title="Cargando ficha" />;
@@ -306,9 +308,10 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [mergePreview, setMergePreview] = useState<ClientMergePreview | null>(null);
   const [mergeFeedback, setMergeFeedback] = useState<Feedback | null>(null);
   const [mergeLoading, setMergeLoading] = useState(false);
-  const [mergeConfirmation, setMergeConfirmation] = useState<{ currentId: number; otherId: number; message?: string; customerState?: string } | null>(null);
+  const [mergeConfirmation, setMergeConfirmation] = useState<MergeConfirmation | null>(null);
   const [mergeConfirmationFeedback, setMergeConfirmationFeedback] = useState<{ title: string; detail?: string } | null>(null);
   const mergeBusyRef = useRef(false);
+  const mergeRequestRef = useRef<MergeRequest | null>(null);
   const [mergedCustomerId, setMergedCustomerId] = useState<number | null>(null);
   const fichaCustomerId = mergedCustomerId ?? customerId;
   // S6 (F3) — the case card edits one field at a time, in position: the responsible is the
@@ -478,6 +481,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   };
   const openMerge = async () => {
     if (fichaCustomerId === undefined) return;
+    mergeRequestRef.current = null;
     setMergeConfirmation(null);
     setMergeConfirmationFeedback(null);
     setMergeOpen(true);
@@ -488,6 +492,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     catch (error) { setMergeFeedback({ tone: "danger", title: error instanceof ApiError ? error.detail : "No pudimos cargar los clientes" }); }
   };
   const selectMergeClient = async (otherId: string) => {
+    mergeRequestRef.current = null;
     setMergeOtherId(otherId);
     setMergePreview(null);
     setMergeFeedback(null);
@@ -509,11 +514,20 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
       setMergeFeedback({ tone: "danger", title: error instanceof ApiError ? (info?.message ?? error.detail) : "No pudimos cargar la vista previa" });
     }
   };
-  const submitMerge = async (currentId: number, otherId: number, confirmNewCycle: boolean, operation: "initial" | "confirm") => {
+  const mergeAttemptRequestId = (currentId: number, otherId: number): string => {
+    const pending = mergeRequestRef.current;
+    const value = pending && pending.currentId === currentId && pending.otherId === otherId
+      ? pending.requestId
+      : requestId();
+    mergeRequestRef.current = { currentId, otherId, requestId: value };
+    return value;
+  };
+  const submitMerge = async (currentId: number, otherId: number, confirmNewCycle: boolean, operation: "initial" | "confirm", requestIdValue: string) => {
     try {
-      const { survivor } = confirmNewCycle
-        ? await mergeClient(currentId, otherId, { confirm_new_cycle: true })
-        : await mergeClient(currentId, otherId);
+      const { survivor } = await mergeClient(currentId, otherId, confirmNewCycle
+        ? { confirm_new_cycle: true, request_id: requestIdValue }
+        : { request_id: requestIdValue });
+      mergeRequestRef.current = null;
       setMergeConfirmation(null);
       setMergeConfirmationFeedback(null);
       setMergeFeedback(null);
@@ -524,6 +538,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
       const code = info?.code ?? "";
       if (info?.status === 409 && code === "new_cycle_confirmation_required") {
         if (info.survivorId !== undefined && mergePreview?.survivor_id !== info.survivorId) {
+          mergeRequestRef.current = null;
           setMergeConfirmation(null);
           setMergeConfirmationFeedback(null);
           setMergeFeedback({ tone: "danger", title: "La resolución de la fusión cambió", detail: info.message ?? "Revisa la vista previa actualizada y confirma nuevamente." });
@@ -534,7 +549,9 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
           }
           return;
         }
-        setMergeConfirmation({ currentId, otherId, message: info.message, customerState: info.customerState });
+        setMergeConfirmation((pending) => pending && pending.currentId === currentId && pending.otherId === otherId
+          ? { ...pending, requestId: pending.requestId || requestIdValue, message: info.message ?? pending.message, customerState: info.customerState ?? pending.customerState }
+          : { currentId, otherId, requestId: requestIdValue, message: info.message, customerState: info.customerState });
         if (operation === "confirm") {
           setMergeConfirmationFeedback({ title: "No se pudo completar la fusión", detail: info.message ?? "Vuelve a intentarlo." });
         } else {
@@ -549,6 +566,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
         return;
       }
       if (info?.status === 409 && code === "request_id_reused") {
+        mergeRequestRef.current = null;
         setMergeConfirmation(null);
         setMergeConfirmationFeedback(null);
         setMergeFeedback({ tone: "danger", title: "La solicitud ya fue usada con otros datos", detail: info.message ?? "Actualiza la selección e inténtalo nuevamente." });
@@ -563,10 +581,12 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   };
   const confirmMerge = async () => {
     if (!mergePreview || fichaCustomerId === undefined || mergeBusyRef.current) return;
+    const otherId = Number(mergeOtherId);
+    const requestIdValue = mergeAttemptRequestId(fichaCustomerId, otherId);
     mergeBusyRef.current = true;
     setMergeLoading(true);
     setMergeFeedback(null);
-    try { await submitMerge(fichaCustomerId, Number(mergeOtherId), false, "initial"); }
+    try { await submitMerge(fichaCustomerId, otherId, false, "initial", requestIdValue); }
     finally { mergeBusyRef.current = false; setMergeLoading(false); }
   };
   const confirmNewCycleMerge = async () => {
@@ -575,7 +595,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     mergeBusyRef.current = true;
     setMergeLoading(true);
     setMergeConfirmationFeedback(null);
-    try { await submitMerge(pending.currentId, pending.otherId, true, "confirm"); }
+    try { await submitMerge(pending.currentId, pending.otherId, true, "confirm", pending.requestId); }
     finally { mergeBusyRef.current = false; setMergeLoading(false); }
   };
   const cancelNewCycleMerge = () => {
@@ -585,6 +605,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   };
   const closeMergeDialog = () => {
     if (mergeBusyRef.current) return;
+    mergeRequestRef.current = null;
     setMergeConfirmation(null);
     setMergeConfirmationFeedback(null);
     setMergeOpen(false);

@@ -1178,7 +1178,7 @@ describe("ClientFicha merge dialog", () => {
     await user.click(within(dialog).getByRole("button", { name: "Confirmar fusión" }));
 
     expect(previewClientMerge).toHaveBeenCalledWith(7, 8);
-    expect(mergeClient).toHaveBeenCalledWith(7, 8);
+    expect(mergeClient).toHaveBeenCalledWith(7, 8, { request_id: expect.any(String) });
   });
 
   it("search filters other clients by typed name or phone", async () => {
@@ -1260,7 +1260,8 @@ describe("ClientFicha merge dialog", () => {
 
     const confirmation = await screen.findByRole("dialog", { name: "Iniciar nuevo ciclo de atención" });
     expect(confirmation).toHaveTextContent("El cliente superviviente está finalizado y la fusión iniciará un nuevo ciclo de atención.");
-    expect(mergeClient).toHaveBeenCalledWith(7, 8);
+    expect(mergeClient).toHaveBeenCalledWith(7, 8, { request_id: expect.any(String) });
+    const firstRequestId = (vi.mocked(mergeClient).mock.calls[0][2] as { request_id: string }).request_id;
     expect(within(mergeDialog).getByText(/Vista previa: se moverán/)).toBeInTheDocument();
     await user.click(within(confirmation).getByRole("button", { name: "Cancelar" }));
 
@@ -1271,7 +1272,7 @@ describe("ClientFicha merge dialog", () => {
 
     await user.click(within(mergeDialog).getByRole("button", { name: "Confirmar fusión" }));
     await waitFor(() => expect(mergeClient).toHaveBeenCalledTimes(2));
-    expect(vi.mocked(mergeClient).mock.calls[1]).toEqual([7, 8]);
+    expect(vi.mocked(mergeClient).mock.calls[1]).toEqual([7, 8, { request_id: firstRequestId }]);
   });
 
   it("confirms the new-cycle merge with confirm_new_cycle on the retry", async () => {
@@ -1299,9 +1300,71 @@ describe("ClientFicha merge dialog", () => {
     await user.click(within(confirmation).getByRole("button", { name: "Iniciar nuevo ciclo y fusionar" }));
 
     await waitFor(() => expect(mergeClient).toHaveBeenCalledTimes(2));
-    expect(vi.mocked(mergeClient).mock.calls[0]).toEqual([7, 8]);
-    expect(vi.mocked(mergeClient).mock.calls[1]).toEqual([7, 8, { confirm_new_cycle: true }]);
+    const firstCall = vi.mocked(mergeClient).mock.calls[0];
+    expect(firstCall).toEqual([7, 8, { request_id: expect.any(String) }]);
+    const requestIdValue = (firstCall[2] as { request_id: string }).request_id;
+    expect(vi.mocked(mergeClient).mock.calls[1]).toEqual([7, 8, { confirm_new_cycle: true, request_id: requestIdValue }]);
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Fusionar clientes" })).not.toBeInTheDocument());
+  });
+
+  it("rotates the merge request_id after 409 request_id_reused", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listClientEquipment).mockResolvedValue({ equipment: [] });
+    vi.mocked(fetchClients).mockResolvedValue({ clients: [{ ...ficha.customer, id: 8, name: "José Soto", phone_e164: "+56987654321" }] });
+    const moved = { conversations: 0, cases: 0, customer_notes: 0, customer_equipment: 0, appointments: 0 };
+    vi.mocked(previewClientMerge).mockResolvedValue({ survivor_id: 7, loser_id: 8, moved, memory_conflicts: 0, scalar_conflicts: [] });
+    vi.mocked(mergeClient)
+      .mockRejectedValueOnce(new ApiError(409, "reused", { code: "request_id_reused", message: "La solicitud ya fue usada con otros datos." }))
+      .mockResolvedValueOnce({ survivor: ficha.customer, moved });
+    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : ficha);
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await clickCustomerMenuItem(user, "Fusionar con otro cliente");
+    const mergeDialog = screen.getByRole("dialog", { name: "Fusionar clientes" });
+    await user.click(within(mergeDialog).getByLabelText("Otro cliente"));
+    await user.click(await within(mergeDialog).findByRole("option"));
+    await user.click(within(mergeDialog).getByRole("button", { name: "Confirmar fusión" }));
+
+    expect(await within(mergeDialog).findByRole("alert")).toHaveTextContent("La solicitud ya fue usada con otros datos");
+    await user.click(within(mergeDialog).getByRole("button", { name: "Confirmar fusión" }));
+    await waitFor(() => expect(mergeClient).toHaveBeenCalledTimes(2));
+    const firstRequestId = (vi.mocked(mergeClient).mock.calls[0][2] as { request_id: string }).request_id;
+    const secondRequestId = (vi.mocked(mergeClient).mock.calls[1][2] as { request_id: string }).request_id;
+    expect(secondRequestId).not.toBe(firstRequestId);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Fusionar clientes" })).not.toBeInTheDocument());
+  });
+
+  it("generates a new merge request_id for a new attempt after closing the dialog", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listClientEquipment).mockResolvedValue({ equipment: [] });
+    vi.mocked(fetchClients).mockResolvedValue({ clients: [{ ...ficha.customer, id: 8, name: "José Soto", phone_e164: "+56987654321" }] });
+    const moved = { conversations: 0, cases: 0, customer_notes: 0, customer_equipment: 0, appointments: 0 };
+    vi.mocked(previewClientMerge).mockResolvedValue({ survivor_id: 7, loser_id: 8, moved, memory_conflicts: 0, scalar_conflicts: [] });
+    vi.mocked(mergeClient)
+      .mockRejectedValueOnce(new ApiError(409, "conflict", { code: "new_cycle_confirmation_required", message: "Nuevo ciclo requerido.", customer_state: "finalizado" }))
+      .mockResolvedValueOnce({ survivor: ficha.customer, moved });
+    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : ficha);
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+
+    await clickCustomerMenuItem(user, "Fusionar con otro cliente");
+    let mergeDialog = screen.getByRole("dialog", { name: "Fusionar clientes" });
+    await user.click(within(mergeDialog).getByLabelText("Otro cliente"));
+    await user.click(await within(mergeDialog).findByRole("option"));
+    await user.click(within(mergeDialog).getByRole("button", { name: "Confirmar fusión" }));
+    const confirmation = await screen.findByRole("dialog", { name: "Iniciar nuevo ciclo de atención" });
+    await user.click(within(confirmation).getByRole("button", { name: "Cancelar" }));
+    await user.click(within(mergeDialog).getByRole("button", { name: "Cancelar" }));
+    expect(screen.queryByRole("dialog", { name: "Fusionar clientes" })).not.toBeInTheDocument();
+    const firstRequestId = (vi.mocked(mergeClient).mock.calls[0][2] as { request_id: string }).request_id;
+
+    await clickCustomerMenuItem(user, "Fusionar con otro cliente");
+    mergeDialog = screen.getByRole("dialog", { name: "Fusionar clientes" });
+    await user.click(within(mergeDialog).getByLabelText("Otro cliente"));
+    await user.click(await within(mergeDialog).findByRole("option"));
+    await user.click(within(mergeDialog).getByRole("button", { name: "Confirmar fusión" }));
+    await waitFor(() => expect(mergeClient).toHaveBeenCalledTimes(2));
+    const secondRequestId = (vi.mocked(mergeClient).mock.calls[1][2] as { request_id: string }).request_id;
+    expect(secondRequestId).not.toBe(firstRequestId);
   });
 
   it("blocks an archived merge with explicit unarchive guidance and never auto-unarchives", async () => {

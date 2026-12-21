@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session, aliased
 
@@ -63,6 +63,14 @@ class StateBody(BaseModel):
 class MergeBody(BaseModel):
     other_id: int
     confirm_new_cycle: bool = False
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("request_id")
+    @classmethod
+    def _request_id_not_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("request_id must not be empty")
+        return value
 
 
 def _state_value(state) -> str | None:
@@ -435,6 +443,24 @@ def client_merge(
     second = _customer_or_404(session, body.other_id)
     operation = "panel.customers.merge"
     try:
+        replay = customers.find_merge_replay(
+            session,
+            first,
+            second,
+            actor=current.username,
+            actor_id=current.id,
+            operation=operation,
+            request_id=body.request_id,
+            confirm_new_cycle=body.confirm_new_cycle,
+        )
+        if replay is not None:
+            replay_survivor, replay_after = replay
+            result = {
+                "survivor": to_customer_dict(replay_survivor),
+                "moved": dict(replay_after.get("moved") or {}),
+            }
+            session.commit()
+            return result
         preview = customers.preview_customer_merge(session, first, second)
         survivor = customers.merge_customers(
             session,
@@ -443,6 +469,7 @@ def client_merge(
             actor=current.username,
             actor_id=current.id,
             operation=operation,
+            request_id=body.request_id,
             confirm_new_cycle=body.confirm_new_cycle,
         )
     except customers.CustomerArchivedError as exc:

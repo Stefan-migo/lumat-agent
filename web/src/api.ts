@@ -332,7 +332,7 @@ export const archiveCustomer = (id: number) => postJson<CustomerMutationResponse
 export const unarchiveCustomer = (id: number) => postJson<CustomerMutationResponse>(`/panel/api/clients/${id}/unarchive`);
 export const getClientFicha = (id: number, includeArchivedCases = false) => apiFetch<ClientFichaResponse>(`/panel/api/clients/${id}${includeArchivedCases ? '?include_archived_cases=true' : ''}`);
 export const previewClientMerge = (id: number, otherId: number) => apiFetch<ClientMergePreview>(`/panel/api/clients/${id}/merge-preview?with=${otherId}`);
-export const mergeClient = (id: number, otherId: number, options?: { confirm_new_cycle?: boolean }) => postJson<ClientMergeResponse>(`/panel/api/clients/${id}/merge`, { other_id: otherId, ...(options ? { confirm_new_cycle: Boolean(options.confirm_new_cycle) } : {}) });
+export const mergeClient = (id: number, otherId: number, options?: { confirm_new_cycle?: boolean; request_id?: string }) => postJson<ClientMergeResponse>(`/panel/api/clients/${id}/merge`, { other_id: otherId, ...(options?.confirm_new_cycle ? { confirm_new_cycle: true } : {}), request_id: options?.request_id?.trim() || requestId() });
 export const fetchCases = () => apiFetch<CasesResponse>('/panel/api/cases');
 export const createCase = (body: ManualCaseRequest) => postJson<{ ok: true; case: Case }>('/panel/api/cases', { ...body, request_id: body.request_id?.trim() || requestId() });
 export const updateCaseAmount = (id: number, amount: number | null) => postJson<{ ok: true; case: Case }>(`/panel/api/cases/${id}/update`, { amount });
