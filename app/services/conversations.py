@@ -841,6 +841,205 @@ def assistant_retry_eligible(
     ) is None
 
 
+@dataclass(frozen=True)
+class RetryEligibility:
+    """Shared retry-eligibility verdict for one message and consumer."""
+
+    eligible: bool
+    code: str | None = None
+    detail: str | None = None
+    next_step: str | None = None
+
+
+RETRY_REASON_DETAILS = {
+    "message_outcome_unknown": (
+        "No pudimos confirmar si el mensaje fue entregado. "
+        "Revisá su estado antes de volver a enviarlo."
+    ),
+    "message_in_progress": (
+        "El mensaje se está enviando. Esperá a que termine antes de reintentarlo."
+    ),
+    "message_not_failed": "Solo se pueden reintentar mensajes con entrega fallida.",
+    "template_requires_template_flow": (
+        "Las plantillas fallidas se reenvían desde el flujo de plantillas aprobadas."
+    ),
+    "customer_merged": (
+        "El cliente fue fusionado con otro registro. Iniciá un nuevo envío verificado."
+    ),
+    "customer_archived": (
+        "El cliente está archivado. Desarchivalo antes de reintentar el envío."
+    ),
+    "conversation_closed": (
+        "La conversación está cerrada. Reactivá la atención desde el flujo "
+        "correspondiente antes de reintentar."
+    ),
+    "conversation_not_human": "Tomá el control de la conversación para reintentar.",
+    "reply_window_expired": (
+        "La ventana de atención de 24 horas venció. Utilizá una plantilla aprobada "
+        "para volver a contactar al cliente."
+    ),
+    "original_recipient_unknown": (
+        "No podemos verificar el destinatario del mensaje anterior. "
+        "Iniciá un nuevo envío verificado."
+    ),
+    "recipient_changed": (
+        "El destinatario cambió desde el intento anterior. Iniciá un nuevo envío verificado."
+    ),
+    "media_not_supported": "El asistente solo puede reintentar mensajes de texto.",
+    "media_unavailable": (
+        "El archivo original ya no está disponible. "
+        "Adjuntalo nuevamente para enviar el mensaje."
+    ),
+    "request_id_reused": "El identificador de solicitud ya se usó para otra operación.",
+    "expected_status_mismatch": "El estado esperado del mensaje no coincide.",
+    "retry_outcome_unavailable": (
+        "No pudimos recuperar el resultado del reintento anterior. "
+        "Revisá el estado del mensaje."
+    ),
+    "delivery_failed": "No pudimos entregar el mensaje.",
+}
+
+RETRY_REASON_NEXT_STEP = {
+    "message_outcome_unknown": "reconcile_delivery",
+    "message_in_progress": "wait_in_progress",
+    "message_not_failed": "none",
+    "template_requires_template_flow": "use_approved_template",
+    "customer_merged": "new_send_required",
+    "customer_archived": "unarchive_customer",
+    "conversation_closed": "reactivate_attention",
+    "conversation_not_human": "take_control",
+    "reply_window_expired": "use_approved_template",
+    "original_recipient_unknown": "new_send_required",
+    "recipient_changed": "new_send_required",
+    "media_not_supported": "none",
+    "media_unavailable": "attach_media_again",
+    "request_id_reused": "none",
+    "expected_status_mismatch": "none",
+    "retry_outcome_unavailable": "none",
+    "delivery_failed": "none",
+}
+
+RETRY_REASON_HTTP_STATUS = {
+    "message_outcome_unknown": 409,
+    "message_in_progress": 409,
+    "message_not_failed": 409,
+    "template_requires_template_flow": 422,
+    "customer_merged": 409,
+    "customer_archived": 409,
+    "conversation_closed": 422,
+    "conversation_not_human": 422,
+    "reply_window_expired": 422,
+    "original_recipient_unknown": 422,
+    "recipient_changed": 409,
+    "media_not_supported": 422,
+    "media_unavailable": 422,
+    "request_id_reused": 409,
+    "expected_status_mismatch": 409,
+    "retry_outcome_unavailable": 409,
+    "delivery_failed": 502,
+}
+
+RETRY_CONSUMERS = frozenset({"panel", "assistant"})
+
+
+def retry_http_status(code: str) -> int:
+    """HTTP status mapped to one retry domain reason code."""
+    return RETRY_REASON_HTTP_STATUS[code]
+
+
+def is_template_message(message: Message) -> bool:
+    """A message carrying payload.template is a template even when stored as TEXT."""
+    payload = getattr(message, "payload", None)
+    return isinstance(payload, dict) and "template" in payload
+
+
+def _retry_rejection(code: str) -> RetryEligibility:
+    return RetryEligibility(
+        eligible=False,
+        code=code,
+        detail=RETRY_REASON_DETAILS[code],
+        next_step=RETRY_REASON_NEXT_STEP[code],
+    )
+
+
+def retry_eligibility(
+    message: Message,
+    conversation: Conversation,
+    *,
+    customer: Customer,
+    latest_inbound_at: datetime | None,
+    now: datetime | None = None,
+    consumer: str = "panel",
+    media_available: bool | None = None,
+) -> RetryEligibility:
+    """First blocking retry reason in the approved precedence order, or eligible."""
+    if consumer not in RETRY_CONSUMERS:
+        raise ValueError(f"unknown retry consumer: {consumer}")
+    if message.delivery_status == DeliveryStatus.UNKNOWN:
+        return _retry_rejection("message_outcome_unknown")
+    if message.delivery_status in (DeliveryStatus.PENDING, DeliveryStatus.SENDING):
+        return _retry_rejection("message_in_progress")
+    if message.delivery_status != DeliveryStatus.FAILED:
+        return _retry_rejection("message_not_failed")
+    if is_template_message(message):
+        return _retry_rejection("template_requires_template_flow")
+    if customer.merged_into_customer_id is not None:
+        return _retry_rejection("customer_merged")
+    if customer.archived_at is not None:
+        return _retry_rejection("customer_archived")
+    if conversation.state == ConversationState.CLOSED:
+        return _retry_rejection("conversation_closed")
+    if conversation.state != ConversationState.HUMAN:
+        return _retry_rejection("conversation_not_human")
+    if reply_window_rejection(latest_inbound_at, now=now) is not None:
+        return _retry_rejection("reply_window_expired")
+    if message.recipient_phone is None:
+        return _retry_rejection("original_recipient_unknown")
+    if message.recipient_phone != conversation.wa_phone:
+        return _retry_rejection("recipient_changed")
+    if consumer == "assistant" and message.msg_type != MessageType.TEXT:
+        return _retry_rejection("media_not_supported")
+    if message.msg_type != MessageType.TEXT:
+        if media_available is None:
+            media_available = bool(message.stored_path)
+        if not media_available:
+            return _retry_rejection("media_unavailable")
+    return RetryEligibility(eligible=True)
+
+
+def retry_eligibility_for_message(
+    session: Session,
+    message: Message,
+    conversation: Conversation,
+    *,
+    consumer: str = "panel",
+    now: datetime | None = None,
+) -> RetryEligibility:
+    """Evaluate retry eligibility with the database and media-file context."""
+    customer = session.get(Customer, conversation.customer_id)
+    media_available = None
+    if message.msg_type != MessageType.TEXT:
+        media_available = False
+        stored_path = message.stored_path
+        if stored_path:
+            try:
+                with Path(stored_path).open("rb"):
+                    pass
+            except OSError:
+                media_available = False
+            else:
+                media_available = True
+    return retry_eligibility(
+        message,
+        conversation,
+        customer=customer,
+        latest_inbound_at=latest_inbound_at(session, conversation.id),
+        now=now,
+        consumer=consumer,
+        media_available=media_available,
+    )
+
+
 def list_failed_messages(
     session: Session,
     *,
@@ -990,14 +1189,12 @@ def _persist_operator_media(
         raise HTTPException(status_code=502, detail="message delivery failed")
     if conversation.state != ConversationState.HUMAN:
         _reject(session, conversation, actor, "message.send_rejected", request_id, "operator messages require human conversation", payload, 422, commit=commit)
-    inbound = _latest_inbound(session, conversation_id)
-    if inbound is None or inbound.created_at is None:
-        _reject(session, conversation, actor, "message.send_rejected", request_id, "customer reply window expired", payload, 422, commit=commit)
-    created = inbound.created_at
-    if created.tzinfo is None:
-        created = created.replace(tzinfo=timezone.utc)
-    if datetime.now(timezone.utc) - created >= timedelta(hours=24):
-        _reject(session, conversation, actor, "message.send_rejected", request_id, "customer reply window expired", payload, 422, commit=commit)
+    detail = reply_window_rejection(
+        latest_inbound_at(session, conversation_id),
+        now=datetime.now(timezone.utc),
+    )
+    if detail is not None:
+        _reject(session, conversation, actor, "message.send_rejected", request_id, detail, payload, 422, commit=commit)
 
     settings = get_settings()
     media_dir = Path(settings.media_dir)
