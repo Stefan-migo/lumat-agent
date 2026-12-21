@@ -292,7 +292,7 @@ def test_reply_replay_statuses_sent_failed_unknown_never_call_provider_twice(
         if outcomes["mode"] == "fail":
             raise _provider_http_error()
         if outcomes["mode"] == "unknown":
-            raise httpx.ConnectError("transport lost")
+            raise httpx.ReadTimeout("timed out", request=httpx.Request("POST", "https://graph.facebook.com/test"))
         return "wamid-ok"
 
     monkeypatch.setattr("app.services.send.send_text", recorder)
@@ -460,7 +460,7 @@ def test_retry_replay_after_unknown_outcome_returns_recorded_result_without_rese
 
     def unknown(phone, text):
         calls.append((phone, text))
-        raise httpx.ConnectError("transport lost")
+        raise httpx.ReadTimeout("timed out", request=httpx.Request("POST", "https://graph.facebook.com/test"))
 
     monkeypatch.setattr("app.services.send.send_text", unknown)
     with SessionLocal() as seed:
@@ -1004,7 +1004,7 @@ def test_late_finalization_of_old_attempt_does_not_overwrite_newer_attempt(
             return "wamid-attempt2"
         if newer_status == "failed":
             raise _provider_http_error()
-        raise httpx.ConnectError("attempt2 transport lost")
+        raise httpx.ReadTimeout("attempt2 timed out", request=httpx.Request("POST", "https://graph.facebook.com/test"))
 
     monkeypatch.setattr("app.services.send.send_text", provider)
 

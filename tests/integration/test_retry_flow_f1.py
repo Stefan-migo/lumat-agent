@@ -375,7 +375,9 @@ def test_replay_after_each_outcome_returns_recorded_projection_without_new_call(
             return "wamid-outcome"
         if outcome == "failed":
             raise _http_status_error()
-        raise httpx.ConnectError("transport lost")
+        raise httpx.ReadTimeout(
+            "timed out", request=httpx.Request("POST", "https://graph.facebook.com/test")
+        )
 
     monkeypatch.setattr("app.services.send.send_text", provider)
     expected_status = {
