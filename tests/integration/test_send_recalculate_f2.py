@@ -32,6 +32,7 @@ from app.models import (
     AuditLog,
     Case,
     Conversation,
+    ConversationState,
     Customer,
     CustomerState,
     Message,
@@ -96,8 +97,23 @@ def _case(
 
 
 def _conversation(session, *, customer: Customer) -> Conversation:
-    conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
+    conversation = Conversation(
+        customer_id=customer.id,
+        wa_phone=customer.phone_e164,
+        state=ConversationState.HUMAN,
+    )
     session.add(conversation)
+    session.flush()
+    session.add(
+        Message(
+            conversation_id=conversation.id,
+            direction=MessageDirection.INBOUND,
+            msg_type=MessageType.TEXT,
+            text="hola",
+            status=MessageStatus.PROCESSED,
+            created_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+        )
+    )
     session.flush()
     return conversation
 

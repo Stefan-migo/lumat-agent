@@ -308,7 +308,7 @@ def test_legacy_deliver_outbound_persists_effective_recipient_phone():
         assert row.recipient_phone == phone
 
 
-def test_later_delivery_attempt_never_overwrites_existing_recipient_phone():
+def test_later_delivery_with_changed_recipient_fails_closed_and_preserves_recipient_phone():
     original_phone = "+56912000008"
     current_phone = "+56912000009"
     actor_id, conversation_id = _seed_conversation(phone=current_phone)
@@ -328,15 +328,18 @@ def test_later_delivery_attempt_never_overwrites_existing_recipient_phone():
         session.add(failed)
         session.commit()
         failed_id = failed.id
-    with respx.mock(base_url="https://graph.facebook.com") as router:
+    with respx.mock(base_url="https://graph.facebook.com", assert_all_called=False) as router:
         send_route = router.post("/v20.0/123456789/messages").mock(
             return_value=httpx.Response(200, json={"messages": [{"id": "wamid.rp-retry"}]})
         )
-        deliver_message(failed_id)
-    assert b'"to":"+56912000009"' in send_route.calls[0].request.content
+        delivered = deliver_message(failed_id)
+    assert send_route.call_count == 0
+    assert delivered.delivery_status == DeliveryStatus.FAILED
+    assert delivered.delivery_error == APPROVED_RECIPIENT_CHANGED_ERROR
+    assert delivered.delivery_attempts == 0
     with SessionLocal() as session:
         row = session.get(Message, failed_id)
-        assert row.delivery_status == DeliveryStatus.SENT
+        assert row.delivery_status == DeliveryStatus.FAILED
         assert row.recipient_phone == original_phone
 
 

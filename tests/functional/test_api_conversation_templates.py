@@ -606,7 +606,7 @@ def test_template_provider_failure_is_recorded_audited_and_maps_to_502(client, m
             ["fecha", "hora"],
         )
         session.commit()
-    calls = _mock_send_template(monkeypatch, error=RuntimeError("provider down"))
+    calls = _mock_send_template(monkeypatch, error=ValueError("provider down"))
     body = {
         "event": CONFIRMATION_EVENT,
         "variables": {"fecha": "28/12/2026", "hora": "10:00"},
@@ -855,7 +855,7 @@ def test_template_retry_inside_window_delivers_template_preserves_history_and_au
         session.commit()
 
     calls = _mock_send_template_sequence(
-        monkeypatch, [RuntimeError("provider down"), "wamid.template.retry"]
+        monkeypatch, [ValueError("provider down"), "wamid.template.retry"]
     )
     variables = {"hora": "10:00", "fecha": "28/12/2026"}
     first = _send_template_request(client, conversation_id, variables, "template-origin-1")
@@ -968,7 +968,7 @@ def test_template_retry_outside_window_uses_template_without_free_text(
     assert client.get(f"/panel/api/conversations/{conversation_id}").json()["conversation"]["reply_window_open"] is False
 
     calls = _mock_send_template_sequence(
-        monkeypatch, [RuntimeError("provider down"), "wamid.template.outside"]
+        monkeypatch, [ValueError("provider down"), "wamid.template.outside"]
     )
     variables = {"fecha": "28/12/2026", "hora": "10:00"}
     first = _send_template_request(client, conversation_id, variables, "template-outside-origin")
@@ -1014,8 +1014,8 @@ def test_template_retry_provider_failure_keeps_failed_state_and_next_retry_succe
     calls = _mock_send_template_sequence(
         monkeypatch,
         [
-            RuntimeError("initial provider down"),
-            RuntimeError("retry provider down"),
+            ValueError("initial provider down"),
+            ValueError("retry provider down"),
             "wamid.template.third",
         ],
     )
@@ -1063,7 +1063,7 @@ def test_template_retry_duplicate_request_id_does_not_resend(client, make_user, 
         )
         session.commit()
     calls = _mock_send_template_sequence(
-        monkeypatch, [RuntimeError("provider down"), "wamid.template.idempotent"]
+        monkeypatch, [ValueError("provider down"), "wamid.template.idempotent"]
     )
     variables = {"fecha": "28/12/2026", "hora": "10:00"}
     assert _send_template_request(client, conversation_id, variables, "template-idem-origin").status_code == 502
@@ -1273,7 +1273,7 @@ def test_template_retry_with_approved_recipient_rejects_conversation_phone_misma
         )
         session.commit()
 
-    calls = _mock_send_template(monkeypatch, error=RuntimeError("provider down"))
+    calls = _mock_send_template(monkeypatch, error=ValueError("provider down"))
     variables = {"fecha": "28/12/2026", "hora": "10:00"}
     assert client.post(
         f"/panel/api/conversations/{conversation_id}/messages/template",

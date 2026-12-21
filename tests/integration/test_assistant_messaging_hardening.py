@@ -935,6 +935,10 @@ def _seed_pending_message(phone_suffix: str = "000"):
         conversation = _seed_conversation(session, customer=customer, state=ConversationState.HUMAN)
         conversation.wa_phone = f"+5699{phone_suffix}"
         session.flush()
+        _seed_inbound(
+            session, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
         message = Message(
             conversation_id=conversation.id,
             author_id=actor.id,
@@ -1656,23 +1660,30 @@ def test_deliver_message_early_noop_invokes_finalized_callback(
         assert row.delivery_attempts == 0
 
 
-def _seed_media_attempt(*, msg_type=MessageType.TEXT, **kwargs):
+def _seed_media_attempt(*, tmp_path=None, msg_type=MessageType.TEXT, **kwargs):
     with SessionLocal() as seed:
         _user(seed, role="operador")
         customer = _seed_customer(seed)
         conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
         message = _seed_outbound(seed, conversation, msg_type=msg_type, **kwargs)
         if msg_type != MessageType.TEXT:
-            message.stored_path = "/tmp/verifier-nonexistent-media"
+            assert tmp_path is not None
+            media_path = tmp_path / f"verifier-media-{uuid4().hex}.jpg"
+            media_path.write_bytes(b"jpeg-bytes")
+            message.stored_path = str(media_path)
             message.content_type = "image/jpeg"
         seed.commit()
         return message.id, conversation.wa_phone
 
 
 @pytest.mark.parametrize("status", [DeliveryStatus.SENT, DeliveryStatus.SENDING, DeliveryStatus.UNKNOWN])
-def test_early_noop_notifies_finalized_once(migrated_db, monkeypatch, status):
+def test_early_noop_notifies_finalized_once(migrated_db, monkeypatch, tmp_path, status):
     monkeypatch.setattr("app.services.send.send_text", lambda *a: pytest.fail("provider called"))
-    message_id, phone = _seed_media_attempt(delivery_status=status)
+    message_id, phone = _seed_media_attempt(tmp_path=tmp_path, delivery_status=status)
     seen = []
     result = deliver_message(
         message_id, recipient=phone,
@@ -1682,7 +1693,7 @@ def test_early_noop_notifies_finalized_once(migrated_db, monkeypatch, status):
     assert (result.id, result.delivery_status, result.delivery_attempts) == (message_id, status, 0)
 
 
-def test_final_return_after_generation_fence_notifies_once(migrated_db, monkeypatch):
+def test_final_return_after_generation_fence_notifies_once(migrated_db, monkeypatch, tmp_path):
     target = []
 
     def provider(phone, text):
@@ -1695,7 +1706,7 @@ def test_final_return_after_generation_fence_notifies_once(migrated_db, monkeypa
         return "wamid-old"
 
     monkeypatch.setattr("app.services.send.send_text", provider)
-    message_id, phone = _seed_media_attempt(delivery_status=DeliveryStatus.FAILED)
+    message_id, phone = _seed_media_attempt(tmp_path=tmp_path, delivery_status=DeliveryStatus.FAILED)
     target.append(message_id)
     seen = []
     result = deliver_message(
@@ -1708,9 +1719,9 @@ def test_final_return_after_generation_fence_notifies_once(migrated_db, monkeypa
     )
 
 
-def test_media_stale_success_notifies_once(migrated_db, monkeypatch):
+def test_media_stale_success_notifies_once(migrated_db, monkeypatch, tmp_path):
     message_id, phone = _seed_media_attempt(
-        msg_type=MessageType.IMAGE, delivery_status=DeliveryStatus.FAILED,
+        tmp_path=tmp_path, msg_type=MessageType.IMAGE, delivery_status=DeliveryStatus.FAILED,
     )
 
     def upload(path, content_type):
@@ -1731,9 +1742,9 @@ def test_media_stale_success_notifies_once(migrated_db, monkeypatch):
     assert (result.delivery_status, result.delivery_attempts) == (DeliveryStatus.FAILED, 3)
 
 
-def test_media_stale_callback_failure_propagates_once(migrated_db, monkeypatch):
+def test_media_stale_callback_failure_propagates_once(migrated_db, monkeypatch, tmp_path):
     message_id, phone = _seed_media_attempt(
-        msg_type=MessageType.IMAGE, delivery_status=DeliveryStatus.FAILED,
+        tmp_path=tmp_path, msg_type=MessageType.IMAGE, delivery_status=DeliveryStatus.FAILED,
     )
 
     def upload(path, content_type):
@@ -1760,10 +1771,10 @@ def test_media_stale_callback_failure_propagates_once(migrated_db, monkeypatch):
 
 
 def test_media_stale_callback_failure_keeps_state_without_false_unknown_log(
-    migrated_db, monkeypatch, caplog,
+    migrated_db, monkeypatch, tmp_path, caplog,
 ):
     message_id, phone = _seed_media_attempt(
-        msg_type=MessageType.IMAGE, delivery_status=DeliveryStatus.FAILED,
+        tmp_path=tmp_path, msg_type=MessageType.IMAGE, delivery_status=DeliveryStatus.FAILED,
     )
 
     def upload(path, content_type):
@@ -1809,7 +1820,7 @@ def test_media_stale_callback_failure_keeps_state_without_false_unknown_log(
 
 
 @pytest.mark.parametrize("outcome", ["sent", "failed", "unknown"])
-def test_finalization_callback_success_invoked_once(migrated_db, monkeypatch, outcome):
+def test_finalization_callback_success_invoked_once(migrated_db, monkeypatch, tmp_path, outcome):
     def provider(phone, text):
         if outcome == "sent":
             return "wamid-ok"
@@ -1820,7 +1831,7 @@ def test_finalization_callback_success_invoked_once(migrated_db, monkeypatch, ou
         )
 
     monkeypatch.setattr("app.services.send.send_text", provider)
-    message_id, phone = _seed_media_attempt(delivery_status=DeliveryStatus.PENDING)
+    message_id, phone = _seed_media_attempt(tmp_path=tmp_path, delivery_status=DeliveryStatus.PENDING)
     seen = []
     result = deliver_message(
         message_id, recipient=phone,

@@ -24,6 +24,7 @@ from app.config import get_settings
 from app.db import SessionLocal, session_scope
 from app.models import (
     Conversation,
+    ConversationState,
     Customer,
     DeliveryStatus,
     Message,
@@ -106,10 +107,107 @@ def send_media(phone_e164: str, media_id: str, msg_type: str, caption: str | Non
 APPROVED_RECIPIENT_CHANGED_ERROR = (
     "approved recipient no longer matches the conversation phone; message not sent"
 )
+CUSTOMER_ARCHIVED_ERROR = "customer is archived; message not sent"
+CUSTOMER_MERGED_ERROR = "customer was merged into another customer; message not sent"
+MEDIA_PATH_MISSING_ERROR = "media message has no stored_path"
+MEDIA_FILE_UNAVAILABLE_ERROR = "media file is missing or unreadable"
+TEMPLATE_APPROVAL_MISMATCH_ERROR = (
+    "stored template approval no longer matches the requested template; message not sent"
+)
 
 
 class _DeliveryAttemptSuperseded(Exception):
     """Internal signal: the media attempt was superseded before send_media."""
+
+
+def _media_file_error(stored_path: str | None) -> str | None:
+    """Return a local pre-I/O error for a missing/unreadable media file, else None."""
+    if not stored_path:
+        return MEDIA_PATH_MISSING_ERROR
+    try:
+        with Path(stored_path).open("rb"):
+            pass
+    except OSError:
+        return MEDIA_FILE_UNAVAILABLE_ERROR
+    return None
+
+
+def _revalidate_claim(
+    session,
+    message: Message,
+    conversation: Conversation | None,
+    *,
+    recipient: str | None,
+    phone: str | None = None,
+    template_name: str | None = None,
+    params: list[str] | None = None,
+    is_template: bool = False,
+) -> tuple[str | None, str | None]:
+    """Revalidate delivery preconditions under the Message -> Conversation locks.
+
+    Returns `(error, effective_phone)`; a non-None error is a local rejection that must
+    persist FAILED without calling the provider. No full phone number is ever placed in
+    the returned error string.
+    """
+    if conversation is None:
+        return "conversation not found", None
+    if conversation.state != ConversationState.HUMAN:
+        return "operator messages require human conversation", None
+    customer = session.get(Customer, conversation.customer_id)
+    if customer is not None:
+        if customer.merged_into_customer_id is not None:
+            return CUSTOMER_MERGED_ERROR, None
+        if customer.archived_at is not None:
+            return CUSTOMER_ARCHIVED_ERROR, None
+    if not is_template:
+        from app.services.conversations import latest_inbound_at, reply_window_rejection
+
+        window_error = reply_window_rejection(latest_inbound_at(session, conversation.id))
+        if window_error is not None:
+            return window_error, None
+    if recipient is not None:
+        if conversation.wa_phone != recipient:
+            return APPROVED_RECIPIENT_CHANGED_ERROR, None
+        effective_phone = recipient
+    elif phone is not None:
+        effective_phone = phone
+    else:
+        effective_phone = conversation.wa_phone
+    if effective_phone is None:
+        return "conversation has no phone", None
+    if message.recipient_phone is not None and message.recipient_phone != effective_phone:
+        return APPROVED_RECIPIENT_CHANGED_ERROR, None
+    if is_template:
+        from app.services import conversations
+
+        try:
+            resolved = conversations.resolve_stored_template_retry(session, message)
+        except conversations.ConversationValidationError as exc:
+            return exc.detail, None
+        if (
+            resolved is None
+            or resolved.name != template_name
+            or resolved.params != params
+        ):
+            return TEMPLATE_APPROVAL_MISMATCH_ERROR, None
+    elif message.msg_type != MessageType.TEXT:
+        media_error = _media_file_error(message.stored_path)
+        if media_error is not None:
+            return media_error, None
+    return None, effective_phone
+
+
+def _reject_claim_delivery(session, message: Message, error: str) -> None:
+    message.delivery_status = DeliveryStatus.FAILED
+    message.delivery_error = error[:2000]
+    message.last_attempt_at = datetime.now(timezone.utc)
+    _record_delivery_outcome_audit(
+        session,
+        message,
+        DeliveryStatus.FAILED,
+        message.delivery_error,
+        cause="Meta rejected delivery",
+    )
 
 
 def _record_delivery_outcome_audit(
@@ -149,7 +247,13 @@ def _locked_message(session, message_id: int) -> Message | None:
     )
 
 
-def deliver_message(message_id: int, *, recipient: str | None = None, on_finalized=None) -> Message:
+def deliver_message(
+    message_id: int,
+    *,
+    recipient: str | None = None,
+    on_finalized=None,
+    preclaimed_attempt: int | None = None,
+) -> Message:
     """Claim one operator message, call Meta, and durably finalize its outcome.
 
     `recipient` is the phone approved for this send (assistant path). The provider call
@@ -164,10 +268,17 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
     finalization is fenced by that attempt generation so a late outcome from an older
     attempt can never overwrite a newer state or audit a stale result.
 
+    With `preclaimed_attempt` the caller has already validated eligibility and claimed the
+    row in its own transaction: the claim transaction is skipped and provider I/O uses that
+    attempt generation and the passed `recipient`. A short check confirms the row is still
+    SENDING at that generation before any provider call.
+
     `on_finalized(session, row)` runs inside the same transaction that persists a newly
     finalized outcome (payload recipient rejection, SENT, FAILED or UNKNOWN), so a caller's
     recorded result commits atomically with it and is never missing after a persisted outcome.
     """
+    if preclaimed_attempt is not None and recipient is None:
+        raise ValueError("recipient is required when preclaimed_attempt is provided")
     template_delivery = None
     with SessionLocal() as session:
         earlier = session.get(Message, message_id)
@@ -188,6 +299,7 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
             template_name=template_name,
             recipient=recipient,
             on_finalized=on_finalized,
+            preclaimed_attempt=preclaimed_attempt,
         )
     customer_id = None
     accepted_reply = False
@@ -204,51 +316,66 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
         message = _locked_message(session, message_id)
         if message is None:
             raise ValueError("message not found")
-        if message.delivery_status == DeliveryStatus.SENT:
-            notify_finalized(session, message)
-            return message
-        if message.delivery_status in (DeliveryStatus.SENDING, DeliveryStatus.UNKNOWN):
-            notify_finalized(session, message)
-            return message
-        phone = session.scalar(
-            select(Conversation.wa_phone).where(Conversation.id == message.conversation_id)
-        )
-        if recipient is not None and phone != recipient:
-            # Detection and rejection persistence share the claim transaction and its row
-            # lock: no provider call, no attempt increment, and no intermediate state.
-            message.delivery_status = DeliveryStatus.FAILED
-            message.delivery_error = APPROVED_RECIPIENT_CHANGED_ERROR[:2000]
-            _record_delivery_outcome_audit(
+        if preclaimed_attempt is not None:
+            if (
+                message.delivery_status != DeliveryStatus.SENDING
+                or message.delivery_attempts != preclaimed_attempt
+            ):
+                notify_finalized(session, message)
+                return message
+            attempt = preclaimed_attempt
+            phone = recipient
+            msg_type = message.msg_type
+            text = message.text or ""
+            stored_path = message.stored_path
+            content_type = message.content_type
+            caption = message.caption
+            filename = message.filename
+            meta_media_id = message.meta_media_id
+        else:
+            if message.delivery_status == DeliveryStatus.SENT:
+                notify_finalized(session, message)
+                return message
+            if message.delivery_status in (DeliveryStatus.SENDING, DeliveryStatus.UNKNOWN):
+                notify_finalized(session, message)
+                return message
+            conversation = session.scalar(
+                select(Conversation)
+                .where(Conversation.id == message.conversation_id)
+                .with_for_update()
+            )
+            error, effective_phone = _revalidate_claim(
                 session,
                 message,
-                DeliveryStatus.FAILED,
-                message.delivery_error,
-                cause="Meta rejected delivery",
+                conversation,
+                recipient=recipient,
             )
-            notify_finalized(session, message)
-            return message
-        message.delivery_status = DeliveryStatus.SENDING
-        message.delivery_attempts += 1
-        message.last_attempt_at = datetime.now(timezone.utc)
-        attempt = message.delivery_attempts
-        if recipient is not None:
-            phone = recipient
-        if message.recipient_phone is None:
-            message.recipient_phone = phone
-        msg_type = message.msg_type
-        text = message.text or ""
-        stored_path = message.stored_path
-        content_type = message.content_type
-        caption = message.caption
-        filename = message.filename
-        meta_media_id = message.meta_media_id
+            if error is not None:
+                _reject_claim_delivery(session, message, error)
+                notify_finalized(session, message)
+                return message
+            phone = effective_phone
+            message.delivery_status = DeliveryStatus.SENDING
+            message.delivery_attempts += 1
+            message.last_attempt_at = datetime.now(timezone.utc)
+            attempt = message.delivery_attempts
+            if message.recipient_phone is None:
+                message.recipient_phone = phone
+            msg_type = message.msg_type
+            text = message.text or ""
+            stored_path = message.stored_path
+            content_type = message.content_type
+            caption = message.caption
+            filename = message.filename
+            meta_media_id = message.meta_media_id
 
     try:
         if msg_type == MessageType.TEXT:
             wamid = send_text(phone, text)
         else:
-            if not stored_path:
-                raise ValueError("media message has no stored_path")
+            media_error = _media_file_error(stored_path)
+            if media_error is not None:
+                raise ValueError(media_error)
             if not meta_media_id:
                 media_id = upload_media(Path(stored_path), content_type or "application/octet-stream")
                 stale = False
@@ -343,7 +470,13 @@ def deliver_message(message_id: int, *, recipient: str | None = None, on_finaliz
 
 
 def _finalize_delivery(
-    message_id: int, status: DeliveryStatus, error: str, *, attempt: int, on_finalized=None
+    message_id: int,
+    status: DeliveryStatus,
+    error: str,
+    *,
+    attempt: int,
+    on_finalized=None,
+    cause: str | None = None,
 ) -> Message | None:
     """Finalize the claimed delivery only if `attempt` is still the current generation."""
     with session_scope() as session:
@@ -359,13 +492,13 @@ def _finalize_delivery(
         if status == DeliveryStatus.FAILED:
             # Meta 131053 rejects the send for an uploaded media id it will never process.
             row.meta_media_id = None
-        cause = (
+        audit_cause = cause or (
             "Meta rejected delivery"
             if status == DeliveryStatus.FAILED
             else "Meta transport outcome is unknown"
         )
         _record_delivery_outcome_audit(
-            session, row, status, row.delivery_error, cause=cause
+            session, row, status, row.delivery_error, cause=audit_cause
         )
         if on_finalized is not None:
             on_finalized(session, row)
@@ -380,6 +513,7 @@ def deliver_template_message(
     template_name: str,
     recipient: str | None = None,
     on_finalized=None,
+    preclaimed_attempt: int | None = None,
 ) -> Message:
     """Deliver one persisted operator template row and record its outcome.
 
@@ -387,9 +521,13 @@ def deliver_template_message(
     releases the row lock before the provider I/O; success and failure are
     finalized in their own short transactions with the template audit cause.
     With `recipient` the approved phone is checked against the conversation
-    before Meta is called, mirroring `deliver_message`.
+    before Meta is called, mirroring `deliver_message`. The claim revalidates
+    the stored template approval (name and params) before any provider call.
     """
+    if preclaimed_attempt is not None and recipient is None:
+        raise ValueError("recipient is required when preclaimed_attempt is provided")
     finalized_callback_done = False
+    finalized_message = None
 
     def notify_finalized(session, row):
         nonlocal finalized_callback_done
@@ -401,90 +539,100 @@ def deliver_template_message(
         message = _locked_message(session, message_id)
         if message is None:
             raise ValueError("message not found")
-        if message.delivery_status == DeliveryStatus.SENT:
-            notify_finalized(session, message)
-            return message
-        if message.delivery_status in (DeliveryStatus.SENDING, DeliveryStatus.UNKNOWN):
-            notify_finalized(session, message)
-            return message
-        if recipient is not None:
-            conversation_phone = session.scalar(
-                select(Conversation.wa_phone).where(Conversation.id == message.conversation_id)
-            )
-            if conversation_phone != recipient:
-                message.delivery_status = DeliveryStatus.FAILED
-                message.delivery_error = APPROVED_RECIPIENT_CHANGED_ERROR[:2000]
-                _record_delivery_outcome_audit(
-                    session,
-                    message,
-                    DeliveryStatus.FAILED,
-                    message.delivery_error,
-                    cause="Meta rejected delivery",
-                )
+        if preclaimed_attempt is not None:
+            if (
+                message.delivery_status != DeliveryStatus.SENDING
+                or message.delivery_attempts != preclaimed_attempt
+            ):
                 notify_finalized(session, message)
                 return message
             phone = recipient
-        elif phone is None:
-            phone = session.scalar(
-                select(Conversation.wa_phone).where(Conversation.id == message.conversation_id)
+            attempt = preclaimed_attempt
+        else:
+            if message.delivery_status == DeliveryStatus.SENT:
+                notify_finalized(session, message)
+                return message
+            if message.delivery_status in (DeliveryStatus.SENDING, DeliveryStatus.UNKNOWN):
+                notify_finalized(session, message)
+                return message
+            conversation = session.scalar(
+                select(Conversation)
+                .where(Conversation.id == message.conversation_id)
+                .with_for_update()
             )
-            if phone is None:
-                raise ValueError("conversation not found")
-        message.delivery_status = DeliveryStatus.SENDING
-        message.delivery_attempts += 1
-        message.last_attempt_at = datetime.now(timezone.utc)
-        attempt = message.delivery_attempts
-        if message.recipient_phone is None:
-            message.recipient_phone = phone
+            error, effective_phone = _revalidate_claim(
+                session,
+                message,
+                conversation,
+                recipient=recipient,
+                phone=phone,
+                template_name=template_name,
+                params=params,
+                is_template=True,
+            )
+            if error is not None:
+                _reject_claim_delivery(session, message, error)
+                notify_finalized(session, message)
+                return message
+            phone = effective_phone
+            message.delivery_status = DeliveryStatus.SENDING
+            message.delivery_attempts += 1
+            message.last_attempt_at = datetime.now(timezone.utc)
+            attempt = message.delivery_attempts
+            if message.recipient_phone is None:
+                message.recipient_phone = phone
     try:
         from app.services import notify
 
         wamid = notify.send_template(phone, params, template_name=template_name)
-    except Exception as exc:
-        error = str(exc)[:2000]
+    except httpx.HTTPStatusError as exc:
+        finalized_message = _finalize_delivery(
+            message_id, DeliveryStatus.FAILED, str(exc), attempt=attempt,
+            on_finalized=notify_finalized, cause="template",
+        )
+    except ValueError as exc:
+        finalized_message = _finalize_delivery(
+            message_id, DeliveryStatus.FAILED, str(exc), attempt=attempt,
+            on_finalized=notify_finalized, cause="template",
+        )
+    except httpx.HTTPError:
+        finalized_message = _finalize_delivery(
+            message_id, DeliveryStatus.UNKNOWN, "Meta transport outcome is unknown",
+            attempt=attempt, on_finalized=notify_finalized, cause="template",
+        )
+        logger.warning("Meta transport outcome is unknown for outbound template message %s", message_id)
+    except Exception:
+        finalized_message = _finalize_delivery(
+            message_id, DeliveryStatus.UNKNOWN, "Meta response outcome is unknown",
+            attempt=attempt, on_finalized=notify_finalized, cause="template",
+        )
+        logger.exception("Meta response outcome is unknown for outbound template message %s", message_id)
+    else:
         with session_scope() as session:
             row = _locked_message(session, message_id)
             if (
-                row is None
-                or row.delivery_status != DeliveryStatus.SENDING
-                or row.delivery_attempts != attempt
+                row is not None
+                and row.delivery_status == DeliveryStatus.SENDING
+                and row.delivery_attempts == attempt
             ):
-                if row is not None:
-                    notify_finalized(session, row)
-                return row
-            row.delivery_status = DeliveryStatus.FAILED
-            row.delivery_error = error
-            row.last_attempt_at = datetime.now(timezone.utc)
-            _record_delivery_outcome_audit(
-                session,
-                row,
-                DeliveryStatus.FAILED,
-                error,
-                cause="template",
-            )
-            notify_finalized(session, row)
-            return row
+                row.delivery_status = DeliveryStatus.SENT
+                row.wamid = wamid
+                row.delivery_error = None
+                row.delivered_at = datetime.now(timezone.utc)
+                row.last_attempt_at = datetime.now(timezone.utc)
+                _record_delivery_outcome_audit(
+                    session,
+                    row,
+                    DeliveryStatus.SENT,
+                    None,
+                    cause="template",
+                )
+                notify_finalized(session, row)
+                finalized_message = row
+    if finalized_message is not None:
+        return finalized_message
     with session_scope() as session:
         row = _locked_message(session, message_id)
-        if (
-            row is not None
-            and row.delivery_status == DeliveryStatus.SENDING
-            and row.delivery_attempts == attempt
-        ):
-            row.delivery_status = DeliveryStatus.SENT
-            row.wamid = wamid
-            row.delivery_error = None
-            row.delivered_at = datetime.now(timezone.utc)
-            row.last_attempt_at = datetime.now(timezone.utc)
-            _record_delivery_outcome_audit(
-                session,
-                row,
-                DeliveryStatus.SENT,
-                None,
-                cause="template",
-            )
-            notify_finalized(session, row)
-            return row
         if row is not None:
             notify_finalized(session, row)
         return row
