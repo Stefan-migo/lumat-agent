@@ -132,6 +132,22 @@ def _media_file_error(stored_path: str | None) -> str | None:
     return None
 
 
+def _transport_delivery_status(exc: httpx.HTTPError) -> DeliveryStatus:
+    """No request reached Meta for connect/pool/proxy failures: a confirmed failure."""
+    if isinstance(
+        exc,
+        (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.PoolTimeout,
+            httpx.ProxyError,
+            httpx.UnsupportedProtocol,
+        ),
+    ):
+        return DeliveryStatus.FAILED
+    return DeliveryStatus.UNKNOWN
+
+
 def _revalidate_claim(
     session,
     message: Message,
@@ -191,9 +207,12 @@ def _revalidate_claim(
         ):
             return TEMPLATE_APPROVAL_MISMATCH_ERROR, None
     elif message.msg_type != MessageType.TEXT:
-        media_error = _media_file_error(message.stored_path)
-        if media_error is not None:
-            return media_error, None
+        if not message.stored_path:
+            return MEDIA_PATH_MISSING_ERROR, None
+        if not message.meta_media_id:
+            media_error = _media_file_error(message.stored_path)
+            if media_error is not None:
+                return media_error, None
     return None, effective_phone
 
 
@@ -373,10 +392,10 @@ def deliver_message(
         if msg_type == MessageType.TEXT:
             wamid = send_text(phone, text)
         else:
-            media_error = _media_file_error(stored_path)
-            if media_error is not None:
-                raise ValueError(media_error)
             if not meta_media_id:
+                media_error = _media_file_error(stored_path)
+                if media_error is not None:
+                    raise ValueError(media_error)
                 media_id = upload_media(Path(stored_path), content_type or "application/octet-stream")
                 stale = False
                 with session_scope() as session:
@@ -392,6 +411,8 @@ def deliver_message(
                 if stale:
                     raise _DeliveryAttemptSuperseded
             else:
+                if not stored_path:
+                    raise ValueError(MEDIA_PATH_MISSING_ERROR)
                 media_id = meta_media_id
             wamid = send_media(phone, media_id, msg_type.value, caption, filename)
     except _DeliveryAttemptSuperseded:
@@ -411,11 +432,20 @@ def deliver_message(
             on_finalized=notify_finalized,
         )
     except httpx.HTTPError as exc:
+        status = _transport_delivery_status(exc)
+        error = (
+            "Meta transport failed before delivery"
+            if status == DeliveryStatus.FAILED
+            else "Meta transport outcome is unknown"
+        )
         finalized_message = _finalize_delivery(
-            message_id, DeliveryStatus.UNKNOWN, "Meta transport outcome is unknown", attempt=attempt,
+            message_id, status, error, attempt=attempt,
             on_finalized=notify_finalized,
         )
-        logger.warning("Meta transport outcome is unknown for outbound message %s", message_id)
+        if status == DeliveryStatus.FAILED:
+            logger.warning("Meta transport failed before delivery for outbound message %s", message_id)
+        else:
+            logger.warning("Meta transport outcome is unknown for outbound message %s", message_id)
     except Exception:
         finalized_message = _finalize_delivery(
             message_id, DeliveryStatus.UNKNOWN, "Meta response outcome is unknown", attempt=attempt,
@@ -595,12 +625,27 @@ def deliver_template_message(
             message_id, DeliveryStatus.FAILED, str(exc), attempt=attempt,
             on_finalized=notify_finalized, cause="template",
         )
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
+        status = _transport_delivery_status(exc)
+        error = (
+            "Meta transport failed before delivery"
+            if status == DeliveryStatus.FAILED
+            else "Meta transport outcome is unknown"
+        )
         finalized_message = _finalize_delivery(
-            message_id, DeliveryStatus.UNKNOWN, "Meta transport outcome is unknown",
+            message_id, status, error,
             attempt=attempt, on_finalized=notify_finalized, cause="template",
         )
-        logger.warning("Meta transport outcome is unknown for outbound template message %s", message_id)
+        if status == DeliveryStatus.FAILED:
+            logger.warning(
+                "Meta transport failed before delivery for outbound template message %s",
+                message_id,
+            )
+        else:
+            logger.warning(
+                "Meta transport outcome is unknown for outbound template message %s",
+                message_id,
+            )
     except Exception:
         finalized_message = _finalize_delivery(
             message_id, DeliveryStatus.UNKNOWN, "Meta response outcome is unknown",

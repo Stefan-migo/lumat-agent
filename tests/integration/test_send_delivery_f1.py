@@ -101,6 +101,7 @@ def _pending_message(
     content_type: str | None = None,
     payload: dict | None = None,
     recipient_phone: str | None = None,
+    meta_media_id: str | None = None,
     delivery_status: DeliveryStatus = DeliveryStatus.PENDING,
     delivery_attempts: int = 0,
 ) -> int:
@@ -119,6 +120,7 @@ def _pending_message(
             stored_path=stored_path,
             content_type=content_type,
             payload=payload,
+            meta_media_id=meta_media_id,
         )
         session.add(row)
         session.commit()
@@ -264,6 +266,87 @@ def test_template_error_classification_is_conservative(monkeypatch, error, expec
     assert delivered.delivery_status == expected_status
     assert delivered.delivery_attempts == 1
     assert delivered.delivery_error
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_status"),
+    [
+        (httpx.ConnectError("refused", request=httpx.Request("POST", "https://graph.facebook.com/test")), DeliveryStatus.FAILED),
+        (httpx.ConnectTimeout("connect timed out", request=httpx.Request("POST", "https://graph.facebook.com/test")), DeliveryStatus.FAILED),
+        (httpx.PoolTimeout("pool timed out", request=httpx.Request("POST", "https://graph.facebook.com/test")), DeliveryStatus.FAILED),
+        (httpx.ReadTimeout("read timed out", request=httpx.Request("POST", "https://graph.facebook.com/test")), DeliveryStatus.UNKNOWN),
+        (httpx.RemoteProtocolError("connection closed", request=httpx.Request("POST", "https://graph.facebook.com/test")), DeliveryStatus.UNKNOWN),
+    ],
+)
+def test_transport_failure_before_meta_http_is_failed_for_template_and_text(
+    monkeypatch, error, expected_status
+):
+    actor_id, conversation_id, phone = _seed()
+    template_id = _pending_template(actor_id, conversation_id)
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(notify, "send_template", fail)
+    template = deliver_template_message(
+        template_id, phone=phone, params=TEMPLATE_PARAMS, template_name=TEMPLATE_NAME
+    )
+    assert template.delivery_status == expected_status
+    assert template.delivery_attempts == 1
+    if expected_status == DeliveryStatus.FAILED:
+        assert len(_audits("message.delivery_failed", template_id)) == 1
+        assert _audits("message.delivery_unknown", template_id) == []
+    else:
+        assert len(_audits("message.delivery_unknown", template_id)) == 1
+        assert _audits("message.delivery_failed", template_id) == []
+
+    text_id = _pending_message(
+        conversation_id, actor_id, text="Hola", recipient_phone=phone
+    )
+    monkeypatch.setattr("app.services.send.send_text", fail)
+    text = deliver_message(text_id, recipient=phone)
+    assert text.delivery_status == expected_status
+    assert text.delivery_attempts == 1
+    if expected_status == DeliveryStatus.FAILED:
+        assert len(_audits("message.delivery_failed", text_id)) == 1
+        assert _audits("message.delivery_unknown", text_id) == []
+    else:
+        assert len(_audits("message.delivery_unknown", text_id)) == 1
+        assert _audits("message.delivery_failed", text_id) == []
+
+
+def test_cached_meta_media_id_sends_without_local_file(tmp_path, monkeypatch):
+    uploads = []
+    sends = []
+    monkeypatch.setattr("app.services.send.upload_media", lambda *a, **k: uploads.append(a))
+    monkeypatch.setattr(
+        "app.services.send.send_media",
+        lambda phone, media_id, *a, **k: sends.append((phone, media_id)) or "wamid.cached",
+    )
+    actor_id, conversation_id, phone = _seed()
+    missing = tmp_path / "gone.png"
+    direct_id = _pending_message(
+        conversation_id, actor_id, msg_type=MessageType.IMAGE,
+        stored_path=str(missing), content_type="image/png",
+        recipient_phone=phone, meta_media_id="cached-media-id",
+    )
+    direct = deliver_message(direct_id, recipient=phone)
+    assert direct.delivery_status == DeliveryStatus.SENT
+    assert direct.wamid == "wamid.cached"
+    assert uploads == []
+    assert sends == [(phone, "cached-media-id")]
+
+    preclaimed_id = _pending_message(
+        conversation_id, actor_id, msg_type=MessageType.IMAGE,
+        stored_path=str(missing), content_type="image/png",
+        recipient_phone=phone, meta_media_id="cached-preclaimed",
+        delivery_status=DeliveryStatus.SENDING, delivery_attempts=1,
+    )
+    preclaimed = deliver_message(preclaimed_id, recipient=phone, preclaimed_attempt=1)
+    assert preclaimed.delivery_status == DeliveryStatus.SENT
+    assert preclaimed.wamid == "wamid.cached"
+    assert uploads == []
+    assert sends == [(phone, "cached-media-id"), (phone, "cached-preclaimed")]
 
 
 def test_missing_media_file_on_disk_fails_without_provider_call(tmp_path, monkeypatch):
