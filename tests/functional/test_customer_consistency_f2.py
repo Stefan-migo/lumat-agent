@@ -29,7 +29,7 @@ from app.services import customers, idempotency
 CHALLENGE_ACTION = idempotency.CONFIRMATION_CHALLENGE_ACTION
 
 
-def _login(client, username: str = "oper", password: str = "oper-pass") -> None:
+def _login(client, username: str, password: str) -> None:
     resp = client.post(
         "/panel/api/login",
         json={"username": username, "password": password},
@@ -108,7 +108,7 @@ def test_panel_booking_rejects_closed_customer_without_new_cycle_confirmation(
     technician_id = make_user("tech", "tech-pass", role="tecnico")
     customer_id, case_id = _seed_customer(state=state, case_status="cerrado")
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
 
     response = client.post(
@@ -150,7 +150,7 @@ def test_panel_manual_case_rejects_closed_customer_without_new_cycle_confirmatio
 ):
     customer_id, _ = _seed_customer(state=state)
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
 
     response = client.post(
@@ -188,7 +188,7 @@ def test_panel_manual_case_rejects_closed_customer_without_new_cycle_confirmatio
 def test_panel_manual_case_rejects_archived_customer(client, make_user, state):
     customer_id, _ = _seed_customer(state=state, archived=True)
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
 
     response = client.post(
         "/panel/api/cases",
@@ -230,7 +230,7 @@ def test_panel_booking_rejects_archived_customer(
         state=state, archived=True, case_status=case_status
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
 
     response = client.post(
         "/panel/api/appointments",
@@ -269,7 +269,7 @@ def test_panel_update_case_closing_status_recalculates_customer_state(
         state=CustomerState.PENDIENTE, case_status="abierto"
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
 
     response = client.post(
         f"/panel/api/cases/{case_id}/update", json={"status": status}
@@ -314,7 +314,7 @@ def test_panel_merge_closed_survivor_requires_confirmation_and_reopens_atomicall
         survivor_id, loser_id = survivor.id, loser.id
 
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     response = client.post(
         f"/panel/api/clients/{loser_id}/merge", json={"other_id": survivor_id}
     )

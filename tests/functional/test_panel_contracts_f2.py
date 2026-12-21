@@ -32,7 +32,7 @@ from app.services import customers, idempotency
 CHALLENGE_ACTION = idempotency.CONFIRMATION_CHALLENGE_ACTION
 
 
-def _login(client, username: str = "oper", password: str = "oper-pass") -> None:
+def _login(client, username: str, password: str) -> None:
     resp = client.post(
         "/panel/api/login",
         json={"username": username, "password": password},
@@ -213,7 +213,7 @@ def test_active_customer_existing_success_shapes_are_preserved(client, make_user
         state=CustomerState.NUEVO, case_status="abierto"
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
 
     case_response = client.post(
         "/panel/api/cases",
@@ -254,7 +254,7 @@ def test_panel_request_bodies_reject_invalid_request_id(
     customer_id, case_id = _seed_customer(case_status="abierto")
     other_id, _ = _seed_customer(state=CustomerState.NUEVO)
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
 
     case_response = client.post(
         "/panel/api/cases",
@@ -291,7 +291,7 @@ def test_closed_case_confirmation_roundtrip_replay_and_request_id_reuse(
 ):
     customer_id, _ = _seed_customer(state=CustomerState.FINALIZADO)
     operator_id = make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
     initial_body = {
         "customer_id": customer_id,
@@ -387,7 +387,7 @@ def test_closed_appointment_confirmation_roundtrip_replay_and_request_id_reuse(
         state=CustomerState.FINALIZADO, case_status="cerrado"
     )
     operator_id = make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
     initial_body = {
         **_booking_payload(customer_id, case_id, technician_id),
@@ -487,7 +487,7 @@ def test_archived_closed_requires_explicit_unarchive_then_new_cycle_confirmation
         state=CustomerState.FINALIZADO, archived=True
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     body = {
         "customer_id": customer_id,
         "service": "reparacion",
@@ -546,7 +546,7 @@ def test_stale_confirmation_after_state_change_requires_new_confirmation(
 ):
     customer_id, _ = _seed_customer(state=CustomerState.FINALIZADO)
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
     initial_body = {
         "customer_id": customer_id,
@@ -603,7 +603,7 @@ def test_stale_booking_confirmation_after_state_change_requires_new_confirmation
         state=CustomerState.FINALIZADO, case_status="cerrado"
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
     initial_body = {
         **_booking_payload(customer_id, case_id, technician_id),
@@ -665,7 +665,7 @@ def test_legacy_requests_without_request_id_active_works_closed_cannot_confirm(
         state=CustomerState.FINALIZADO, case_status="cerrado"
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
 
     active_case = client.post(
         "/panel/api/cases", json={"customer_id": active_id, "service": "reparacion"}
@@ -727,7 +727,7 @@ def test_panel_merge_confirmation_revalidates_open_work_and_prevents_duplicate_m
         loser_case_statuses=("abierto",),
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
 
     initial = client.post(
         f"/panel/api/clients/{loser_id}/merge", json={"other_id": survivor_id}
@@ -829,7 +829,7 @@ def test_panel_merge_archived_closed_survivor_preserves_archive_and_requires_con
         loser_case_statuses=("abierto",),
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
 
     initial = client.post(
         f"/panel/api/clients/{loser_id}/merge", json={"other_id": survivor_id}
@@ -871,7 +871,7 @@ def test_panel_merge_closed_survivor_without_open_work_needs_no_confirmation(
         loser_case_statuses=("cerrado",),
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
 
     response = client.post(
         f"/panel/api/clients/{loser_id}/merge", json={"other_id": survivor_id}
@@ -896,7 +896,7 @@ def test_panel_merge_request_id_replay_after_lost_response_returns_original_with
         loser_case_statuses=("abierto",),
     )
     operator_id = make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
     url = f"/panel/api/clients/{loser_id}/merge"
     initial_body = {"other_id": survivor_id, "request_id": request_id}
@@ -982,7 +982,7 @@ def test_panel_merge_request_id_incompatible_reuse_and_operation_isolation(
     )
     third_id, _ = _seed_customer(state=CustomerState.NUEVO)
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
 
     merged = client.post(
@@ -1057,7 +1057,7 @@ def test_panel_merge_request_id_cannot_be_reused_for_another_pair(client, make_u
         loser_case_statuses=(),
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
 
     challenged = client.post(
@@ -1098,7 +1098,7 @@ def test_panel_merge_request_id_actor_isolation(client, make_user):
     )
     operator_a = make_user("oper", "oper-pass", role="operador")
     operator_b = make_user("otro", "otro-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
 
     first = client.post(
@@ -1121,7 +1121,7 @@ def test_panel_merge_request_id_actor_isolation(client, make_user):
 
     logout = client.post("/panel/api/logout", follow_redirects=False)
     assert logout.status_code in {200, 204}, logout.text
-    _login(client)
+    _login(client, "oper", "oper-pass")
     replay_a = client.post(
         f"/panel/api/clients/{loser_a}/merge",
         json={"other_id": survivor_a, "request_id": request_id},
@@ -1150,7 +1150,7 @@ def test_panel_merge_simultaneous_same_request_id_merges_once_and_replays(
         loser_case_statuses=("abierto",),
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
     url = f"/panel/api/clients/{loser_id}/merge"
     initial_body = {"other_id": survivor_id, "request_id": request_id}
@@ -1161,8 +1161,8 @@ def test_panel_merge_simultaneous_same_request_id_merges_once_and_replays(
     confirmed_body = {**initial_body, "confirm_new_cycle": True}
     first_client = TestClient(client.app)
     second_client = TestClient(client.app)
-    _login(first_client)
-    _login(second_client)
+    _login(first_client, "oper", "oper-pass")
+    _login(second_client, "oper", "oper-pass")
     barrier = threading.Barrier(2)
 
     def submit(http_client):
@@ -1206,7 +1206,7 @@ def test_panel_case_update_reopen_requires_confirmation_then_reopens_same_case(
         state=CustomerState.FINALIZADO, case_status="cerrado"
     )
     operator_id = make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     with SessionLocal() as session:
         original_closed_at = session.get(Case, case_id).closed_at
         assert original_closed_at is not None
@@ -1292,7 +1292,7 @@ def test_panel_case_update_replay_and_request_id_reuse_without_duplicate_audits(
         state=CustomerState.FINALIZADO, case_status="cerrado"
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
     initial_body = {"status": "abierto", "request_id": request_id}
     assert client.post(_case_update_url(case_id), json=initial_body).status_code == 409
@@ -1337,7 +1337,7 @@ def test_panel_case_update_active_customer_reopens_without_confirmation(
         state=CustomerState.PENDIENTE, case_status="cerrado"
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
 
     response = client.post(_case_update_url(case_id), json={"status": "abierto"})
 
@@ -1363,7 +1363,7 @@ def test_panel_case_update_archived_closed_requires_unarchive_then_confirmation(
         state=CustomerState.FINALIZADO, archived=True, case_status="cerrado"
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
     body = {
         "status": "abierto",
@@ -1437,7 +1437,7 @@ def test_panel_case_update_stale_confirmation_after_case_change_refreshes_challe
         state=CustomerState.FINALIZADO, case_status="cerrado"
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
     initial_body = {"status": "abierto", "request_id": request_id}
     initial = client.post(_case_update_url(case_id), json=initial_body)
@@ -1512,7 +1512,7 @@ def test_panel_case_update_non_reopening_edits_never_require_confirmation(
         state=CustomerState.FINALIZADO, case_status="abierto"
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
 
     for body in (
         {"amount": 500},
@@ -1559,7 +1559,7 @@ def test_priority_only_update_request_id_replays_and_rejects_incompatible_args(
         state=CustomerState.PENDIENTE, case_status="abierto"
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
 
     first = client.post(
@@ -1599,7 +1599,7 @@ def test_priority_replay_does_not_overwrite_a_newer_priority_or_duplicate_audits
         state=CustomerState.PENDIENTE, case_status="abierto"
     )
     make_user("oper", "oper-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
 
     first = client.post(
@@ -1630,7 +1630,7 @@ def test_case_reopen_challenge_is_bound_to_authenticated_actor(client, make_user
     )
     make_user("oper", "oper-pass", role="operador")
     make_user("otro", "otro-pass", role="operador")
-    _login(client)
+    _login(client, "oper", "oper-pass")
     request_id = _request_id()
 
     initial = client.post(
