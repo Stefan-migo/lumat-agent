@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import func, select
 
 from app.chat.assistant import nodes as assistant_nodes
@@ -118,6 +119,7 @@ def _seed_outbound(
     delivery_status=DeliveryStatus.FAILED,
     msg_type=MessageType.TEXT,
     author_id=None,
+    recipient_phone="__conversation__",
 ) -> Message:
     message = Message(
         conversation_id=conversation.id,
@@ -128,6 +130,9 @@ def _seed_outbound(
         status=MessageStatus.PROCESSED,
         delivery_status=delivery_status,
         delivery_error="Meta rejected delivery" if delivery_status == DeliveryStatus.FAILED else None,
+        recipient_phone=(
+            conversation.wa_phone if recipient_phone == "__conversation__" else recipient_phone
+        ),
     )
     session.add(message)
     session.flush()
@@ -594,7 +599,8 @@ def test_conversations_retry_message_rejects_media_message(migrated_db, provider
         arguments = {"conversation_id": conversation.id, "message_id": image.id}
 
         with pytest.raises(
-            ToolValidationError, match="^assistant retries only support text messages$"
+            ToolValidationError,
+            match="^El asistente solo puede reintentar mensajes de texto\\.$",
         ):
             execution_context_inputs(
                 session,
@@ -606,7 +612,8 @@ def test_conversations_retry_message_rejects_media_message(migrated_db, provider
             )
         session.rollback()
         with pytest.raises(
-            ToolValidationError, match="^assistant retries only support text messages$"
+            ToolValidationError,
+            match="^El asistente solo puede reintentar mensajes de texto\\.$",
         ):
             execute_tool(
                 session,
@@ -640,7 +647,8 @@ def test_conversations_retry_message_requires_human_conversation(migrated_db, pr
         arguments = {"conversation_id": conversation.id, "message_id": failed.id}
 
         with pytest.raises(
-            ToolValidationError, match="^assistant retries require a human conversation$"
+            ToolValidationError,
+            match="^Tomá el control de la conversación para reintentar\\.$",
         ):
             execution_context_inputs(
                 session,
@@ -652,7 +660,8 @@ def test_conversations_retry_message_requires_human_conversation(migrated_db, pr
             )
         session.rollback()
         with pytest.raises(
-            ToolValidationError, match="^assistant retries require a human conversation$"
+            ToolValidationError,
+            match="^Tomá el control de la conversación para reintentar\\.$",
         ):
             execute_tool(
                 session,
@@ -684,7 +693,10 @@ def test_conversations_retry_message_requires_open_reply_window(migrated_db, pro
         session.commit()
         arguments = {"conversation_id": conversation.id, "message_id": failed.id}
 
-        with pytest.raises(ToolValidationError, match="^customer reply window expired$"):
+        with pytest.raises(
+            ToolValidationError,
+            match="^La ventana de atención de 24 horas venció\\. Utilizá una plantilla aprobada para volver a contactar al cliente\\.$",
+        ):
             execution_context_inputs(
                 session,
                 "conversations.retry_message",
@@ -694,7 +706,10 @@ def test_conversations_retry_message_requires_open_reply_window(migrated_db, pro
                 scope=SCOPE,
             )
         session.rollback()
-        with pytest.raises(ToolValidationError, match="^customer reply window expired$"):
+        with pytest.raises(
+            ToolValidationError,
+            match="^La ventana de atención de 24 horas venció\\. Utilizá una plantilla aprobada para volver a contactar al cliente\\.$",
+        ):
             execute_tool(
                 session,
                 "conversations.retry_message",
@@ -712,13 +727,16 @@ def test_conversations_retry_message_requires_open_reply_window(migrated_db, pro
         assert _audits(reader, "message.retry_requested", str(failed_id)) == []
 
 
-def test_panel_retry_policy_still_retries_failed_media_in_bot_without_inbound(
-    migrated_db, provider
-):
+def test_panel_retry_rejects_bot_and_expired_window_without_effects(migrated_db, provider):
     with SessionLocal() as session:
         actor = _user(session, role="admin")
         customer = _seed_customer(session)
         conversation = _seed_conversation(session, customer=customer, state=ConversationState.BOT)
+        _seed_inbound(
+            session,
+            conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
         image = _seed_outbound(session, conversation, text=None, msg_type=MessageType.IMAGE)
         session.commit()
         conversation_id = conversation.id
@@ -727,27 +745,64 @@ def test_panel_retry_policy_still_retries_failed_media_in_bot_without_inbound(
 
     with SessionLocal() as session:
         actor = session.get(User, actor_id)
-        retried = conversations.retry_operator_message(
-            session,
-            conversation_id,
-            image_id,
-            actor,
-            "panel-retry-request",
-            "failed",
-            commit=False,
-        )
-        assert retried.id == image_id
-        assert retried.delivery_status == DeliveryStatus.FAILED
-        audits = _audits(session, "message.retry_requested", str(image_id))
-        assert len(audits) == 1
-        assert audits[0].actor == actor.username
-        assert audits[0].after == {
-            "request_id": "panel-retry-request",
-            "conversation_id": conversation_id,
+        with pytest.raises(HTTPException) as rejected:
+            conversations.retry_operator_message(
+                session,
+                conversation_id,
+                image_id,
+                actor,
+                "panel-retry-bot",
+                "failed",
+                commit=False,
+            )
+        assert rejected.value.status_code == 422
+        assert rejected.value.detail == {
+            "code": "conversation_not_human",
+            "message": "Tomá el control de la conversación para reintentar.",
         }
+        session.rollback()
+
+    with SessionLocal() as session:
+        conversation = session.get(Conversation, conversation_id)
+        conversation.state = ConversationState.HUMAN
+        inbound = session.scalar(
+            select(Message).where(
+                Message.conversation_id == conversation_id,
+                Message.direction == MessageDirection.INBOUND,
+            )
+        )
+        inbound.created_at = datetime.now(timezone.utc) - timedelta(hours=25)
         session.commit()
 
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        with pytest.raises(HTTPException) as rejected:
+            conversations.retry_operator_message(
+                session,
+                conversation_id,
+                image_id,
+                actor,
+                "panel-retry-expired",
+                "failed",
+                commit=False,
+            )
+        assert rejected.value.status_code == 422
+        assert rejected.value.detail == {
+            "code": "reply_window_expired",
+            "message": "La ventana de atención de 24 horas venció. Utilizá una plantilla aprobada para volver a contactar al cliente.",
+        }
+        session.rollback()
+
     assert provider == []
+    with SessionLocal() as reader:
+        row = reader.get(Message, image_id)
+        assert row.delivery_status == DeliveryStatus.FAILED
+        assert row.delivery_error == "Meta rejected delivery"
+        assert row.delivery_attempts == 0
+        assert row.last_attempt_at is None
+        assert row.delivered_at is None
+        assert row.wamid is None
+        assert _audits(reader, "message.retry_requested", str(image_id)) == []
 
 
 def test_retry_rejects_stale_message_preconditions_detected_under_lock(

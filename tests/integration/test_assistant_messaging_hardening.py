@@ -342,7 +342,7 @@ def test_reply_replay_statuses_sent_failed_unknown_never_call_provider_twice(
         actor = fresh.get(User, actor_id)
         with pytest.raises(ToolValidationError) as replay_error:
             _run(fresh, "conversations.reply", arguments, approval, actor=actor)
-    assert "message delivery failed" in str(replay_error.value)
+    assert "No pudimos entregar el mensaje." in str(replay_error.value)
     assert len(calls) == 1
 
     # UNKNOWN: ambiguous provider outcome is never resent automatically.
@@ -360,7 +360,7 @@ def test_reply_replay_statuses_sent_failed_unknown_never_call_provider_twice(
         actor = fresh.get(User, actor_id)
         with pytest.raises(ToolValidationError) as replay_error:
             _run(fresh, "conversations.reply", arguments, approval, actor=actor)
-    assert "message delivery failed" in str(replay_error.value)
+    assert "No pudimos confirmar si el mensaje fue entregado." in str(replay_error.value)
     assert len(calls) == 1
 
 
@@ -405,7 +405,10 @@ def test_reply_replay_while_pending_or_sending_returns_in_progress_without_resen
         session.commit()
     with SessionLocal() as fresh:
         actor = fresh.get(User, actor_id)
-        with pytest.raises(ToolValidationError, match="^message delivery in progress$"):
+        with pytest.raises(
+            ToolValidationError,
+            match="^El mensaje se está enviando\\. Esperá a que termine antes de reintentarlo\\.$",
+        ):
             _run(fresh, "conversations.reply", arguments, approval, actor=actor)
     assert calls == []
 
@@ -437,7 +440,10 @@ def test_reply_replay_while_pending_or_sending_returns_in_progress_without_resen
         assert in_flight.delivery_attempts == 1
     with SessionLocal() as fresh:
         actor = fresh.get(User, actor_id)
-        with pytest.raises(ToolValidationError, match="^message delivery in progress$"):
+        with pytest.raises(
+            ToolValidationError,
+            match="^El mensaje se está enviando\\. Esperá a que termine antes de reintentarlo\\.$",
+        ):
             _run(fresh, "conversations.reply", arguments, approval, actor=actor)
     assert len(calls) == 1
     release.set()
@@ -531,7 +537,8 @@ def test_retry_message_new_approval_on_sent_message_is_rejected_without_effects(
     with SessionLocal() as session:
         actor = session.get(User, actor_id)
         with pytest.raises(
-            ToolValidationError, match="^only failed outbound messages can be retried$"
+            ToolValidationError,
+            match="^Solo se pueden reintentar mensajes con entrega fallida\\.$",
         ):
             execution_context_inputs(
                 session,
@@ -543,7 +550,8 @@ def test_retry_message_new_approval_on_sent_message_is_rejected_without_effects(
             )
         session.rollback()
         with pytest.raises(
-            ToolValidationError, match="^only failed outbound messages can be retried$"
+            ToolValidationError,
+            match="^Solo se pueden reintentar mensajes con entrega fallida\\.$",
         ):
             _run(session, "conversations.retry_message", arguments, new_approval, actor=actor)
 
@@ -617,19 +625,22 @@ def test_retry_message_replay_requires_exact_consumed_approval_and_identity(
     with SessionLocal() as session:
         actor = session.get(User, actor_id)
         with pytest.raises(
-            ToolValidationError, match="^only failed outbound messages can be retried$"
+            ToolValidationError,
+            match="^Solo se pueden reintentar mensajes con entrega fallida\\.$",
         ):
             _run(session, "conversations.retry_message", arguments, expired, actor=actor)
     with SessionLocal() as session:
         actor = session.get(User, actor_id)
         with pytest.raises(
-            ToolValidationError, match="^only failed outbound messages can be retried$"
+            ToolValidationError,
+            match="^Solo se pueden reintentar mensajes con entrega fallida\\.$",
         ):
             _run(session, "conversations.retry_message", arguments, approval, actor=actor, scope={"thread_id": 99, "proyecto": "otro"})
     with SessionLocal() as session:
         actor = session.get(User, other_actor_id)
         with pytest.raises(
-            ToolValidationError, match="^only failed outbound messages can be retried$"
+            ToolValidationError,
+            match="^Solo se pueden reintentar mensajes con entrega fallida\\.$",
         ):
             _run(session, "conversations.retry_message", arguments, approval, actor=actor)
     with SessionLocal() as session:
@@ -773,8 +784,13 @@ def test_panel_duplicate_retry_of_failed_delivery_keeps_502_without_second_send(
 
     assert first.status_code == 502
     assert duplicate.status_code == 502
-    assert first.json() == {"detail": "message delivery failed"}
-    assert duplicate.json() == {"detail": "message delivery failed"}
+    assert first.json() == {
+        "detail": {
+            "code": "delivery_failed",
+            "message": "No pudimos entregar el mensaje.",
+        }
+    }
+    assert duplicate.json() == first.json()
     assert len(calls) == 1
     with SessionLocal() as reader:
         assert len(_audits(reader, "message.retry_requested", str(message_id))) == 1
@@ -1164,7 +1180,12 @@ def test_retry_policy_text_only_loads_conversation_and_rejects_media_without_eff
     with SessionLocal() as seed:
         actor = _user(seed, role="operador")
         customer = _seed_customer(seed)
-        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.BOT)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed,
+            conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
         failed = _seed_outbound(
             seed, conversation, text="Imagen fallida", msg_type=MessageType.IMAGE
         )
@@ -1191,7 +1212,10 @@ def test_retry_policy_text_only_loads_conversation_and_rejects_media_without_eff
                 policy=policy,
             )
         assert exc.value.status_code == 422
-        assert exc.value.detail == "assistant retries only support text messages"
+        assert exc.value.detail == {
+            "code": "media_not_supported",
+            "message": "El asistente solo puede reintentar mensajes de texto.",
+        }
 
     with SessionLocal() as reader:
         row = reader.get(Message, message_id)
@@ -1537,7 +1561,7 @@ def test_verifier_mismatch_on_finalized_rolls_back_claim_transaction(migrated_db
         assert _audits(reader, "message.delivery_failed", str(message_id)) == []
 
 
-def test_retry_race_early_noop_records_its_outcome_and_replays_without_missing_error(
+def test_concurrent_distinct_retry_is_rejected_while_claim_in_flight(
     migrated_db, monkeypatch
 ):
     import threading
@@ -1572,11 +1596,16 @@ def test_retry_race_early_noop_records_its_outcome_and_replays_without_missing_e
     b_entered = Event()
     release_b = Event()
 
-    def gated_deliver(message_id, *, recipient=None, on_finalized=None):
+    def gated_deliver(message_id, *, recipient=None, on_finalized=None, preclaimed_attempt=None):
         if threading.current_thread().name == "retry-b":
             b_entered.set()
             assert release_b.wait(timeout=10)
-        return real_deliver(message_id, recipient=recipient, on_finalized=on_finalized)
+        return real_deliver(
+            message_id,
+            recipient=recipient,
+            on_finalized=on_finalized,
+            preclaimed_attempt=preclaimed_attempt,
+        )
 
     monkeypatch.setattr(send_module, "deliver_message", gated_deliver)
     results = {}
@@ -1593,13 +1622,15 @@ def test_retry_race_early_noop_records_its_outcome_and_replays_without_missing_e
     try:
         assert b_entered.wait(timeout=10), "retry B did not reach its deliver call"
         with SessionLocal() as session:
-            result_a = _run(
-                session, "conversations.retry_message", arguments, approval_a,
-                actor=session.get(User, actor_id),
-            )
-        assert result_a["result"]["delivery_status"] == "sent"
-        assert result_a["result"]["delivery_attempts"] == 1
-        assert len(calls) == 1
+            with pytest.raises(
+                ToolValidationError,
+                match="^El mensaje se está enviando\\. Esperá a que termine antes de reintentarlo\\.$",
+            ):
+                _run(
+                    session, "conversations.retry_message", arguments, approval_a,
+                    actor=session.get(User, actor_id),
+                )
+        assert calls == []
     finally:
         release_b.set()
         thread_b.join(timeout=10)
@@ -1609,8 +1640,8 @@ def test_retry_race_early_noop_records_its_outcome_and_replays_without_missing_e
     assert results["b"]["result"]["delivery_attempts"] == 1
     assert len(calls) == 1
     with SessionLocal() as reader:
-        assert len(_audits(reader, "message.retry_requested", str(message_id))) == 2
-        assert len(_audits(reader, "message.retry_outcome", str(message_id))) == 2
+        assert len(_audits(reader, "message.retry_requested", str(message_id))) == 1
+        assert len(_audits(reader, "message.retry_outcome", str(message_id))) == 1
         assert len(_audits(reader, "message.delivery_sent", str(message_id))) == 1
 
     with SessionLocal() as session:
@@ -1619,16 +1650,10 @@ def test_retry_race_early_noop_records_its_outcome_and_replays_without_missing_e
             actor=session.get(User, actor_id),
         )
     assert replay_b["result"] == results["b"]["result"]
-    with SessionLocal() as session:
-        replay_a = _run(
-            session, "conversations.retry_message", arguments, approval_a,
-            actor=session.get(User, actor_id),
-        )
-    assert replay_a["result"] == result_a["result"]
     assert len(calls) == 1
     with SessionLocal() as reader:
-        assert len(_audits(reader, "message.retry_outcome", str(message_id))) == 2
-        assert len(_audits(reader, "message.delivery_sent", str(message_id))) == 1
+        assert len(_audits(reader, "message.retry_requested", str(message_id))) == 1
+        assert len(_audits(reader, "message.retry_outcome", str(message_id))) == 1
 
 
 @pytest.mark.parametrize(

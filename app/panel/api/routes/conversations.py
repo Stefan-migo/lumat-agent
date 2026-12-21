@@ -27,7 +27,22 @@ from app.config import get_settings
 from app.panel.api.deps import require_operator_json
 from app.panel.api.serializers import to_active_conversation_dict, to_conversation_dict, to_message_dict
 from app.panel.deps import get_db
-from app.services.conversations import assign, change_state, list_operator_templates, retry_operator_message, send_operator_media, send_operator_message, send_operator_template
+from app.services.conversations import (
+    RetryRejectedError,
+    assign,
+    change_state,
+    claim_operator_retry,
+    delivery_outcome_http_error,
+    list_operator_templates,
+    record_retry_outcome,
+    reply_window,
+    retry_eligibility_for_message,
+    retry_rejection_http_error,
+    send_operator_media,
+    send_operator_message,
+    send_operator_template,
+)
+from app.services.send import deliver_message
 from app.webhook.ingest import _safe_filename
 from app.services.cases import case_is_open_expr, not_simulated_expr
 router = APIRouter(tags=["panel-api-conversations"])
@@ -82,19 +97,29 @@ def _conversation_or_404(session: Session, conversation_id: int) -> Conversation
     return conversation
 
 
-def _conversation_payload(session: Session, conversation: Conversation) -> dict:
-    latest_inbound_at = session.scalar(
-        select(Message.created_at)
-        .where(
-            Message.conversation_id == conversation.id,
-            Message.direction == MessageDirection.INBOUND,
-        )
-        .order_by(Message.created_at.desc(), Message.id.desc())
+def _retry_http_error(exc: RetryRejectedError) -> HTTPException:
+    """Structured HTTP error for a retry domain rejection (D4)."""
+    return retry_rejection_http_error(exc)
+
+
+def _message_response(message: Message) -> dict:
+    """Map one delivery outcome to the approved panel HTTP contract (D4)."""
+    error = delivery_outcome_http_error(message.delivery_status)
+    if error is not None:
+        raise error
+    return {"ok": True, "message": to_message_dict(message)}
+
+
+def _retry_projection(session: Session, conversation: Conversation, message: Message):
+    if message.direction != MessageDirection.OUTBOUND:
+        return None
+    return retry_eligibility_for_message(
+        session, message, conversation, consumer="panel"
     )
-    created = latest_inbound_at
-    if created is not None and created.tzinfo is None:
-        created = created.replace(tzinfo=timezone.utc)
-    open_window = created is not None and datetime.now(timezone.utc) - created < timedelta(hours=24)
+
+
+def _conversation_payload(session: Session, conversation: Conversation) -> dict:
+    window = reply_window(session, conversation)
     delivery_summary = {status.value: 0 for status in DeliveryStatus}
     for status in session.scalars(
         select(Message.delivery_status).where(
@@ -108,9 +133,10 @@ def _conversation_payload(session: Session, conversation: Conversation) -> dict:
         conversation,
         customer=session.get(Customer, conversation.customer_id),
         case=_selected_case(session, conversation.id),
-        latest_inbound_at=latest_inbound_at,
-        reply_window_open=open_window,
+        latest_inbound_at=window["latest_inbound_at"],
+        reply_window_open=window["open"],
         delivery_summary=delivery_summary,
+        reply_window_expires_at=window["expires_at"],
     )
 
 
@@ -322,7 +348,7 @@ def template_message_command(
     session: Session = Depends(get_db),
     current: User = Depends(require_operator_json),
 ) -> dict:
-    """Send one approved template from the conversation (reopens the window)."""
+    """Send one approved template from the conversation (outside the 24 h window; it does not reopen it)."""
     message = send_operator_template(
         session,
         conversation_id,
@@ -331,9 +357,7 @@ def template_message_command(
         body.variables,
         body.request_id,
     )
-    if message.delivery_status != DeliveryStatus.SENT:
-        raise HTTPException(status_code=502, detail="message delivery failed")
-    return {"ok": True, "message": to_message_dict(message)}
+    return _message_response(message)
 
 
 @router.post("/conversations/{conversation_id}/messages")
@@ -345,9 +369,7 @@ def message_command(conversation_id: int, body: MessageCommand, session: Session
         session.commit()
         raise HTTPException(status_code=422, detail="message text must not be blank")
     message = send_operator_message(session, conversation_id, current, body.text, body.request_id)
-    if message.delivery_status != DeliveryStatus.SENT:
-        raise HTTPException(status_code=502, detail="message delivery failed")
-    return {"ok": True, "message": to_message_dict(message)}
+    return _message_response(message)
 
 
 @router.post("/conversations/{conversation_id}/media")
@@ -384,9 +406,7 @@ def media_command(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        # Same contract as the text endpoint: a failed delivery is recorded on the row and the
-        # operator gets it back with `delivery_status: failed` plus the retry action, not a 502.
-        return {"ok": True, "message": to_message_dict(message)}
+        return _message_response(message)
     finally:
         file.file.close()
         if temporary_path is not None:
@@ -395,10 +415,33 @@ def media_command(
 
 @router.post("/conversations/{conversation_id}/messages/{message_id}/retry")
 def retry_message(conversation_id: int, message_id: int, body: RetryCommand, session: Session = Depends(get_db), current: User = Depends(require_operator_json)) -> dict:
-    message = retry_operator_message(session, conversation_id, message_id, current, body.request_id, body.expected_status)
-    if message.delivery_status != DeliveryStatus.SENT:
-        raise HTTPException(status_code=502, detail="message delivery failed")
-    return {"ok": True, "message": to_message_dict(message)}
+    try:
+        claim = claim_operator_retry(
+            session,
+            conversation_id,
+            message_id,
+            current,
+            body.request_id,
+            body.expected_status,
+        )
+    except RetryRejectedError as exc:
+        raise _retry_http_error(exc) from exc
+    if not claim.created:
+        recorded = claim.outcome or {}
+        error = delivery_outcome_http_error(recorded.get("delivery_status"))
+        if error is not None:
+            raise error
+        live = to_message_dict(claim.message)
+        return {"ok": True, "message": {**live, **recorded}}
+    delivered = deliver_message(
+        claim.message.id,
+        recipient=claim.recipient,
+        preclaimed_attempt=claim.attempt,
+        on_finalized=lambda outcome_session, row: record_retry_outcome(
+            outcome_session, row, body.request_id
+        ),
+    )
+    return _message_response(delivered)
 
 
 @router.get("/conversations/{conversation_id}/messages/{message_id}/media")
@@ -458,6 +501,9 @@ def conversation_thread(
         )
     return {
         "conversation": _conversation_payload(session, conversation),
-        "messages": [to_message_dict(m) for m in messages],
+        "messages": [
+            to_message_dict(m, retry=_retry_projection(session, conversation, m))
+            for m in messages
+        ],
         "messages_total": messages_total,
     }

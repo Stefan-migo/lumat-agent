@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fastapi import HTTPException
 from dataclasses import dataclass
+from enum import Enum
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
@@ -51,10 +52,11 @@ CONVERSATION_STATE_VALUES = frozenset(state.value for state in ConversationState
 
 
 class ConversationValidationError(ValueError):
-    def __init__(self, detail: str, *, status: int = 422):
+    def __init__(self, detail: str, *, status: int = 422, code: str | None = None):
         super().__init__(detail)
         self.detail = detail
         self.status = status
+        self.code = code
 
 
 def validate_conversation_state(value) -> ConversationState:
@@ -630,6 +632,7 @@ def send_operator_template(
     conversation = _lock_conversation(session, conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="conversation not found")
+    approved_phone = conversation.wa_phone
     payload = {"template": {"event": event, "variables": variables}}
     existing = session.scalar(
         select(Message).where(
@@ -658,11 +661,10 @@ def send_operator_template(
                 409,
                 commit=commit,
             )
-        if existing.delivery_status == DeliveryStatus.SENT:
-            return existing
-        if existing.delivery_status in (DeliveryStatus.PENDING, DeliveryStatus.SENDING):
-            raise HTTPException(status_code=409, detail="message delivery in progress")
-        raise HTTPException(status_code=502, detail="message delivery failed")
+        error = delivery_outcome_http_error(existing.delivery_status)
+        if error is not None:
+            raise error
+        return existing
     if conversation.state != ConversationState.HUMAN:
         _reject(
             session,
@@ -772,21 +774,20 @@ def send_operator_template(
     session.commit()
     return deliver_template_message(
         message.id,
-        phone=conversation.wa_phone,
+        phone=approved_phone,
         params=params,
         template_name=template_name,
+        recipient=approved_phone,
     )
 
 
 @dataclass(frozen=True)
 class RetryPolicy:
-    """Which eligibility rules a retry caller enforces before resending a failed message.
+    """Legacy retry policy record kept exported until the assistant context migrates.
 
-    `PANEL_RETRY_POLICY` is the explicit record of the panel's current contract: only a
-    FAILED outbound message (any type, regardless of state or reply window) can be
-    retried. Homologating the panel to D5 is a registered independent correction, so it
-    is not applied here. `ASSISTANT_RETRY_POLICY` is D5 for the assistant: HUMAN
-    conversation, open 24h reply window, text messages only.
+    The atomic retry flow (`claim_operator_retry`) no longer reads these flags: both
+    consumers now enforce `retry_eligibility_for_message`. The legacy `policy` argument
+    only selects the domain consumer so existing callers keep a coherent contract.
     """
     name: str
     require_human_state: bool
@@ -947,6 +948,282 @@ def retry_http_status(code: str) -> int:
     return RETRY_REASON_HTTP_STATUS[code]
 
 
+class RetryRejectedError(ConversationValidationError):
+    """Domain refusal of one operator retry, carrying its reason code and HTTP status."""
+
+    def __init__(self, code: str, *, detail: str | None = None, status: int | None = None):
+        self.code = code
+        super().__init__(
+            detail if detail is not None else RETRY_REASON_DETAILS[code],
+            status=status if status is not None else retry_http_status(code),
+            code=code,
+        )
+
+
+def retry_rejection_http_error(exc: RetryRejectedError) -> HTTPException:
+    """Structured HTTP error for one retry domain rejection (D4)."""
+    return HTTPException(
+        status_code=exc.status,
+        detail={"code": exc.code, "message": exc.detail},
+    )
+
+
+def delivery_outcome_http_error(status) -> HTTPException | None:
+    """Structured HTTP error for a non-SENT delivery outcome, or None when SENT (D4)."""
+    value = status.value if isinstance(status, DeliveryStatus) else status
+    if value == DeliveryStatus.SENT.value:
+        return None
+    if value == DeliveryStatus.UNKNOWN.value:
+        code = "message_outcome_unknown"
+    elif value in (DeliveryStatus.PENDING.value, DeliveryStatus.SENDING.value):
+        code = "message_in_progress"
+    else:
+        code = "delivery_failed"
+    return HTTPException(
+        status_code=retry_http_status(code),
+        detail={"code": code, "message": RETRY_REASON_DETAILS[code]},
+    )
+
+
+MESSAGE_WRITE_TEXT_PREVIEW_CHARS = 120
+MESSAGE_WRITE_ERROR_PREVIEW_CHARS = 200
+MESSAGE_WRITE_FIELDS = (
+    "id",
+    "conversation_id",
+    "direction",
+    "msg_type",
+    "text",
+    "delivery_status",
+    "delivery_error",
+    "delivery_attempts",
+    "last_attempt_at",
+    "delivered_at",
+)
+
+
+def _projection_enum(value):
+    return value.value if isinstance(value, Enum) else value
+
+
+def _projection_preview(value, limit: int):
+    if value is None:
+        return None
+    text = str(value)
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+def _projection_iso(value):
+    return value.isoformat() if isinstance(value, datetime) else value
+
+
+def message_write_projection(message) -> dict:
+    """Bounded 10-field write projection shared by panel retry outcome and assistant results."""
+    return {
+        "id": message.id,
+        "conversation_id": message.conversation_id,
+        "direction": _projection_enum(message.direction),
+        "msg_type": _projection_enum(message.msg_type),
+        "text": _projection_preview(message.text, MESSAGE_WRITE_TEXT_PREVIEW_CHARS),
+        "delivery_status": _projection_enum(message.delivery_status),
+        "delivery_error": _projection_preview(message.delivery_error, MESSAGE_WRITE_ERROR_PREVIEW_CHARS),
+        "delivery_attempts": message.delivery_attempts,
+        "last_attempt_at": _projection_iso(message.last_attempt_at),
+        "delivered_at": _projection_iso(message.delivered_at),
+    }
+
+
+def recorded_retry_outcome(
+    session: Session,
+    message_id: int,
+    request_id: str,
+    *,
+    conversation_id: int | None = None,
+) -> tuple[bool, dict | None]:
+    """Return whether an outcome audit exists for this retry and its validated projection."""
+    audits = session.scalars(
+        select(AuditLog)
+        .where(
+            AuditLog.entity_id == str(message_id),
+            AuditLog.action == "message.retry_outcome",
+        )
+        .order_by(AuditLog.id)
+    ).all()
+    matched = [
+        entry
+        for entry in audits
+        if (entry.after or {}).get("request_id") == request_id
+        and (
+            conversation_id is None
+            or (entry.after or {}).get("conversation_id") == conversation_id
+        )
+    ]
+    if not matched:
+        return False, None
+    result = (matched[0].after or {}).get("result")
+    if isinstance(result, dict) and set(result) == set(MESSAGE_WRITE_FIELDS):
+        return True, {field: result[field] for field in MESSAGE_WRITE_FIELDS}
+    return True, None
+
+
+def _retry_requested_audits(session: Session, request_id: str) -> list[AuditLog]:
+    return list(
+        session.scalars(
+            select(AuditLog)
+            .where(
+                AuditLog.action == "message.retry_requested",
+                AuditLog.after["request_id"].astext == request_id,
+            )
+            .order_by(AuditLog.id)
+        ).all()
+    )
+
+
+def record_retry_outcome(session: Session, message: Message, request_id: str) -> AuditLog:
+    """Record one retry's outcome atomically, once per request_id, without recipient data."""
+    existing = session.scalars(
+        select(AuditLog)
+        .where(
+            AuditLog.entity_id == str(message.id),
+            AuditLog.action == "message.retry_outcome",
+        )
+        .order_by(AuditLog.id)
+    ).all()
+    for entry in existing:
+        if (entry.after or {}).get("request_id") == request_id:
+            return entry
+    actor = None
+    for entry in session.scalars(
+        select(AuditLog)
+        .where(
+            AuditLog.entity_id == str(message.id),
+            AuditLog.action == "message.retry_requested",
+        )
+        .order_by(AuditLog.id.desc())
+    ).all():
+        if (entry.after or {}).get("request_id") == request_id:
+            actor = entry.actor
+            break
+    if actor is None and message.author_id is not None:
+        actor = session.scalar(select(User.username).where(User.id == message.author_id))
+    from app.services import audit as audit_service
+
+    return audit_service.record_audit(
+        session,
+        actor=actor or "system",
+        action="message.retry_outcome",
+        entity="message",
+        entity_id=str(message.id),
+        after={
+            "request_id": request_id,
+            "conversation_id": message.conversation_id,
+            "result": message_write_projection(message),
+        },
+    )
+
+
+@dataclass(frozen=True)
+class RetryClaimResult:
+    """Atomic retry claim: the claimed row, attempt generation and approved recipient."""
+
+    message: Message
+    created: bool
+    attempt: int | None
+    recipient: str | None
+    outcome: dict | None = None
+
+
+def claim_operator_retry(
+    session: Session,
+    conversation_id: int,
+    message_id: int,
+    actor: User,
+    request_id: str,
+    expected_status: str,
+    *,
+    commit: bool = True,
+    consumer: str = "panel",
+    recipient: str | None = None,
+    precondition_check=None,
+) -> RetryClaimResult:
+    """Atomically claim one retry attempt under the Message -> Conversation lock order.
+
+    A replay of an already claimed request_id returns its recorded outcome without a new
+    audit, state change or provider call. Every other refusal raises RetryRejectedError
+    carrying the canonical domain code, detail and HTTP status.
+    """
+    message = session.scalar(
+        select(Message)
+        .where(Message.id == message_id, Message.direction == MessageDirection.OUTBOUND)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if message is None or message.conversation_id != conversation_id:
+        raise HTTPException(status_code=404, detail="message not found")
+
+    prior = _retry_requested_audits(session, request_id)
+    if any(entry.entity_id != str(message.id) for entry in prior):
+        raise RetryRejectedError("request_id_reused")
+    if prior:
+        has_outcome, recorded = recorded_retry_outcome(
+            session, message.id, request_id, conversation_id=message.conversation_id
+        )
+        if has_outcome and recorded is not None:
+            return RetryClaimResult(
+                message=message,
+                created=False,
+                attempt=message.delivery_attempts,
+                recipient=message.recipient_phone,
+                outcome=recorded,
+            )
+        if message.delivery_status in (DeliveryStatus.SENDING, DeliveryStatus.PENDING):
+            raise RetryRejectedError("message_in_progress")
+        if message.delivery_status == DeliveryStatus.UNKNOWN:
+            raise RetryRejectedError("message_outcome_unknown")
+        raise RetryRejectedError("retry_outcome_unavailable")
+
+    if expected_status != "failed":
+        raise RetryRejectedError("expected_status_mismatch")
+
+    conversation = _lock_conversation(session, conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    if precondition_check is not None:
+        precondition_check(session, conversation, message)
+    verdict = retry_eligibility_for_message(
+        session, message, conversation, consumer=consumer
+    )
+    if not verdict.eligible:
+        raise RetryRejectedError(verdict.code)
+    if recipient is not None and recipient != conversation.wa_phone:
+        raise RetryRejectedError("recipient_changed")
+
+    approved_phone = recipient if recipient is not None else conversation.wa_phone
+    message.delivery_status = DeliveryStatus.SENDING
+    message.delivery_attempts = (message.delivery_attempts or 0) + 1
+    message.last_attempt_at = datetime.now(timezone.utc)
+    record_audit(
+        session,
+        actor=actor.username,
+        action="message.retry_requested",
+        entity="message",
+        entity_id=str(message.id),
+        after={"request_id": request_id, "conversation_id": message.conversation_id},
+    )
+    if commit:
+        session.commit()
+    else:
+        session.flush()
+    return RetryClaimResult(
+        message=message,
+        created=True,
+        attempt=message.delivery_attempts,
+        recipient=approved_phone,
+        outcome=None,
+    )
+
+
 def is_template_message(message: Message) -> bool:
     """A message carrying payload.template is a template even when stored as TEXT."""
     payload = getattr(message, "payload", None)
@@ -1091,16 +1368,16 @@ def send_operator_message(session: Session, conversation_id: int, actor: User, t
     conversation = _lock_conversation(session, conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="conversation not found")
+    approved_phone = recipient if recipient is not None else conversation.wa_phone
     payload = {"text": text}
     existing = session.scalar(select(Message).where(Message.request_id == request_id, Message.direction == MessageDirection.OUTBOUND))
     if existing is not None:
         if existing.conversation_id != conversation_id or existing.text != text:
             _reject(session, conversation, actor, "message.send_rejected", request_id, "request_id already used for another message", payload, 409, commit=commit)
-        if existing.delivery_status == DeliveryStatus.SENT:
-            return existing
-        if existing.delivery_status in (DeliveryStatus.PENDING, DeliveryStatus.SENDING):
-            raise HTTPException(status_code=409, detail="message delivery in progress")
-        raise HTTPException(status_code=502, detail="message delivery failed")
+        error = delivery_outcome_http_error(existing.delivery_status)
+        if error is not None:
+            raise error
+        return existing
     if precondition_check is not None:
         try:
             precondition_check(session, conversation)
@@ -1128,10 +1405,7 @@ def send_operator_message(session: Session, conversation_id: int, actor: User, t
         session.flush()
         return message
     session.commit()
-    if recipient is None:
-        # Panel path: keep the historical call shape exactly (deliver_message reads wa_phone).
-        return deliver_message(message.id)
-    return deliver_message(message.id, recipient=recipient)
+    return deliver_message(message.id, recipient=approved_phone)
 
 
 MEDIA_SIZE_LIMITS = {"image": 5 * 1024 * 1024, "video": 16 * 1024 * 1024, "audio": 16 * 1024 * 1024, "document": 100 * 1024 * 1024}
@@ -1177,16 +1451,16 @@ def _persist_operator_media(
     conversation = session.scalar(select(Conversation).where(Conversation.id == conversation_id).with_for_update())
     if conversation is None:
         raise HTTPException(status_code=404, detail="conversation not found")
+    approved_phone = conversation.wa_phone
     payload = {"content_type": content_type, "filename": filename, "caption": caption, "size_bytes": size_bytes}
     existing = session.scalar(select(Message).where(Message.request_id == request_id, Message.direction == MessageDirection.OUTBOUND))
     if existing is not None:
         if existing.conversation_id != conversation_id or existing.content_type != content_type or existing.filename != filename or existing.caption != caption:
             _reject(session, conversation, actor, "message.send_rejected", request_id, "request_id already used for another message", payload, 409, commit=commit)
-        if existing.delivery_status == DeliveryStatus.SENT:
-            return existing
-        if existing.delivery_status in (DeliveryStatus.PENDING, DeliveryStatus.SENDING):
-            raise HTTPException(status_code=409, detail="message delivery in progress")
-        raise HTTPException(status_code=502, detail="message delivery failed")
+        error = delivery_outcome_http_error(existing.delivery_status)
+        if error is not None:
+            raise error
+        return existing
     if conversation.state != ConversationState.HUMAN:
         _reject(session, conversation, actor, "message.send_rejected", request_id, "operator messages require human conversation", payload, 422, commit=commit)
     detail = reply_window_rejection(
@@ -1218,7 +1492,14 @@ def _persist_operator_media(
         session.flush()
         return message
     session.commit()
-    return deliver_message(message.id)
+    return deliver_message(message.id, recipient=approved_phone)
+
+
+def _legacy_retry_consumer(policy: RetryPolicy) -> str:
+    """Map a legacy retry policy to the domain consumer that enforces the shared rules."""
+    if policy.name == "assistant" or policy.text_only or policy.require_human_state:
+        return "assistant"
+    return "panel"
 
 
 def _retry_operator_message(
@@ -1234,90 +1515,55 @@ def _retry_operator_message(
     recipient: str | None = None,
     precondition_check=None,
 ) -> tuple[Message, bool]:
-    """Lock and validate one retry; report whether this call created its audit.
+    """Legacy synchronous retry wrapper over the atomic domain claim flow.
 
-    `created` is `False` when the exact `request_id` was already audited for this
-    message: the recorded retry is returned without another audit, commit or send.
+    `created` is False when the exact `request_id` already claimed this message: the
+    recorded outcome is left untouched and no audit, commit or send happens.
     """
-    message = session.scalar(
-        select(Message)
-        .where(Message.id == message_id, Message.direction == MessageDirection.OUTBOUND)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if message is None or message.conversation_id != conversation_id:
-        raise HTTPException(status_code=404, detail="message not found")
-    audits = session.scalars(select(AuditLog).where(AuditLog.entity_id == str(message.id), AuditLog.action == "message.retry_requested")).all()
-    for entry in audits:
-        if (entry.after or {}).get("request_id") == request_id:
-            return message, False
-    if expected_status != "failed" or message.delivery_status == DeliveryStatus.UNKNOWN:
-        raise HTTPException(status_code=409, detail="outcome unknown; manual reconciliation required" if message.delivery_status == DeliveryStatus.UNKNOWN else "only failed messages can be retried")
-    if message.delivery_status != DeliveryStatus.FAILED:
-        raise HTTPException(status_code=409, detail="only failed messages can be retried")
-    stored_template = _stored_template_payload(message) is not _UNSET
-    needs_conversation = (
-        stored_template
-        or policy.require_human_state
-        or policy.require_open_window
-        or policy.text_only
-        or precondition_check is not None
-    )
-    conversation = None
-    if needs_conversation:
-        conversation = _lock_conversation(session, conversation_id)
-        if conversation is None:
-            raise HTTPException(status_code=404, detail="conversation not found")
-        if precondition_check is not None:
-            try:
-                precondition_check(session, conversation, message)
-            except ConversationValidationError as exc:
-                raise HTTPException(status_code=exc.status, detail=exc.detail)
-        inbound = _latest_inbound(session, conversation_id)
-        detail = retry_policy_rejection(
-            policy,
-            message=message,
-            conversation=conversation,
-            latest_inbound_at=inbound.created_at if inbound is not None else None,
-        )
-        if detail is not None:
-            raise HTTPException(status_code=422, detail=detail)
-    template_retry = None
-    if stored_template:
-        try:
-            template_retry = resolve_stored_template_retry(session, message)
-        except ConversationValidationError as exc:
-            raise HTTPException(status_code=exc.status, detail=exc.detail)
-    record_audit(session, actor=actor.username, action="message.retry_requested", entity="message", entity_id=str(message.id), after={"request_id": request_id, "conversation_id": message.conversation_id})
-    if not commit:
-        session.flush()
-        return message, True
-    session.commit()
-    if template_retry is not None:
-        return deliver_template_message(
-            message.id,
-            phone=recipient,
-            params=template_retry.params,
-            template_name=template_retry.name,
+    try:
+        claim = claim_operator_retry(
+            session,
+            conversation_id,
+            message_id,
+            actor,
+            request_id,
+            expected_status,
+            commit=commit,
+            consumer=_legacy_retry_consumer(policy),
             recipient=recipient,
-        ), True
-    if recipient is None:
-        return deliver_message(message.id), True
-    return deliver_message(message.id, recipient=recipient), True
+            precondition_check=precondition_check,
+        )
+    except RetryRejectedError as exc:
+        raise retry_rejection_http_error(exc) from exc
+    if not claim.created:
+        return claim.message, False
+    if not commit:
+        return claim.message, True
+    delivered = deliver_message(
+        claim.message.id,
+        recipient=claim.recipient,
+        preclaimed_attempt=claim.attempt,
+        on_finalized=lambda outcome_session, row: record_retry_outcome(
+            outcome_session, row, request_id
+        ),
+    )
+    return delivered, True
 
 
-def retry_operator_message(session: Session, conversation_id: int, message_id: int, actor: User, request_id: str, expected_status: str, *, commit: bool = True, policy: RetryPolicy = PANEL_RETRY_POLICY, recipient: str | None = None, precondition_check=None) -> Message:
-    """Retry one failed outbound message; an unknown outcome is never resent.
-
-    With `commit=False` the retry audit stays in the caller's transaction and delivery is
-    deferred until after the caller commits; the panel keeps the default commit-then-send.
-
-    `policy` is the explicit retry contract: the panel keeps `PANEL_RETRY_POLICY` (only
-    the failed status rule, any message type), the assistant passes
-    `ASSISTANT_RETRY_POLICY` (D5: HUMAN conversation, open 24h window, text only).
-    `precondition_check(session, conversation, message)` runs under the row locks before
-    anything is written; `recipient` is the approved phone passed to `deliver_message`.
-    """
+def retry_operator_message(
+    session: Session,
+    conversation_id: int,
+    message_id: int,
+    actor: User,
+    request_id: str,
+    expected_status: str,
+    *,
+    commit: bool = True,
+    policy: RetryPolicy = PANEL_RETRY_POLICY,
+    recipient: str | None = None,
+    precondition_check=None,
+) -> Message:
+    """Retry one failed outbound message through the atomic claim flow."""
     message, _created = _retry_operator_message(
         session,
         conversation_id,
@@ -1333,7 +1579,19 @@ def retry_operator_message(session: Session, conversation_id: int, message_id: i
     return message
 
 
-def retry_operator_message_outcome(session: Session, conversation_id: int, message_id: int, actor: User, request_id: str, expected_status: str, *, commit: bool = True, policy: RetryPolicy = PANEL_RETRY_POLICY, recipient: str | None = None, precondition_check=None) -> tuple[Message, bool]:
+def retry_operator_message_outcome(
+    session: Session,
+    conversation_id: int,
+    message_id: int,
+    actor: User,
+    request_id: str,
+    expected_status: str,
+    *,
+    commit: bool = True,
+    policy: RetryPolicy = PANEL_RETRY_POLICY,
+    recipient: str | None = None,
+    precondition_check=None,
+) -> tuple[Message, bool]:
     """Same contract as `retry_operator_message`, plus whether this call created the retry."""
     return _retry_operator_message(
         session,

@@ -52,6 +52,9 @@ def _iso(value) -> str | None:
     return value.isoformat() if value is not None else None
 
 
+_MISSING = object()
+
+
 def to_customer_dict(customer: Customer) -> dict:
     """Customer row -> snake_case service dict (ficha + clients list)."""
     return {
@@ -102,8 +105,12 @@ def to_equipment_dict(equipment: CustomerEquipment) -> dict:
     }
 
 
-def to_message_dict(message: Message) -> dict:
-    """Message row -> snake_case service dict (thread media link, PDW-TST-3)."""
+def to_message_dict(message: Message, *, retry=None) -> dict:
+    """Message row -> snake_case service dict (thread media link, PDW-TST-3).
+
+    `retry` is the backend retry-eligibility projection for outbound messages; when
+    provided its four additive fields are serialized and `recipient_phone` never is.
+    """
     result = {
         "id": message.id,
         "conversation_id": message.conversation_id,
@@ -131,6 +138,11 @@ def to_message_dict(message: Message) -> dict:
     location = read_pin(message.payload) if message.msg_type == MessageType.LOCATION else None
     if location is not None and {"latitude", "longitude"} <= location.keys():
         result["location"] = location
+    if retry is not None:
+        result["retry_eligible"] = retry.eligible
+        result["retry_reason"] = retry.code
+        result["retry_detail"] = retry.detail
+        result["retry_next_step"] = retry.next_step
     return result
 
 
@@ -142,6 +154,7 @@ def to_conversation_dict(
     latest_inbound_at=None,
     reply_window_open: bool = False,
     delivery_summary: dict[str, int] | None = None,
+    reply_window_expires_at=_MISSING,
 ) -> dict:
     """Conversation row -> snake_case service dict (B3/T3.1).
 
@@ -156,7 +169,7 @@ def to_conversation_dict(
         "failed": 0,
         "unknown": 0,
     }
-    return {
+    result = {
         "id": conversation.id,
         "customer_id": conversation.customer_id,
         "wa_phone": conversation.wa_phone,
@@ -179,6 +192,9 @@ def to_conversation_dict(
         "case_priority": case.priority if case is not None else None,
         "captured_data": conversation.captured_data,
     }
+    if reply_window_expires_at is not _MISSING:
+        result["reply_window_expires_at"] = _iso(reply_window_expires_at)
+    return result
 
 
 def to_active_conversation_dict(

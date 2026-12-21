@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 import psycopg
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import select
 from _testdb import admin_database_url
 
@@ -619,7 +620,9 @@ def test_template_provider_failure_is_recorded_audited_and_maps_to_502(client, m
     )
 
     assert response.status_code == 502
-    assert response.json() == {"detail": "message delivery failed"}
+    assert response.json() == {
+        "detail": {"code": "delivery_failed", "message": "No pudimos entregar el mensaje."}
+    }
     assert len(calls) == 1
     rows = _outbound_rows(conversation_id)
     assert len(rows) == 1
@@ -649,7 +652,9 @@ def test_template_provider_failure_is_recorded_audited_and_maps_to_502(client, m
         json=body,
     )
     assert replay.status_code == 502
-    assert replay.json() == {"detail": "message delivery failed"}
+    assert replay.json() == {
+        "detail": {"code": "delivery_failed", "message": "No pudimos entregar el mensaje."}
+    }
     assert len(calls) == 1
     assert len(_outbound_rows(conversation_id)) == 1
 
@@ -775,14 +780,24 @@ def test_template_idempotent_replay_with_in_progress_message_is_409(
     )
 
     assert response.status_code == 409
-    assert response.json() == {"detail": "message delivery in progress"}
+    assert response.json() == {
+        "detail": {
+            "code": "message_in_progress",
+            "message": "El mensaje se está enviando. Esperá a que termine antes de reintentarlo.",
+        }
+    }
     assert calls == []
     assert len(_outbound_rows(conversation_id)) == 1
 
 
 # ---------------------------------------------------------------------------
-# POST /messages/{id}/retry — a stored template is retried as a template
+# POST /messages/{id}/retry — D1: templates require the approved template flow
 # ---------------------------------------------------------------------------
+
+TEMPLATE_RETRY_DETAIL = {
+    "code": "template_requires_template_flow",
+    "message": "Las plantillas fallidas se reenvían desde el flujo de plantillas aprobadas.",
+}
 
 
 def _mock_send_template_sequence(monkeypatch, outcomes: list):
@@ -812,7 +827,6 @@ def _forbid_free_text(monkeypatch):
         raise AssertionError("template retry must not use free-text delivery")
 
     monkeypatch.setattr("app.services.send.send_text", forbidden)
-    monkeypatch.setattr("app.services.conversations.deliver_message", forbidden)
 
 
 def _send_template_request(client, conversation_id: int, variables: dict, request_id: str):
@@ -833,10 +847,11 @@ def _retry_request(client, conversation_id: int, message_id: int, request_id: st
     )
 
 
-def test_template_retry_inside_window_delivers_template_preserves_history_and_audits(
-    client, make_user, monkeypatch
+@pytest.mark.parametrize("inbound_age", [timedelta(minutes=5), timedelta(hours=25)])
+def test_failed_template_generic_retry_is_rejected_preserving_history_and_audits(
+    client, make_user, monkeypatch, inbound_age
 ):
-    conversation_id = _seed_conversation(inbound_age=timedelta(minutes=5))
+    conversation_id = _seed_conversation(inbound_age=inbound_age)
     operator_id = make_user("oper", "oper-pass", role="operador")
     _login(client)
     with SessionLocal() as session:
@@ -854,9 +869,7 @@ def test_template_retry_inside_window_delivers_template_preserves_history_and_au
         )
         session.commit()
 
-    calls = _mock_send_template_sequence(
-        monkeypatch, [ValueError("provider down"), "wamid.template.retry"]
-    )
+    calls = _mock_send_template_sequence(monkeypatch, [ValueError("provider down")])
     variables = {"hora": "10:00", "fecha": "28/12/2026"}
     first = _send_template_request(client, conversation_id, variables, "template-origin-1")
     assert first.status_code == 502
@@ -872,8 +885,6 @@ def test_template_retry_inside_window_delivers_template_preserves_history_and_au
     }
     assert history["author_id"] == operator_id
 
-    # The stored template name/event/variables are authoritative; a later setting
-    # change must not rewrite the retried template.
     with SessionLocal() as session:
         set_setting(
             session,
@@ -884,33 +895,19 @@ def test_template_retry_inside_window_delivers_template_preserves_history_and_au
         session.commit()
 
     _forbid_free_text(monkeypatch)
-    retry = _retry_request(client, conversation_id, row.id, "template-retry-inside-1")
+    retry = _retry_request(client, conversation_id, row.id, "template-retry-rejected-1")
 
-    assert retry.status_code == 200
-    retried = retry.json()["message"]
-    assert retried["id"] == history["id"]
-    assert retried["delivery_status"] == "sent"
-    assert retried["delivery_attempts"] == 2
-    assert retried["delivery_error"] is None
-    assert retried["delivered_at"] is not None
-    assert retried["text"] == history["text"]
-    assert retried["request_id"] == history["request_id"]
+    assert retry.status_code == 422
+    assert retry.json() == {"detail": TEMPLATE_RETRY_DETAIL}
     assert calls == [
         {
             "phone": "+56911110001",
             "parameters": ["28/12/2026", "10:00"],
             "template_name": "confirmacion_clinica",
-        },
-        {
-            "phone": "+56911110001",
-            "parameters": ["28/12/2026", "10:00"],
-            "template_name": "confirmacion_clinica",
-        },
+        }
     ]
 
-    rows = _outbound_rows(conversation_id)
-    assert len(rows) == 1
-    stored = rows[0]
+    stored = _outbound_rows(conversation_id)[0]
     assert stored.id == history["id"]
     assert stored.text == history["text"]
     assert stored.payload == history["payload"]
@@ -918,86 +915,26 @@ def test_template_retry_inside_window_delivers_template_preserves_history_and_au
     assert stored.author_id == history["author_id"]
     assert stored.msg_type == history["msg_type"]
     assert stored.created_at == history["created_at"]
-    assert stored.delivery_status == DeliveryStatus.SENT
-    assert stored.wamid == "wamid.template.retry"
-    assert stored.delivery_attempts == 2
-    assert stored.last_attempt_at is not None
-    assert stored.delivered_at is not None
-    assert stored.delivery_error is None
+    assert stored.delivery_status == DeliveryStatus.FAILED
+    assert stored.delivery_error == "provider down"
+    assert stored.delivery_attempts == 1
+    assert stored.wamid is None
+    assert stored.delivered_at is None
+    assert _audits("message.retry_requested", str(stored.id)) == []
+    assert _audits("message.retry_outcome", str(stored.id)) == []
+    assert len(_audits("message.delivery_failed", str(stored.id))) == 1
+    assert _audits("message.delivery_sent", str(stored.id)) == []
 
-    requested = _audits("message.send_requested", str(stored.id))
-    assert len(requested) == 1
-    assert requested[0].after["request_id"] == "template-origin-1"
-    retry_audits = _audits("message.retry_requested", str(stored.id))
-    assert len(retry_audits) == 1
-    assert retry_audits[0].actor == "oper"
-    assert retry_audits[0].after == {
-        "request_id": "template-retry-inside-1",
-        "conversation_id": conversation_id,
-    }
-    failed = _audits("message.delivery_failed", str(stored.id))
-    assert len(failed) == 1
-    assert failed[0].after["cause"] == "template"
-    assert failed[0].after["error"] == "provider down"
-    sent = _audits("message.delivery_sent", str(stored.id))
-    assert len(sent) == 1
-    assert sent[0].after == {
-        "conversation_id": conversation_id,
-        "request_id": stored.request_id,
-        "status": "sent",
-        "error": None,
-        "cause": "template",
-        "wamid": "wamid.template.retry",
-    }
+    projection = client.get(f"/panel/api/conversations/{conversation_id}").json()
+    projected = next(item for item in projection["messages"] if item["id"] == row.id)
+    assert projected["retry_eligible"] is False
+    assert projected["retry_reason"] == "template_requires_template_flow"
+    assert projected["retry_detail"] == TEMPLATE_RETRY_DETAIL["message"]
+    assert projected["retry_next_step"] == "use_approved_template"
+    assert "recipient_phone" not in projected
 
 
-def test_template_retry_outside_window_uses_template_without_free_text(
-    client, make_user, monkeypatch
-):
-    conversation_id = _seed_conversation(inbound_age=timedelta(hours=25))
-    make_user("oper", "oper-pass", role="operador")
-    _login(client)
-    with SessionLocal() as session:
-        _publish_template(
-            session,
-            CONFIRMATION_EVENT,
-            "Hola, tu visita es el {fecha} a las {hora}.",
-            ["fecha", "hora"],
-        )
-        session.commit()
-    assert client.get(f"/panel/api/conversations/{conversation_id}").json()["conversation"]["reply_window_open"] is False
-
-    calls = _mock_send_template_sequence(
-        monkeypatch, [ValueError("provider down"), "wamid.template.outside"]
-    )
-    variables = {"fecha": "28/12/2026", "hora": "10:00"}
-    first = _send_template_request(client, conversation_id, variables, "template-outside-origin")
-    assert first.status_code == 502
-    row = _outbound_rows(conversation_id)[0]
-
-    _forbid_free_text(monkeypatch)
-    retry = _retry_request(client, conversation_id, row.id, "template-retry-outside-1")
-
-    assert retry.status_code == 200
-    assert retry.json()["message"]["delivery_status"] == "sent"
-    assert calls == [
-        {
-            "phone": "+56911110001",
-            "parameters": ["28/12/2026", "10:00"],
-            "template_name": "appointment_confirmation",
-        },
-        {
-            "phone": "+56911110001",
-            "parameters": ["28/12/2026", "10:00"],
-            "template_name": "appointment_confirmation",
-        },
-    ]
-    after = client.get(f"/panel/api/conversations/{conversation_id}").json()["conversation"]
-    assert after["reply_window_open"] is False
-    assert after["state"] == "human"
-
-
-def test_template_retry_provider_failure_keeps_failed_state_and_next_retry_succeeds(
+def test_failed_template_rejection_keeps_failed_state_and_template_flow_creates_new_message(
     client, make_user, monkeypatch
 ):
     conversation_id = _seed_conversation(inbound_age=timedelta(minutes=5))
@@ -1015,8 +952,7 @@ def test_template_retry_provider_failure_keeps_failed_state_and_next_retry_succe
         monkeypatch,
         [
             ValueError("initial provider down"),
-            ValueError("retry provider down"),
-            "wamid.template.third",
+            "wamid.template.new",
         ],
     )
     variables = {"fecha": "28/12/2026", "hora": "10:00"}
@@ -1025,32 +961,45 @@ def test_template_retry_provider_failure_keeps_failed_state_and_next_retry_succe
 
     _forbid_free_text(monkeypatch)
     first_retry = _retry_request(client, conversation_id, row.id, "template-retry-fail-1")
-    assert first_retry.status_code == 502
-    assert first_retry.json() == {"detail": "message delivery failed"}
-    row = _outbound_rows(conversation_id)[0]
-    assert row.delivery_status == DeliveryStatus.FAILED
-    assert row.delivery_error == "retry provider down"
-    assert row.delivery_attempts == 2
-    assert row.wamid is None
-    assert row.delivered_at is None
-    assert len(_audits("message.retry_requested", str(row.id))) == 1
-    assert len(_audits("message.delivery_failed", str(row.id))) == 2
-    assert _audits("message.delivery_sent", str(row.id)) == []
+    assert first_retry.status_code == 422
+    assert first_retry.json() == {"detail": TEMPLATE_RETRY_DETAIL}
+    assert len(calls) == 1
+    stored = _outbound_rows(conversation_id)[0]
+    assert stored.id == row.id
+    assert stored.delivery_status == DeliveryStatus.FAILED
+    assert stored.delivery_error == "initial provider down"
+    assert stored.delivery_attempts == 1
+    assert stored.wamid is None
+    assert stored.delivered_at is None
+    assert _audits("message.retry_requested", str(stored.id)) == []
+    assert len(_audits("message.delivery_failed", str(stored.id))) == 1
+    assert _audits("message.delivery_sent", str(stored.id)) == []
 
-    second_retry = _retry_request(client, conversation_id, row.id, "template-retry-fail-2")
-    assert second_retry.status_code == 200
-    body = second_retry.json()["message"]
+    fresh = _send_template_request(client, conversation_id, variables, "template-new-send-1")
+    assert fresh.status_code == 200
+    body = fresh.json()["message"]
+    assert body["id"] != row.id
     assert body["delivery_status"] == "sent"
-    assert body["delivery_attempts"] == 3
-    assert len(calls) == 3
-    assert [call["template_name"] for call in calls] == ["appointment_confirmation"] * 3
-    assert [call["parameters"] for call in calls] == [["28/12/2026", "10:00"]] * 3
-    assert len(_audits("message.retry_requested", str(row.id))) == 2
-    assert len(_audits("message.delivery_failed", str(row.id))) == 2
-    assert len(_audits("message.delivery_sent", str(row.id))) == 1
+    assert body["delivery_attempts"] == 1
+    rows = _outbound_rows(conversation_id)
+    assert len(rows) == 2
+    original = next(item for item in rows if item.id == row.id)
+    assert original.delivery_status == DeliveryStatus.FAILED
+    assert original.delivery_attempts == 1
+    assert original.wamid is None
+    new_row = next(item for item in rows if item.id == body["id"])
+    assert new_row.delivery_status == DeliveryStatus.SENT
+    assert new_row.recipient_phone == "+56911110001"
+    assert len(calls) == 2
+    assert [call["template_name"] for call in calls] == ["appointment_confirmation"] * 2
+    assert [call["parameters"] for call in calls] == [["28/12/2026", "10:00"]] * 2
+    assert len(_audits("message.delivery_failed", str(original.id))) == 1
+    assert len(_audits("message.delivery_sent", str(new_row.id))) == 1
 
 
-def test_template_retry_duplicate_request_id_does_not_resend(client, make_user, monkeypatch):
+def test_template_generic_retry_duplicate_request_id_never_resends_or_audits(
+    client, make_user, monkeypatch
+):
     conversation_id = _seed_conversation(inbound_age=timedelta(hours=25))
     make_user("oper", "oper-pass", role="operador")
     _login(client)
@@ -1062,9 +1011,7 @@ def test_template_retry_duplicate_request_id_does_not_resend(client, make_user, 
             ["fecha", "hora"],
         )
         session.commit()
-    calls = _mock_send_template_sequence(
-        monkeypatch, [ValueError("provider down"), "wamid.template.idempotent"]
-    )
+    calls = _mock_send_template_sequence(monkeypatch, [ValueError("provider down")])
     variables = {"fecha": "28/12/2026", "hora": "10:00"}
     assert _send_template_request(client, conversation_id, variables, "template-idem-origin").status_code == 502
     row = _outbound_rows(conversation_id)[0]
@@ -1073,24 +1020,20 @@ def test_template_retry_duplicate_request_id_does_not_resend(client, make_user, 
     first = _retry_request(client, conversation_id, row.id, "template-retry-idem-1")
     duplicate = _retry_request(client, conversation_id, row.id, "template-retry-idem-1")
 
-    assert first.status_code == duplicate.status_code == 200
-    assert duplicate.json() == first.json()
-    assert len(calls) == 2
+    assert first.status_code == duplicate.status_code == 422
+    assert duplicate.json() == first.json() == {"detail": TEMPLATE_RETRY_DETAIL}
+    assert len(calls) == 1
     assert len(_outbound_rows(conversation_id)) == 1
-    assert _outbound_rows(conversation_id)[0].delivery_attempts == 2
-    assert len(_audits("message.retry_requested", str(row.id))) == 1
-    assert len(_audits("message.delivery_sent", str(row.id))) == 1
+    assert _outbound_rows(conversation_id)[0].delivery_attempts == 1
+    assert _audits("message.retry_requested", str(row.id)) == []
+    assert _audits("message.retry_outcome", str(row.id)) == []
+    assert _audits("message.delivery_sent", str(row.id)) == []
 
 
 @pytest.mark.parametrize(
-    "case,payload,setup,detail",
+    "case,payload,setup",
     [
-        (
-            "template-not-object",
-            {"template": "not-an-object"},
-            "publish",
-            "stored template message is malformed",
-        ),
+        ("template-not-object", {"template": "not-an-object"}, "publish"),
         (
             "missing-name",
             {
@@ -1101,7 +1044,6 @@ def test_template_retry_duplicate_request_id_does_not_resend(client, make_user, 
                 }
             },
             "publish",
-            "stored template message is malformed",
         ),
         (
             "variables-not-object",
@@ -1114,7 +1056,6 @@ def test_template_retry_duplicate_request_id_does_not_resend(client, make_user, 
                 }
             },
             "publish",
-            "stored template message is malformed",
         ),
         (
             "unknown-event",
@@ -1127,7 +1068,6 @@ def test_template_retry_duplicate_request_id_does_not_resend(client, make_user, 
                 }
             },
             None,
-            "unknown template",
         ),
         (
             "unpublished",
@@ -1140,7 +1080,6 @@ def test_template_retry_duplicate_request_id_does_not_resend(client, make_user, 
                 }
             },
             None,
-            f"{CONFIRMATION_EVENT} WhatsApp template is not published",
         ),
         (
             "unapproved",
@@ -1153,7 +1092,6 @@ def test_template_retry_duplicate_request_id_does_not_resend(client, make_user, 
                 }
             },
             "unapproved",
-            "WhatsApp template must be approved",
         ),
         (
             "missing-variable",
@@ -1166,7 +1104,6 @@ def test_template_retry_duplicate_request_id_does_not_resend(client, make_user, 
                 }
             },
             "publish",
-            "missing template variable: hora",
         ),
         (
             "unknown-variable",
@@ -1183,12 +1120,11 @@ def test_template_retry_duplicate_request_id_does_not_resend(client, make_user, 
                 }
             },
             "publish",
-            "unknown template variable: extra",
         ),
     ],
 )
-def test_template_retry_rejects_unresolvable_template_without_free_text(
-    client, make_user, monkeypatch, case, payload, setup, detail
+def test_template_retry_rejects_every_stored_template_without_free_text(
+    client, make_user, monkeypatch, case, payload, setup
 ):
     conversation_id = _seed_conversation(inbound_age=timedelta(minutes=5))
     operator_id = make_user("oper", "oper-pass", role="operador")
@@ -1236,13 +1172,13 @@ def test_template_retry_rejects_unresolvable_template_without_free_text(
     _forbid_free_text(monkeypatch)
 
     def forbidden_template(*args, **kwargs):
-        raise AssertionError("unresolved template must not be sent")
+        raise AssertionError("template retry must not call the template provider")
 
     monkeypatch.setattr(notify, "send_template", forbidden_template)
     response = _retry_request(client, conversation_id, failed_id, f"retry-{case}")
 
     assert response.status_code == 422
-    assert response.json() == {"detail": detail}
+    assert response.json() == {"detail": TEMPLATE_RETRY_DETAIL}
     rows = _outbound_rows(conversation_id)
     assert len(rows) == 1
     stored = rows[0]
@@ -1255,64 +1191,64 @@ def test_template_retry_rejects_unresolvable_template_without_free_text(
     assert stored.payload == payload
     assert stored.text == "Hola, tu visita es el 28/12/2026 a las 10:00."
     assert _audits("message.retry_requested", str(failed_id)) == []
+    assert _audits("message.retry_outcome", str(failed_id)) == []
     assert _audits("message.delivery_sent", str(failed_id)) == []
 
 
-def test_template_retry_with_approved_recipient_rejects_conversation_phone_mismatch(
+def test_retry_with_approved_recipient_rejects_changed_conversation_phone(
     client, make_user, monkeypatch
 ):
     conversation_id = _seed_conversation(inbound_age=timedelta(minutes=5))
     operator_id = make_user("oper", "oper-pass", role="operador")
-    _login(client)
     with SessionLocal() as session:
-        _publish_template(
-            session,
-            CONFIRMATION_EVENT,
-            "Hola, tu visita es el {fecha} a las {hora}.",
-            ["fecha", "hora"],
+        failed = Message(
+            conversation_id=conversation_id,
+            author_id=operator_id,
+            request_id="failed-recipient-change",
+            direction=MessageDirection.OUTBOUND,
+            msg_type=MessageType.TEXT,
+            text="Texto previo",
+            status=MessageStatus.PROCESSED,
+            delivery_status=DeliveryStatus.FAILED,
+            delivery_error="provider down",
+            delivery_attempts=1,
+            recipient_phone="+56911110001",
         )
-        session.commit()
-
-    calls = _mock_send_template(monkeypatch, error=ValueError("provider down"))
-    variables = {"fecha": "28/12/2026", "hora": "10:00"}
-    assert client.post(
-        f"/panel/api/conversations/{conversation_id}/messages/template",
-        json={
-            "event": CONFIRMATION_EVENT,
-            "variables": variables,
-            "request_id": "template-mismatch-origin",
-        },
-    ).status_code == 502
-    row = _outbound_rows(conversation_id)[0]
-    with SessionLocal() as session:
+        session.add(failed)
         conversation = session.get(Conversation, conversation_id)
         conversation.wa_phone = "+56999990001"
         session.commit()
+        failed_id = failed.id
 
-    calls.clear()
-    _forbid_free_text(monkeypatch)
     provider_calls = []
     monkeypatch.setattr(
-        notify,
-        "send_template",
+        "app.services.send.send_text",
         lambda *args, **kwargs: provider_calls.append((args, kwargs)) or "wamid.wrong",
     )
     with SessionLocal() as session:
         actor = session.get(User, operator_id)
-        conversations.retry_operator_message(
-            session,
-            conversation_id,
-            row.id,
-            actor,
-            "template-retry-mismatch",
-            "failed",
-            recipient="+56911110001",
-        )
+        with pytest.raises(HTTPException) as rejected:
+            conversations.retry_operator_message(
+                session,
+                conversation_id,
+                failed_id,
+                actor,
+                "retry-recipient-change",
+                "failed",
+                recipient="+56911110001",
+            )
 
-    assert calls == []
+    assert rejected.value.status_code == 409
+    assert rejected.value.detail == {
+        "code": "recipient_changed",
+        "message": "El destinatario cambió desde el intento anterior. Iniciá un nuevo envío verificado.",
+    }
     assert provider_calls == []
     with SessionLocal() as session:
-        stored = session.get(Message, row.id)
+        stored = session.get(Message, failed_id)
         assert stored.delivery_status == DeliveryStatus.FAILED
-        assert stored.delivery_error == APPROVED_RECIPIENT_CHANGED_ERROR
+        assert stored.delivery_error == "provider down"
         assert stored.delivery_attempts == 1
+        assert stored.recipient_phone == "+56911110001"
+        assert _audits("message.retry_requested", str(failed_id)) == []
+        assert _audits("message.retry_outcome", str(failed_id)) == []

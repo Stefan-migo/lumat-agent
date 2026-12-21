@@ -2273,20 +2273,6 @@ def _conversations_assign_context(session, arguments, *, actor=None, scope=None)
     }
 
 
-MESSAGE_WRITE_TEXT_PREVIEW_CHARS = 120
-MESSAGE_WRITE_ERROR_PREVIEW_CHARS = 200
-MESSAGE_WRITE_FIELDS = (
-    "id",
-    "conversation_id",
-    "direction",
-    "msg_type",
-    "text",
-    "delivery_status",
-    "delivery_error",
-    "delivery_attempts",
-    "last_attempt_at",
-    "delivered_at",
-)
 RETRY_OUTCOME_MISSING_ERROR = "recorded retry outcome is missing; manual reconciliation required"
 
 
@@ -2295,18 +2281,16 @@ def _enum_value(value):
 
 
 def _message_write_projection(message) -> dict:
-    return {
-        "id": message.id,
-        "conversation_id": message.conversation_id,
-        "direction": _enum_value(message.direction),
-        "msg_type": _enum_value(message.msg_type),
-        "text": _preview_text(message.text, MESSAGE_WRITE_TEXT_PREVIEW_CHARS),
-        "delivery_status": _enum_value(message.delivery_status),
-        "delivery_error": _preview_text(message.delivery_error, MESSAGE_WRITE_ERROR_PREVIEW_CHARS),
-        "delivery_attempts": message.delivery_attempts,
-        "last_attempt_at": _iso(message.last_attempt_at),
-        "delivered_at": _iso(message.delivered_at),
-    }
+    from app.services.conversations import message_write_projection
+
+    return message_write_projection(message)
+
+
+def _http_error_detail(exc: HTTPException) -> str:
+    detail = exc.detail
+    if isinstance(detail, dict):
+        return str(detail.get("message") or detail.get("code") or detail)
+    return str(detail)
 
 
 def _messaging_conversation_preconditions(session, conversation) -> dict:
@@ -2422,14 +2406,11 @@ def _conversations_retry_message_context(session, arguments, *, actor=None, scop
 
     conversation = _provider_conversation(session, arguments)
     message = _provider_retry_message(session, arguments, conversation)
-    detail = conversations.retry_policy_rejection(
-        conversations.ASSISTANT_RETRY_POLICY,
-        message=message,
-        conversation=conversation,
-        latest_inbound_at=conversations.latest_inbound_at(session, conversation.id),
+    verdict = conversations.retry_eligibility_for_message(
+        session, message, conversation, consumer="assistant"
     )
-    if detail is not None:
-        raise ToolValidationError(detail)
+    if not verdict.eligible:
+        raise ToolValidationError(verdict.detail)
     return {
         "preconditions": _retry_message_preconditions(session, conversation, message),
         "effects": {
@@ -2851,7 +2832,7 @@ def _reply_conversation_tool(
     except conversations.ConversationValidationError as exc:
         raise ToolValidationError(str(exc)) from exc
     except HTTPException as exc:
-        raise ToolValidationError(str(exc.detail)) from exc
+        raise ToolValidationError(_http_error_detail(exc)) from exc
     # Persist the pending message before the Meta wait so no transaction or row lock is
     # held across the network call; the provider receives the approved recipient only.
     session.commit()
@@ -2870,7 +2851,7 @@ def _retry_conversation_message_tool(
     approved_preconditions = _approved_messaging_preconditions(execution_context)
     approved_phone = _approved_recipient_phone(execution_context)
     try:
-        message, created = conversations.retry_operator_message_outcome(
+        claim = conversations.claim_operator_retry(
             session,
             args.conversation_id,
             args.message_id,
@@ -2878,39 +2859,34 @@ def _retry_conversation_message_tool(
             command_id,
             "failed",
             commit=False,
-            policy=conversations.ASSISTANT_RETRY_POLICY,
-            precondition_check=_retry_message_precondition_check(approved_preconditions, approved_phone),
+            consumer="assistant",
+            recipient=approved_phone,
+            precondition_check=_retry_message_precondition_check(
+                approved_preconditions, approved_phone
+            ),
         )
+    except conversations.RetryRejectedError as exc:
+        if exc.code == "retry_outcome_unavailable":
+            raise ToolValidationError(RETRY_OUTCOME_MISSING_ERROR) from exc
+        raise ToolValidationError(exc.detail) from exc
     except conversations.ConversationValidationError as exc:
         raise ToolValidationError(str(exc)) from exc
     except HTTPException as exc:
-        raise ToolValidationError(str(exc.detail)) from exc
-    if not created:
+        raise ToolValidationError(_http_error_detail(exc)) from exc
+    if not claim.created:
         # A replay needs the outcome recorded by the original operation; reconstructing it
         # from the mutable row could misattribute a later attempt.
         raise ToolValidationError(RETRY_OUTCOME_MISSING_ERROR)
     session.commit()
-
-    def record_outcome(outcome_session, finalized):
-        from app.services.audit import record_audit
-
-        record_audit(
-            outcome_session,
-            actor=actor_user.username,
-            action="message.retry_outcome",
-            entity="message",
-            entity_id=str(finalized.id),
-            after={
-                "request_id": command_id,
-                "conversation_id": finalized.conversation_id,
-                "result": _plain(_message_write_projection(finalized)),
-            },
-        )
-
     delivered = deliver_message(
-        message.id, recipient=approved_phone, on_finalized=record_outcome
+        claim.message.id,
+        recipient=approved_phone,
+        preclaimed_attempt=claim.attempt,
+        on_finalized=lambda outcome_session, finalized: conversations.record_retry_outcome(
+            outcome_session, finalized, command_id
+        ),
     )
-    return _plain(_message_write_projection(delivered))
+    return _plain(conversations.message_write_projection(delivered))
 
 
 def _assignable_users(session, args: AssignableUsersArgs, *, role=None, actor=None):
@@ -4922,22 +4898,12 @@ def _recorded_retry_message_replay(
         for entry in audits
     ):
         return None
-    outcomes = session.scalars(
-        select(AuditLog).where(
-            AuditLog.entity_id == str(message_id),
-            AuditLog.action == "message.retry_outcome",
-        )
-    ).all()
-    recorded = next(
-        (
-            (entry.after or {}).get("result")
-            for entry in outcomes
-            if (entry.after or {}).get("request_id") == operation_id
-            and (entry.after or {}).get("conversation_id") == conversation_id
-        ),
-        None,
+    from app.services import conversations
+
+    has_outcome, recorded = conversations.recorded_retry_outcome(
+        session, message_id, operation_id, conversation_id=conversation_id
     )
-    if not isinstance(recorded, dict) or set(recorded) != set(MESSAGE_WRITE_FIELDS):
+    if not has_outcome or recorded is None:
         raise ToolValidationError(RETRY_OUTCOME_MISSING_ERROR)
     message = session.scalar(
         select(Message)
@@ -4954,7 +4920,9 @@ def _recorded_retry_message_replay(
         "tool": name,
         "status": "completed",
         "read_only": False,
-        "result": _plain({field: recorded[field] for field in MESSAGE_WRITE_FIELDS}),
+        "result": _plain({
+            field: recorded[field] for field in conversations.MESSAGE_WRITE_FIELDS
+        }),
     }
 
 
