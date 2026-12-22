@@ -1555,22 +1555,14 @@ def _failed_messages(session, args: FailedMessagesArgs):
     )
     has_more = len(rows) > args.limit
     rows = rows[: args.limit]
-    inbound_times = conversations.latest_inbound_times(
-        session, [conversation.id for _message, conversation in rows]
-    )
-    customers_by_id = {
-        conversation.customer_id: session.get(customers.Customer, conversation.customer_id)
-        for _message, conversation in rows
-    }
     projected_rows = []
     for message, conversation in rows:
-        verdict = conversations.retry_eligibility(
+        verdict = conversations.retry_eligibility_for_message(
+            session,
             message,
             conversation,
-            customer=customers_by_id[conversation.customer_id],
-            latest_inbound_at=inbound_times.get(conversation.id),
-            now=now,
             consumer="assistant",
+            now=now,
         )
         projected_rows.append([
             message.id,

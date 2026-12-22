@@ -412,11 +412,7 @@ def test_failed_messages_listing_stays_within_the_listing_share(monkeypatch):
         lambda _session, **_kwargs: rows,
     )
     monkeypatch.setattr(
-        "app.services.conversations.latest_inbound_times",
-        lambda _session, _ids: {},
-    )
-    monkeypatch.setattr(
-        "app.services.conversations.retry_eligibility",
+        "app.services.conversations.retry_eligibility_for_message",
         lambda *_args, **_kwargs: SimpleNamespace(eligible=False),
     )
     result = execute_tool(

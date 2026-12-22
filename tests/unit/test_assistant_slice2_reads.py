@@ -415,19 +415,16 @@ def test_failed_messages_projects_rows_uses_attempt_fallback_and_flags_has_more(
         eligible_calls.append((message.id, conversation.id, latest_inbound_at, now))
         return message.id == 101
 
-    inbound = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
     monkeypatch.setattr("app.services.conversations.list_failed_messages", fake_list)
-    monkeypatch.setattr(
-        "app.services.conversations.latest_inbound_times",
-        lambda session, ids: {11: inbound} if ids else {},
-    )
 
-    def fake_eligibility(message, conversation, **kwargs):
-        eligible_calls.append((message.id, conversation.id, kwargs["latest_inbound_at"], kwargs["now"]))
+    def fake_eligibility(session, message, conversation, **kwargs):
+        eligible_calls.append((message.id, conversation.id, kwargs["now"]))
         assert kwargs["consumer"] == "assistant"
         return SimpleNamespace(eligible=message.id == 101)
 
-    monkeypatch.setattr("app.services.conversations.retry_eligibility", fake_eligibility)
+    monkeypatch.setattr(
+        "app.services.conversations.retry_eligibility_for_message", fake_eligibility
+    )
     stub_session = SimpleNamespace(
         get=lambda model, cid: SimpleNamespace(merged_into_customer_id=None, archived_at=None)
     )
@@ -448,8 +445,7 @@ def test_failed_messages_projects_rows_uses_attempt_fallback_and_flags_has_more(
     }]
     assert eligible_calls[0][0] == 101
     assert eligible_calls[0][1] == 11
-    assert eligible_calls[0][2] == inbound
-    assert eligible_calls[0][3].tzinfo is timezone.utc
+    assert eligible_calls[0][2].tzinfo is timezone.utc
     assert result == {
         "timezone": "America/Santiago",
         "fields": [
@@ -862,11 +858,7 @@ def test_failed_messages_max_rows_and_values_fit_the_listing_share(monkeypatch):
         lambda session, **kwargs: rows,
     )
     monkeypatch.setattr(
-        "app.services.conversations.latest_inbound_times",
-        lambda session, ids: {},
-    )
-    monkeypatch.setattr(
-        "app.services.conversations.retry_eligibility",
+        "app.services.conversations.retry_eligibility_for_message",
         lambda *args, **kwargs: SimpleNamespace(eligible=False),
     )
     arguments = {"limit": MAX_ITEMS}
