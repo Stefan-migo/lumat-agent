@@ -4873,6 +4873,8 @@ def _recorded_retry_message_replay(
     approved_context = approval.get("execution_context")
     if not isinstance(approved_context, dict):
         return None
+    if actor is None or not getattr(actor, "active", False):
+        return None
     if approved_context.get("actor") != actor_binding(actor, role):
         return None
     if (approved_context.get("scope") or {}) != {

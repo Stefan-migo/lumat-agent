@@ -966,7 +966,12 @@ def test_late_finalization_of_older_attempt_does_not_overwrite_newer_attempt(
         assert len(_audits("message.delivery_sent", seed["message_id"])) == 1
         assert _audits("message.delivery_failed", seed["message_id"]) == []
         assert _audits("message.delivery_unknown", seed["message_id"]) == []
+        outcomes = _audits("message.retry_outcome", seed["message_id"])
+        assert [entry.after["request_id"] for entry in outcomes] == ["late-attempt-2"]
     assert len(calls) == 2
+    with pytest.raises(RetryRejectedError) as replay:
+        _retry(seed, "late-attempt-1")
+    assert replay.value.code == "retry_outcome_unavailable"
 
 
 # ---------------------------------------------------------------------------

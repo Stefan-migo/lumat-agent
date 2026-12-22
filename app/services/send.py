@@ -570,6 +570,22 @@ def _acquire_retry_request_lock(session, *, actor_id: int, request_id: str) -> N
     )
 
 
+def _record_retry_outcome_if_current(
+    conversations, session, row, *, attempt: int, request_id: str, actor_username: str
+) -> None:
+    """Record this retry's outcome only for the attempt generation it claimed.
+
+    A stale or superseded attempt is fenced out of the row, but the delivery callback
+    still reports the live row once; attributing a newer attempt's state to an older
+    request_id would make its replay return a result it never produced.
+    """
+    if row.delivery_attempts != attempt:
+        return
+    conversations.record_retry_outcome(
+        session, row, request_id, actor=actor_username
+    )
+
+
 def deliver_retry_message(
     message_id: int,
     *,
@@ -699,8 +715,13 @@ def deliver_retry_message(
         caption=caption,
         filename=filename,
         meta_media_id=meta_media_id,
-        on_finalized=lambda outcome_session, row: conversations.record_retry_outcome(
-            outcome_session, row, request_id, actor=actor_username
+        on_finalized=lambda outcome_session, row: _record_retry_outcome_if_current(
+            conversations,
+            outcome_session,
+            row,
+            attempt=attempt,
+            request_id=request_id,
+            actor_username=actor_username,
         ),
     )
     return RetryDeliveryResult(message=delivered, created=True)
