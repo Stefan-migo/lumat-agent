@@ -808,14 +808,14 @@ Proyección aditiva en `GET /panel/api/conversations/{id}`: por cada mensaje `re
 - T0 — S16 · Recuperación de contexto, verificación Git y worktree F1 sobre origin/main 806a06074 · inline · ba55b42d3
 - T1 — S17, S18 · Diagnóstico del código integrado y matriz comparativa de 22 escenarios · explorer · b91276448
 - T2 — S13, S17 · Propuesta de reglas centralizadas, contratos HTTP, UX e impacto en notificaciones · inline · b91276448
-- T3 (U1) — S1–S3, S6, S23 · Dominio de elegibilidad `RetryEligibility` + unificación ventana · pending
-- T4 (U2) — S20 · Migración 090 `recipient_phone` + modelo + persistencia en claims · pending
-- T5 (U3) — S23 · Entrega, clasificación de resultados, revalidación en claim, idempotencia · pending
-- T6 (U4) — S22, S23 · Flujo retry atómico, replay/outcome, panel routes, proyección de elegibilidad · pending
-- T7 (U5) — S23 · Asistente y aprobaciones (plantillas bloqueadas, preconditions de intento/destinatario) · pending
-- T8 (U6) — S23, S11 · Frontend, estados, accesibilidad, stories, DESIGN_SYSTEM · pending
-- T9 (U7) — S14, S23 · Verificación integral (quick, shape, full, frontend, diff-check), verificación independiente, RDD, cierre · pending
-- T10 — S9, S23 · Ronda acotada F1-bis: alternativa A de R4-002 (entrada única `deliver_retry_message`, un solo dueño del intento, advisory lock de `request_id`), autorización de replay, causas de auditoría locales, descripciones del asistente, idempotencia migración 090, matriz de interrupciones · pending
+- T3 (U1) — S1–S3, S6, S23 · Dominio de elegibilidad `RetryEligibility` + unificación ventana · done · 918f275a6
+- T4 (U2) — S20 · Migración 090 `recipient_phone` + modelo + persistencia en claims · done · 49479d04b
+- T5 (U3) — S23 · Entrega, clasificación de resultados, revalidación en claim, idempotencia · done · c056d7248 (correcciones c87dcfb9f, f364113ec)
+- T6 (U4) — S22, S23 · Flujo retry atómico, replay/outcome, panel routes, proyección de elegibilidad · done · 00f469be5 (correcciones ee8d61d1b, d2eba7b30, 627874827, 12646c6eb)
+- T7 (U5) — S23 · Asistente y aprobaciones (plantillas bloqueadas, preconditions de intento/destinatario) · done · e19406584, 5f373e283, 64e170ffa (corrección c57873d18)
+- T8 (U6) — S23, S11 · Frontend, estados, accesibilidad, stories, DESIGN_SYSTEM · done · 7163ab3c5
+- T9 (U7) — S14, S23 · Verificación integral (quick, shape, full, frontend, diff-check), verificación independiente, RDD, cierre · done · 12646c6eb (ver L8)
+- T10 — S9, S23 · Ronda acotada F1-bis: alternativa A de R4-002 (entrada única `deliver_retry_message`, un solo dueño del intento, advisory lock de `request_id`), autorización de replay, causas de auditoría locales, descripciones del asistente, idempotencia migración 090, matriz de interrupciones · done · d2eba7b30, 627874827, c57873d18, 12646c6eb
 
 ## Log
 
@@ -963,3 +963,33 @@ Decisiones de diseño aprobadas para T10:
 - Descripciones de tools del asistente (`conversations.retry_message` y `conversations.reply` cuando corresponda) actualizadas al contrato F1 sin cambiar esquemas, permisos, aprobaciones, opt-in ni L8.
 - Test de idempotencia de la migración 090 (aplicar dos veces) y verificación de colisiones de numeración con `odd/automatizaciones-notificaciones` (087, 088) y `odd/panel-respaldos-f2` (089): 090 no colisiona.
 - Limitación residual preexistente (SENDING sin recuperación tras el claim) documentada como iniciativa separada "Recuperación y reconciliación de mensajes PENDING/SENDING interrumpidos"; no se implementa.
+
+### L8 — Cierre técnico F1: R4-002 resuelto, RDD completo y gates finales (2026-12-23)
+
+**Commits de la ronda (sobre `d8c1c4100`, rama `odd/asistente-consistencia-f1`)**:
+- `d2eba7b30` fix(messaging): claim de reintento dentro de la transacción de entrega + advisory lock `request_id` (alternativa A de R4-002), autorización de replay, ámbito de idempotencia `(actor, reintento, request_id)`, causas de auditoría locales, descripciones de tools, idempotencia 090.
+- `627874827` fix(messaging): el claim corre en la sesión del llamador cuando se pasa (corrección de R3-001/R4-001 del refuter de Slice C).
+- `d8c1c4100` docs(odd): alcance de la corrección y ficha de la iniciativa de mensajes interrumpidos.
+- `c57873d18` fix(assistant): `conversations.failed_messages` evalúa elegibilidad con `retry_eligibility_for_message` (corrección de R3-001 de U5).
+- `12646c6eb` fix(messaging): una finalización tardía (fencing) no atribuye el outcome de un intento posterior al `request_id` viejo; el atajo de replay del asistente revalida `active`.
+
+**Gates finales (candidato `12646c6eb`)**:
+- `bash scripts/test.sh quick`: exit 0.
+- `bash scripts/test.sh shape origin/main`: exit 3 (surfaces: `app/models.py`, `app/panel/api/serializers.py`, `db/migrations/090_message_recipient_phone.sql`) ⇒ suite completa obligatoria.
+- Suite backend completa (PostgreSQL aislado puerto 5520, contenedor efímero propio; `pytest tests/ -q`, log `/tmp/f1-full-suite6.log`): exit 0, 6819 recolectadas / 6819 passed, 0 failed, 0 skipped, 3 warnings (pydantic non-serializable default, coroutine `_publish_all` no awaited, fastembed pooling), duración 25m58s.
+- Frontend (`web/`, árbol sin cambios desde `7163ab3c5`): `npm run build` exit 0; `npm test` 131 archivos / 1803 passed exit 0 (un primer intento tuvo el flake preexistente `AgentChat.test.tsx`, que pasó aislado 100/100 y en la corrida completa).
+- `git diff --check`: limpio.
+
+**RDD (modo on)**:
+- Slice C original `review-fa4b24edc7f37ffb` (`correction_required`) → `review.recover` con disposición `scope_changed` (actor `owner`), sucesor `review-7efd4c90f5c7e4c9`; el rango completo 7163ab3c5..HEAD excedió `lens_context_budget`, se revisó el commit de corrección `b782cc817..627874827` en `review-da4b2f417218dbdd` (3 lentes + refuter + validador targetizado): refuter halló R3-001/R4-001 (el wrapper legacy ignoraba la sesión del llamador) → corregido en `627874827` → validador APROBÓ → autoridad quemada.
+- U6 (frontend, `918f275a6..7163ab3c5`) en `review-c6420ca5b37a434b`: 3 lentes + refuter → APROBADA y quemada; 1 CRITICAL refutada y 6 advisories informativas (R2-001…R2-004, R3-002, R3-003).
+- U5 (asistente, `00f469be5..64e170ffa`) en `review-61a1faf5060def19`: 3 lentes + refuter → R3-001 BLOCKER (`_failed_messages` con la firma equivocada) → corregido en `aea104fa5` (cherry-pick `c57873d18`) → validador APROBÓ → autoridad quemada; 2 advisories informativas (R1-001, R4-001).
+- Fix posterior `12646c6eb`: `assess` riesgo medio, `reviewDue=false` (bajo presupuesto), sin revisión nueva obligatoria; verificación independiente re-ejecutada PASS.
+
+**Verificación independiente (`gentle-ai-verify`)**: primera pasada FAIL por un defecto bloqueante introducido en la ronda (una finalización tardía con fencing invocaba el callback de outcome con la fila del intento posterior y escribía `message.retry_outcome` para el `request_id` viejo); corregido en `12646c6eb` con guarda de generación (`_record_retry_outcome_if_current`) y regresión en `test_retry_interruption_f1.py`; segunda pasada PASS (riesgos 1–6, sin bloqueantes).
+
+**Riesgos residuales**: limitación preexistente de `PENDING/SENDING` sin recuperación (documentada en `odd/tasks/recuperacion-mensajes-interrumpidos.md`, Engram obs 7567, no implementada); advisories informativas de U6/U5 (copy de 502 en `mutate` genérico, `retryPendingId` único vs Set de in-flight, acoplamiento de substring en `retryNextStep`, `ApiError.code` sin uso, timer de ventana que no se reprograma, digest SHA-256 sin sal del teléfono en precondiciones, compatibilidad de esquema de aprobaciones pendientes).
+
+**Migraciones**: 090 no colisiona con otras iniciativas locales (`odd/automatizaciones-notificaciones` usa 087/088; `odd/panel-respaldos-f2` usa 089); test de idempotencia en `tests/integration/test_recipient_phone_f1.py`.
+
+**Cierre operativo**: worktrees temporales `/tmp/f1-rv-u5` y `/tmp/f1-rv-u6` eliminados; contenedor de test aislado eliminado; worktrees ajenos y main local intactos; sin push/PR/merge/remoto. Veredicto: **READY FOR DELIVERY** (publicación pendiente de decisión del owner).
