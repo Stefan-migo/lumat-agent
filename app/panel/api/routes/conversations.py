@@ -432,7 +432,15 @@ def retry_message(conversation_id: int, message_id: int, body: RetryCommand, ses
         if error is not None:
             raise error
         live = to_message_dict(claim.message)
-        return {"ok": True, "message": {**live, **recorded}}
+        same_attempt = live.get("delivery_attempts") == recorded.get("delivery_attempts")
+        for key in ("delivery_status", "delivery_attempts", "last_attempt_at", "delivered_at"):
+            if key in recorded:
+                live[key] = recorded[key]
+        # The recorded projection bounds previews; a replay still returns the full
+        # immutable message fields and the full error when it belongs to this attempt.
+        if not same_attempt and "delivery_error" in recorded:
+            live["delivery_error"] = recorded["delivery_error"]
+        return {"ok": True, "message": live}
     delivered = deliver_message(
         claim.message.id,
         recipient=claim.recipient,

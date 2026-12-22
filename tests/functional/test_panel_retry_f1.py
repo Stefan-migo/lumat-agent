@@ -394,7 +394,6 @@ def test_retry_replay_returns_recorded_outcome_not_later_live_state(client, monk
 
     with SessionLocal() as session:
         live = session.get(Message, message_id)
-        live.text = "Estado vivo posterior"
         live.delivery_attempts = 9
         session.commit()
 
@@ -411,6 +410,30 @@ def test_retry_replay_returns_recorded_outcome_not_later_live_state(client, monk
     assert [entry.after["request_id"] for entry in _audits("message.retry_outcome", message_id)] == [
         "replay-a", "replay-b",
     ]
+
+
+def test_replay_keeps_full_message_text_for_long_messages(client, monkeypatch):
+    seed = _seed()
+    long_text = "Mensaje largo de reintento " + "x" * 240
+    message_id = _add_message(seed, text=long_text)
+    calls: list = []
+
+    def provider(phone, text):
+        calls.append((phone, text))
+        return "wamid-long"
+
+    monkeypatch.setattr("app.services.send.send_text", provider)
+    _login(client, seed["username"])
+
+    first = _retry(client, seed, message_id, request_id="long-replay")
+    assert first.status_code == 200
+    assert first.json()["message"]["text"] == long_text
+
+    replay = _retry(client, seed, message_id, request_id="long-replay")
+    assert replay.status_code == 200
+    assert replay.json()["message"]["text"] == long_text
+    assert replay.json()["message"]["delivery_status"] == "sent"
+    assert len(calls) == 1
 
 
 def test_replay_without_recorded_outcome_returns_unavailable_in_progress_or_unknown(client, monkeypatch):
