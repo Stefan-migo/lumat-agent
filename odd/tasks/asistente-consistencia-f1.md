@@ -815,6 +815,7 @@ Proyección aditiva en `GET /panel/api/conversations/{id}`: por cada mensaje `re
 - T7 (U5) — S23 · Asistente y aprobaciones (plantillas bloqueadas, preconditions de intento/destinatario) · pending
 - T8 (U6) — S23, S11 · Frontend, estados, accesibilidad, stories, DESIGN_SYSTEM · pending
 - T9 (U7) — S14, S23 · Verificación integral (quick, shape, full, frontend, diff-check), verificación independiente, RDD, cierre · pending
+- T10 — S9, S23 · Ronda acotada F1-bis: alternativa A de R4-002 (entrada única `deliver_retry_message`, un solo dueño del intento, advisory lock de `request_id`), autorización de replay, causas de auditoría locales, descripciones del asistente, idempotencia migración 090, matriz de interrupciones · pending
 
 ## Log
 
@@ -948,3 +949,17 @@ Estado de gates al cerrar esta entrada: `quick` exit 0; `shape origin/main` exit
 - Slices restantes (U6 web `918f275a6..7163ab3c5`, U5 asistente `00f469be5..64e170ffa` + docs) no revisadas nativamente aún.
 
 **Cierre operativo**: worktrees temporales de revisión `/tmp/f1-rv-sliceA` y `/tmp/f1-rv-sliceC` eliminados; contenedor/red de test aislados `lumat-test-lumat-agent-odd-asistente-consistencia-f1` eliminados; worktrees ajenos intactos; sin push/PR/merge/remoto; sin producción ni envíos reales. Veredicto: **PARTIAL** (implementación y gates verdes; revisiones RDD por unidad pendientes/slice C con R4-002 abierto que requiere decisión del owner; advisories de verificación independiente).
+
+### L7 — Ronda acotada F1-bis: aprobación del owner y alcance (2026-12-23)
+
+El owner aprobó la alternativa A para R4-002 de Slice C (`review-fa4b24edc7f37ffb`), el advisory lock transaccional de `request_id`, la centralización del mecanismo de entrega y las correcciones restantes autorizadas. Sin push/PR/merge/remoto; sin migraciones adicionales; sin leases ni sweeps nuevos.
+
+Decisiones de diseño aprobadas para T10:
+- Entrada única `send.deliver_retry_message` (claim + dedupe + autorización + elegibilidad + incremento de generación + captura de destinatario + auditoría `message.retry_requested` en una sola transacción; I/O y finalización con fencing después; `message.retry_outcome` en la transacción de finalización). Se eliminan `claim_operator_retry`, `RetryClaimResult` y `preclaimed_attempt`.
+- Ámbito de idempotencia del reintento: `(actor, operación de reintento, request_id)`. Advisory lock `pg_advisory_xact_lock(hashtext('message-retry:<actor_id>:<request_id>'))` adquirido antes de cualquier lock de fila (orden Advisory → Message → Conversation), liberado al commitear el claim, nunca durante el I/O.
+- Replay: verifica autorización vigente (usuario activo con rol admin/operador; vínculo mensaje→conversación) antes de devolver el outcome grabado; no reenvía, no audita, no reevalúa elegibilidad temporal. Elegibilidad solo aplica a un intento nuevo.
+- D2 en reintento: `recipient_phone` nunca se backfillea ni se sobrescribe en un reintento; `original_recipient_unknown` rechaza antes del claim.
+- Auditoría local: `_reject_claim_delivery` y el fallo pre-envío de multimedia registran causa local (`local precondition: ...`, `Meta transport failed before delivery`) en vez de "Meta rejected delivery"; el rechazo explícito del proveedor conserva "Meta rejected delivery".
+- Descripciones de tools del asistente (`conversations.retry_message` y `conversations.reply` cuando corresponda) actualizadas al contrato F1 sin cambiar esquemas, permisos, aprobaciones, opt-in ni L8.
+- Test de idempotencia de la migración 090 (aplicar dos veces) y verificación de colisiones de numeración con `odd/automatizaciones-notificaciones` (087, 088) y `odd/panel-respaldos-f2` (089): 090 no colisiona.
+- Limitación residual preexistente (SENDING sin recuperación tras el claim) documentada como iniciativa separada "Recuperación y reconciliación de mensajes PENDING/SENDING interrumpidos"; no se implementa.
