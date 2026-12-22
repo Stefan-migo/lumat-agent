@@ -1455,6 +1455,7 @@ def _retry_operator_message(
             consumer=_legacy_retry_consumer(policy),
             recipient=recipient,
             precondition_check=precondition_check,
+            session=session,
         )
     except RetryRejectedError as exc:
         raise retry_rejection_http_error(exc) from exc

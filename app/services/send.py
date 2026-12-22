@@ -14,6 +14,7 @@ calls — the token comes from env, SH-2).
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -579,6 +580,7 @@ def deliver_retry_message(
     consumer: str = "panel",
     recipient: str | None = None,
     precondition_check=None,
+    session=None,
 ) -> RetryDeliveryResult:
     """Retry one failed outbound message through the single delivery owner.
 
@@ -591,6 +593,11 @@ def deliver_retry_message(
     captured under the lock. There is no intermediate commit that leaves the row `SENDING`
     before delivery takes control of the attempt.
 
+    With `session` the claim runs in and commits that caller session, so pending caller
+    writes and row locks are visible to validation and no independent transaction splits
+    the caller's work; without it a short claim transaction of its own is used. Either way
+    the claim commits before the provider call and no lock spans the external I/O.
+
     A replay of an already claimed request_id returns the outcome recorded by the original
     operation (`created=False`) after checking the actor's current authorization to read
     it; it never re-sends, never adds an audit and never re-checks temporal eligibility.
@@ -598,7 +605,16 @@ def deliver_retry_message(
     """
     from app.services import conversations
 
-    with session_scope() as session:
+    @contextmanager
+    def _claim_transaction():
+        if session is not None:
+            yield session
+            return
+        with session_scope() as own_session:
+            yield own_session
+
+    caller_session = session
+    with _claim_transaction() as session:
         _acquire_retry_request_lock(session, actor_id=actor_id, request_id=request_id)
         actor = session.get(User, actor_id)
         role = getattr(getattr(actor, "role", None), "value", getattr(actor, "role", None))
@@ -668,6 +684,9 @@ def deliver_retry_message(
         caption = message.caption
         filename = message.filename
         meta_media_id = message.meta_media_id
+    if caller_session is not None:
+        # Commit the caller's claim transaction (and its pending writes) before provider I/O.
+        caller_session.commit()
 
     delivered = _deliver_claimed_attempt(
         message_id,

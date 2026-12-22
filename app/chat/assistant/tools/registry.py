@@ -2868,10 +2868,6 @@ def _retry_conversation_message_tool(
     command_id = _conversation_command_id(request_id, operation_id)
     approved_preconditions = _approved_messaging_preconditions(execution_context)
     approved_phone = _approved_recipient_phone(execution_context)
-    # Release the turn transaction (approval consumption and the executing stage)
-    # before the retry entry begins its provider wait, so no business transaction or
-    # row lock stays open across the external I/O.
-    session.commit()
     try:
         result = deliver_retry_message(
             args.message_id,
@@ -2884,6 +2880,7 @@ def _retry_conversation_message_tool(
             precondition_check=_retry_message_precondition_check(
                 approved_preconditions, approved_phone
             ),
+            session=session,
         )
     except conversations.RetryRejectedError as exc:
         if exc.code == "retry_outcome_unavailable":
