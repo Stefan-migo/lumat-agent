@@ -1208,7 +1208,6 @@ def test_retry_policy_text_only_loads_conversation_and_rejects_media_without_eff
                 actor,
                 "text-only-policy",
                 "failed",
-                commit=False,
                 policy=policy,
             )
         assert exc.value.status_code == 422
@@ -1507,6 +1506,12 @@ def test_verifier_handler_duplicate_not_created_raises_missing_outcome(
         actor = session.get(User, actor_id)
         approval = _approve(session, "conversations.retry_message", arguments, actor=actor)
         _run(session, "conversations.retry_message", arguments, approval, actor=actor)
+    with psycopg.connect(admin_database_url(), autocommit=True) as conn:
+        conn.execute(
+            "DELETE FROM audit_log WHERE entity_id=%s AND action='message.retry_outcome' "
+            "AND after->>'request_id'=%s",
+            (str(message_id), approval["operation_id"]),
+        )
     with SessionLocal() as session:
         actor = session.get(User, actor_id)
         with pytest.raises(
@@ -1592,22 +1597,17 @@ def test_concurrent_distinct_retry_is_rejected_while_claim_in_flight(
         approval_b = _approve(session, "conversations.retry_message", arguments, actor=actor)
         assert approval_a["operation_id"] != approval_b["operation_id"]
 
-    real_deliver = send_module.deliver_message
+    real_deliver_attempt = send_module._deliver_claimed_attempt
     b_entered = Event()
     release_b = Event()
 
-    def gated_deliver(message_id, *, recipient=None, on_finalized=None, preclaimed_attempt=None):
+    def gated_deliver_attempt(message_id, *, attempt, **kwargs):
         if threading.current_thread().name == "retry-b":
             b_entered.set()
             assert release_b.wait(timeout=10)
-        return real_deliver(
-            message_id,
-            recipient=recipient,
-            on_finalized=on_finalized,
-            preclaimed_attempt=preclaimed_attempt,
-        )
+        return real_deliver_attempt(message_id, attempt=attempt, **kwargs)
 
-    monkeypatch.setattr(send_module, "deliver_message", gated_deliver)
+    monkeypatch.setattr(send_module, "_deliver_claimed_attempt", gated_deliver_attempt)
     results = {}
 
     def run_b():

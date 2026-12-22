@@ -833,7 +833,6 @@ def test_panel_retry_rejects_bot_and_expired_window_without_effects(migrated_db,
                 actor,
                 "panel-retry-bot",
                 "failed",
-                commit=False,
             )
         assert rejected.value.status_code == 422
         assert rejected.value.detail == {
@@ -864,7 +863,6 @@ def test_panel_retry_rejects_bot_and_expired_window_without_effects(migrated_db,
                 actor,
                 "panel-retry-expired",
                 "failed",
-                commit=False,
             )
         assert rejected.value.status_code == 422
         assert rejected.value.detail == {

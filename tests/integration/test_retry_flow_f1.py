@@ -33,11 +33,9 @@ from app.models import (
 from app.services import conversations
 from app.services.conversations import (
     RetryRejectedError,
-    claim_operator_retry,
-    record_retry_outcome,
     retry_eligibility_for_message,
 )
-from app.services.send import deliver_message
+from app.services.send import deliver_retry_message
 from app.services.users import hash_password
 
 
@@ -126,18 +124,32 @@ def _audits(action: str, message_id: int) -> list[AuditLog]:
         )
 
 
-def _actor(actor_id: int) -> User:
-    with SessionLocal() as session:
-        actor = session.get(User, actor_id)
-        assert actor is not None
-        session.expunge(actor)
-        return actor
-
-
 def _http_status_error() -> httpx.HTTPStatusError:
     request = httpx.Request("POST", "https://graph.facebook.com/test")
     response = httpx.Response(400, request=request, json={"error": {"message": "rejected"}})
     return httpx.HTTPStatusError("provider rejected", request=request, response=response)
+
+
+def _retry(
+    seed: dict,
+    request_id: str,
+    *,
+    consumer: str = "panel",
+    recipient: str | None = None,
+    precondition_check=None,
+    message_id: int | None = None,
+    actor_id: int | None = None,
+):
+    return deliver_retry_message(
+        seed["message_id"] if message_id is None else message_id,
+        conversation_id=seed["conversation_id"],
+        request_id=request_id,
+        actor_id=seed["actor_id"] if actor_id is None else actor_id,
+        expected_status="failed",
+        consumer=consumer,
+        recipient=recipient,
+        precondition_check=precondition_check,
+    )
 
 
 def _claim_and_deliver(
@@ -149,30 +161,17 @@ def _claim_and_deliver(
     precondition_check=None,
     expected_attempt: int = 1,
 ) -> Message:
-    actor = _actor(seed["actor_id"])
-    with SessionLocal() as session:
-        claim = claim_operator_retry(
-            session,
-            seed["conversation_id"],
-            seed["message_id"],
-            actor,
-            request_id,
-            "failed",
-            consumer=consumer,
-            recipient=recipient,
-            precondition_check=precondition_check,
-        )
-    assert claim.created is True
-    assert claim.attempt == expected_attempt
-    assert claim.recipient == seed["phone"]
-    return deliver_message(
-        seed["message_id"],
-        recipient=claim.recipient,
-        preclaimed_attempt=claim.attempt,
-        on_finalized=lambda outcome_session, row: record_retry_outcome(
-            outcome_session, row, request_id
-        ),
+    result = _retry(
+        seed,
+        request_id,
+        consumer=consumer,
+        recipient=recipient,
+        precondition_check=precondition_check,
     )
+    assert result.created is True
+    assert result.message.delivery_attempts == expected_attempt
+    assert result.message.recipient_phone == seed["phone"]
+    return result.message
 
 
 def _assert_no_phone_in_retry_audits(message_id: int, phone: str) -> None:
@@ -202,25 +201,9 @@ def test_two_operators_different_request_ids_one_provider_call_loser_409_no_audi
     results: dict = {}
 
     def run(request_id: str, consumer: str = "panel"):
-        actor = _actor(seed["actor_id"])
         try:
-            with SessionLocal() as session:
-                claim = claim_operator_retry(
-                    session,
-                    seed["conversation_id"],
-                    seed["message_id"],
-                    actor,
-                    request_id,
-                    "failed",
-                    consumer=consumer,
-                )
-            results[request_id] = deliver_message(
-                seed["message_id"],
-                recipient=claim.recipient,
-                preclaimed_attempt=claim.attempt,
-                on_finalized=lambda outcome_session, row: record_retry_outcome(
-                    outcome_session, row, request_id
-                ),
+            results[request_id] = _claim_and_deliver(
+                seed, request_id, consumer=consumer
             )
         except RetryRejectedError as exc:
             results[request_id] = exc
@@ -274,17 +257,8 @@ def test_same_request_id_concurrent_one_provider_call_then_replay_recorded_outco
     winner = Thread(target=run, daemon=True)
     winner.start()
     assert entered.wait(timeout=10)
-    actor = _actor(seed["actor_id"])
-    with SessionLocal() as session:
-        with pytest.raises(RetryRejectedError) as concurrent:
-            claim_operator_retry(
-                session,
-                seed["conversation_id"],
-                seed["message_id"],
-                actor,
-                "same-request",
-                "failed",
-            )
+    with pytest.raises(RetryRejectedError) as concurrent:
+        _retry(seed, "same-request")
     assert concurrent.value.code == "message_in_progress"
     assert concurrent.value.status == 409
     release.set()
@@ -293,15 +267,7 @@ def test_same_request_id_concurrent_one_provider_call_then_replay_recorded_outco
     assert results["first"].delivery_status == DeliveryStatus.SENT
     assert len(calls) == 1
 
-    with SessionLocal() as session:
-        replay = claim_operator_retry(
-            session,
-            seed["conversation_id"],
-            seed["message_id"],
-            actor,
-            "same-request",
-            "failed",
-        )
+    replay = _retry(seed, "same-request")
     assert replay.created is False
     assert replay.outcome is not None
     assert replay.outcome["delivery_status"] == "sent"
@@ -389,16 +355,7 @@ def test_replay_after_each_outcome_returns_recorded_projection_without_new_call(
     assert delivered.delivery_status == expected_status
     assert len(calls) == 1
 
-    actor = _actor(seed["actor_id"])
-    with SessionLocal() as session:
-        replay = claim_operator_retry(
-            session,
-            seed["conversation_id"],
-            seed["message_id"],
-            actor,
-            "outcome-request",
-            "failed",
-        )
+    replay = _retry(seed, "outcome-request")
     assert replay.created is False
     assert replay.outcome is not None
     assert replay.outcome["delivery_status"] == outcome
@@ -433,16 +390,7 @@ def test_new_retry_after_confirmed_failed_works_and_old_replay_keeps_recorded_st
     assert second.delivery_attempts == 2
     assert len(calls) == 2
 
-    actor = _actor(seed["actor_id"])
-    with SessionLocal() as session:
-        replay_first = claim_operator_retry(
-            session,
-            seed["conversation_id"],
-            seed["message_id"],
-            actor,
-            "attempt-one",
-            "failed",
-        )
+    replay_first = _retry(seed, "attempt-one")
     assert replay_first.created is False
     assert replay_first.outcome["delivery_status"] == "failed"
     assert replay_first.outcome["delivery_attempts"] == 1
@@ -481,17 +429,8 @@ def test_request_id_reused_for_another_message_is_refused_without_effects(
     _claim_and_deliver(seed, "shared-request")
     assert len(calls) == 1
 
-    actor = _actor(seed["actor_id"])
-    with SessionLocal() as session:
-        with pytest.raises(RetryRejectedError) as rejected:
-            claim_operator_retry(
-                session,
-                seed["conversation_id"],
-                other_id,
-                actor,
-                "shared-request",
-                "failed",
-            )
+    with pytest.raises(RetryRejectedError) as rejected:
+        _retry(seed, "shared-request", message_id=other_id)
     assert rejected.value.code == "request_id_reused"
     assert rejected.value.status == 409
     assert len(calls) == 1
@@ -517,17 +456,8 @@ def test_recipient_changed_between_send_and_retry_rejects_with_zero_provider_cal
         "app.services.send.send_text",
         lambda phone, text: (calls.append((phone, text)), "wamid-never")[1],
     )
-    actor = _actor(seed["actor_id"])
-    with SessionLocal() as session:
-        with pytest.raises(RetryRejectedError) as rejected:
-            claim_operator_retry(
-                session,
-                seed["conversation_id"],
-                seed["message_id"],
-                actor,
-                "recipient-change",
-                "failed",
-            )
+    with pytest.raises(RetryRejectedError) as rejected:
+        _retry(seed, "recipient-change")
     assert rejected.value.code == "recipient_changed"
     assert rejected.value.status == 409
     assert calls == []
@@ -548,7 +478,6 @@ def test_window_expiring_between_validation_and_claim_rejects_without_provider(
         "app.services.send.send_text",
         lambda phone, text: (calls.append((phone, text)), "wamid-never")[1],
     )
-    actor = _actor(seed["actor_id"])
     with SessionLocal() as session:
         conversation = session.get(Conversation, seed["conversation_id"])
         message = session.get(Message, seed["message_id"])
@@ -560,16 +489,8 @@ def test_window_expiring_between_validation_and_claim_rejects_without_provider(
         inbound = session.get(Message, seed["inbound_id"])
         inbound.created_at = datetime.now(timezone.utc) - timedelta(hours=25)
         session.commit()
-    with SessionLocal() as session:
-        with pytest.raises(RetryRejectedError) as rejected:
-            claim_operator_retry(
-                session,
-                seed["conversation_id"],
-                seed["message_id"],
-                actor,
-                "window-race",
-                "failed",
-            )
+    with pytest.raises(RetryRejectedError) as rejected:
+        _retry(seed, "window-race")
     assert rejected.value.code == "reply_window_expired"
     assert rejected.value.status == 422
     assert calls == []
@@ -592,17 +513,8 @@ def test_archived_and_merged_customers_reject_retry_without_effects(
         "app.services.send.send_text",
         lambda phone, text: (calls.append((phone, text)), "wamid-never")[1],
     )
-    actor = _actor(seed["actor_id"])
-    with SessionLocal() as session:
-        with pytest.raises(RetryRejectedError) as rejected:
-            claim_operator_retry(
-                session,
-                seed["conversation_id"],
-                seed["message_id"],
-                actor,
-                "customer-state",
-                "failed",
-            )
+    with pytest.raises(RetryRejectedError) as rejected:
+        _retry(seed, "customer-state")
     assert rejected.value.code == code
     assert rejected.value.status == status
     assert calls == []
@@ -615,17 +527,14 @@ def test_archived_and_merged_customers_reject_retry_without_effects(
 
 def test_expected_status_mismatch_rejects_before_claim(migrated_db):
     seed = _seed()
-    actor = _actor(seed["actor_id"])
-    with SessionLocal() as session:
-        with pytest.raises(RetryRejectedError) as rejected:
-            claim_operator_retry(
-                session,
-                seed["conversation_id"],
-                seed["message_id"],
-                actor,
-                "wrong-expected",
-                "sent",
-            )
+    with pytest.raises(RetryRejectedError) as rejected:
+        deliver_retry_message(
+            seed["message_id"],
+            conversation_id=seed["conversation_id"],
+            request_id="wrong-expected",
+            actor_id=seed["actor_id"],
+            expected_status="sent",
+        )
     assert rejected.value.code == "expected_status_mismatch"
     assert rejected.value.status == 409
     assert _audits("message.retry_requested", seed["message_id"]) ==[]
@@ -633,8 +542,8 @@ def test_expected_status_mismatch_rejects_before_claim(migrated_db):
 
 def test_replay_without_recorded_outcome_never_returns_later_live_state(migrated_db):
     seed = _seed()
-    actor = _actor(seed["actor_id"])
     with SessionLocal() as session:
+        actor = session.get(User, seed["actor_id"])
         conversations.record_audit(
             session,
             actor=actor.username,
@@ -649,15 +558,7 @@ def test_replay_without_recorded_outcome_never_returns_later_live_state(migrated
         session.get(Message, seed["message_id"]).delivery_status = DeliveryStatus.SENDING
         session.get(Message, seed["message_id"]).delivery_attempts = 1
         session.commit()
-    with SessionLocal() as session:
-        with pytest.raises(RetryRejectedError) as rejected:
-            claim_operator_retry(
-                session,
-                seed["conversation_id"],
-                seed["message_id"],
-                actor,
-                "lost-outcome",
-                "failed",
-            )
+    with pytest.raises(RetryRejectedError) as rejected:
+        _retry(seed, "lost-outcome")
     assert rejected.value.code == "message_in_progress"
     assert rejected.value.status == 409

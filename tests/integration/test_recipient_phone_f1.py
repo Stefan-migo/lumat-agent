@@ -134,6 +134,57 @@ def test_migration_090_adds_nullable_column_without_backfill_or_index(tmp_path):
         ).fetchall() == []
 
 
+def test_migration_090_second_application_is_safe_and_preserves_data(tmp_path):
+    """Applying 090 twice (runner and raw SQL) neither fails nor alters stored rows."""
+    repo_root = Path(__file__).resolve().parents[2]
+    migration_sql = (repo_root / "db" / "migrations" / "090_message_recipient_phone.sql").read_text()
+    with _scratch_migration_db(tmp_path, 86, 90) as (conn, apply_090, _):
+        customer_id = conn.execute(
+            "INSERT INTO customers (phone_e164) VALUES ('+56909000002') RETURNING id"
+        ).fetchone()[0]
+        conversation_id = conn.execute(
+            "INSERT INTO conversations (customer_id, wa_phone) VALUES (%s, '+56909000002') RETURNING id",
+            (customer_id,),
+        ).fetchone()[0]
+        inbound_id = conn.execute(
+            "INSERT INTO messages (conversation_id, direction, msg_type, text, status) "
+            "VALUES (%s, 'inbound', 'text', 'hola', 'processed') RETURNING id",
+            (conversation_id,),
+        ).fetchone()[0]
+        outbound_id = conn.execute(
+            "INSERT INTO messages (conversation_id, direction, msg_type, text, status, delivery_status) "
+            "VALUES (%s, 'outbound', 'text', 'histórico', 'processed', 'failed') RETURNING id",
+            (conversation_id,),
+        ).fetchone()[0]
+
+        first = apply_090()
+        assert first.returncode == 0, f"090 failed:\n{first.stdout}\n{first.stderr}"
+        conn.execute(
+            "UPDATE messages SET recipient_phone = %s WHERE id = %s",
+            ("+56909000002", outbound_id),
+        )
+
+        second = apply_090()
+        assert second.returncode == 0, f"second 090 failed:\n{second.stdout}\n{second.stderr}"
+        assert "skip 090_message_recipient_phone" in second.stdout
+        # Raw SQL re-execution is also a no-op (ADD COLUMN IF NOT EXISTS).
+        conn.execute(migration_sql)
+        conn.execute(migration_sql)
+
+        assert conn.execute(
+            "SELECT recipient_phone FROM messages WHERE id = %s", (outbound_id,)
+        ).fetchone() == ("+56909000002",)
+        assert conn.execute(
+            "SELECT recipient_phone FROM messages WHERE id = %s", (inbound_id,)
+        ).fetchone() == (None,)
+        column = conn.execute(
+            "SELECT data_type, character_maximum_length, is_nullable "
+            "FROM information_schema.columns WHERE table_name = 'messages' "
+            "AND column_name = 'recipient_phone'"
+        ).fetchone()
+        assert column == ("character varying", 20, "YES")
+
+
 def test_message_recipient_phone_is_mapped_and_nullable(migrated_db, admin_conn):
     column = admin_conn.execute(
         "SELECT data_type, character_maximum_length, is_nullable "

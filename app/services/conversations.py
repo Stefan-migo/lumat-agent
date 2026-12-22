@@ -785,7 +785,7 @@ def send_operator_template(
 class RetryPolicy:
     """Legacy retry policy record kept exported until the assistant context migrates.
 
-    The atomic retry flow (`claim_operator_retry`) no longer reads these flags: both
+    The retry delivery flow (`send.deliver_retry_message`) no longer reads these flags: both
     consumers now enforce `retry_eligibility_for_message`. The legacy `policy` argument
     only selects the domain consumer so existing callers keep a coherent contract.
     """
@@ -1040,8 +1040,13 @@ def recorded_retry_outcome(
     request_id: str,
     *,
     conversation_id: int | None = None,
+    actor: str | None = None,
 ) -> tuple[bool, dict | None]:
-    """Return whether an outcome audit exists for this retry and its validated projection."""
+    """Return whether an outcome audit exists for this retry and its validated projection.
+
+    `actor` bounds the lookup to the idempotency scope (actor + retry operation +
+    request_id) so another actor's matching request_id never returns this outcome.
+    """
     audits = session.scalars(
         select(AuditLog)
         .where(
@@ -1054,6 +1059,7 @@ def recorded_retry_outcome(
         entry
         for entry in audits
         if (entry.after or {}).get("request_id") == request_id
+        and (actor is None or entry.actor == actor)
         and (
             conversation_id is None
             or (entry.after or {}).get("conversation_id") == conversation_id
@@ -1067,21 +1073,38 @@ def recorded_retry_outcome(
     return True, None
 
 
-def _retry_requested_audits(session: Session, request_id: str) -> list[AuditLog]:
-    return list(
-        session.scalars(
-            select(AuditLog)
-            .where(
-                AuditLog.action == "message.retry_requested",
-                AuditLog.after["request_id"].astext == request_id,
-            )
-            .order_by(AuditLog.id)
-        ).all()
+def retry_requested_audits(
+    session: Session, request_id: str, *, actor: str | None = None
+) -> list[AuditLog]:
+    """Retry claims for one request_id, optionally scoped to the actor owning the idempotency scope."""
+    statement = select(AuditLog).where(
+        AuditLog.action == "message.retry_requested",
+        AuditLog.after["request_id"].astext == request_id,
+    )
+    if actor is not None:
+        statement = statement.where(AuditLog.actor == actor)
+    return list(session.scalars(statement.order_by(AuditLog.id)).all())
+
+
+def record_retry_requested(
+    session: Session, message: Message, actor: str, request_id: str
+) -> AuditLog:
+    """Record one retry claim inside the transaction that claims the delivery attempt."""
+    return record_audit(
+        session,
+        actor=actor,
+        action="message.retry_requested",
+        entity="message",
+        entity_id=str(message.id),
+        after={"request_id": request_id, "conversation_id": message.conversation_id},
     )
 
 
-def record_retry_outcome(session: Session, message: Message, request_id: str) -> AuditLog:
+def record_retry_outcome(
+    session: Session, message: Message, request_id: str, *, actor: str | None = None
+) -> AuditLog:
     """Record one retry's outcome atomically, once per request_id, without recipient data."""
+    actor_name = actor
     existing = session.scalars(
         select(AuditLog)
         .where(
@@ -1091,27 +1114,29 @@ def record_retry_outcome(session: Session, message: Message, request_id: str) ->
         .order_by(AuditLog.id)
     ).all()
     for entry in existing:
-        if (entry.after or {}).get("request_id") == request_id:
+        if (entry.after or {}).get("request_id") == request_id and (
+            actor_name is None or entry.actor == actor_name
+        ):
             return entry
-    actor = None
-    for entry in session.scalars(
-        select(AuditLog)
-        .where(
-            AuditLog.entity_id == str(message.id),
-            AuditLog.action == "message.retry_requested",
-        )
-        .order_by(AuditLog.id.desc())
-    ).all():
-        if (entry.after or {}).get("request_id") == request_id:
-            actor = entry.actor
-            break
-    if actor is None and message.author_id is not None:
-        actor = session.scalar(select(User.username).where(User.id == message.author_id))
+    if actor_name is None:
+        for entry in session.scalars(
+            select(AuditLog)
+            .where(
+                AuditLog.entity_id == str(message.id),
+                AuditLog.action == "message.retry_requested",
+            )
+            .order_by(AuditLog.id.desc())
+        ).all():
+            if (entry.after or {}).get("request_id") == request_id:
+                actor_name = entry.actor
+                break
+    if actor_name is None and message.author_id is not None:
+        actor_name = session.scalar(select(User.username).where(User.id == message.author_id))
     from app.services import audit as audit_service
 
     return audit_service.record_audit(
         session,
-        actor=actor or "system",
+        actor=actor_name or "system",
         action="message.retry_outcome",
         entity="message",
         entity_id=str(message.id),
@@ -1120,107 +1145,6 @@ def record_retry_outcome(session: Session, message: Message, request_id: str) ->
             "conversation_id": message.conversation_id,
             "result": message_write_projection(message),
         },
-    )
-
-
-@dataclass(frozen=True)
-class RetryClaimResult:
-    """Atomic retry claim: the claimed row, attempt generation and approved recipient."""
-
-    message: Message
-    created: bool
-    attempt: int | None
-    recipient: str | None
-    outcome: dict | None = None
-
-
-def claim_operator_retry(
-    session: Session,
-    conversation_id: int,
-    message_id: int,
-    actor: User,
-    request_id: str,
-    expected_status: str,
-    *,
-    commit: bool = True,
-    consumer: str = "panel",
-    recipient: str | None = None,
-    precondition_check=None,
-) -> RetryClaimResult:
-    """Atomically claim one retry attempt under the Message -> Conversation lock order.
-
-    A replay of an already claimed request_id returns its recorded outcome without a new
-    audit, state change or provider call. Every other refusal raises RetryRejectedError
-    carrying the canonical domain code, detail and HTTP status.
-    """
-    message = session.scalar(
-        select(Message)
-        .where(Message.id == message_id, Message.direction == MessageDirection.OUTBOUND)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if message is None or message.conversation_id != conversation_id:
-        raise HTTPException(status_code=404, detail="message not found")
-
-    prior = _retry_requested_audits(session, request_id)
-    if any(entry.entity_id != str(message.id) for entry in prior):
-        raise RetryRejectedError("request_id_reused")
-    if prior:
-        has_outcome, recorded = recorded_retry_outcome(
-            session, message.id, request_id, conversation_id=message.conversation_id
-        )
-        if has_outcome and recorded is not None:
-            return RetryClaimResult(
-                message=message,
-                created=False,
-                attempt=message.delivery_attempts,
-                recipient=message.recipient_phone,
-                outcome=recorded,
-            )
-        if message.delivery_status in (DeliveryStatus.SENDING, DeliveryStatus.PENDING):
-            raise RetryRejectedError("message_in_progress")
-        if message.delivery_status == DeliveryStatus.UNKNOWN:
-            raise RetryRejectedError("message_outcome_unknown")
-        raise RetryRejectedError("retry_outcome_unavailable")
-
-    if expected_status != "failed":
-        raise RetryRejectedError("expected_status_mismatch")
-
-    conversation = _lock_conversation(session, conversation_id)
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="conversation not found")
-    if precondition_check is not None:
-        precondition_check(session, conversation, message)
-    verdict = retry_eligibility_for_message(
-        session, message, conversation, consumer=consumer
-    )
-    if not verdict.eligible:
-        raise RetryRejectedError(verdict.code)
-    if recipient is not None and recipient != conversation.wa_phone:
-        raise RetryRejectedError("recipient_changed")
-
-    approved_phone = recipient if recipient is not None else conversation.wa_phone
-    message.delivery_status = DeliveryStatus.SENDING
-    message.delivery_attempts = (message.delivery_attempts or 0) + 1
-    message.last_attempt_at = datetime.now(timezone.utc)
-    record_audit(
-        session,
-        actor=actor.username,
-        action="message.retry_requested",
-        entity="message",
-        entity_id=str(message.id),
-        after={"request_id": request_id, "conversation_id": message.conversation_id},
-    )
-    if commit:
-        session.commit()
-    else:
-        session.flush()
-    return RetryClaimResult(
-        message=message,
-        created=True,
-        attempt=message.delivery_attempts,
-        recipient=approved_phone,
-        outcome=None,
     )
 
 
@@ -1510,44 +1434,31 @@ def _retry_operator_message(
     request_id: str,
     expected_status: str,
     *,
-    commit: bool = True,
     policy: RetryPolicy = PANEL_RETRY_POLICY,
     recipient: str | None = None,
     precondition_check=None,
 ) -> tuple[Message, bool]:
-    """Legacy synchronous retry wrapper over the atomic domain claim flow.
+    """Synchronous retry wrapper over the single retry delivery entry (`deliver_retry_message`).
 
-    `created` is False when the exact `request_id` already claimed this message: the
-    recorded outcome is left untouched and no audit, commit or send happens.
+    `created` is False when the exact `request_id` already claimed this message for this
+    actor: the recorded outcome is returned without a new audit, attempt or send.
     """
+    from app.services.send import deliver_retry_message
+
     try:
-        claim = claim_operator_retry(
-            session,
-            conversation_id,
+        result = deliver_retry_message(
             message_id,
-            actor,
-            request_id,
-            expected_status,
-            commit=commit,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            actor_id=actor.id,
+            expected_status=expected_status,
             consumer=_legacy_retry_consumer(policy),
             recipient=recipient,
             precondition_check=precondition_check,
         )
     except RetryRejectedError as exc:
         raise retry_rejection_http_error(exc) from exc
-    if not claim.created:
-        return claim.message, False
-    if not commit:
-        return claim.message, True
-    delivered = deliver_message(
-        claim.message.id,
-        recipient=claim.recipient,
-        preclaimed_attempt=claim.attempt,
-        on_finalized=lambda outcome_session, row: record_retry_outcome(
-            outcome_session, row, request_id
-        ),
-    )
-    return delivered, True
+    return result.message, result.created
 
 
 def retry_operator_message(
@@ -1558,12 +1469,11 @@ def retry_operator_message(
     request_id: str,
     expected_status: str,
     *,
-    commit: bool = True,
     policy: RetryPolicy = PANEL_RETRY_POLICY,
     recipient: str | None = None,
     precondition_check=None,
 ) -> Message:
-    """Retry one failed outbound message through the atomic claim flow."""
+    """Retry one failed outbound message through the single retry delivery entry."""
     message, _created = _retry_operator_message(
         session,
         conversation_id,
@@ -1571,7 +1481,6 @@ def retry_operator_message(
         actor,
         request_id,
         expected_status,
-        commit=commit,
         policy=policy,
         recipient=recipient,
         precondition_check=precondition_check,
@@ -1587,7 +1496,6 @@ def retry_operator_message_outcome(
     request_id: str,
     expected_status: str,
     *,
-    commit: bool = True,
     policy: RetryPolicy = PANEL_RETRY_POLICY,
     recipient: str | None = None,
     precondition_check=None,
@@ -1600,7 +1508,6 @@ def retry_operator_message_outcome(
         actor,
         request_id,
         expected_status,
-        commit=commit,
         policy=policy,
         recipient=recipient,
         precondition_check=precondition_check,

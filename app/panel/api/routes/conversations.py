@@ -31,10 +31,8 @@ from app.services.conversations import (
     RetryRejectedError,
     assign,
     change_state,
-    claim_operator_retry,
     delivery_outcome_http_error,
     list_operator_templates,
-    record_retry_outcome,
     reply_window,
     retry_eligibility_for_message,
     retry_rejection_http_error,
@@ -42,7 +40,7 @@ from app.services.conversations import (
     send_operator_message,
     send_operator_template,
 )
-from app.services.send import deliver_message
+from app.services.send import deliver_message, deliver_retry_message
 from app.webhook.ingest import _safe_filename
 from app.services.cases import case_is_open_expr, not_simulated_expr
 router = APIRouter(tags=["panel-api-conversations"])
@@ -414,24 +412,23 @@ def media_command(
 
 
 @router.post("/conversations/{conversation_id}/messages/{message_id}/retry")
-def retry_message(conversation_id: int, message_id: int, body: RetryCommand, session: Session = Depends(get_db), current: User = Depends(require_operator_json)) -> dict:
+def retry_message(conversation_id: int, message_id: int, body: RetryCommand, current: User = Depends(require_operator_json)) -> dict:
     try:
-        claim = claim_operator_retry(
-            session,
-            conversation_id,
+        result = deliver_retry_message(
             message_id,
-            current,
-            body.request_id,
-            body.expected_status,
+            conversation_id=conversation_id,
+            request_id=body.request_id,
+            actor_id=current.id,
+            expected_status=body.expected_status,
         )
     except RetryRejectedError as exc:
         raise _retry_http_error(exc) from exc
-    if not claim.created:
-        recorded = claim.outcome or {}
+    if not result.created:
+        recorded = result.outcome or {}
         error = delivery_outcome_http_error(recorded.get("delivery_status"))
         if error is not None:
             raise error
-        live = to_message_dict(claim.message)
+        live = to_message_dict(result.message)
         same_attempt = live.get("delivery_attempts") == recorded.get("delivery_attempts")
         for key in ("delivery_status", "delivery_attempts", "last_attempt_at", "delivered_at"):
             if key in recorded:
@@ -441,15 +438,7 @@ def retry_message(conversation_id: int, message_id: int, body: RetryCommand, ses
         if not same_attempt and "delivery_error" in recorded:
             live["delivery_error"] = recorded["delivery_error"]
         return {"ok": True, "message": live}
-    delivered = deliver_message(
-        claim.message.id,
-        recipient=claim.recipient,
-        preclaimed_attempt=claim.attempt,
-        on_finalized=lambda outcome_session, row: record_retry_outcome(
-            outcome_session, row, body.request_id
-        ),
-    )
-    return _message_response(delivered)
+    return _message_response(result.message)
 
 
 @router.get("/conversations/{conversation_id}/messages/{message_id}/media")

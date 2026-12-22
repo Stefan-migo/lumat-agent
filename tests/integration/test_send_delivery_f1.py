@@ -32,6 +32,7 @@ from app.services.conversations import (
 from app.services.send import (
     APPROVED_RECIPIENT_CHANGED_ERROR,
     deliver_message,
+    deliver_retry_message,
     deliver_template_message,
 )
 from app.services.templates import publish
@@ -104,6 +105,7 @@ def _pending_message(
     meta_media_id: str | None = None,
     delivery_status: DeliveryStatus = DeliveryStatus.PENDING,
     delivery_attempts: int = 0,
+    delivery_error: str | None = None,
 ) -> int:
     with SessionLocal() as session:
         row = Message(
@@ -115,6 +117,7 @@ def _pending_message(
             text=text,
             status=MessageStatus.PROCESSED,
             delivery_status=delivery_status,
+            delivery_error=delivery_error,
             delivery_attempts=delivery_attempts,
             recipient_phone=recipient_phone,
             stored_path=stored_path,
@@ -336,17 +339,26 @@ def test_cached_meta_media_id_sends_without_local_file(tmp_path, monkeypatch):
     assert uploads == []
     assert sends == [(phone, "cached-media-id")]
 
-    preclaimed_id = _pending_message(
+    present = tmp_path / "present.png"
+    present.write_bytes(b"png")
+    retry_id = _pending_message(
         conversation_id, actor_id, msg_type=MessageType.IMAGE,
-        stored_path=str(missing), content_type="image/png",
-        recipient_phone=phone, meta_media_id="cached-preclaimed",
-        delivery_status=DeliveryStatus.SENDING, delivery_attempts=1,
+        stored_path=str(present), content_type="image/png",
+        recipient_phone=phone, meta_media_id="cached-retry",
+        delivery_status=DeliveryStatus.FAILED, delivery_error="Meta rejected delivery",
     )
-    preclaimed = deliver_message(preclaimed_id, recipient=phone, preclaimed_attempt=1)
-    assert preclaimed.delivery_status == DeliveryStatus.SENT
-    assert preclaimed.wamid == "wamid.cached"
+    retried = deliver_retry_message(
+        retry_id,
+        conversation_id=conversation_id,
+        request_id="cached-retry-request",
+        actor_id=actor_id,
+        expected_status="failed",
+    )
+    assert retried.created is True
+    assert retried.message.delivery_status == DeliveryStatus.SENT
+    assert retried.message.wamid == "wamid.cached"
     assert uploads == []
-    assert sends == [(phone, "cached-media-id"), (phone, "cached-preclaimed")]
+    assert sends == [(phone, "cached-media-id"), (phone, "cached-retry")]
 
 
 def test_missing_media_file_on_disk_fails_without_provider_call(tmp_path, monkeypatch):
@@ -493,82 +505,109 @@ def test_claim_revalidation_rejects_template_argument_mismatch(monkeypatch):
     assert _audits("message.delivery_failed", message_id)
 
 
-def test_preclaimed_attempt_skips_claim_preserves_generation_and_fences(monkeypatch):
+def test_retry_preserves_generation_and_recipient_capture(monkeypatch):
     calls = []
 
     def provider(phone_e164, text):
         calls.append((phone_e164, text))
-        return "wamid-preclaimed"
+        return "wamid-retried"
 
     monkeypatch.setattr("app.services.send.send_text", provider)
-    actor_id, conversation_id, phone = _seed(
-        phone="+56913000501", state=ConversationState.BOT, inbound_age=None
-    )
+    actor_id, conversation_id, phone = _seed(phone="+56913000501")
     message_id = _pending_message(
         conversation_id,
         actor_id,
         text="Reintento reclamado",
         recipient_phone=phone,
-        delivery_status=DeliveryStatus.SENDING,
+        delivery_status=DeliveryStatus.FAILED,
+        delivery_error="Meta rejected delivery",
         delivery_attempts=3,
     )
-    seen = []
 
-    delivered = deliver_message(
+    result = deliver_retry_message(
         message_id,
-        recipient=phone,
-        preclaimed_attempt=3,
-        on_finalized=lambda session, row: seen.append(
-            (row.delivery_status, row.delivery_attempts)
-        ),
+        conversation_id=conversation_id,
+        request_id="retry-generation",
+        actor_id=actor_id,
+        expected_status="failed",
     )
 
-    assert delivered.delivery_status == DeliveryStatus.SENT
-    assert delivered.delivery_attempts == 3
-    assert delivered.wamid == "wamid-preclaimed"
-    assert delivered.recipient_phone == phone
+    assert result.created is True
+    assert result.message.delivery_status == DeliveryStatus.SENT
+    assert result.message.delivery_attempts == 4
+    assert result.message.wamid == "wamid-retried"
+    assert result.message.recipient_phone == phone
     assert calls == [(phone, "Reintento reclamado")]
-    assert seen == [(DeliveryStatus.SENT, 3)]
+    requested = _audits("message.retry_requested", message_id)
+    outcomes = _audits("message.retry_outcome", message_id)
+    assert [entry.after["request_id"] for entry in requested] == ["retry-generation"]
+    assert [entry.after["request_id"] for entry in outcomes] == ["retry-generation"]
+    assert outcomes[0].after["result"]["delivery_attempts"] == 4
 
-    stale_actor, stale_conversation, stale_phone = _seed(
-        phone="+56913000502", state=ConversationState.BOT, inbound_age=None
-    )
-    stale_id = _pending_message(
-        stale_conversation,
-        stale_actor,
+
+def test_retry_fences_stale_attempt_finalization(monkeypatch):
+    from threading import Event, Thread
+
+    entered = Event()
+    release = Event()
+    calls = []
+
+    def provider(phone_e164, text):
+        calls.append((phone_e164, text))
+        entered.set()
+        assert release.wait(timeout=10)
+        return "wamid-stale"
+
+    monkeypatch.setattr("app.services.send.send_text", provider)
+    actor_id, conversation_id, phone = _seed(phone="+56913000502")
+    message_id = _pending_message(
+        conversation_id,
+        actor_id,
         text="Generación más nueva",
-        recipient_phone=stale_phone,
-        delivery_status=DeliveryStatus.SENDING,
-        delivery_attempts=4,
+        recipient_phone=phone,
+        delivery_status=DeliveryStatus.FAILED,
+        delivery_error="Meta rejected delivery",
     )
-    stale_seen = []
+    results = {}
 
-    stale_result = deliver_message(
-        stale_id,
-        recipient=stale_phone,
-        preclaimed_attempt=3,
-        on_finalized=lambda session, row: stale_seen.append(
-            (row.delivery_status, row.delivery_attempts)
-        ),
-    )
+    def run_retry():
+        results["retry"] = deliver_retry_message(
+            message_id,
+            conversation_id=conversation_id,
+            request_id="stale-attempt",
+            actor_id=actor_id,
+            expected_status="failed",
+        )
 
-    assert stale_result.delivery_status == DeliveryStatus.SENDING
-    assert stale_result.delivery_attempts == 4
+    thread = Thread(target=run_retry, daemon=True)
+    thread.start()
+    assert entered.wait(timeout=10), "retry never reached the provider"
+    with SessionLocal() as concurrent:
+        row = concurrent.get(Message, message_id)
+        assert row.delivery_status == DeliveryStatus.SENDING
+        assert row.delivery_attempts == 1
+        row.delivery_status = DeliveryStatus.SENDING
+        row.delivery_attempts = 2
+        concurrent.commit()
+    release.set()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
     assert len(calls) == 1
-    assert stale_seen == [(DeliveryStatus.SENDING, 4)]
+    with SessionLocal() as reader:
+        row = reader.get(Message, message_id)
+        assert row.delivery_status == DeliveryStatus.SENDING
+        assert row.delivery_attempts == 2
+        assert row.wamid is None
+        assert _audits("message.delivery_sent", message_id) == []
+        assert _audits("message.delivery_failed", message_id) == []
+        assert _audits("message.delivery_unknown", message_id) == []
 
-    with pytest.raises(ValueError):
-        deliver_message(stale_id, preclaimed_attempt=4)
-    assert len(calls) == 1
 
-
-def test_preclaimed_media_missing_file_is_failed_fenced_without_provider(tmp_path, monkeypatch):
+def test_retry_media_missing_file_is_rejected_without_provider(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr("app.services.send.upload_media", lambda *a, **k: calls.append(a))
     monkeypatch.setattr("app.services.send.send_media", lambda *a, **k: calls.append(a))
-    actor_id, conversation_id, phone = _seed(
-        phone="+56913000601", state=ConversationState.BOT, inbound_age=None
-    )
+    actor_id, conversation_id, phone = _seed(phone="+56913000601")
     message_id = _pending_message(
         conversation_id,
         actor_id,
@@ -576,26 +615,29 @@ def test_preclaimed_media_missing_file_is_failed_fenced_without_provider(tmp_pat
         stored_path=str(tmp_path / "gone.png"),
         content_type="image/png",
         recipient_phone=phone,
-        delivery_status=DeliveryStatus.SENDING,
-        delivery_attempts=2,
-    )
-    seen = []
-
-    delivered = deliver_message(
-        message_id,
-        recipient=phone,
-        preclaimed_attempt=2,
-        on_finalized=lambda session, row: seen.append(
-            (row.delivery_status, row.delivery_attempts)
-        ),
+        delivery_status=DeliveryStatus.FAILED,
+        delivery_error="Meta rejected delivery",
     )
 
-    assert delivered.delivery_status == DeliveryStatus.FAILED
-    assert delivered.delivery_error
-    assert delivered.delivery_attempts == 2
+    from app.services.conversations import RetryRejectedError
+
+    with pytest.raises(RetryRejectedError) as rejected:
+        deliver_retry_message(
+            message_id,
+            conversation_id=conversation_id,
+            request_id="missing-media",
+            actor_id=actor_id,
+            expected_status="failed",
+        )
+
+    assert rejected.value.code == "media_unavailable"
+    assert rejected.value.status == 422
     assert calls == []
-    assert seen == [(DeliveryStatus.FAILED, 2)]
-    assert len(_audits("message.delivery_failed", message_id)) == 1
+    with SessionLocal() as reader:
+        row = reader.get(Message, message_id)
+        assert row.delivery_status == DeliveryStatus.FAILED
+        assert row.delivery_attempts == 0
+        assert _audits("message.retry_requested", message_id) == []
 
 
 def test_template_on_finalized_success_and_failure(monkeypatch):
