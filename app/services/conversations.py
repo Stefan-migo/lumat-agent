@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fastapi import HTTPException
 from dataclasses import dataclass
+from enum import Enum
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
@@ -51,10 +52,11 @@ CONVERSATION_STATE_VALUES = frozenset(state.value for state in ConversationState
 
 
 class ConversationValidationError(ValueError):
-    def __init__(self, detail: str, *, status: int = 422):
+    def __init__(self, detail: str, *, status: int = 422, code: str | None = None):
         super().__init__(detail)
         self.detail = detail
         self.status = status
+        self.code = code
 
 
 def validate_conversation_state(value) -> ConversationState:
@@ -630,6 +632,7 @@ def send_operator_template(
     conversation = _lock_conversation(session, conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="conversation not found")
+    approved_phone = conversation.wa_phone
     payload = {"template": {"event": event, "variables": variables}}
     existing = session.scalar(
         select(Message).where(
@@ -658,11 +661,10 @@ def send_operator_template(
                 409,
                 commit=commit,
             )
-        if existing.delivery_status == DeliveryStatus.SENT:
-            return existing
-        if existing.delivery_status in (DeliveryStatus.PENDING, DeliveryStatus.SENDING):
-            raise HTTPException(status_code=409, detail="message delivery in progress")
-        raise HTTPException(status_code=502, detail="message delivery failed")
+        error = delivery_outcome_http_error(existing.delivery_status)
+        if error is not None:
+            raise error
+        return existing
     if conversation.state != ConversationState.HUMAN:
         _reject(
             session,
@@ -772,21 +774,20 @@ def send_operator_template(
     session.commit()
     return deliver_template_message(
         message.id,
-        phone=conversation.wa_phone,
+        phone=approved_phone,
         params=params,
         template_name=template_name,
+        recipient=approved_phone,
     )
 
 
 @dataclass(frozen=True)
 class RetryPolicy:
-    """Which eligibility rules a retry caller enforces before resending a failed message.
+    """Legacy retry policy record kept exported until the assistant context migrates.
 
-    `PANEL_RETRY_POLICY` is the explicit record of the panel's current contract: only a
-    FAILED outbound message (any type, regardless of state or reply window) can be
-    retried. Homologating the panel to D5 is a registered independent correction, so it
-    is not applied here. `ASSISTANT_RETRY_POLICY` is D5 for the assistant: HUMAN
-    conversation, open 24h reply window, text messages only.
+    The retry delivery flow (`send.deliver_retry_message`) no longer reads these flags: both
+    consumers now enforce `retry_eligibility_for_message`. The legacy `policy` argument
+    only selects the domain consumer so existing callers keep a coherent contract.
     """
     name: str
     require_human_state: bool
@@ -841,6 +842,405 @@ def assistant_retry_eligible(
     ) is None
 
 
+@dataclass(frozen=True)
+class RetryEligibility:
+    """Shared retry-eligibility verdict for one message and consumer."""
+
+    eligible: bool
+    code: str | None = None
+    detail: str | None = None
+    next_step: str | None = None
+
+
+RETRY_REASON_DETAILS = {
+    "message_outcome_unknown": (
+        "No pudimos confirmar si el mensaje fue entregado. "
+        "Revisá su estado antes de volver a enviarlo."
+    ),
+    "message_in_progress": (
+        "El mensaje se está enviando. Esperá a que termine antes de reintentarlo."
+    ),
+    "message_not_failed": "Solo se pueden reintentar mensajes con entrega fallida.",
+    "template_requires_template_flow": (
+        "Las plantillas fallidas se reenvían desde el flujo de plantillas aprobadas."
+    ),
+    "customer_merged": (
+        "El cliente fue fusionado con otro registro. Iniciá un nuevo envío verificado."
+    ),
+    "customer_archived": (
+        "El cliente está archivado. Desarchivalo antes de reintentar el envío."
+    ),
+    "conversation_closed": (
+        "La conversación está cerrada. Reactivá la atención desde el flujo "
+        "correspondiente antes de reintentar."
+    ),
+    "conversation_not_human": "Tomá el control de la conversación para reintentar.",
+    "reply_window_expired": (
+        "La ventana de atención de 24 horas venció. Utilizá una plantilla aprobada "
+        "para volver a contactar al cliente."
+    ),
+    "original_recipient_unknown": (
+        "No podemos verificar el destinatario del mensaje anterior. "
+        "Iniciá un nuevo envío verificado."
+    ),
+    "recipient_changed": (
+        "El destinatario cambió desde el intento anterior. Iniciá un nuevo envío verificado."
+    ),
+    "media_not_supported": "El asistente solo puede reintentar mensajes de texto.",
+    "media_unavailable": (
+        "El archivo original ya no está disponible. "
+        "Adjuntalo nuevamente para enviar el mensaje."
+    ),
+    "request_id_reused": "El identificador de solicitud ya se usó para otra operación.",
+    "expected_status_mismatch": "El estado esperado del mensaje no coincide.",
+    "retry_outcome_unavailable": (
+        "No pudimos recuperar el resultado del reintento anterior. "
+        "Revisá el estado del mensaje."
+    ),
+    "delivery_failed": "No pudimos entregar el mensaje.",
+}
+
+RETRY_REASON_NEXT_STEP = {
+    "message_outcome_unknown": "reconcile_delivery",
+    "message_in_progress": "wait_in_progress",
+    "message_not_failed": "none",
+    "template_requires_template_flow": "use_approved_template",
+    "customer_merged": "new_send_required",
+    "customer_archived": "unarchive_customer",
+    "conversation_closed": "reactivate_attention",
+    "conversation_not_human": "take_control",
+    "reply_window_expired": "use_approved_template",
+    "original_recipient_unknown": "new_send_required",
+    "recipient_changed": "new_send_required",
+    "media_not_supported": "none",
+    "media_unavailable": "attach_media_again",
+    "request_id_reused": "none",
+    "expected_status_mismatch": "none",
+    "retry_outcome_unavailable": "none",
+    "delivery_failed": "none",
+}
+
+RETRY_REASON_HTTP_STATUS = {
+    "message_outcome_unknown": 409,
+    "message_in_progress": 409,
+    "message_not_failed": 409,
+    "template_requires_template_flow": 422,
+    "customer_merged": 409,
+    "customer_archived": 409,
+    "conversation_closed": 422,
+    "conversation_not_human": 422,
+    "reply_window_expired": 422,
+    "original_recipient_unknown": 422,
+    "recipient_changed": 409,
+    "media_not_supported": 422,
+    "media_unavailable": 422,
+    "request_id_reused": 409,
+    "expected_status_mismatch": 409,
+    "retry_outcome_unavailable": 409,
+    "delivery_failed": 502,
+}
+
+RETRY_CONSUMERS = frozenset({"panel", "assistant"})
+
+
+def retry_http_status(code: str) -> int:
+    """HTTP status mapped to one retry domain reason code."""
+    return RETRY_REASON_HTTP_STATUS[code]
+
+
+class RetryRejectedError(ConversationValidationError):
+    """Domain refusal of one operator retry, carrying its reason code and HTTP status."""
+
+    def __init__(self, code: str, *, detail: str | None = None, status: int | None = None):
+        self.code = code
+        super().__init__(
+            detail if detail is not None else RETRY_REASON_DETAILS[code],
+            status=status if status is not None else retry_http_status(code),
+            code=code,
+        )
+
+
+def retry_rejection_http_error(exc: RetryRejectedError) -> HTTPException:
+    """Structured HTTP error for one retry domain rejection (D4)."""
+    return HTTPException(
+        status_code=exc.status,
+        detail={"code": exc.code, "message": exc.detail},
+    )
+
+
+def delivery_outcome_http_error(status) -> HTTPException | None:
+    """Structured HTTP error for a non-SENT delivery outcome, or None when SENT (D4)."""
+    value = status.value if isinstance(status, DeliveryStatus) else status
+    if value == DeliveryStatus.SENT.value:
+        return None
+    if value == DeliveryStatus.UNKNOWN.value:
+        code = "message_outcome_unknown"
+    elif value in (DeliveryStatus.PENDING.value, DeliveryStatus.SENDING.value):
+        code = "message_in_progress"
+    else:
+        code = "delivery_failed"
+    return HTTPException(
+        status_code=retry_http_status(code),
+        detail={"code": code, "message": RETRY_REASON_DETAILS[code]},
+    )
+
+
+MESSAGE_WRITE_TEXT_PREVIEW_CHARS = 120
+MESSAGE_WRITE_ERROR_PREVIEW_CHARS = 200
+MESSAGE_WRITE_FIELDS = (
+    "id",
+    "conversation_id",
+    "direction",
+    "msg_type",
+    "text",
+    "delivery_status",
+    "delivery_error",
+    "delivery_attempts",
+    "last_attempt_at",
+    "delivered_at",
+)
+
+
+def _projection_enum(value):
+    return value.value if isinstance(value, Enum) else value
+
+
+def _projection_preview(value, limit: int):
+    if value is None:
+        return None
+    text = str(value)
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+def _projection_iso(value):
+    return value.isoformat() if isinstance(value, datetime) else value
+
+
+def message_write_projection(message) -> dict:
+    """Bounded 10-field write projection shared by panel retry outcome and assistant results."""
+    return {
+        "id": message.id,
+        "conversation_id": message.conversation_id,
+        "direction": _projection_enum(message.direction),
+        "msg_type": _projection_enum(message.msg_type),
+        "text": _projection_preview(message.text, MESSAGE_WRITE_TEXT_PREVIEW_CHARS),
+        "delivery_status": _projection_enum(message.delivery_status),
+        "delivery_error": _projection_preview(message.delivery_error, MESSAGE_WRITE_ERROR_PREVIEW_CHARS),
+        "delivery_attempts": message.delivery_attempts,
+        "last_attempt_at": _projection_iso(message.last_attempt_at),
+        "delivered_at": _projection_iso(message.delivered_at),
+    }
+
+
+def recorded_retry_outcome(
+    session: Session,
+    message_id: int,
+    request_id: str,
+    *,
+    conversation_id: int | None = None,
+    actor: str | None = None,
+) -> tuple[bool, dict | None]:
+    """Return whether an outcome audit exists for this retry and its validated projection.
+
+    `actor` bounds the lookup to the idempotency scope (actor + retry operation +
+    request_id) so another actor's matching request_id never returns this outcome.
+    """
+    audits = session.scalars(
+        select(AuditLog)
+        .where(
+            AuditLog.entity_id == str(message_id),
+            AuditLog.action == "message.retry_outcome",
+        )
+        .order_by(AuditLog.id)
+    ).all()
+    matched = [
+        entry
+        for entry in audits
+        if (entry.after or {}).get("request_id") == request_id
+        and (actor is None or entry.actor == actor)
+        and (
+            conversation_id is None
+            or (entry.after or {}).get("conversation_id") == conversation_id
+        )
+    ]
+    if not matched:
+        return False, None
+    result = (matched[0].after or {}).get("result")
+    if isinstance(result, dict) and set(result) == set(MESSAGE_WRITE_FIELDS):
+        return True, {field: result[field] for field in MESSAGE_WRITE_FIELDS}
+    return True, None
+
+
+def retry_requested_audits(
+    session: Session, request_id: str, *, actor: str | None = None
+) -> list[AuditLog]:
+    """Retry claims for one request_id, optionally scoped to the actor owning the idempotency scope."""
+    statement = select(AuditLog).where(
+        AuditLog.action == "message.retry_requested",
+        AuditLog.after["request_id"].astext == request_id,
+    )
+    if actor is not None:
+        statement = statement.where(AuditLog.actor == actor)
+    return list(session.scalars(statement.order_by(AuditLog.id)).all())
+
+
+def record_retry_requested(
+    session: Session, message: Message, actor: str, request_id: str
+) -> AuditLog:
+    """Record one retry claim inside the transaction that claims the delivery attempt."""
+    return record_audit(
+        session,
+        actor=actor,
+        action="message.retry_requested",
+        entity="message",
+        entity_id=str(message.id),
+        after={"request_id": request_id, "conversation_id": message.conversation_id},
+    )
+
+
+def record_retry_outcome(
+    session: Session, message: Message, request_id: str, *, actor: str | None = None
+) -> AuditLog:
+    """Record one retry's outcome atomically, once per request_id, without recipient data."""
+    actor_name = actor
+    existing = session.scalars(
+        select(AuditLog)
+        .where(
+            AuditLog.entity_id == str(message.id),
+            AuditLog.action == "message.retry_outcome",
+        )
+        .order_by(AuditLog.id)
+    ).all()
+    for entry in existing:
+        if (entry.after or {}).get("request_id") == request_id and (
+            actor_name is None or entry.actor == actor_name
+        ):
+            return entry
+    if actor_name is None:
+        for entry in session.scalars(
+            select(AuditLog)
+            .where(
+                AuditLog.entity_id == str(message.id),
+                AuditLog.action == "message.retry_requested",
+            )
+            .order_by(AuditLog.id.desc())
+        ).all():
+            if (entry.after or {}).get("request_id") == request_id:
+                actor_name = entry.actor
+                break
+    if actor_name is None and message.author_id is not None:
+        actor_name = session.scalar(select(User.username).where(User.id == message.author_id))
+    from app.services import audit as audit_service
+
+    return audit_service.record_audit(
+        session,
+        actor=actor_name or "system",
+        action="message.retry_outcome",
+        entity="message",
+        entity_id=str(message.id),
+        after={
+            "request_id": request_id,
+            "conversation_id": message.conversation_id,
+            "result": message_write_projection(message),
+        },
+    )
+
+
+def is_template_message(message: Message) -> bool:
+    """A message carrying payload.template is a template even when stored as TEXT."""
+    payload = getattr(message, "payload", None)
+    return isinstance(payload, dict) and "template" in payload
+
+
+def _retry_rejection(code: str) -> RetryEligibility:
+    return RetryEligibility(
+        eligible=False,
+        code=code,
+        detail=RETRY_REASON_DETAILS[code],
+        next_step=RETRY_REASON_NEXT_STEP[code],
+    )
+
+
+def retry_eligibility(
+    message: Message,
+    conversation: Conversation,
+    *,
+    customer: Customer,
+    latest_inbound_at: datetime | None,
+    now: datetime | None = None,
+    consumer: str = "panel",
+    media_available: bool | None = None,
+) -> RetryEligibility:
+    """First blocking retry reason in the approved precedence order, or eligible."""
+    if consumer not in RETRY_CONSUMERS:
+        raise ValueError(f"unknown retry consumer: {consumer}")
+    if message.delivery_status == DeliveryStatus.UNKNOWN:
+        return _retry_rejection("message_outcome_unknown")
+    if message.delivery_status in (DeliveryStatus.PENDING, DeliveryStatus.SENDING):
+        return _retry_rejection("message_in_progress")
+    if message.delivery_status != DeliveryStatus.FAILED:
+        return _retry_rejection("message_not_failed")
+    if is_template_message(message):
+        return _retry_rejection("template_requires_template_flow")
+    if customer.merged_into_customer_id is not None:
+        return _retry_rejection("customer_merged")
+    if customer.archived_at is not None:
+        return _retry_rejection("customer_archived")
+    if conversation.state == ConversationState.CLOSED:
+        return _retry_rejection("conversation_closed")
+    if conversation.state != ConversationState.HUMAN:
+        return _retry_rejection("conversation_not_human")
+    if reply_window_rejection(latest_inbound_at, now=now) is not None:
+        return _retry_rejection("reply_window_expired")
+    if message.recipient_phone is None:
+        return _retry_rejection("original_recipient_unknown")
+    if message.recipient_phone != conversation.wa_phone:
+        return _retry_rejection("recipient_changed")
+    if consumer == "assistant" and message.msg_type != MessageType.TEXT:
+        return _retry_rejection("media_not_supported")
+    if message.msg_type != MessageType.TEXT:
+        if media_available is None:
+            media_available = bool(message.stored_path)
+        if not media_available:
+            return _retry_rejection("media_unavailable")
+    return RetryEligibility(eligible=True)
+
+
+def retry_eligibility_for_message(
+    session: Session,
+    message: Message,
+    conversation: Conversation,
+    *,
+    consumer: str = "panel",
+    now: datetime | None = None,
+) -> RetryEligibility:
+    """Evaluate retry eligibility with the database and media-file context."""
+    customer = session.get(Customer, conversation.customer_id)
+    media_available = None
+    if message.msg_type != MessageType.TEXT:
+        media_available = False
+        stored_path = message.stored_path
+        if stored_path:
+            try:
+                with Path(stored_path).open("rb"):
+                    pass
+            except OSError:
+                media_available = False
+            else:
+                media_available = True
+    return retry_eligibility(
+        message,
+        conversation,
+        customer=customer,
+        latest_inbound_at=latest_inbound_at(session, conversation.id),
+        now=now,
+        consumer=consumer,
+        media_available=media_available,
+    )
+
+
 def list_failed_messages(
     session: Session,
     *,
@@ -892,16 +1292,16 @@ def send_operator_message(session: Session, conversation_id: int, actor: User, t
     conversation = _lock_conversation(session, conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="conversation not found")
+    approved_phone = recipient if recipient is not None else conversation.wa_phone
     payload = {"text": text}
     existing = session.scalar(select(Message).where(Message.request_id == request_id, Message.direction == MessageDirection.OUTBOUND))
     if existing is not None:
         if existing.conversation_id != conversation_id or existing.text != text:
             _reject(session, conversation, actor, "message.send_rejected", request_id, "request_id already used for another message", payload, 409, commit=commit)
-        if existing.delivery_status == DeliveryStatus.SENT:
-            return existing
-        if existing.delivery_status in (DeliveryStatus.PENDING, DeliveryStatus.SENDING):
-            raise HTTPException(status_code=409, detail="message delivery in progress")
-        raise HTTPException(status_code=502, detail="message delivery failed")
+        error = delivery_outcome_http_error(existing.delivery_status)
+        if error is not None:
+            raise error
+        return existing
     if precondition_check is not None:
         try:
             precondition_check(session, conversation)
@@ -929,10 +1329,7 @@ def send_operator_message(session: Session, conversation_id: int, actor: User, t
         session.flush()
         return message
     session.commit()
-    if recipient is None:
-        # Panel path: keep the historical call shape exactly (deliver_message reads wa_phone).
-        return deliver_message(message.id)
-    return deliver_message(message.id, recipient=recipient)
+    return deliver_message(message.id, recipient=approved_phone)
 
 
 MEDIA_SIZE_LIMITS = {"image": 5 * 1024 * 1024, "video": 16 * 1024 * 1024, "audio": 16 * 1024 * 1024, "document": 100 * 1024 * 1024}
@@ -978,26 +1375,24 @@ def _persist_operator_media(
     conversation = session.scalar(select(Conversation).where(Conversation.id == conversation_id).with_for_update())
     if conversation is None:
         raise HTTPException(status_code=404, detail="conversation not found")
+    approved_phone = conversation.wa_phone
     payload = {"content_type": content_type, "filename": filename, "caption": caption, "size_bytes": size_bytes}
     existing = session.scalar(select(Message).where(Message.request_id == request_id, Message.direction == MessageDirection.OUTBOUND))
     if existing is not None:
         if existing.conversation_id != conversation_id or existing.content_type != content_type or existing.filename != filename or existing.caption != caption:
             _reject(session, conversation, actor, "message.send_rejected", request_id, "request_id already used for another message", payload, 409, commit=commit)
-        if existing.delivery_status == DeliveryStatus.SENT:
-            return existing
-        if existing.delivery_status in (DeliveryStatus.PENDING, DeliveryStatus.SENDING):
-            raise HTTPException(status_code=409, detail="message delivery in progress")
-        raise HTTPException(status_code=502, detail="message delivery failed")
+        error = delivery_outcome_http_error(existing.delivery_status)
+        if error is not None:
+            raise error
+        return existing
     if conversation.state != ConversationState.HUMAN:
         _reject(session, conversation, actor, "message.send_rejected", request_id, "operator messages require human conversation", payload, 422, commit=commit)
-    inbound = _latest_inbound(session, conversation_id)
-    if inbound is None or inbound.created_at is None:
-        _reject(session, conversation, actor, "message.send_rejected", request_id, "customer reply window expired", payload, 422, commit=commit)
-    created = inbound.created_at
-    if created.tzinfo is None:
-        created = created.replace(tzinfo=timezone.utc)
-    if datetime.now(timezone.utc) - created >= timedelta(hours=24):
-        _reject(session, conversation, actor, "message.send_rejected", request_id, "customer reply window expired", payload, 422, commit=commit)
+    detail = reply_window_rejection(
+        latest_inbound_at(session, conversation_id),
+        now=datetime.now(timezone.utc),
+    )
+    if detail is not None:
+        _reject(session, conversation, actor, "message.send_rejected", request_id, detail, payload, 422, commit=commit)
 
     settings = get_settings()
     media_dir = Path(settings.media_dir)
@@ -1021,7 +1416,14 @@ def _persist_operator_media(
         session.flush()
         return message
     session.commit()
-    return deliver_message(message.id)
+    return deliver_message(message.id, recipient=approved_phone)
+
+
+def _legacy_retry_consumer(policy: RetryPolicy) -> str:
+    """Map a legacy retry policy to the domain consumer that enforces the shared rules."""
+    if policy.name == "assistant" or policy.text_only or policy.require_human_state:
+        return "assistant"
+    return "panel"
 
 
 def _retry_operator_message(
@@ -1032,95 +1434,47 @@ def _retry_operator_message(
     request_id: str,
     expected_status: str,
     *,
-    commit: bool = True,
     policy: RetryPolicy = PANEL_RETRY_POLICY,
     recipient: str | None = None,
     precondition_check=None,
 ) -> tuple[Message, bool]:
-    """Lock and validate one retry; report whether this call created its audit.
+    """Synchronous retry wrapper over the single retry delivery entry (`deliver_retry_message`).
 
-    `created` is `False` when the exact `request_id` was already audited for this
-    message: the recorded retry is returned without another audit, commit or send.
+    `created` is False when the exact `request_id` already claimed this message for this
+    actor: the recorded outcome is returned without a new audit, attempt or send.
     """
-    message = session.scalar(
-        select(Message)
-        .where(Message.id == message_id, Message.direction == MessageDirection.OUTBOUND)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if message is None or message.conversation_id != conversation_id:
-        raise HTTPException(status_code=404, detail="message not found")
-    audits = session.scalars(select(AuditLog).where(AuditLog.entity_id == str(message.id), AuditLog.action == "message.retry_requested")).all()
-    for entry in audits:
-        if (entry.after or {}).get("request_id") == request_id:
-            return message, False
-    if expected_status != "failed" or message.delivery_status == DeliveryStatus.UNKNOWN:
-        raise HTTPException(status_code=409, detail="outcome unknown; manual reconciliation required" if message.delivery_status == DeliveryStatus.UNKNOWN else "only failed messages can be retried")
-    if message.delivery_status != DeliveryStatus.FAILED:
-        raise HTTPException(status_code=409, detail="only failed messages can be retried")
-    stored_template = _stored_template_payload(message) is not _UNSET
-    needs_conversation = (
-        stored_template
-        or policy.require_human_state
-        or policy.require_open_window
-        or policy.text_only
-        or precondition_check is not None
-    )
-    conversation = None
-    if needs_conversation:
-        conversation = _lock_conversation(session, conversation_id)
-        if conversation is None:
-            raise HTTPException(status_code=404, detail="conversation not found")
-        if precondition_check is not None:
-            try:
-                precondition_check(session, conversation, message)
-            except ConversationValidationError as exc:
-                raise HTTPException(status_code=exc.status, detail=exc.detail)
-        inbound = _latest_inbound(session, conversation_id)
-        detail = retry_policy_rejection(
-            policy,
-            message=message,
-            conversation=conversation,
-            latest_inbound_at=inbound.created_at if inbound is not None else None,
-        )
-        if detail is not None:
-            raise HTTPException(status_code=422, detail=detail)
-    template_retry = None
-    if stored_template:
-        try:
-            template_retry = resolve_stored_template_retry(session, message)
-        except ConversationValidationError as exc:
-            raise HTTPException(status_code=exc.status, detail=exc.detail)
-    record_audit(session, actor=actor.username, action="message.retry_requested", entity="message", entity_id=str(message.id), after={"request_id": request_id, "conversation_id": message.conversation_id})
-    if not commit:
-        session.flush()
-        return message, True
-    session.commit()
-    if template_retry is not None:
-        return deliver_template_message(
-            message.id,
-            phone=recipient,
-            params=template_retry.params,
-            template_name=template_retry.name,
+    from app.services.send import deliver_retry_message
+
+    try:
+        result = deliver_retry_message(
+            message_id,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            actor_id=actor.id,
+            expected_status=expected_status,
+            consumer=_legacy_retry_consumer(policy),
             recipient=recipient,
-        ), True
-    if recipient is None:
-        return deliver_message(message.id), True
-    return deliver_message(message.id, recipient=recipient), True
+            precondition_check=precondition_check,
+            session=session,
+        )
+    except RetryRejectedError as exc:
+        raise retry_rejection_http_error(exc) from exc
+    return result.message, result.created
 
 
-def retry_operator_message(session: Session, conversation_id: int, message_id: int, actor: User, request_id: str, expected_status: str, *, commit: bool = True, policy: RetryPolicy = PANEL_RETRY_POLICY, recipient: str | None = None, precondition_check=None) -> Message:
-    """Retry one failed outbound message; an unknown outcome is never resent.
-
-    With `commit=False` the retry audit stays in the caller's transaction and delivery is
-    deferred until after the caller commits; the panel keeps the default commit-then-send.
-
-    `policy` is the explicit retry contract: the panel keeps `PANEL_RETRY_POLICY` (only
-    the failed status rule, any message type), the assistant passes
-    `ASSISTANT_RETRY_POLICY` (D5: HUMAN conversation, open 24h window, text only).
-    `precondition_check(session, conversation, message)` runs under the row locks before
-    anything is written; `recipient` is the approved phone passed to `deliver_message`.
-    """
+def retry_operator_message(
+    session: Session,
+    conversation_id: int,
+    message_id: int,
+    actor: User,
+    request_id: str,
+    expected_status: str,
+    *,
+    policy: RetryPolicy = PANEL_RETRY_POLICY,
+    recipient: str | None = None,
+    precondition_check=None,
+) -> Message:
+    """Retry one failed outbound message through the single retry delivery entry."""
     message, _created = _retry_operator_message(
         session,
         conversation_id,
@@ -1128,7 +1482,6 @@ def retry_operator_message(session: Session, conversation_id: int, message_id: i
         actor,
         request_id,
         expected_status,
-        commit=commit,
         policy=policy,
         recipient=recipient,
         precondition_check=precondition_check,
@@ -1136,7 +1489,18 @@ def retry_operator_message(session: Session, conversation_id: int, message_id: i
     return message
 
 
-def retry_operator_message_outcome(session: Session, conversation_id: int, message_id: int, actor: User, request_id: str, expected_status: str, *, commit: bool = True, policy: RetryPolicy = PANEL_RETRY_POLICY, recipient: str | None = None, precondition_check=None) -> tuple[Message, bool]:
+def retry_operator_message_outcome(
+    session: Session,
+    conversation_id: int,
+    message_id: int,
+    actor: User,
+    request_id: str,
+    expected_status: str,
+    *,
+    policy: RetryPolicy = PANEL_RETRY_POLICY,
+    recipient: str | None = None,
+    precondition_check=None,
+) -> tuple[Message, bool]:
     """Same contract as `retry_operator_message`, plus whether this call created the retry."""
     return _retry_operator_message(
         session,
@@ -1145,7 +1509,6 @@ def retry_operator_message_outcome(session: Session, conversation_id: int, messa
         actor,
         request_id,
         expected_status,
-        commit=commit,
         policy=policy,
         recipient=recipient,
         precondition_check=precondition_check,

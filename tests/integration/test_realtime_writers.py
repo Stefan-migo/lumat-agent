@@ -181,7 +181,7 @@ def test_webhook_message_updates_conversation_recency(migrated_db):
 def test_panel_message_updates_conversation_recency(migrated_db, monkeypatch):
     monkeypatch.setattr(
         "app.services.conversations.deliver_message",
-        lambda message_id: None,
+        lambda message_id, **kwargs: None,
     )
     with SessionLocal() as session:
         customer = get_or_create_customer(session, "+56900000043")

@@ -412,15 +412,18 @@ def test_failed_messages_listing_stays_within_the_listing_share(monkeypatch):
         lambda _session, **_kwargs: rows,
     )
     monkeypatch.setattr(
-        "app.services.conversations.latest_inbound_times",
-        lambda _session, _ids: {},
-    )
-    monkeypatch.setattr(
-        "app.services.conversations.assistant_retry_eligible",
-        lambda **_kwargs: False,
+        "app.services.conversations.retry_eligibility_for_message",
+        lambda *_args, **_kwargs: SimpleNamespace(eligible=False),
     )
     result = execute_tool(
-        SimpleNamespace(), "conversations.failed_messages", {"limit": MAX_ITEMS}, role="admin"
+        SimpleNamespace(
+            get=lambda _model, _cid: SimpleNamespace(
+                merged_into_customer_id=None, archived_at=None
+            )
+        ),
+        "conversations.failed_messages",
+        {"limit": MAX_ITEMS},
+        role="admin",
     )["result"]
 
     assert len(result["rows"]) == MAX_ITEMS

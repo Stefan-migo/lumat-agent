@@ -74,6 +74,10 @@ _CUSTOMER_ENTITY_PATTERN = r"^(?:customer:\d+|\d+)$"
 class ToolValidationError(ValueError):
     """The tool name, arguments, or approval was unsafe."""
 
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = code
+
 
 class ToolExecutionError(RuntimeError):
     """A declared tool failed without authorizing another tool call."""
@@ -1551,11 +1555,15 @@ def _failed_messages(session, args: FailedMessagesArgs):
     )
     has_more = len(rows) > args.limit
     rows = rows[: args.limit]
-    inbound_times = conversations.latest_inbound_times(
-        session, [conversation.id for _message, conversation in rows]
-    )
     projected_rows = []
     for message, conversation in rows:
+        verdict = conversations.retry_eligibility_for_message(
+            session,
+            message,
+            conversation,
+            consumer="assistant",
+            now=now,
+        )
         projected_rows.append([
             message.id,
             message.conversation_id,
@@ -1566,12 +1574,7 @@ def _failed_messages(session, args: FailedMessagesArgs):
             _preview_text(message.delivery_error, FAILED_MESSAGE_ERROR_PREVIEW_CHARS),
             message.delivery_attempts,
             _conversation_stamp(message.last_attempt_at or message.created_at),
-            conversations.assistant_retry_eligible(
-                message=message,
-                conversation=conversation,
-                latest_inbound_at=inbound_times.get(conversation.id),
-                now=now,
-            ),
+            verdict.eligible,
         ])
     return {
         "timezone": timezone_name,
@@ -2273,20 +2276,6 @@ def _conversations_assign_context(session, arguments, *, actor=None, scope=None)
     }
 
 
-MESSAGE_WRITE_TEXT_PREVIEW_CHARS = 120
-MESSAGE_WRITE_ERROR_PREVIEW_CHARS = 200
-MESSAGE_WRITE_FIELDS = (
-    "id",
-    "conversation_id",
-    "direction",
-    "msg_type",
-    "text",
-    "delivery_status",
-    "delivery_error",
-    "delivery_attempts",
-    "last_attempt_at",
-    "delivered_at",
-)
 RETRY_OUTCOME_MISSING_ERROR = "recorded retry outcome is missing; manual reconciliation required"
 
 
@@ -2295,18 +2284,16 @@ def _enum_value(value):
 
 
 def _message_write_projection(message) -> dict:
-    return {
-        "id": message.id,
-        "conversation_id": message.conversation_id,
-        "direction": _enum_value(message.direction),
-        "msg_type": _enum_value(message.msg_type),
-        "text": _preview_text(message.text, MESSAGE_WRITE_TEXT_PREVIEW_CHARS),
-        "delivery_status": _enum_value(message.delivery_status),
-        "delivery_error": _preview_text(message.delivery_error, MESSAGE_WRITE_ERROR_PREVIEW_CHARS),
-        "delivery_attempts": message.delivery_attempts,
-        "last_attempt_at": _iso(message.last_attempt_at),
-        "delivered_at": _iso(message.delivered_at),
-    }
+    from app.services.conversations import message_write_projection
+
+    return message_write_projection(message)
+
+
+def _http_error_detail(exc: HTTPException) -> str:
+    detail = exc.detail
+    if isinstance(detail, dict):
+        return str(detail.get("message") or detail.get("code") or detail)
+    return str(detail)
 
 
 def _messaging_conversation_preconditions(session, conversation) -> dict:
@@ -2319,6 +2306,11 @@ def _messaging_conversation_preconditions(session, conversation) -> dict:
     return {"conversation": _conversation_snapshot(session, conversation)}
 
 
+def _recipient_phone_digest(phone: str | None) -> str:
+    """Bind the approved recipient without exposing the raw phone in preconditions."""
+    return hashlib.sha256((phone or "").encode("utf-8")).hexdigest()
+
+
 def _retry_message_preconditions(session, conversation, message) -> dict:
     preconditions = _messaging_conversation_preconditions(session, conversation)
     preconditions["message"] = {
@@ -2327,6 +2319,8 @@ def _retry_message_preconditions(session, conversation, message) -> dict:
         "delivery_status": _enum_value(message.delivery_status),
         "msg_type": _enum_value(message.msg_type),
         "text_sha256": hashlib.sha256((message.text or "").encode("utf-8")).hexdigest(),
+        "delivery_attempts": message.delivery_attempts,
+        "recipient_phone_sha256": _recipient_phone_digest(message.recipient_phone),
     }
     return preconditions
 
@@ -2422,14 +2416,11 @@ def _conversations_retry_message_context(session, arguments, *, actor=None, scop
 
     conversation = _provider_conversation(session, arguments)
     message = _provider_retry_message(session, arguments, conversation)
-    detail = conversations.retry_policy_rejection(
-        conversations.ASSISTANT_RETRY_POLICY,
-        message=message,
-        conversation=conversation,
-        latest_inbound_at=conversations.latest_inbound_at(session, conversation.id),
+    verdict = conversations.retry_eligibility_for_message(
+        session, message, conversation, consumer="assistant"
     )
-    if detail is not None:
-        raise ToolValidationError(detail)
+    if not verdict.eligible:
+        raise ToolValidationError(verdict.detail, code=verdict.code)
     return {
         "preconditions": _retry_message_preconditions(session, conversation, message),
         "effects": {
@@ -2851,7 +2842,7 @@ def _reply_conversation_tool(
     except conversations.ConversationValidationError as exc:
         raise ToolValidationError(str(exc)) from exc
     except HTTPException as exc:
-        raise ToolValidationError(str(exc.detail)) from exc
+        raise ToolValidationError(_http_error_detail(exc)) from exc
     # Persist the pending message before the Meta wait so no transaction or row lock is
     # held across the network call; the provider receives the approved recipient only.
     session.commit()
@@ -2863,54 +2854,43 @@ def _retry_conversation_message_tool(
     session, args, *, actor=None, operation_id=None, request_id=None, execution_context=None
 ):
     from app.services import conversations
-    from app.services.send import deliver_message
+    from app.services.send import deliver_retry_message
 
     actor_user = _conversation_write_actor(session, actor)
     command_id = _conversation_command_id(request_id, operation_id)
     approved_preconditions = _approved_messaging_preconditions(execution_context)
     approved_phone = _approved_recipient_phone(execution_context)
     try:
-        message, created = conversations.retry_operator_message_outcome(
-            session,
-            args.conversation_id,
+        result = deliver_retry_message(
             args.message_id,
-            actor_user,
-            command_id,
-            "failed",
-            commit=False,
-            policy=conversations.ASSISTANT_RETRY_POLICY,
-            precondition_check=_retry_message_precondition_check(approved_preconditions, approved_phone),
+            conversation_id=args.conversation_id,
+            request_id=command_id,
+            actor_id=actor_user.id,
+            expected_status="failed",
+            consumer="assistant",
+            recipient=approved_phone,
+            precondition_check=_retry_message_precondition_check(
+                approved_preconditions, approved_phone
+            ),
+            session=session,
         )
+    except conversations.RetryRejectedError as exc:
+        if exc.code == "retry_outcome_unavailable":
+            raise ToolValidationError(RETRY_OUTCOME_MISSING_ERROR, code=exc.code) from exc
+        raise ToolValidationError(exc.detail, code=exc.code) from exc
     except conversations.ConversationValidationError as exc:
-        raise ToolValidationError(str(exc)) from exc
+        raise ToolValidationError(str(exc), code=getattr(exc, "code", None)) from exc
     except HTTPException as exc:
-        raise ToolValidationError(str(exc.detail)) from exc
-    if not created:
-        # A replay needs the outcome recorded by the original operation; reconstructing it
-        # from the mutable row could misattribute a later attempt.
+        raise ToolValidationError(_http_error_detail(exc)) from exc
+    if not result.created:
+        # A replay returns only the outcome recorded by the original operation; the live
+        # row is never reconstructed into an outcome.
+        if result.outcome is not None:
+            return _plain({
+                field: result.outcome[field] for field in conversations.MESSAGE_WRITE_FIELDS
+            })
         raise ToolValidationError(RETRY_OUTCOME_MISSING_ERROR)
-    session.commit()
-
-    def record_outcome(outcome_session, finalized):
-        from app.services.audit import record_audit
-
-        record_audit(
-            outcome_session,
-            actor=actor_user.username,
-            action="message.retry_outcome",
-            entity="message",
-            entity_id=str(finalized.id),
-            after={
-                "request_id": command_id,
-                "conversation_id": finalized.conversation_id,
-                "result": _plain(_message_write_projection(finalized)),
-            },
-        )
-
-    delivered = deliver_message(
-        message.id, recipient=approved_phone, on_finalized=record_outcome
-    )
-    return _plain(_message_write_projection(delivered))
+    return _plain(conversations.message_write_projection(result.message))
 
 
 def _assignable_users(session, args: AssignableUsersArgs, *, role=None, actor=None):
@@ -4377,7 +4357,7 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
     "conversations.search": ToolDefinition("conversations.search", QueryArgs, True, _search_conversations, "Search panel conversations.", tier="default"),
     "conversations.list": ToolDefinition("conversations.list", QueryArgs, True, _search_conversations, "List panel conversations.", tier="default"),
     "conversations.get": ToolDefinition("conversations.get", ConversationGetArgs, True, _get_conversation, "Read one conversation's operational detail: customer link, state, version, responsible operator, summary preview and the 24h reply window (open flag, latest inbound id/timestamp, expiry). Use the version and reply window before proposing conversation writes.", tier="default"),
-    "conversations.failed_messages": ToolDefinition("conversations.failed_messages", FailedMessagesArgs, True, _failed_messages, "List outbound messages whose current delivery_status is failed, optionally filtered by conversation_id or customer_id and by business-timezone calendar days (date_from/date_to inclusive) or a rolling since_hours window (never both). attempt_at is last_attempt_at with created_at fallback for legacy rows; it is not a full attempt history. retryable means a failed text message in a human conversation inside the 24h reply window; has_more flags additional results.", tier="default"),
+    "conversations.failed_messages": ToolDefinition("conversations.failed_messages", FailedMessagesArgs, True, _failed_messages, "List outbound messages whose current delivery_status is failed, optionally filtered by conversation_id or customer_id and by business-timezone calendar days (date_from/date_to inclusive) or a rolling since_hours window (never both). attempt_at is last_attempt_at with created_at fallback for legacy rows; it is not a full attempt history. retryable means the message is currently eligible for conversations.retry_message: failed ordinary text message in a human conversation inside the open 24h reply window, with a verifiable original recipient equal to the conversation phone and a non-archived, non-merged customer; templates, media messages and unknown delivery outcomes are not retryable; has_more flags additional results.", tier="default"),
     "conversations.set_state": ToolDefinition(
         "conversations.set_state",
         ConversationSetStateArgs,
@@ -4403,7 +4383,7 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         ConversationReplyArgs,
         False,
         _reply_conversation_tool,
-        "Send a text message from the operator inbox to the customer of a HUMAN conversation inside the open 24h reply window. It creates one outbound text message and delivers it to the phone approved with the proposal. State, version, reply window and recipient preconditions are revalidated at execution; a changed recipient is never used silently and no other message is sent.",
+        "Send a text message from the operator inbox to the customer of a HUMAN conversation inside the open 24h reply window; archived or merged customers are refused and require an explicit unarchive or a new verified send. It creates one outbound text message and delivers it to the phone approved with the proposal. State, version, reply window and recipient preconditions are revalidated at execution; a changed recipient is never used silently and no other message is sent.",
         tier="opt_in",
         external_io=True,
         approval=ApprovalClass.APPROVED_WRITE,
@@ -4414,7 +4394,7 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         ConversationRetryMessageArgs,
         False,
         _retry_conversation_message_tool,
-        "Retry delivery of one failed outbound text message in a HUMAN conversation inside the open 24h reply window; only failed text messages are eligible (media messages are not retried here). It resends the stored message to the conversation phone approved with the proposal. State, version, reply window, message state and recipient preconditions are revalidated at execution; an unknown delivery outcome is never resent, and only the message's last attempt is known, not a full attempt history.",
+        "Retry delivery of one failed outbound ordinary text message in a HUMAN conversation inside the open 24h reply window. Only eligible failed text messages are retried: templates are never retried here (send a new template message through the approved template flow) and media messages are not retried; the original recipient must be verifiable and still equal to the conversation phone (a changed or unknown recipient invalidates the retry and requires a new verified send); archived customers must be unarchived explicitly before retrying and merged customers require a new send. An unknown delivery outcome is not a confirmed failure and is never resent. It resends the stored message to the conversation phone approved with the proposal; state, version, reply window, message state, attempt generation and recipient preconditions are revalidated at execution, so a stale approval must be regenerated. Replaying an already executed request returns the recorded outcome without a second send, and only the message's last attempt is known, not a full attempt history.",
         tier="opt_in",
         external_io=True,
         approval=ApprovalClass.APPROVED_WRITE,
@@ -4893,6 +4873,8 @@ def _recorded_retry_message_replay(
     approved_context = approval.get("execution_context")
     if not isinstance(approved_context, dict):
         return None
+    if actor is None or not getattr(actor, "active", False):
+        return None
     if approved_context.get("actor") != actor_binding(actor, role):
         return None
     if (approved_context.get("scope") or {}) != {
@@ -4916,28 +4898,24 @@ def _recorded_retry_message_replay(
             AuditLog.action == "message.retry_requested",
         )
     ).all()
+    actor_username = getattr(actor, "username", None)
     if not any(
         (entry.after or {}).get("request_id") == operation_id
         and (entry.after or {}).get("conversation_id") == conversation_id
+        and (actor_username is None or entry.actor == actor_username)
         for entry in audits
     ):
         return None
-    outcomes = session.scalars(
-        select(AuditLog).where(
-            AuditLog.entity_id == str(message_id),
-            AuditLog.action == "message.retry_outcome",
-        )
-    ).all()
-    recorded = next(
-        (
-            (entry.after or {}).get("result")
-            for entry in outcomes
-            if (entry.after or {}).get("request_id") == operation_id
-            and (entry.after or {}).get("conversation_id") == conversation_id
-        ),
-        None,
+    from app.services import conversations
+
+    has_outcome, recorded = conversations.recorded_retry_outcome(
+        session,
+        message_id,
+        operation_id,
+        conversation_id=conversation_id,
+        actor=actor_username,
     )
-    if not isinstance(recorded, dict) or set(recorded) != set(MESSAGE_WRITE_FIELDS):
+    if not has_outcome or recorded is None:
         raise ToolValidationError(RETRY_OUTCOME_MISSING_ERROR)
     message = session.scalar(
         select(Message)
@@ -4954,7 +4932,9 @@ def _recorded_retry_message_replay(
         "tool": name,
         "status": "completed",
         "read_only": False,
-        "result": _plain({field: recorded[field] for field in MESSAGE_WRITE_FIELDS}),
+        "result": _plain({
+            field: recorded[field] for field in conversations.MESSAGE_WRITE_FIELDS
+        }),
     }
 
 

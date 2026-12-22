@@ -1,7 +1,7 @@
 import { useStickToBottom } from "../domain/useStickToBottom";
 import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowLeft, Bot, CheckCheck, CircleCheck, Clock, Copy, Info, Lock, Paperclip, SendHorizonal, ShieldAlert, UserRound, UserRoundPlus, WifiOff, Mic, Square, X } from "lucide-react";
-import { ApiError, acknowledgeCase, changeConversationState, getConversation, listActiveConversations, listConversations, listConversationTemplates, retryMessage, sendMedia, sendMessage, sendTemplateMessage } from "../../api";
+import { ApiError, acknowledgeCase, apiErrorMessage, changeConversationState, getConversation, listActiveConversations, listConversations, listConversationTemplates, retryMessage, sendMedia, sendMessage, sendTemplateMessage } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
 import type { ConversationTemplate, ConversationThread as ThreadData, Message } from "../../types";
 import { Avatar } from "../primitives/Avatar";
@@ -94,6 +94,7 @@ function MessageBubble({ message, customerId, customerName }: { message: Message
             {hasMedia && message.caption ? <p className="conversation-thread__media-caption">{message.caption}</p> : null}
           </>}
           {message.delivery_status === "failed" ? <span className="ai-agent-grammar__message-error" role="alert">Entrega fallida{message.delivery_error ? `: ${message.delivery_error}` : ""}</span> : null}
+          {message.delivery_status === "unknown" ? <span className="ai-agent-grammar__message-error" role="status">Entrega sin confirmar</span> : null}
           <span className="conversation-thread__bubble-meta">
             <span>{message.created_at?.slice(11, 16) ?? "—"}</span>
             {outbound && message.delivery_status === "sent" ? <span className="conversation-thread__bubble-check" role="img" aria-label="Entregado"><Icon icon={CheckCheck} size="sm" /></span> : null}
@@ -125,10 +126,57 @@ function activityText(activity: { event: string; cause?: string | null }) {
   return base;
 }
 const MESSAGE_PREVIEW = 10;
-function errorDetail(error: unknown, fallback: string) {
-  if (error instanceof ApiError) return error.detail;
-  return error && typeof error === "object" && "detail" in error ? String((error as { detail: unknown }).detail) : fallback;
+/** F1/U6 (S11, S23) — the backend projects per-message retry eligibility and names the permitted
+ *  next action in `retry_next_step`. This table only turns that projection into panel copy; it
+ *  never decides whether a retry is allowed. Wording mirrors the backend's readable details (D4). */
+const RETRY_NEXT_STEP_COPY: Record<string, string> = {
+  take_control: "Tomá el control de la conversación para reintentar.",
+  reactivate_attention: "Reactivá la atención de la conversación.",
+  use_approved_template: "Usá una plantilla aprobada desde el flujo de plantillas.",
+  unarchive_customer: "Desarchivá al cliente desde su ficha.",
+  new_send_required: "Iniciá un nuevo envío verificado.",
+  reconcile_delivery: "Revisá el estado del mensaje antes de volver a enviarlo.",
+  wait_in_progress: "Esperá a que el envío en curso termine.",
+  attach_media_again: "Adjuntá el archivo nuevamente en el composer.",
+};
+/** Safe local fallback per projected `retry_reason` for a projection without readable detail. */
+const RETRY_REASON_FALLBACK: Record<string, string> = {
+  message_outcome_unknown: "No pudimos confirmar si el mensaje fue entregado.",
+  message_in_progress: "El mensaje se está enviando.",
+  message_not_failed: "Solo se pueden reintentar mensajes con entrega fallida.",
+  template_requires_template_flow: "Las plantillas fallidas se reenvían desde el flujo de plantillas aprobadas.",
+  customer_merged: "El cliente fue fusionado con otro registro.",
+  customer_archived: "El cliente está archivado.",
+  conversation_closed: "La conversación está cerrada.",
+  conversation_not_human: "La conversación está en modo agente.",
+  reply_window_expired: "La ventana de atención de 24 horas venció.",
+  original_recipient_unknown: "No podemos verificar el destinatario del mensaje anterior.",
+  recipient_changed: "El destinatario cambió desde el intento anterior.",
+  media_not_supported: "El asistente solo puede reintentar mensajes de texto.",
+  media_unavailable: "El archivo original ya no está disponible.",
+};
+const RETRY_FALLBACK = "No se puede reintentar este mensaje.";
+/** Deadlines whose retry refusal the operator must read beside the composer: the message failed to
+ *  reach the customer, is still in flight, or its outcome is unknown. A sent message never raises
+ *  a blocked notice even though the backend projects `message_not_failed` for it. */
+const RETRY_BLOCKED_STATUSES = new Set(["failed", "unknown", "pending", "sending"]);
+const retryBlocked = (message: Message) => message.retry_eligible === false && message.direction === "outbound" && RETRY_BLOCKED_STATUSES.has(message.delivery_status ?? "");
+function retryReason(message: Message) {
+  const projected = message.retry_detail?.trim();
+  if (projected) return projected;
+  return RETRY_REASON_FALLBACK[message.retry_reason ?? ""] ?? RETRY_FALLBACK;
 }
+/** The next permitted action from the projection, omitted when the reason already names it. */
+function retryNextStep(message: Message) {
+  const step = RETRY_NEXT_STEP_COPY[message.retry_next_step ?? ""];
+  if (!step) return null;
+  return retryReason(message).includes(step) ? null : step;
+}
+const retryPendingLabel = (messageId: number) => `Reintentando #${messageId}…`;
+/** A 502 is a confirmed refusal: the operator reads the generic outcome, never the upstream body (D4). */
+const mutationFailure = (error: unknown, fallback: string) => error instanceof ApiError && error.status === 502
+  ? "No pudimos entregar el mensaje."
+  : apiErrorMessage(error, fallback);
 
 /** F6a: when the 24h window is closed the free-text/media composer is replaced by
  *  the operator's approved WhatsApp templates. The dialog loads the list each time
@@ -161,7 +209,7 @@ function TemplatePicker({ conversationId, open, onClose, onSent }: { conversatio
       (error: unknown) => {
         if (!active) return;
         if (error instanceof ApiError && error.status === 403) { setLoadState("denied"); return; }
-        setLoadError(errorDetail(error, "No pudimos cargar las plantillas."));
+        setLoadError(apiErrorMessage(error, "No pudimos cargar las plantillas."));
         setLoadState("error");
       },
     );
@@ -181,7 +229,7 @@ function TemplatePicker({ conversationId, open, onClose, onSent }: { conversatio
       await sendTemplateMessage(conversationId, { event: selectedTemplate.event, variables });
       onSent(selectedTemplate.name);
     } catch (error) {
-      setSendError(errorDetail(error, "No pudimos enviar la plantilla."));
+      setSendError(apiErrorMessage(error, "No pudimos enviar la plantilla."));
     } finally {
       setSending(false);
     }
@@ -274,6 +322,9 @@ export function ConversationThread({ conversationId, data: controlledData, state
   const inputRef = useRef<HTMLInputElement>(null);
   const [messagesExpanded, setMessagesExpanded] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
+  const [retryPendingId, setRetryPendingId] = useState<number | null>(null);
+  const [retryFeedback, setRetryFeedback] = useState<string | null>(null);
+  const retryInFlightRef = useRef<Set<number>>(new Set());
   const [busy, setBusy] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   // Collapsed when a conversation opens: the thread is what the operator came for, and the details
@@ -319,6 +370,18 @@ export function ConversationThread({ conversationId, data: controlledData, state
     return () => { unsubscribe(); unsubscribeStatus(); unregisterRecovery(); };
   }, [controlledData, conversationId, refresh]);
   const windowOpen = conversation?.reply_window_open === true;
+  const replyWindowExpiresAt = conversation?.reply_window_expires_at ?? null;
+  // The thread stays open when the customer's 24-hour window lapses: refresh so the composer and the
+  // retry projection switch to the expired-window truth without the operator reloading.
+  useEffect(() => {
+    if (!replyWindowExpiresAt) return;
+    const expiresAt = Date.parse(replyWindowExpiresAt);
+    if (Number.isNaN(expiresAt)) return;
+    const delay = expiresAt - Date.now();
+    if (delay <= 0) return;
+    const timer = window.setTimeout(() => refresh(), delay);
+    return () => window.clearTimeout(timer);
+  }, [replyWindowExpiresAt, refresh]);
   /** The locked composer names its real cause. The 24-hour customer window belongs to a
    *  taken-over conversation, so quoting it for a closed or bot-owned thread would send the
    *  operator looking for a window that is not what blocks the reply. */
@@ -335,7 +398,31 @@ export function ConversationThread({ conversationId, data: controlledData, state
     : null;
   const recordingExtension = (mime: string) => ["audio/ogg", "audio/mp4", "audio/webm", "audio/aac"]
     .find((container) => mime.startsWith(container))?.split("/")[1] ?? "ogg";
-  const mutate = async (action: () => Promise<unknown>) => { setBusy(true); setMutationError(null); try { await action(); setText(""); onMutate?.(); refresh(); } catch (error) { setMutationError(error instanceof ApiError ? `${error.status}: ${error.detail}` : error && typeof error === "object" && "detail" in error ? String(error.detail) : "No se pudo completar la acción"); } finally { setBusy(false); } };
+  const mutate = async (action: () => Promise<unknown>) => { setBusy(true); setMutationError(null); setRetryFeedback(null); try { await action(); setText(""); onMutate?.(); refresh(); } catch (error) { setMutationError(mutationFailure(error, "No se pudo completar la acción")); const status = error instanceof ApiError ? error.status : undefined; if (status === 409 || status === 422) refresh(); } finally { setBusy(false); } };
+  /** One retry in flight per message: the ref stops a double click that beats React's pending state,
+   *  and the pending state disables the control for pointer and keyboard alike (S11). */
+  const retryDelivery = async (message: Message) => {
+    if (!conversation || retryInFlightRef.current.has(message.id)) return;
+    retryInFlightRef.current.add(message.id);
+    setRetryPendingId(message.id);
+    setRetryFeedback(null);
+    setMutationError(null);
+    try {
+      await retryMessage(conversation.id, message.id);
+      setRetryFeedback(`El reintento del mensaje #${message.id} fue aceptado. Actualizamos el estado de la conversación.`);
+      onMutate?.();
+      refresh();
+    } catch (error) {
+      setMutationError(mutationFailure(error, "No pudimos reintentar la entrega."));
+      // 409/422: the state or the eligibility moved under the operator. Reload the projection so no
+      // stale affordance survives the refusal (S23).
+      const status = error instanceof ApiError ? error.status : undefined;
+      if (status === 409 || status === 422) refresh();
+    } finally {
+      retryInFlightRef.current.delete(message.id);
+      setRetryPendingId(null);
+    }
+  };
   const sendSelectedFile = (file: File, fileCaption = "") => {
     if (!conversationId || busy) return;
     void mutate(async () => { await sendMedia(conversationId, { file, requestId: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`, ...(fileCaption.trim() ? { caption: fileCaption.trim() } : {}) }); setSelectedFile(null); setCaption(""); });
@@ -405,7 +492,7 @@ export function ConversationThread({ conversationId, data: controlledData, state
   const phone = conversation?.customer?.phone_e164 ?? conversation?.wa_phone ?? null;
   // Opening another conversation is a fresh start: the details collapse again instead of staying
   // open from the previous customer, and a pending template dialog/feedback never carries over.
-  useEffect(() => { setDetailOpen(false); setTemplatePickerOpen(false); setTemplateFeedback(null); }, [conversationId]);
+  useEffect(() => { setDetailOpen(false); setTemplatePickerOpen(false); setTemplateFeedback(null); setRetryFeedback(null); setMutationError(null); }, [conversationId]);
   return <PageFrame className="conversations-page conversation-thread-page" title="" state={state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando conversación" /> : state === "error" ? <><StateMessage tone="danger" role="alert" title={loadTitle} /><Button variant="secondary" onClick={refresh}>Reintentar</Button></> : state === "stale" ? <StateMessage tone="warning" role="status" title="Datos posiblemente desactualizados" detail="Mostramos la información disponible." /> : null}>
       <header className="conversation-thread__header">
         {onBack ? <Button variant="tertiary" className="conversation-thread__back" aria-label="Volver a conversaciones" onClick={onBack}><ArrowLeft aria-hidden="true" /></Button> : null}
@@ -451,7 +538,17 @@ export function ConversationThread({ conversationId, data: controlledData, state
            </CollapsibleMessages>
          </div>
          {interactive ? <div className="ai-agent-grammar__composer-zone">
-           {messages.filter((m) => m.delivery_status === "failed").map((m) => <Button key={m.id} variant="secondary" disabled={busy} onClick={() => void mutate(() => retryMessage(m.conversation_id, m.id))}>Reintentar entrega #{m.id}</Button>)}
+           {messages.filter((m) => m.retry_eligible === true).map((m) => <Button key={`retry-${m.id}`} variant="secondary" disabled={busy || retryPendingId === m.id} aria-label={`Reintentar entrega #${m.id}`} onClick={() => void retryDelivery(m)}>{retryPendingId === m.id ? retryPendingLabel(m.id) : `Reintentar entrega #${m.id}`}</Button>)}
+           {messages.filter(retryBlocked).map((m) => {
+             const nextStep = retryNextStep(m);
+             // A failed template (or a lapsed window) is resent only from the approved-template flow.
+             // When the free-text composer already swaps to that action, it is not duplicated here.
+             const templateAction = m.retry_next_step === "use_approved_template" && conversation?.state === "human" && windowOpen;
+             return <Fragment key={`retry-blocked-${m.id}`}>
+               <StateMessage tone={m.retry_next_step === "wait_in_progress" ? "info" : "warning"} role="status" title={`Mensaje #${m.id}: ${retryReason(m)}`} detail={nextStep ?? undefined} />
+               {templateAction ? <Button variant="secondary" aria-label={`Enviar plantilla para el mensaje #${m.id}`} onClick={() => { setTemplateFeedback(null); setTemplatePickerOpen(true); }}>Enviar plantilla</Button> : null}
+             </Fragment>;
+           })}
            {conversation?.state === "human" ? (windowOpen ? <form className="ai-agent-grammar__composer" aria-label="Responder a la conversación" onSubmit={(e) => { e.preventDefault(); if (conversationId && text.trim()) void mutate(() => sendMessage(conversationId, { text: text.trim() })); }}>
              <div className="ai-agent-grammar__composer-row"><div className="ai-agent-grammar__composer-field"><Textarea label="Respuesta" placeholder="Escribe un mensaje" value={text} disabled={busy} onChange={(e) => setText(e.target.value)} /></div>
              <div className="conversation-thread__media-tools">
@@ -471,7 +568,8 @@ export function ConversationThread({ conversationId, data: controlledData, state
              <div className="ai-agent-grammar__composer-row"><div className="ai-agent-grammar__composer-field"><Icon icon={Lock} aria-hidden="true" className="ai-agent-grammar__composer-lock" /><Textarea label="Respuesta" rows={1} placeholder="Respuesta no disponible" value="" disabled onChange={() => {}} /></div><Button className="conversation-thread__icon-button" aria-label="Enviar respuesta" title="Enviar respuesta" disabled><SendHorizonal aria-hidden="true" /></Button></div>
            </div>}
            {templateFeedback ? <p className="conversation-thread__template-feedback" role="status">{templateFeedback}</p> : null}
-           {mutationError && <p role="alert">La entrega falló: {mutationError}</p>}
+           {retryFeedback ? <StateMessage tone="success" role="status" title="Reintento enviado" detail={retryFeedback} /> : null}
+           {mutationError ? <StateMessage tone="danger" role="alert" title="La entrega falló" detail={mutationError} /> : null}
          </div> : null}
            </main>{conversation ? <>
              {detailOpen ? <div className="conversation-thread__detail" role="dialog" aria-label="Detalles del cliente">
@@ -480,6 +578,6 @@ export function ConversationThread({ conversationId, data: controlledData, state
              </div> : null}
            </> : null}</div>}
       {interactive && conversation && infoOpen ? <Dialog open onClose={() => setInfoOpen(false)} title="Información del chat" variant="sheet"><ConversationContext conversation={conversation} /></Dialog> : null}
-      {interactive && conversation && conversation.state === "human" && !windowOpen ? <TemplatePicker conversationId={conversation.id} open={templatePickerOpen} onClose={() => setTemplatePickerOpen(false)} onSent={(templateName) => { setTemplatePickerOpen(false); setTemplateFeedback(`Plantilla enviada: ${templateName}.`); onMutate?.(); refresh(); }} /> : null}
+      {interactive && conversation && conversation.state === "human" && (!windowOpen || templatePickerOpen) ? <TemplatePicker conversationId={conversation.id} open={templatePickerOpen} onClose={() => setTemplatePickerOpen(false)} onSent={(templateName) => { setTemplatePickerOpen(false); setTemplateFeedback(`Plantilla enviada: ${templateName}.`); onMutate?.(); refresh(); }} /> : null}
     </PageFrame>;
 }

@@ -53,3 +53,34 @@ def test_reply_args_require_non_blank_bounded_text():
     assert len(registry.ConversationReplyArgs.model_validate(
         {"conversation_id": 1, "text": "x" * 4096}
     ).text) == 4096
+
+
+def test_retry_message_description_states_f1_eligibility_contract():
+    description = registry.TOOL_REGISTRY["conversations.retry_message"].description
+    for phrase in (
+        "ordinary text message",
+        "HUMAN conversation",
+        "24h reply window",
+        "templates are never retried here",
+        "media messages are not retried",
+        "original recipient must be verifiable",
+        "changed or unknown recipient invalidates the retry",
+        "archived customers must be unarchived explicitly",
+        "merged customers require a new send",
+        "unknown delivery outcome is not a confirmed failure and is never resent",
+        "stale approval must be regenerated",
+        "returns the recorded outcome without a second send",
+    ):
+        assert phrase in description
+
+
+def test_reply_and_failed_messages_descriptions_reflect_f1_domain():
+    reply = registry.TOOL_REGISTRY["conversations.reply"].description
+    assert "archived or merged customers are refused" in reply
+    failed = registry.TOOL_REGISTRY["conversations.failed_messages"].description
+    for phrase in (
+        "currently eligible for conversations.retry_message",
+        "verifiable original recipient",
+        "templates, media messages and unknown delivery outcomes are not retryable",
+    ):
+        assert phrase in failed

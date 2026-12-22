@@ -160,8 +160,11 @@ def test_retry_of_an_unknown_outcome_is_refused_and_never_resent():
             actor = session.get(User, user_id)
             with pytest.raises(HTTPException) as refused:
                 retry_operator_message(
-                    session, conversation_id, message_id, actor, "boundary-5", "failed", commit=False
+                    session, conversation_id, message_id, actor, "boundary-5", "failed"
                 )
             assert refused.value.status_code == 409
-            assert "outcome unknown" in refused.value.detail
+            assert refused.value.detail == {
+                "code": "message_outcome_unknown",
+                "message": "No pudimos confirmar si el mensaje fue entregado. Revisá su estado antes de volver a enviarlo.",
+            }
         assert route.calls.call_count == 0

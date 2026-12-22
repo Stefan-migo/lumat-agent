@@ -188,7 +188,13 @@ def test_definite_failure_is_retryable_once_and_unknown_is_not(client):
             f"/panel/api/conversations/{unknown_conversation_id}/messages",
             json={"text": "No duplicar", "request_id": "unknown-source"},
         )
-        assert unknown.status_code == 502
+        assert unknown.status_code == 409
+        assert unknown.json() == {
+            "detail": {
+                "code": "message_outcome_unknown",
+                "message": "No pudimos confirmar si el mensaje fue entregado. Revisá su estado antes de volver a enviarlo.",
+            }
+        }
     unknown_row = [row for row in _rows(unknown_conversation_id) if row.direction == MessageDirection.OUTBOUND][0]
     assert unknown_row.delivery_status == DeliveryStatus.UNKNOWN
     with SessionLocal() as session:
@@ -204,7 +210,12 @@ def test_definite_failure_is_retryable_once_and_unknown_is_not(client):
         json={"request_id": "unknown-retry", "expected_status": "failed"},
     )
     assert blocked.status_code == 409
-    assert blocked.json() == {"detail": "outcome unknown; manual reconciliation required"}
+    assert blocked.json() == {
+        "detail": {
+            "code": "message_outcome_unknown",
+            "message": "No pudimos confirmar si el mensaje fue entregado. Revisá su estado antes de volver a enviarlo.",
+        }
+    }
 
 
 def test_concurrent_same_request_claims_one_meta_operation(monkeypatch):
@@ -236,6 +247,10 @@ def test_concurrent_same_request_claims_one_meta_operation(monkeypatch):
         first_result = first.result(timeout=5)
 
     assert len(calls) == 1
-    assert second_error.detail == "message delivery in progress"
+    assert second_error.status_code == 409
+    assert second_error.detail == {
+        "code": "message_in_progress",
+        "message": "El mensaje se está enviando. Esperá a que termine antes de reintentarlo.",
+    }
     assert first_result.delivery_status == DeliveryStatus.SENT
     assert len([row for row in _rows(conversation_id) if row.direction == MessageDirection.OUTBOUND]) == 1

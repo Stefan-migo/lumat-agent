@@ -98,7 +98,7 @@ def test_unknown_delivery_keeps_uploaded_media_id(tmp_path, monkeypatch):
     source.write_bytes(b"x")
     with respx.mock(base_url="https://graph.facebook.com") as router:
         router.post("/v20.0/123456789/media").mock(return_value=httpx.Response(200, json={"id": "uncertain-mid"}))
-        router.post("/v20.0/123456789/messages").mock(side_effect=httpx.ConnectError("connection lost"))
+        router.post("/v20.0/123456789/messages").mock(side_effect=httpx.ReadTimeout("timed out"))
         row = _send(actor_id, conversation_id, source)
     assert row.delivery_status == DeliveryStatus.UNKNOWN
     assert row.meta_media_id == "uncertain-mid"

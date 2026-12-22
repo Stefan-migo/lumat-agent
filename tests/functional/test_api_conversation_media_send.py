@@ -119,11 +119,11 @@ def test_operator_media_requires_nonempty_file_and_request_id(client, make_user)
 
 
 def test_failed_media_delivery_returns_the_row_like_the_text_path(client, make_user):
-    """S4: a Meta rejection is recorded on the row, not turned into a 502.
+    """F1 D4: a confirmed Meta rejection is reported as 502, like text and retries.
 
-    The text endpoint answers 200 with `delivery_status: failed` so the operator sees the
-    failed bubble and its retry action; media must behave the same way instead of
-    reporting a delivery failure the SPA cannot attach to a message.
+    The row keeps its failed status and stored media; the endpoint no longer answers 200
+    for a delivery that failed, because a successful HTTP response must not read as a
+    successful send.
     """
     _, conversation_id = _seed_conversation()
     make_user("oper", "oper-pass", role="operador")
@@ -133,10 +133,10 @@ def test_failed_media_delivery_returns_the_row_like_the_text_path(client, make_u
         router.post(MEDIA_SEND).mock(return_value=Response(400, json={"error": {"message": "rejected"}}))
         response = _upload(client, conversation_id, request_id="media-fail")
 
-    assert response.status_code == 200
-    message = response.json()["message"]
-    assert message["delivery_status"] == "failed"
-    assert message["media_download_url"] is not None
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "delivery_failed"
+    message = response.json()["detail"]
+    assert "message" in message
     with SessionLocal() as session:
         row = session.scalar(select(Message).where(Message.request_id == "media-fail"))
         assert row.delivery_status.value == "failed"

@@ -292,7 +292,7 @@ def test_reply_replay_statuses_sent_failed_unknown_never_call_provider_twice(
         if outcomes["mode"] == "fail":
             raise _provider_http_error()
         if outcomes["mode"] == "unknown":
-            raise httpx.ConnectError("transport lost")
+            raise httpx.ReadTimeout("timed out", request=httpx.Request("POST", "https://graph.facebook.com/test"))
         return "wamid-ok"
 
     monkeypatch.setattr("app.services.send.send_text", recorder)
@@ -342,7 +342,7 @@ def test_reply_replay_statuses_sent_failed_unknown_never_call_provider_twice(
         actor = fresh.get(User, actor_id)
         with pytest.raises(ToolValidationError) as replay_error:
             _run(fresh, "conversations.reply", arguments, approval, actor=actor)
-    assert "message delivery failed" in str(replay_error.value)
+    assert "No pudimos entregar el mensaje." in str(replay_error.value)
     assert len(calls) == 1
 
     # UNKNOWN: ambiguous provider outcome is never resent automatically.
@@ -360,7 +360,7 @@ def test_reply_replay_statuses_sent_failed_unknown_never_call_provider_twice(
         actor = fresh.get(User, actor_id)
         with pytest.raises(ToolValidationError) as replay_error:
             _run(fresh, "conversations.reply", arguments, approval, actor=actor)
-    assert "message delivery failed" in str(replay_error.value)
+    assert "No pudimos confirmar si el mensaje fue entregado." in str(replay_error.value)
     assert len(calls) == 1
 
 
@@ -405,7 +405,10 @@ def test_reply_replay_while_pending_or_sending_returns_in_progress_without_resen
         session.commit()
     with SessionLocal() as fresh:
         actor = fresh.get(User, actor_id)
-        with pytest.raises(ToolValidationError, match="^message delivery in progress$"):
+        with pytest.raises(
+            ToolValidationError,
+            match="^El mensaje se está enviando\\. Esperá a que termine antes de reintentarlo\\.$",
+        ):
             _run(fresh, "conversations.reply", arguments, approval, actor=actor)
     assert calls == []
 
@@ -437,7 +440,10 @@ def test_reply_replay_while_pending_or_sending_returns_in_progress_without_resen
         assert in_flight.delivery_attempts == 1
     with SessionLocal() as fresh:
         actor = fresh.get(User, actor_id)
-        with pytest.raises(ToolValidationError, match="^message delivery in progress$"):
+        with pytest.raises(
+            ToolValidationError,
+            match="^El mensaje se está enviando\\. Esperá a que termine antes de reintentarlo\\.$",
+        ):
             _run(fresh, "conversations.reply", arguments, approval, actor=actor)
     assert len(calls) == 1
     release.set()
@@ -454,7 +460,7 @@ def test_retry_replay_after_unknown_outcome_returns_recorded_result_without_rese
 
     def unknown(phone, text):
         calls.append((phone, text))
-        raise httpx.ConnectError("transport lost")
+        raise httpx.ReadTimeout("timed out", request=httpx.Request("POST", "https://graph.facebook.com/test"))
 
     monkeypatch.setattr("app.services.send.send_text", unknown)
     with SessionLocal() as seed:
@@ -531,7 +537,8 @@ def test_retry_message_new_approval_on_sent_message_is_rejected_without_effects(
     with SessionLocal() as session:
         actor = session.get(User, actor_id)
         with pytest.raises(
-            ToolValidationError, match="^only failed outbound messages can be retried$"
+            ToolValidationError,
+            match="^Solo se pueden reintentar mensajes con entrega fallida\\.$",
         ):
             execution_context_inputs(
                 session,
@@ -543,7 +550,8 @@ def test_retry_message_new_approval_on_sent_message_is_rejected_without_effects(
             )
         session.rollback()
         with pytest.raises(
-            ToolValidationError, match="^only failed outbound messages can be retried$"
+            ToolValidationError,
+            match="^Solo se pueden reintentar mensajes con entrega fallida\\.$",
         ):
             _run(session, "conversations.retry_message", arguments, new_approval, actor=actor)
 
@@ -617,19 +625,22 @@ def test_retry_message_replay_requires_exact_consumed_approval_and_identity(
     with SessionLocal() as session:
         actor = session.get(User, actor_id)
         with pytest.raises(
-            ToolValidationError, match="^only failed outbound messages can be retried$"
+            ToolValidationError,
+            match="^Solo se pueden reintentar mensajes con entrega fallida\\.$",
         ):
             _run(session, "conversations.retry_message", arguments, expired, actor=actor)
     with SessionLocal() as session:
         actor = session.get(User, actor_id)
         with pytest.raises(
-            ToolValidationError, match="^only failed outbound messages can be retried$"
+            ToolValidationError,
+            match="^Solo se pueden reintentar mensajes con entrega fallida\\.$",
         ):
             _run(session, "conversations.retry_message", arguments, approval, actor=actor, scope={"thread_id": 99, "proyecto": "otro"})
     with SessionLocal() as session:
         actor = session.get(User, other_actor_id)
         with pytest.raises(
-            ToolValidationError, match="^only failed outbound messages can be retried$"
+            ToolValidationError,
+            match="^Solo se pueden reintentar mensajes con entrega fallida\\.$",
         ):
             _run(session, "conversations.retry_message", arguments, approval, actor=actor)
     with SessionLocal() as session:
@@ -773,8 +784,13 @@ def test_panel_duplicate_retry_of_failed_delivery_keeps_502_without_second_send(
 
     assert first.status_code == 502
     assert duplicate.status_code == 502
-    assert first.json() == {"detail": "message delivery failed"}
-    assert duplicate.json() == {"detail": "message delivery failed"}
+    assert first.json() == {
+        "detail": {
+            "code": "delivery_failed",
+            "message": "No pudimos entregar el mensaje.",
+        }
+    }
+    assert duplicate.json() == first.json()
     assert len(calls) == 1
     with SessionLocal() as reader:
         assert len(_audits(reader, "message.retry_requested", str(message_id))) == 1
@@ -935,6 +951,10 @@ def _seed_pending_message(phone_suffix: str = "000"):
         conversation = _seed_conversation(session, customer=customer, state=ConversationState.HUMAN)
         conversation.wa_phone = f"+5699{phone_suffix}"
         session.flush()
+        _seed_inbound(
+            session, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
         message = Message(
             conversation_id=conversation.id,
             author_id=actor.id,
@@ -984,7 +1004,7 @@ def test_late_finalization_of_old_attempt_does_not_overwrite_newer_attempt(
             return "wamid-attempt2"
         if newer_status == "failed":
             raise _provider_http_error()
-        raise httpx.ConnectError("attempt2 transport lost")
+        raise httpx.ReadTimeout("attempt2 timed out", request=httpx.Request("POST", "https://graph.facebook.com/test"))
 
     monkeypatch.setattr("app.services.send.send_text", provider)
 
@@ -1160,7 +1180,12 @@ def test_retry_policy_text_only_loads_conversation_and_rejects_media_without_eff
     with SessionLocal() as seed:
         actor = _user(seed, role="operador")
         customer = _seed_customer(seed)
-        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.BOT)
+        conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed,
+            conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
         failed = _seed_outbound(
             seed, conversation, text="Imagen fallida", msg_type=MessageType.IMAGE
         )
@@ -1183,11 +1208,13 @@ def test_retry_policy_text_only_loads_conversation_and_rejects_media_without_eff
                 actor,
                 "text-only-policy",
                 "failed",
-                commit=False,
                 policy=policy,
             )
         assert exc.value.status_code == 422
-        assert exc.value.detail == "assistant retries only support text messages"
+        assert exc.value.detail == {
+            "code": "media_not_supported",
+            "message": "El asistente solo puede reintentar mensajes de texto.",
+        }
 
     with SessionLocal() as reader:
         row = reader.get(Message, message_id)
@@ -1479,6 +1506,12 @@ def test_verifier_handler_duplicate_not_created_raises_missing_outcome(
         actor = session.get(User, actor_id)
         approval = _approve(session, "conversations.retry_message", arguments, actor=actor)
         _run(session, "conversations.retry_message", arguments, approval, actor=actor)
+    with psycopg.connect(admin_database_url(), autocommit=True) as conn:
+        conn.execute(
+            "DELETE FROM audit_log WHERE entity_id=%s AND action='message.retry_outcome' "
+            "AND after->>'request_id'=%s",
+            (str(message_id), approval["operation_id"]),
+        )
     with SessionLocal() as session:
         actor = session.get(User, actor_id)
         with pytest.raises(
@@ -1533,7 +1566,7 @@ def test_verifier_mismatch_on_finalized_rolls_back_claim_transaction(migrated_db
         assert _audits(reader, "message.delivery_failed", str(message_id)) == []
 
 
-def test_retry_race_early_noop_records_its_outcome_and_replays_without_missing_error(
+def test_concurrent_distinct_retry_is_rejected_while_claim_in_flight(
     migrated_db, monkeypatch
 ):
     import threading
@@ -1564,17 +1597,17 @@ def test_retry_race_early_noop_records_its_outcome_and_replays_without_missing_e
         approval_b = _approve(session, "conversations.retry_message", arguments, actor=actor)
         assert approval_a["operation_id"] != approval_b["operation_id"]
 
-    real_deliver = send_module.deliver_message
+    real_deliver_attempt = send_module._deliver_claimed_attempt
     b_entered = Event()
     release_b = Event()
 
-    def gated_deliver(message_id, *, recipient=None, on_finalized=None):
+    def gated_deliver_attempt(message_id, *, attempt, **kwargs):
         if threading.current_thread().name == "retry-b":
             b_entered.set()
             assert release_b.wait(timeout=10)
-        return real_deliver(message_id, recipient=recipient, on_finalized=on_finalized)
+        return real_deliver_attempt(message_id, attempt=attempt, **kwargs)
 
-    monkeypatch.setattr(send_module, "deliver_message", gated_deliver)
+    monkeypatch.setattr(send_module, "_deliver_claimed_attempt", gated_deliver_attempt)
     results = {}
 
     def run_b():
@@ -1589,13 +1622,15 @@ def test_retry_race_early_noop_records_its_outcome_and_replays_without_missing_e
     try:
         assert b_entered.wait(timeout=10), "retry B did not reach its deliver call"
         with SessionLocal() as session:
-            result_a = _run(
-                session, "conversations.retry_message", arguments, approval_a,
-                actor=session.get(User, actor_id),
-            )
-        assert result_a["result"]["delivery_status"] == "sent"
-        assert result_a["result"]["delivery_attempts"] == 1
-        assert len(calls) == 1
+            with pytest.raises(
+                ToolValidationError,
+                match="^El mensaje se está enviando\\. Esperá a que termine antes de reintentarlo\\.$",
+            ):
+                _run(
+                    session, "conversations.retry_message", arguments, approval_a,
+                    actor=session.get(User, actor_id),
+                )
+        assert calls == []
     finally:
         release_b.set()
         thread_b.join(timeout=10)
@@ -1605,8 +1640,8 @@ def test_retry_race_early_noop_records_its_outcome_and_replays_without_missing_e
     assert results["b"]["result"]["delivery_attempts"] == 1
     assert len(calls) == 1
     with SessionLocal() as reader:
-        assert len(_audits(reader, "message.retry_requested", str(message_id))) == 2
-        assert len(_audits(reader, "message.retry_outcome", str(message_id))) == 2
+        assert len(_audits(reader, "message.retry_requested", str(message_id))) == 1
+        assert len(_audits(reader, "message.retry_outcome", str(message_id))) == 1
         assert len(_audits(reader, "message.delivery_sent", str(message_id))) == 1
 
     with SessionLocal() as session:
@@ -1615,16 +1650,10 @@ def test_retry_race_early_noop_records_its_outcome_and_replays_without_missing_e
             actor=session.get(User, actor_id),
         )
     assert replay_b["result"] == results["b"]["result"]
-    with SessionLocal() as session:
-        replay_a = _run(
-            session, "conversations.retry_message", arguments, approval_a,
-            actor=session.get(User, actor_id),
-        )
-    assert replay_a["result"] == result_a["result"]
     assert len(calls) == 1
     with SessionLocal() as reader:
-        assert len(_audits(reader, "message.retry_outcome", str(message_id))) == 2
-        assert len(_audits(reader, "message.delivery_sent", str(message_id))) == 1
+        assert len(_audits(reader, "message.retry_requested", str(message_id))) == 1
+        assert len(_audits(reader, "message.retry_outcome", str(message_id))) == 1
 
 
 @pytest.mark.parametrize(
@@ -1656,23 +1685,30 @@ def test_deliver_message_early_noop_invokes_finalized_callback(
         assert row.delivery_attempts == 0
 
 
-def _seed_media_attempt(*, msg_type=MessageType.TEXT, **kwargs):
+def _seed_media_attempt(*, tmp_path=None, msg_type=MessageType.TEXT, **kwargs):
     with SessionLocal() as seed:
         _user(seed, role="operador")
         customer = _seed_customer(seed)
         conversation = _seed_conversation(seed, customer=customer, state=ConversationState.HUMAN)
+        _seed_inbound(
+            seed, conversation,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
         message = _seed_outbound(seed, conversation, msg_type=msg_type, **kwargs)
         if msg_type != MessageType.TEXT:
-            message.stored_path = "/tmp/verifier-nonexistent-media"
+            assert tmp_path is not None
+            media_path = tmp_path / f"verifier-media-{uuid4().hex}.jpg"
+            media_path.write_bytes(b"jpeg-bytes")
+            message.stored_path = str(media_path)
             message.content_type = "image/jpeg"
         seed.commit()
         return message.id, conversation.wa_phone
 
 
 @pytest.mark.parametrize("status", [DeliveryStatus.SENT, DeliveryStatus.SENDING, DeliveryStatus.UNKNOWN])
-def test_early_noop_notifies_finalized_once(migrated_db, monkeypatch, status):
+def test_early_noop_notifies_finalized_once(migrated_db, monkeypatch, tmp_path, status):
     monkeypatch.setattr("app.services.send.send_text", lambda *a: pytest.fail("provider called"))
-    message_id, phone = _seed_media_attempt(delivery_status=status)
+    message_id, phone = _seed_media_attempt(tmp_path=tmp_path, delivery_status=status)
     seen = []
     result = deliver_message(
         message_id, recipient=phone,
@@ -1682,7 +1718,7 @@ def test_early_noop_notifies_finalized_once(migrated_db, monkeypatch, status):
     assert (result.id, result.delivery_status, result.delivery_attempts) == (message_id, status, 0)
 
 
-def test_final_return_after_generation_fence_notifies_once(migrated_db, monkeypatch):
+def test_final_return_after_generation_fence_notifies_once(migrated_db, monkeypatch, tmp_path):
     target = []
 
     def provider(phone, text):
@@ -1695,7 +1731,7 @@ def test_final_return_after_generation_fence_notifies_once(migrated_db, monkeypa
         return "wamid-old"
 
     monkeypatch.setattr("app.services.send.send_text", provider)
-    message_id, phone = _seed_media_attempt(delivery_status=DeliveryStatus.FAILED)
+    message_id, phone = _seed_media_attempt(tmp_path=tmp_path, delivery_status=DeliveryStatus.FAILED)
     target.append(message_id)
     seen = []
     result = deliver_message(
@@ -1708,9 +1744,9 @@ def test_final_return_after_generation_fence_notifies_once(migrated_db, monkeypa
     )
 
 
-def test_media_stale_success_notifies_once(migrated_db, monkeypatch):
+def test_media_stale_success_notifies_once(migrated_db, monkeypatch, tmp_path):
     message_id, phone = _seed_media_attempt(
-        msg_type=MessageType.IMAGE, delivery_status=DeliveryStatus.FAILED,
+        tmp_path=tmp_path, msg_type=MessageType.IMAGE, delivery_status=DeliveryStatus.FAILED,
     )
 
     def upload(path, content_type):
@@ -1731,9 +1767,9 @@ def test_media_stale_success_notifies_once(migrated_db, monkeypatch):
     assert (result.delivery_status, result.delivery_attempts) == (DeliveryStatus.FAILED, 3)
 
 
-def test_media_stale_callback_failure_propagates_once(migrated_db, monkeypatch):
+def test_media_stale_callback_failure_propagates_once(migrated_db, monkeypatch, tmp_path):
     message_id, phone = _seed_media_attempt(
-        msg_type=MessageType.IMAGE, delivery_status=DeliveryStatus.FAILED,
+        tmp_path=tmp_path, msg_type=MessageType.IMAGE, delivery_status=DeliveryStatus.FAILED,
     )
 
     def upload(path, content_type):
@@ -1760,10 +1796,10 @@ def test_media_stale_callback_failure_propagates_once(migrated_db, monkeypatch):
 
 
 def test_media_stale_callback_failure_keeps_state_without_false_unknown_log(
-    migrated_db, monkeypatch, caplog,
+    migrated_db, monkeypatch, tmp_path, caplog,
 ):
     message_id, phone = _seed_media_attempt(
-        msg_type=MessageType.IMAGE, delivery_status=DeliveryStatus.FAILED,
+        tmp_path=tmp_path, msg_type=MessageType.IMAGE, delivery_status=DeliveryStatus.FAILED,
     )
 
     def upload(path, content_type):
@@ -1809,7 +1845,7 @@ def test_media_stale_callback_failure_keeps_state_without_false_unknown_log(
 
 
 @pytest.mark.parametrize("outcome", ["sent", "failed", "unknown"])
-def test_finalization_callback_success_invoked_once(migrated_db, monkeypatch, outcome):
+def test_finalization_callback_success_invoked_once(migrated_db, monkeypatch, tmp_path, outcome):
     def provider(phone, text):
         if outcome == "sent":
             return "wamid-ok"
@@ -1820,7 +1856,7 @@ def test_finalization_callback_success_invoked_once(migrated_db, monkeypatch, ou
         )
 
     monkeypatch.setattr("app.services.send.send_text", provider)
-    message_id, phone = _seed_media_attempt(delivery_status=DeliveryStatus.PENDING)
+    message_id, phone = _seed_media_attempt(tmp_path=tmp_path, delivery_status=DeliveryStatus.PENDING)
     seen = []
     result = deliver_message(
         message_id, recipient=phone,
@@ -1871,8 +1907,7 @@ def test_retry_response_matches_recorded_outcome_when_later_attempt_changes_mess
     with SessionLocal() as session:
         actor = session.get(User, actor_id)
         approval_a = _approve(session, "conversations.retry_message", arguments, actor=actor)
-        approval_b = _approve(session, "conversations.retry_message", arguments, actor=actor)
-        assert approval_a["operation_id"] != approval_b["operation_id"]
+        approval_a_operation_id = approval_a["operation_id"]
 
     blocker_waiting = Event()
     blocker_release = Event()
@@ -1902,6 +1937,14 @@ def test_retry_response_matches_recorded_outcome_when_later_attempt_changes_mess
     thread_a.start()
     try:
         assert blocker_waiting.wait(timeout=10), "retry A did not pause after finalization"
+        # Attempt B is issued after A's failed attempt is recorded, so its approval binds to
+        # attempt generation 1 instead of the stale generation 0 snapshot.
+        with SessionLocal() as approval_session:
+            actor = approval_session.get(User, actor_id)
+            approval_b = _approve(
+                approval_session, "conversations.retry_message", arguments, actor=actor
+            )
+        assert approval_b["operation_id"] != approval_a_operation_id
         with SessionLocal() as session:
             results["b"] = _run(
                 session, "conversations.retry_message", arguments, approval_b,

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ConversationThread } from './ConversationThread';
 import type { Conversation, Message } from '../../types';
@@ -320,11 +320,13 @@ it('asks to take the conversation when the bot owns it, never blaming the window
   expect(screen.getByRole('button', { name: /enviar respuesta/i })).toBeDisabled();
 });
 
-it('shows delivery failure content beside the retry action', () => {
+it('shows delivery failure content and no retry affordance until the backend projects eligibility', () => {
   render(<ConversationThread data={{ ...thread, messages: [{ ...thread.messages[0], delivery_status: 'failed' as const, delivery_error: 'Canal no disponible' }] }} state="ready" interactive />);
 
   expect(screen.getByText(/canal no disponible/i)).toBeInTheDocument();
-  expect(screen.getByRole('button', { name: /reintentar entrega #1/i })).toBeInTheDocument();
+  // F1/S23: the backend owns eligibility. A failed message without a projection never shows a
+  // retry button that would pretend the operation is available.
+  expect(screen.queryByRole('button', { name: /reintentar entrega/i })).not.toBeInTheDocument();
 });
 
 it('keeps conversation actions in the thread header and context actions-free', async () => {
@@ -684,5 +686,284 @@ describe('conversation header name priority', () => {
     expect(css).toMatch(/\.conversation-thread__heading h1 \{[^}]*white-space: nowrap;/);
     // Nothing in the header wraps: it stays one row at most 56px tall (S9).
     expect(wide).toMatch(/\.conversation-thread__header \{[^}]*flex-wrap: nowrap;/);
+  });
+});
+
+// F1/U6 (S11, S22, S23) — the backend projects per-message retry eligibility; the thread renders
+// that projection and never decides on its own whether a retry is allowed.
+describe('retry projection (F1/U6)', () => {
+  const failedMessage = (overrides: Partial<Message> = {}): Message => ({
+    ...thread.messages[0]!,
+    id: 12,
+    direction: 'outbound',
+    text: 'Respuesta fallida',
+    delivery_status: 'failed',
+    delivery_error: null,
+    ...overrides,
+  });
+  const renderBlocked = (overrides: Partial<Message>, conversationOverrides: Partial<Conversation> = {}) =>
+    render(<ConversationThread
+      data={{ ...thread, conversation: { ...thread.conversation, ...conversationOverrides }, messages: [failedMessage(overrides)] }}
+      state="ready"
+      interactive
+    />);
+  const retryButton = () => screen.queryByRole('button', { name: /reintentar entrega/i });
+
+  it('offers the retry action only when the backend projects the message as eligible', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true, message: failedMessage({ delivery_status: 'sent' }) }), { status: 200 }));
+    const user = userEvent.setup();
+    renderBlocked({ retry_eligible: true, retry_reason: null, retry_detail: null, retry_next_step: null });
+
+    const retry = screen.getByRole('button', { name: 'Reintentar entrega #12' });
+    expect(retry).toBeEnabled();
+    expect(retry).toHaveTextContent('Reintentar entrega #12');
+    await user.click(retry);
+
+    expect(fetchMock).toHaveBeenCalledWith('/panel/api/conversations/9/messages/12/retry', expect.objectContaining({ method: 'POST' }));
+    const title = await screen.findByText('Reintento enviado');
+    expect(title.closest('[role="status"]')).not.toBeNull();
+    expect(screen.getByText(/El reintento del mensaje #12 fue aceptado/)).toBeInTheDocument();
+  });
+
+  it('refreshes the thread and announces after a successful retry', async () => {
+    const eligible = failedMessage({ retry_eligible: true });
+    const delivered = failedMessage({ delivery_status: 'sent', retry_eligible: false, retry_reason: 'message_not_failed', retry_next_step: 'none' });
+    let threadGets = 0;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).endsWith('/retry')) return new Response(JSON.stringify({ ok: true, message: delivered }), { status: 200 });
+      threadGets += 1;
+      return new Response(JSON.stringify({ ...thread, messages: [threadGets === 1 ? eligible : delivered] }), { status: 200 });
+    });
+    const user = userEvent.setup();
+    render(<ConversationThread conversationId={9} interactive />);
+
+    await user.click(await screen.findByRole('button', { name: 'Reintentar entrega #12' }));
+    expect(await screen.findByText(/Reintento enviado/)).toBeInTheDocument();
+    expect(await screen.findByLabelText('Entregado')).toBeInTheDocument();
+    await waitFor(() => expect(threadGets).toBe(2));
+    expect(retryButton()).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('explains a bot-owned conversation and points at the take-control step', () => {
+    renderBlocked({ retry_eligible: false, retry_reason: 'conversation_not_human', retry_detail: 'Tomá el control de la conversación para reintentar.', retry_next_step: 'take_control' }, { state: 'bot' });
+
+    expect(retryButton()).not.toBeInTheDocument();
+    const reason = screen.getByText('Mensaje #12: Tomá el control de la conversación para reintentar.');
+    expect(reason).toBeInTheDocument();
+    expect(reason.closest('[role="status"]')).not.toBeNull();
+    // The projected detail already carries the next step: it is never printed twice.
+    expect(screen.getAllByText(/Tomá el control de la conversación para reintentar\./)).toHaveLength(1);
+    // The existing take-control control stays available; nothing is transferred automatically.
+    expect(screen.getByRole('button', { name: 'Tomar conversación' })).toBeInTheDocument();
+  });
+
+  it('explains the lapsed window and points at the approved-template flow in the composer', () => {
+    renderBlocked({ retry_eligible: false, retry_reason: 'reply_window_expired', retry_detail: null, retry_next_step: 'use_approved_template' }, { reply_window_open: false, reply_window_expires_at: null });
+
+    expect(retryButton()).not.toBeInTheDocument();
+    expect(screen.getByText('Mensaje #12: La ventana de atención de 24 horas venció.')).toBeInTheDocument();
+    expect(screen.getByText('Usá una plantilla aprobada desde el flujo de plantillas.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Enviar plantilla' })).toBeEnabled();
+  });
+
+  it('sends a failed template to the approved-template flow instead of a generic retry', () => {
+    renderBlocked({ retry_eligible: false, retry_reason: 'template_requires_template_flow', retry_detail: 'Las plantillas fallidas se reenvían desde el flujo de plantillas aprobadas.', retry_next_step: 'use_approved_template' }, { reply_window_open: false });
+
+    expect(retryButton()).not.toBeInTheDocument();
+    expect(screen.getByText(/Las plantillas fallidas se reenvían desde el flujo de plantillas aprobadas\./)).toBeInTheDocument();
+    expect(screen.getByText('Usá una plantilla aprobada desde el flujo de plantillas.')).toBeInTheDocument();
+  });
+
+  it('opens the approved-template flow for a failed template even while the reply window is open', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true, templates: [{ event: 'visit_rescheduled', name: 'reprogramacion_visita', language: 'es', parameters: ['nombre'], content: 'Hola {nombre}, tu visita fue reprogramada.' }] }), { status: 200 }));
+    const user = userEvent.setup();
+    renderBlocked({ retry_eligible: false, retry_reason: 'template_requires_template_flow', retry_detail: null, retry_next_step: 'use_approved_template' }, { reply_window_open: true, state: 'human' });
+
+    expect(screen.queryByRole('textbox', { name: /respuesta/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /reintentar entrega/i })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Enviar plantilla para el mensaje #12' }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Enviar plantilla' });
+    expect(await within(dialog).findByRole('radio', { name: /reprogramacion_visita/i })).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith('/panel/api/conversations/9/templates', expect.objectContaining({ credentials: 'include' }));
+  });
+
+  it('treats an unknown delivery as uncertain with no ordinary retry', () => {
+    renderBlocked({ delivery_status: 'unknown', retry_eligible: false, retry_reason: 'message_outcome_unknown', retry_detail: null, retry_next_step: 'reconcile_delivery' });
+
+    expect(retryButton()).not.toBeInTheDocument();
+    const uncertain = screen.getByText('Entrega sin confirmar');
+    expect(uncertain).toHaveAttribute('role', 'status');
+    expect(screen.getByText(/No pudimos confirmar si el mensaje fue entregado\./)).toBeInTheDocument();
+    expect(screen.getByText('Revisá el estado del mensaje antes de volver a enviarlo.')).toBeInTheDocument();
+    expect(screen.queryByText(/entrega fallida/i)).not.toBeInTheDocument();
+  });
+
+  it('shows the in-progress state for a message still being sent', () => {
+    renderBlocked({ delivery_status: 'sending', retry_eligible: false, retry_reason: 'message_in_progress', retry_detail: null, retry_next_step: 'wait_in_progress' });
+
+    expect(retryButton()).not.toBeInTheDocument();
+    expect(screen.getByText('Mensaje #12: El mensaje se está enviando.')).toBeInTheDocument();
+    expect(screen.getByText('Esperá a que el envío en curso termine.')).toBeInTheDocument();
+  });
+
+  it('asks to attach the media again when the original file is gone', () => {
+    renderBlocked({ msg_type: 'image', media_available: false, retry_eligible: false, retry_reason: 'media_unavailable', retry_detail: null, retry_next_step: 'attach_media_again' });
+
+    expect(retryButton()).not.toBeInTheDocument();
+    expect(screen.getByText('Mensaje #12: El archivo original ya no está disponible.')).toBeInTheDocument();
+    expect(screen.getByText('Adjuntá el archivo nuevamente en el composer.')).toBeInTheDocument();
+  });
+
+  it('requires a new verified send when the recipient changed', () => {
+    renderBlocked({ retry_eligible: false, retry_reason: 'recipient_changed', retry_detail: null, retry_next_step: 'new_send_required' });
+
+    expect(retryButton()).not.toBeInTheDocument();
+    expect(screen.getByText('Mensaje #12: El destinatario cambió desde el intento anterior.')).toBeInTheDocument();
+    expect(screen.getByText('Iniciá un nuevo envío verificado.')).toBeInTheDocument();
+  });
+
+  it('requires a new verified send when the original recipient is unknown or merged', () => {
+    const { unmount } = renderBlocked({ retry_eligible: false, retry_reason: 'original_recipient_unknown', retry_detail: null, retry_next_step: 'new_send_required' });
+    expect(screen.getByText('Mensaje #12: No podemos verificar el destinatario del mensaje anterior.')).toBeInTheDocument();
+    expect(screen.getByText('Iniciá un nuevo envío verificado.')).toBeInTheDocument();
+    unmount();
+
+    renderBlocked({ retry_eligible: false, retry_reason: 'customer_merged', retry_detail: null, retry_next_step: 'new_send_required' });
+    expect(screen.getByText('Mensaje #12: El cliente fue fusionado con otro registro.')).toBeInTheDocument();
+  });
+
+  it('explains the archived customer and the closed conversation without changing state', () => {
+    const { unmount } = renderBlocked({ retry_eligible: false, retry_reason: 'customer_archived', retry_detail: null, retry_next_step: 'unarchive_customer' });
+    expect(screen.getByText('Mensaje #12: El cliente está archivado.')).toBeInTheDocument();
+    expect(screen.getByText('Desarchivá al cliente desde su ficha.')).toBeInTheDocument();
+    unmount();
+
+    renderBlocked({ retry_eligible: false, retry_reason: 'conversation_closed', retry_detail: null, retry_next_step: 'reactivate_attention' }, { state: 'closed' });
+    expect(screen.getByText('Mensaje #12: La conversación está cerrada.')).toBeInTheDocument();
+    expect(screen.getByText('Reactivá la atención de la conversación.')).toBeInTheDocument();
+    expect(screen.getByRole('status', { name: /conversación cerrada/i })).toBeInTheDocument();
+  });
+
+  it('blocks a second click while a retry is in flight', async () => {
+    let resolveRetry: (response: Response) => void = () => {};
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise<Response>((resolve) => { resolveRetry = resolve; }));
+    const user = userEvent.setup();
+    renderBlocked({ retry_eligible: true });
+
+    const retry = screen.getByRole('button', { name: 'Reintentar entrega #12' });
+    await user.click(retry);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(retry).toBeDisabled();
+    expect(retry).toHaveTextContent('Reintentando #12…');
+    fireEvent.click(retry);
+    await user.click(retry);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => { resolveRetry(new Response(JSON.stringify({ ok: true, message: failedMessage({ delivery_status: 'sent' }) }), { status: 200 })); });
+    expect(await screen.findByText(/Reintento enviado/)).toBeInTheDocument();
+  });
+
+  it('reloads the projection after a 409 conflict and reports the readable message', async () => {
+    const eligible = failedMessage({ retry_eligible: true });
+    const blocked = failedMessage({ delivery_status: 'unknown', retry_eligible: false, retry_reason: 'message_outcome_unknown', retry_detail: 'No pudimos confirmar si el mensaje fue entregado. Revisá su estado antes de volver a enviarlo.', retry_next_step: 'reconcile_delivery' });
+    let threadGets = 0;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).endsWith('/retry')) {
+        return new Response(JSON.stringify({ detail: { code: 'message_outcome_unknown', message: 'No pudimos confirmar si el mensaje fue entregado. Revisá su estado antes de volver a enviarlo.' } }), { status: 409 });
+      }
+      threadGets += 1;
+      return new Response(JSON.stringify({ ...thread, messages: [threadGets === 1 ? eligible : blocked] }), { status: 200 });
+    });
+    const user = userEvent.setup();
+    render(<ConversationThread conversationId={9} interactive />);
+
+    await user.click(await screen.findByRole('button', { name: 'Reintentar entrega #12' }));
+    const alert = (await screen.findByText('La entrega falló')).closest('[role="alert"]');
+    expect(alert).toHaveTextContent('No pudimos confirmar si el mensaje fue entregado. Revisá su estado antes de volver a enviarlo.');
+    expect(alert).not.toHaveTextContent('message_outcome_unknown');
+    await waitFor(() => expect(threadGets).toBe(2));
+    expect(retryButton()).not.toBeInTheDocument();
+    expect(screen.getByText('Entrega sin confirmar')).toHaveAttribute('role', 'status');
+    expect(fetchMock).toHaveBeenCalledWith('/panel/api/conversations/9/messages/12/retry', expect.objectContaining({ method: 'POST' }));
+  });
+
+  it('reloads the projection after a 422 rejection and keeps the thread usable', async () => {
+    let threadGets = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).endsWith('/retry')) {
+        return new Response(JSON.stringify({ detail: { code: 'reply_window_expired', message: 'La ventana de atención de 24 horas venció. Utilizá una plantilla aprobada para volver a contactar al cliente.' } }), { status: 422 });
+      }
+      threadGets += 1;
+      return new Response(JSON.stringify({ ...thread, messages: [failedMessage({ retry_eligible: true })] }), { status: 200 });
+    });
+    const user = userEvent.setup();
+    render(<ConversationThread conversationId={9} interactive />);
+
+    await user.click(await screen.findByRole('button', { name: 'Reintentar entrega #12' }));
+    expect((await screen.findByText('La entrega falló')).closest('[role="alert"]')).toHaveTextContent('La ventana de atención de 24 horas venció. Utilizá una plantilla aprobada para volver a contactar al cliente.');
+    await waitFor(() => expect(threadGets).toBe(2));
+    expect(screen.getByRole('button', { name: 'Reintentar entrega #12' })).toBeEnabled();
+  });
+
+  it('shows a generic legible error for a 502 and never the upstream body', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).endsWith('/retry')) {
+        return new Response(JSON.stringify({ detail: { code: 'delivery_failed', message: 'provider rejected token=abc123' } }), { status: 502 });
+      }
+      return new Response(JSON.stringify({ ...thread, messages: [failedMessage({ retry_eligible: true })] }), { status: 200 });
+    });
+    const user = userEvent.setup();
+    render(<ConversationThread conversationId={9} interactive />);
+
+    await user.click(await screen.findByRole('button', { name: 'Reintentar entrega #12' }));
+    const alert = (await screen.findByText('La entrega falló')).closest('[role="alert"]');
+    expect(alert).toHaveTextContent('No pudimos entregar el mensaje.');
+    expect(alert).not.toHaveTextContent('abc123');
+    expect(alert).not.toHaveTextContent('delivery_failed');
+    expect(screen.getByText('Respuesta fallida')).toBeInTheDocument();
+  });
+
+  it('refreshes the thread when the reply window expires while the thread is open', async () => {
+    vi.useFakeTimers();
+    try {
+      const expiresAt = new Date(Date.now() + 60_000).toISOString();
+      const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({
+        ...thread,
+        conversation: { ...thread.conversation, reply_window_expires_at: expiresAt },
+      }), { status: 200 }));
+      render(<ConversationThread conversationId={9} interactive />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock).toHaveBeenLastCalledWith('/panel/api/conversations/9?messages_limit=10', expect.anything());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('clears the reply-window timer on unmount and when the deadline changes', async () => {
+    vi.useFakeTimers();
+    try {
+      const firstExpiry = new Date(Date.now() + 30_000).toISOString();
+      const secondExpiry = new Date(Date.now() + 600_000).toISOString();
+      const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+        ...thread,
+        conversation: { ...thread.conversation, reply_window_expires_at: firstExpiry },
+      }), { status: 200 }));
+      const { rerender, unmount } = render(<ConversationThread conversationId={9} interactive />);
+      rerender(<ConversationThread conversationId={9} data={{ ...thread, conversation: { ...thread.conversation, reply_window_expires_at: secondExpiry } }} state="ready" interactive />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(31_000); });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      unmount();
+      await act(async () => { await vi.advanceTimersByTimeAsync(700_000); });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

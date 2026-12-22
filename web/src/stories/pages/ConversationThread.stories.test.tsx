@@ -1,8 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ConversationThread } from "../../components/pages/ConversationThread";
-import { ConversationThreadAudioView, ConversationThreadBubbles, ConversationThreadClosedWindowView, ConversationThreadView, ConversationThreadWithManyMessagesView, InteractiveConversationThreadView } from "./ConversationThread.stories";import { conversations, messages } from "./_shared/mockData/conversations";
+import { ConversationThreadAudioView, ConversationThreadBubbles, ConversationThreadClosedWindowView, ConversationThreadRetryOutcomeView, ConversationThreadRetryView, ConversationThreadView, ConversationThreadWithManyMessagesView, InteractiveConversationThreadView } from "./ConversationThread.stories";
+import { conversations, messages } from "./_shared/mockData/conversations";
+
+afterEach(() => { vi.restoreAllMocks(); });
 
 const conversation = conversations[0];
 describe("ConversationThread", () => {
@@ -80,5 +83,115 @@ describe("ConversationThread", () => {
     expect(screen.getByRole("heading", { name: "Caso vinculado" })).toBeInTheDocument();
     expect(screen.getByText("Datos capturados")).toBeInTheDocument();
     expect(screen.getByText("https://portal.aguas.cl/ordenes/2026/cliente-301/seguimiento-reparacion-urgente-987654321")).toBeInTheDocument();
+  });
+});
+
+describe("ConversationThread retry state matrix", () => {
+  const retryButton = () => screen.queryByRole("button", { name: "Reintentar entrega #9100" });
+
+  it("offers the retry action only when the backend projection says eligible", async () => {
+    render(<ConversationThreadRetryView state="available" />);
+    const retry = retryButton();
+    expect(retry).toBeEnabled();
+    expect(retry).toHaveAccessibleName("Reintentar entrega #9100");
+    retry!.focus();
+    expect(retry).toHaveFocus();
+  });
+
+  it("renders every blocked projection with its readable reason, next step and no retry button", () => {
+    const scenarios = [
+      ["bot_blocked", "Mensaje #9100: Tomá el control de la conversación para reintentar.", null],
+      ["closed", "Mensaje #9100: La conversación está cerrada.", "Reactivá la atención de la conversación."],
+      ["window_expired", "Mensaje #9100: La ventana de atención de 24 horas venció.", "Usá una plantilla aprobada desde el flujo de plantillas."],
+      ["template_blocked", "Mensaje #9100: Las plantillas fallidas se reenvían desde el flujo de plantillas aprobadas.", "Usá una plantilla aprobada desde el flujo de plantillas."],
+      ["customer_archived", "Mensaje #9100: El cliente está archivado.", "Desarchivá al cliente desde su ficha."],
+      ["recipient_changed", "Mensaje #9100: El destinatario cambió desde el intento anterior.", "Iniciá un nuevo envío verificado."],
+      ["recipient_unknown", "Mensaje #9100: No podemos verificar el destinatario del mensaje anterior.", "Iniciá un nuevo envío verificado."],
+      ["in_progress", "Mensaje #9100: El mensaje se está enviando.", "Esperá a que el envío en curso termine."],
+    ] as const;
+    for (const [state, title, nextStep] of scenarios) {
+      const { unmount } = render(<ConversationThreadRetryView state={state} />);
+      expect(retryButton()).not.toBeInTheDocument();
+      const status = screen.getByText(title).closest('[role="status"]');
+      expect(status).not.toBeNull();
+      if (nextStep) expect(within(status as HTMLElement).getByText(nextStep)).toBeInTheDocument();
+      unmount();
+    }
+  });
+
+  it("keeps the take-control step reachable for a bot-owned conversation", () => {
+    render(<ConversationThreadRetryView state="bot_blocked" />);
+    expect(screen.getByRole("button", { name: "Tomar conversación" })).toBeEnabled();
+    expect(screen.getByRole("status", { name: /agente/i })).toBeInTheDocument();
+  });
+
+  it("shows the expired-window template action from the composer", () => {
+    render(<ConversationThreadRetryView state="window_expired" />);
+    expect(screen.getByRole("button", { name: "Enviar plantilla" })).toBeEnabled();
+    expect(screen.queryByRole("textbox", { name: /respuesta/i })).not.toBeInTheDocument();
+  });
+
+  it("opens the approved-template flow for a blocked template", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({
+      ok: true,
+      templates: [{ event: "visit_rescheduled", name: "reprogramacion_visita", language: "es", parameters: ["nombre"], content: "Hola {nombre}, tu visita fue reprogramada." }],
+    }), { status: 200 }));
+    const user = userEvent.setup();
+    render(<ConversationThreadRetryView state="template_blocked" />);
+    await user.click(screen.getByRole("button", { name: "Enviar plantilla para el mensaje #9100" }));
+    const dialog = await screen.findByRole("dialog", { name: "Enviar plantilla" });
+    expect(await within(dialog).findByRole("radio", { name: /reprogramacion_visita/i })).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith("/panel/api/conversations/101/templates", expect.objectContaining({ credentials: "include" }));
+  });
+
+  it("shows an unknown delivery as uncertain, never as a failed retry", () => {
+    render(<ConversationThreadRetryView state="unknown" />);
+    expect(retryButton()).not.toBeInTheDocument();
+    expect(screen.getByText("Entrega sin confirmar")).toHaveAttribute("role", "status");
+    expect(screen.getByText("Mensaje #9100: No pudimos confirmar si el mensaje fue entregado.")).toBeInTheDocument();
+    expect(screen.getByText("Revisá el estado del mensaje antes de volver a enviarlo.")).toBeInTheDocument();
+    expect(screen.queryByText(/entrega fallida/i)).not.toBeInTheDocument();
+  });
+
+  it("explains unavailable media and points at attaching it again", () => {
+    render(<ConversationThreadRetryView state="media_unavailable" />);
+    expect(retryButton()).not.toBeInTheDocument();
+    expect(screen.getByText("Este archivo no está disponible.")).toHaveAttribute("role", "status");
+    expect(screen.getByText("Mensaje #9100: El archivo original ya no está disponible.")).toBeInTheDocument();
+    expect(screen.getByText("Adjuntá el archivo nuevamente en el composer.")).toBeInTheDocument();
+  });
+
+  it("refreshes the blocked projection after a 409 conflict and reports a readable alert", async () => {
+    const user = userEvent.setup();
+    render(<ConversationThreadRetryOutcomeView outcome="conflict_409" />);
+    await user.click(await screen.findByRole("button", { name: "Reintentar entrega #9100" }));
+    const alert = (await screen.findByText("La entrega falló")).closest('[role="alert"]');
+    expect(alert).toHaveTextContent("No pudimos confirmar si el mensaje fue entregado. Revisá su estado antes de volver a enviarlo.");
+    expect(alert).not.toHaveTextContent("message_outcome_unknown");
+    expect(await screen.findByText("Mensaje #9100: No pudimos confirmar si el mensaje fue entregado.")).toBeInTheDocument();
+    expect(retryButton()).not.toBeInTheDocument();
+  });
+
+  it("refreshes the projection after a 422 rejection and keeps the thread usable", async () => {
+    const user = userEvent.setup();
+    render(<ConversationThreadRetryOutcomeView outcome="rejection_422" />);
+    await user.click(await screen.findByRole("button", { name: "Reintentar entrega #9100" }));
+    expect((await screen.findByText("La entrega falló")).closest('[role="alert"]'))
+      .toHaveTextContent("La ventana de atención de 24 horas venció. Utilizá una plantilla aprobada para volver a contactar al cliente.");
+    expect(await screen.findByText("Mensaje #9100: La ventana de atención de 24 horas venció.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Enviar plantilla" })).toBeEnabled();
+    expect(retryButton()).not.toBeInTheDocument();
+  });
+
+  it("shows a generic legible error for a 502 and never echoes upstream details", async () => {
+    const user = userEvent.setup();
+    render(<ConversationThreadRetryOutcomeView outcome="server_error_502" />);
+    const retry = await screen.findByRole("button", { name: "Reintentar entrega #9100" });
+    await user.click(retry);
+    const alert = (await screen.findByText("La entrega falló")).closest('[role="alert"]');
+    expect(alert).toHaveTextContent("No pudimos entregar el mensaje.");
+    expect(alert).not.toHaveTextContent("secret-123");
+    expect(alert).not.toHaveTextContent("delivery_failed");
+    expect(retryButton()).toBeEnabled();
   });
 });
