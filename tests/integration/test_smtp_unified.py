@@ -14,7 +14,7 @@ from app.services import notifications, notify, settings as settings_service
 
 def _recording_smtp(record: dict):
     class _Fake:
-        def __init__(self, host, port):
+        def __init__(self, host, port, timeout=None):
             record["host"] = host
             record["port"] = port
 

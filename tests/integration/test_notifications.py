@@ -38,7 +38,7 @@ FOLLOWUP_DELAY = timedelta(hours=24)
 def clean_notifications_db(migrated_db):
     with psycopg.connect(ADMIN_DB_URL, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE notification_attempts, notification_operations, audit_log, "
+            "TRUNCATE notification_recipients, notification_attempts, notification_operations, audit_log, "
             "automation_executions, automation_rules, automation_installations, domain_events, "
             "cases, messages, conversations, customers RESTART IDENTITY CASCADE"
         )
@@ -299,7 +299,7 @@ def test_cancelled_appointment_is_never_reminded(migrated_db):
 def test_appointment_reminder_dispatches_approved_template_then_customer_email_fallback(migrated_db, monkeypatch):
     sent = []
     monkeypatch.setattr(notify, "send_template", lambda phone, params, *, template_name=None: (_ for _ in ()).throw(OSError("Meta down")))
-    monkeypatch.setattr(notify, "send_email", lambda session, to, subject, body: sent.append((to, subject, body)))
+    monkeypatch.setattr(notify, "send_email", lambda session, to, subject, body: sent.append((to, subject, body)) or "smtp:ok")
     now = datetime.now(timezone.utc)
     with SessionLocal() as session:
         _install_recipe(session, "appointment_reminder")
@@ -307,13 +307,34 @@ def test_appointment_reminder_dispatches_approved_template_then_customer_email_f
         appointment, customer = _booked_appointment(
             session, starts_at=starts_at, created_at=now - timedelta(days=1)
         )
-        customer.email = "customer@example.com"
+        customer.email = "Customer@Example.com"
+        customer.consent_status = True
         _approved_reminder_template(session)
         _scan_reminders(session, starts_at - timedelta(hours=23))
         operation = _appointment_operation(session, appointment)
-        assert notifications.process_operation(session, operation.id, now=operation.next_attempt_at) is True
+        operation.max_attempts = 1
+        session.flush()
+        assert notifications.process_operation(session, operation.id, now=operation.next_attempt_at) is False
+        session.flush()
+        assert sent == []
+        assert operation.status == "permanently_failed"
+        fallback = session.scalar(select(NotificationOperation).where(
+            NotificationOperation.source_entity == "appointment",
+            NotificationOperation.source_id == str(appointment.id),
+            NotificationOperation.channel == "email",
+        ))
+        assert fallback is not None and fallback.status == "pending"
+        assert fallback.recipient == "customer@example.com"
+        assert notifications.process_operation(
+            session, fallback.id, now=fallback.next_attempt_at + timedelta(seconds=1)
+        ) is True
         assert sent and sent[0][0] == "customer@example.com"
+        assert sent[0][1] == "Recordatorio de visita Lumat"
         assert appointment.local_start.strftime("%d/%m/") in sent[0][2]
+        assert notifications.process_operation(
+            session, fallback.id, now=datetime.now(timezone.utc) + timedelta(days=1)
+        ) is False
+        assert len(sent) == 1
 
 
 def test_appointment_reminder_without_customer_email_permanently_fails(migrated_db, monkeypatch):
@@ -322,15 +343,24 @@ def test_appointment_reminder_without_customer_email_permanently_fails(migrated_
     with SessionLocal() as session:
         _install_recipe(session, "appointment_reminder")
         starts_at = now + timedelta(days=3)
-        appointment, _ = _booked_appointment(
+        appointment, customer = _booked_appointment(
             session, starts_at=starts_at, created_at=now - timedelta(days=1)
         )
+        customer.consent_status = True
         _approved_reminder_template(session)
         _scan_reminders(session, starts_at - timedelta(hours=23))
         operation = _appointment_operation(session, appointment)
+        operation.max_attempts = 1
+        session.flush()
         assert notifications.process_operation(session, operation.id, now=operation.next_attempt_at) is False
+        session.flush()
         assert operation.status == "permanently_failed"
         assert session.scalar(select(AuditLog).where(AuditLog.action == "notification.reminder_no_email")) is not None
+        assert session.scalar(select(NotificationOperation).where(
+            NotificationOperation.source_entity == "appointment",
+            NotificationOperation.source_id == str(appointment.id),
+            NotificationOperation.channel == "email",
+        )) is None
 
 
 def test_booking_inside_the_24h_window_creates_no_reminder(migrated_db):

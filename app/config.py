@@ -112,6 +112,11 @@ class Settings(BaseSettings):
     # Media downloads (design Webhook Pipeline: media -> media/ volume)
     media_dir: str = "media"
 
+    # Initiative 1 T2 / S16: atomically synchronized snapshot of the last valid
+    # operational-category notification recipients, read by the external
+    # monitor. Empty disables writing (never creates a file).
+    ops_recipients_snapshot_path: str = ""
+
     # chat-rafagas S1: seconds of silence the webhook pipeline waits for before it
     # answers, so "Hola" + the real question sent a few hundred ms apart arrive as
     # ONE turn and receive ONE reply. 0 disables the wait (tests, replay). This is

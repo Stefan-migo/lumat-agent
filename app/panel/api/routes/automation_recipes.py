@@ -8,7 +8,8 @@ from app.panel.api.deps import require_admin_json
 from app.panel.api.serializers import to_installation_dict, to_recipe_dict
 from app.panel.deps import get_db
 from app.services import automation_installations, automation_preview
-from app.services.recipes import RECIPES
+from app.services.notification_recipients import CATEGORY_LABELS
+from app.services.recipes import RECIPES, RECIPIENT_CATEGORY_KEY, available_channels
 
 router = APIRouter(tags=["panel-api-automation-recipes"])
 
@@ -35,9 +36,31 @@ def _installation(session: Session, installation_id: int):
     return installation
 
 
+def _recipe_payload(session: Session, recipe) -> dict:
+    payload = to_recipe_dict(recipe)
+    offered = available_channels(session, recipe)
+    payload["channel_allowed"] = [
+        channel for channel in payload["channel_allowed"] if channel in offered
+    ]
+    if recipe.global_recipient_categories:
+        for parameter in payload["parameters"]:
+            if parameter["key"] == RECIPIENT_CATEGORY_KEY:
+                parameter["choices"] = [
+                    {
+                        "value": category,
+                        "label": CATEGORY_LABELS.get(category, category),
+                    }
+                    for category in sorted(recipe.global_recipient_categories)
+                ]
+    return payload
+
+
 @router.get("/automation-recipes")
-def list_recipes(current: User = Depends(require_admin_json)) -> dict:
-    return {"recipes": [to_recipe_dict(recipe) for recipe in RECIPES.values()]}
+def list_recipes(
+    session: Session = Depends(get_db),
+    current: User = Depends(require_admin_json),
+) -> dict:
+    return {"recipes": [_recipe_payload(session, recipe) for recipe in RECIPES.values()]}
 
 
 @router.get("/automation-installations")

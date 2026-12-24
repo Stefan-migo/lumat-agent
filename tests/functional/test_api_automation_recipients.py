@@ -1,9 +1,17 @@
 """F2/T1 API coverage — recipient validation, persistence, audit and auth."""
 
+import psycopg
 import pytest
 
+from _testdb import admin_database_url
+
 from app.db import SessionLocal
-from app.models import AuditLog, AutomationInstallation
+from app.models import (
+    AuditLog,
+    AutomationInstallation,
+    NotificationRecipient,
+    NotificationTemplateVersion,
+)
 
 
 def _login(client, make_user, username, password, role):
@@ -230,3 +238,266 @@ def test_pre_f2_team_installation_is_readable_blocked_and_repairable_over_api(
     enabled = client.post(f"{url}/{installation_id}/enable")
     assert enabled.status_code == 200, enabled.text
     assert enabled.json()["installation"]["enabled"] is True
+
+
+def test_api_global_inheritance_configuration_activation_and_customer_rejection(client, make_user):
+    def clean_recipients():
+        with SessionLocal() as session:
+            session.query(NotificationRecipient).delete()
+            session.commit()
+
+    clean_recipients()
+    try:
+        _login(client, make_user, "global-recipient-admin", "admin-pass", "admin")
+        recipes_payload = client.get("/panel/api/automation-recipes").json()["recipes"]
+        admin_recipe = next(
+            item for item in recipes_payload if item["recipe_id"] == "case_new_request"
+        )
+        category_param = next(
+            parameter for parameter in admin_recipe["parameters"]
+            if parameter["type"] == "recipient_category"
+        )
+        assert category_param["choices"] == [
+            {"value": "operational", "label": "Alertas operativas"}
+        ]
+        customer_recipe = next(
+            item for item in recipes_payload if item["recipe_id"] == "appointment_confirmation"
+        )
+        assert all(
+            parameter["type"] not in {"recipient_source", "recipient_category"}
+            for parameter in customer_recipe["parameters"]
+        )
+
+        url = "/panel/api/automation-installations"
+        created = client.post(
+            url,
+            json={
+                "recipe_id": "case_new_request",
+                "parameters": {
+                    "channel": "whatsapp",
+                    "recipient_source": "global",
+                    "recipient_category": "operational",
+                },
+            },
+        )
+        assert created.status_code == 201, created.text
+        installation = created.json()["installation"]
+        assert installation["parameters"] == {
+            "channel": "whatsapp",
+            "recipient_source": "global",
+            "recipient_category": "operational",
+        }
+
+        blocked = client.post(f"{url}/{installation['id']}/enable")
+        assert blocked.status_code == 409, blocked.text
+        assert "recipient" in blocked.json()["detail"].lower()
+
+        recipient = client.post(
+            "/panel/api/notification-recipients",
+            json={
+                "category": "operational",
+                "name": "Operaciones",
+                "channel": "whatsapp",
+                "value": "+56 9 1234 5678",
+            },
+        )
+        assert recipient.status_code == 201, recipient.text
+        enabled = client.post(f"{url}/{installation['id']}/enable")
+        assert enabled.status_code == 200, enabled.text
+        assert enabled.json()["installation"]["enabled"] is True
+
+        rejected = client.post(
+            url,
+            json={
+                "recipe_id": "appointment_confirmation",
+                "parameters": {
+                    "channel": "whatsapp",
+                    "recipient_source": "global",
+                    "recipient_category": "operational",
+                },
+            },
+        )
+        assert rejected.status_code == 422, rejected.text
+        assert "recipient" in rejected.json()["detail"].lower()
+    finally:
+        clean_recipients()
+
+
+def test_api_multichannel_requires_approved_whatsapp_template_and_offers_channels_per_requirement(
+    client, make_user
+):
+    def clean_templates():
+        with psycopg.connect(admin_database_url(), autocommit=True) as conn:
+            conn.execute(
+                "DELETE FROM notification_template_versions "
+                "WHERE event = 'case.new_request' AND channel = 'whatsapp'"
+            )
+
+    clean_templates()
+    try:
+        _login(client, make_user, "multi-admin", "admin-pass", "admin")
+        recipes_payload = client.get("/panel/api/automation-recipes").json()["recipes"]
+        recipe = next(
+            item for item in recipes_payload if item["recipe_id"] == "case_new_request"
+        )
+        assert recipe["channel_allowed"] == ["email"]
+
+        url = "/panel/api/automation-installations"
+        created = client.post(
+            url,
+            json={
+                "recipe_id": "case_new_request",
+                "parameters": {
+                    "send_modality": "single",
+                    "channels": ["email"],
+                    "recipient_emails": ["ops@example.com"],
+                },
+            },
+        )
+        assert created.status_code == 201, created.text
+        installation = created.json()["installation"]
+        assert installation["send_modality"] == "single"
+        assert installation["primary_channel"] is None
+        assert installation["parameters"] == {
+            "send_modality": "single",
+            "channels": ["email"],
+            "recipient_emails": ["ops@example.com"],
+        }
+
+        rejected = client.patch(
+            f"{url}/{installation['id']}",
+            json={
+                "parameters": {
+                    "send_modality": "simultaneous",
+                    "channels": ["whatsapp", "email"],
+                    "recipient_whatsapps": ["+56911111111"],
+                    "recipient_emails": ["ops@example.com"],
+                }
+            },
+        )
+        assert rejected.status_code == 422, rejected.text
+        assert "template" in rejected.json()["detail"].lower()
+        assert "whatsapp" in rejected.json()["detail"].lower()
+
+        with SessionLocal() as session:
+            session.add(NotificationTemplateVersion(
+                event="case.new_request",
+                channel="whatsapp",
+                locale="es",
+                version=1,
+                content="Template",
+                required_variables=[],
+                approved=True,
+                smtp_allowed=True,
+                created_by="test",
+            ))
+            session.commit()
+
+        recipe = next(
+            item
+            for item in client.get("/panel/api/automation-recipes").json()["recipes"]
+            if item["recipe_id"] == "case_new_request"
+        )
+        assert recipe["channel_allowed"] == ["email", "whatsapp"]
+
+        updated = client.patch(
+            f"{url}/{installation['id']}",
+            json={
+                "parameters": {
+                    "send_modality": "fallback",
+                    "channels": ["whatsapp", "email"],
+                    "primary_channel": "email",
+                    "recipient_whatsapps": ["+56911111111"],
+                    "recipient_emails": ["ops@example.com"],
+                }
+            },
+        )
+        assert updated.status_code == 200, updated.text
+        updated_installation = updated.json()["installation"]
+        assert updated_installation["send_modality"] == "fallback"
+        assert updated_installation["primary_channel"] == "email"
+        assert updated_installation["parameters"]["recipient_whatsapps"] == ["+56911111111"]
+        assert updated_installation["parameters"]["recipient_emails"] == ["ops@example.com"]
+    finally:
+        clean_templates()
+
+
+def test_api_fallback_alternates_and_customer_email_backup_validation(client, make_user):
+    _login(client, make_user, "recipient-admin", "admin-pass", "admin")
+    url = "/panel/api/automation-installations"
+    with SessionLocal() as session:
+        session.add(NotificationTemplateVersion(
+            event="case.new_request",
+            channel="whatsapp",
+            locale="es",
+            version=1,
+            content="Template",
+            required_variables=[],
+            approved=True,
+            smtp_allowed=True,
+            created_by="test",
+        ))
+        session.commit()
+
+    created = client.post(
+        url,
+        json={
+            "recipe_id": "case_new_request",
+            "parameters": {
+                "send_modality": "fallback",
+                "channels": ["whatsapp", "email"],
+                "primary_channel": "whatsapp",
+                "recipient_whatsapps": ["+56911111111"],
+                "recipient_emails": ["backup@example.com"],
+                "recipient_alternates": [
+                    {"primary": "+56 9 1111 1111", "alternate": " Person@Example.COM "}
+                ],
+            },
+        },
+    )
+    assert created.status_code == 201, created.text
+    installation = created.json()["installation"]
+    assert installation["parameters"]["recipient_alternates"] == [
+        {"primary": "+56911111111", "alternate": "person@example.com"}
+    ]
+
+    invalid_alternate = client.patch(
+        f"{url}/{installation['id']}",
+        json={
+            "parameters": {
+                "send_modality": "fallback",
+                "channels": ["whatsapp", "email"],
+                "primary_channel": "whatsapp",
+                "recipient_whatsapps": ["+56911111111"],
+                "recipient_emails": ["backup@example.com"],
+                "recipient_alternates": [
+                    {"primary": "+56911111111", "alternate": "not-an-email"}
+                ],
+            }
+        },
+    )
+    assert invalid_alternate.status_code == 422
+    assert "recipient_alternates" in invalid_alternate.json()["detail"]
+
+    customer_backup = client.post(
+        url,
+        json={
+            "recipe_id": "appointment_confirmation",
+            "parameters": {"channel": "whatsapp", "email_backup": True},
+        },
+    )
+    assert customer_backup.status_code == 201, customer_backup.text
+    assert customer_backup.json()["installation"]["parameters"] == {
+        "channel": "whatsapp",
+        "email_backup": True,
+    }
+
+    rejected = client.post(
+        url,
+        json={
+            "recipe_id": "appointment_review_request",
+            "parameters": {"channel": "whatsapp", "email_backup": True},
+        },
+    )
+    assert rejected.status_code == 422
+    assert "email_backup" in rejected.json()["detail"]

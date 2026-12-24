@@ -3,7 +3,7 @@ import { Archive, ArrowDown, ArrowUp, Ban, Bell, BookOpen, Bot, CalendarCheck, C
 import type { LucideIcon } from "lucide-react";
 import { ApiError, apiFetch, deleteModelApiKey, deleteSmtpPassword, fetchTechnicians, getAssistantCapabilities, getNotificationPreferences, postJson, saveEmailSettings, saveModelApiKey, saveNotificationPreference, saveSimulationEnabled, saveSmtpPassword, type ModelApiKeyStatus } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
-import type { AssistantCapabilities, NotificationPreference, Settings as SettingsData, SmtpEmailSettings, UserRef } from "../../types";
+import type { AssistantCapabilities, NotificationPreference, Role, Settings as SettingsData, SmtpEmailSettings, UserRef } from "../../types";
 import { Button } from "../primitives/Button";
 import { Badge } from "../primitives/Badge";
 import { Accordion } from "../primitives/Accordion";
@@ -26,11 +26,12 @@ import { Markdown } from "../shared/Markdown";
 import { StateMessage } from "../shared/StateMessage";
 import { useToast } from "../primitives/Toast";
 import { SettingsVersionHistory } from "../domain/SettingsVersionHistory";
+import { NotificationRecipientsSection } from "../domain/NotificationRecipientsSection";
 import { allNotificationPreferences, NOTIFICATION_CATEGORIES } from "../../notifications/labels";
 import "./Settings.css";
 
 export type SettingsState = AsyncDataState | "saved" | "saving" | "validation" | "server-error" | "stale";
-export interface SettingsProps { data?: SettingsData | null; state?: SettingsState; onRetry?: () => void; capabilities?: AssistantCapabilities; }
+export interface SettingsProps { data?: SettingsData | null; state?: SettingsState; onRetry?: () => void; capabilities?: AssistantCapabilities; role?: Role; }
 const EMPTY_MESSAGES = { greeting: "", greeting_short: "", greeting_name: "", greeting_short_name: "", greeting_resume: "", greeting_resume_topic: "", smalltalk: "", social: "", cannot_answer: "", clarification: "", confusion: "", cannot_understand_offer: "", kb_miss_offer: "", farewell: "", out_of_hours: "" };
 const MONTHS_SHORT = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
 const MONTHS_FULL = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
@@ -546,7 +547,7 @@ function NotificationPreferencesPanel() {
   </div>;
 }
 
-export function Settings({ data: controlledData, state: controlledState, onRetry, capabilities: controlledCapabilities }: SettingsProps = {}) {
+export function Settings({ data: controlledData, state: controlledState, onRetry, capabilities: controlledCapabilities, role = "admin" }: SettingsProps = {}) {
   const fetchSettings = useCallback(() => apiFetch<SettingsData>("/panel/api/settings"), []);
   const fetched = useAsyncData(fetchSettings, controlledData === undefined);
   const fetchCapabilities = useCallback(() => getAssistantCapabilities(), []);
@@ -1143,7 +1144,7 @@ export function Settings({ data: controlledData, state: controlledState, onRetry
           </div>
         </Card> : null}
         {active === "sessions" ? <PanelSessions /> : null}
-        {active === "notifications" ? <NotificationPreferencesPanel /> : null}
+        {active === "notifications" ? <><NotificationPreferencesPanel /><NotificationRecipientsSection role={role} /></> : null}
         {active === "email" ? <Card title="Correo" description="Configura el servidor SMTP que usa el sistema para enviar correos.">
           <div className="settings-email">
             <p className="settings-email__origin">{emailPasswordOrigin}</p>

@@ -87,6 +87,7 @@ EXPECTED_TABLES = {
     "mcp_clients",  # 080_mcp_clients.sql (lumat-mcp S23 DCR-registered OAuth clients)
     "ops_heartbeats",  # 082_ops_heartbeats.sql (Feature 0 T2 worker/sweep heartbeats)
     "meta_templates",  # 084_meta_templates.sql (S7 read-only Meta template snapshot)
+    "notification_recipients",  # 087_notification_recipients.sql (Initiative 1 T1 global recipients)
     "schema_migrations",
 }
 
@@ -849,8 +850,170 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("084_meta_templates",),
         ("085_notification_provider_status",),
         ("086_conversation_previous",),
+        ("087_notification_recipients",),
+        ("088_automation_multichannel",),
         ("090_message_recipient_phone",),
     ]
+
+
+def test_migration_088_adds_multichannel_policy_without_inventing_channels_or_recipients(tmp_path):
+    with _scratch_migration_db(tmp_path, 87, 88) as (conn, apply_088, migrations):
+        legacy_parameters = {
+            "channel": "whatsapp",
+            "recipient_whatsapps": ["+56911111111", "+56922222222"],
+        }
+        other_parameters = {
+            "channel": "email",
+            "recipient_emails": ["ops@example.com"],
+        }
+        conn.execute(
+            "INSERT INTO automation_installations "
+            "(recipe_id, parameters, enabled, created_by) "
+            "VALUES ('mig088-whatsapp', %s::jsonb, true, 'legacy')",
+            (str(legacy_parameters).replace("'", '"'),),
+        )
+        conn.execute(
+            "INSERT INTO automation_installations "
+            "(recipe_id, parameters, enabled, created_by) "
+            "VALUES ('mig088-email', %s::jsonb, false, 'legacy')",
+            (str(other_parameters).replace("'", '"'),),
+        )
+        conn.execute(
+            "INSERT INTO automation_installations "
+            "(recipe_id, parameters, enabled, created_by) "
+            "VALUES ('mig088-incomplete', '{\"channel\": \"whatsapp\"}'::jsonb, false, 'legacy')"
+        )
+        recipients_before = conn.execute(
+            "SELECT count(*) FROM notification_recipients"
+        ).fetchone()[0]
+
+        result = apply_088()
+        assert result.returncode == 0, f"088 failed:\n{result.stdout}\n{result.stderr}"
+
+        columns = conn.execute(
+            "SELECT column_name, data_type, is_nullable, column_default "
+            "FROM information_schema.columns "
+            "WHERE table_name = 'automation_installations' "
+            "AND column_name IN ('send_modality', 'primary_channel') "
+            "ORDER BY column_name"
+        ).fetchall()
+        assert columns == [
+            ("primary_channel", "text", "YES", None),
+            ("send_modality", "text", "NO", "'single'::text"),
+        ]
+        rows = conn.execute(
+            "SELECT recipe_id, parameters, send_modality, primary_channel "
+            "FROM automation_installations ORDER BY recipe_id"
+        ).fetchall()
+        assert rows == [
+            ("mig088-email", other_parameters, "single", None),
+            ("mig088-incomplete", {"channel": "whatsapp"}, "single", None),
+            ("mig088-whatsapp", legacy_parameters, "single", None),
+        ]
+        assert conn.execute(
+            "SELECT count(*) FROM notification_recipients"
+        ).fetchone()[0] == recipients_before
+
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                "UPDATE automation_installations SET send_modality = 'broadcast' "
+                "WHERE recipe_id = 'mig088-whatsapp'"
+            )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                "UPDATE automation_installations SET send_modality = 'fallback' "
+                "WHERE recipe_id = 'mig088-whatsapp'"
+            )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                "UPDATE automation_installations SET primary_channel = 'whatsapp' "
+                "WHERE recipe_id = 'mig088-whatsapp'"
+            )
+        conn.execute(
+            "UPDATE automation_installations "
+            "SET send_modality = 'fallback', primary_channel = 'email' "
+            "WHERE recipe_id = 'mig088-whatsapp'"
+        )
+        rollback = "\n".join(
+            line.split("-- Rollback: ", 1)[1]
+            for migration in migrations
+            if _migration_number(migration) == 88
+            for line in migration.read_text().splitlines()
+            if line.startswith("-- Rollback: ")
+        )
+        conn.execute(rollback)
+        assert conn.execute(
+            "SELECT count(*) FROM information_schema.columns "
+            "WHERE table_name = 'automation_installations' "
+            "AND column_name IN ('send_modality', 'primary_channel')"
+        ).fetchone() == (0,)
+
+
+def test_migration_087_creates_notification_recipients_table(migrated_db, admin_conn):
+    columns = admin_conn.execute(
+        "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+        "WHERE table_name = 'notification_recipients' ORDER BY ordinal_position"
+    ).fetchall()
+    assert columns == [
+        ("id", "bigint", "NO"),
+        ("category", "text", "NO"),
+        ("name", "text", "NO"),
+        ("channel", "text", "NO"),
+        ("value", "text", "NO"),
+        ("created_at", "timestamp with time zone", "NO"),
+        ("updated_at", "timestamp with time zone", "NO"),
+        ("created_by", "character varying", "NO"),
+        ("updated_by", "character varying", "NO"),
+    ]
+    admin_conn.execute(
+        "DELETE FROM notification_recipients WHERE value = 'migration-087@example.test'"
+    )
+    try:
+        row = admin_conn.execute(
+            "INSERT INTO notification_recipients "
+            "(category, name, channel, value, created_by, updated_by) "
+            "VALUES ('emergencies', 'Guardia', 'email', 'migration-087@example.test', "
+            "'migration-test', 'migration-test') "
+            "RETURNING created_at IS NOT NULL, updated_at IS NOT NULL"
+        ).fetchone()
+        assert row == (True, True)
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            admin_conn.execute(
+                "INSERT INTO notification_recipients "
+                "(category, name, channel, value, created_by, updated_by) "
+                "VALUES ('emergencies', 'Duplicado', 'email', 'migration-087@example.test', "
+                "'migration-test', 'migration-test')"
+            )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            admin_conn.execute(
+                "INSERT INTO notification_recipients "
+                "(category, name, channel, value, created_by, updated_by) "
+                "VALUES ('emergencies', 'Canal inválido', 'sms', 'migration-087-sms', "
+                "'migration-test', 'migration-test')"
+            )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            admin_conn.execute(
+                "INSERT INTO notification_recipients "
+                "(category, name, channel, value, created_by, updated_by) "
+                "VALUES ('unknown', 'Categoría inválida', 'email', 'migration-087-category', "
+                "'migration-test', 'migration-test')"
+            )
+        for category in (
+            "emergencies",
+            "emergency_reminders",
+            "costs",
+            "operational",
+        ):
+            admin_conn.execute(
+                "INSERT INTO notification_recipients "
+                "(category, name, channel, value, created_by, updated_by) "
+                "VALUES (%s, 'Categoría', 'email', %s, 'migration-test', 'migration-test')",
+                (category, f"migration-087-{category}@example.test"),
+            )
+    finally:
+        admin_conn.execute(
+            "DELETE FROM notification_recipients WHERE value LIKE 'migration-087%'"
+        )
 
 
 def test_migration_086_adds_previous_conversation_link(migrated_db, admin_conn):

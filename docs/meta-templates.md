@@ -263,14 +263,19 @@ The body starts and ends with fixed text (Meta rejects variables at the start or
 | `{{3}}` | location from captured data, or `sin ubicación` |
 | `{{4}}` | detected emergency context |
 | Registry event (panel row) | — (sent directly by `notify.send_emergency_notification`, no registry gate today) |
-| Settings key | — (constant `EMERGENCY_TEMPLATE_NAME`; recipient comes from `notify.owner_whatsapp`) |
-| Consumer | `app/services/notify.py` `send_emergency_notification` — emergency flow, outside the recipes |
-| Renderer | — (hardcoded send path: explicit 4 positional params `[name, phone, location, context]`) |
+| Settings key | — (constant `EMERGENCY_TEMPLATE_NAME`; recipients come from the global `emergencies` category, or an explicitly configured non-default legacy `notify.owner_whatsapp` / `notify.owner_email`) |
+| Consumer | `app/services/notify.py` `send_emergency_notification` — emergency flow, outside the recipes; queues one independent operation per configured channel and recipient |
+| Renderer | — (explicit 4 positional params `[name, phone, location, context]`, rendered by `notifications._send_emergency_whatsapp`) |
 
-Recipient: the configured `notify.owner_whatsapp`. The emergency flow does **not** change: it still
-skips the local registry gate and still falls back to email to `notify.owner_email` when Meta fails.
-Until the owner creates the template in Meta, the WhatsApp send fails and the flow delivers by email;
-the panel status shows it as an expected missing template.
+Recipients: the global `emergencies` category configured in the panel (Configuración → Integraciones →
+Notificaciones), with WhatsApp and email configured independently. During the transition, an explicitly
+configured, valid, non-default legacy `notify.owner_whatsapp` / `notify.owner_email` is also accepted.
+`emergencias@lumat.cl` does not exist and is **never** an implicit or backup destination (S19). The
+emergency flow still skips the local registry gate and queues one independent operation per channel and
+recipient behind the response path; it does not invent an email fallback when only WhatsApp is
+configured. Until the owner creates the template in Meta, the WhatsApp send fails at Meta while any
+configured email recipients still receive their own operation; the panel status shows the template as
+an expected missing template.
 
 Body text (Spanish, four lines as they must be entered in Meta):
 

@@ -30,7 +30,7 @@ ADMIN_DB_URL = admin_database_url()
 def _clean(migrated_db):
     with psycopg.connect(ADMIN_DB_URL, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE notification_attempts, notification_operations, notification_template_versions, audit_log, "
+            "TRUNCATE notification_recipients, notification_attempts, notification_operations, notification_template_versions, audit_log, "
             "automation_executions, automation_rules, automation_installations, domain_events, "
             "messages, conversations, cases, appointments, appointment_history, customers, users "
             "RESTART IDENTITY CASCADE"
@@ -324,6 +324,7 @@ def test_s5_reminder_whatsapp_failure_falls_back_to_customer_email(migrated_db, 
         starts = datetime(2030, 1, 3, 14, 35, tzinfo=timezone.utc)
         a, c = _appt(session, starts_at=starts, created_at=datetime(2030, 1, 1, tzinfo=timezone.utc),
                      email="cust@example.com")
+        c.consent_status = True
         _tpl(session, "appointment.reminder.24h")
         monkeypatch.setattr(notify, "send_template",
                             lambda *a, **k: (_ for _ in ()).throw(OSError("Meta down")))
@@ -332,11 +333,41 @@ def test_s5_reminder_whatsapp_failure_falls_back_to_customer_email(migrated_db, 
         evaluate_time_triggers(session, starts - timedelta(hours=23))
         evaluate_event(session, _reminder_ev(session, a))
         op = _appt_op(session, a)
-        assert notifications.process_operation(session, op.id, now=op.next_attempt_at) is True
+        op.max_attempts = 2
+        session.flush()
+        assert notifications.process_operation(session, op.id, now=op.next_attempt_at) is False
+        session.flush()
+        assert session.get(NotificationOperation, op.id).status == "retryable"
+        assert sent == []
+        assert session.scalars(select(NotificationOperation).where(
+            NotificationOperation.source_entity == "appointment",
+            NotificationOperation.source_id == str(a.id),
+            NotificationOperation.channel == "email",
+        )).all() == []
+        retry_at = session.get(NotificationOperation, op.id).next_attempt_at
+        assert notifications.process_operation(
+            session, op.id, now=retry_at + timedelta(seconds=1)
+        ) is False
+        session.flush()
+        assert session.get(NotificationOperation, op.id).status == "permanently_failed"
+        assert sent == []
+        fallback = session.scalar(select(NotificationOperation).where(
+            NotificationOperation.source_entity == "appointment",
+            NotificationOperation.source_id == str(a.id),
+            NotificationOperation.channel == "email",
+        ))
+        assert fallback is not None and fallback.status == "pending"
+        assert fallback.recipient == "cust@example.com"
+        assert notifications.process_operation(
+            session, fallback.id, now=fallback.next_attempt_at + timedelta(seconds=1)
+        ) is True
         assert sent and sent[0][0] == "cust@example.com"
         session.flush()
-        assert session.scalar(select(AuditLog).where(
-            AuditLog.action == "notification.reminder_email_fallback")) is not None
+        audit = session.scalar(select(AuditLog).where(
+            AuditLog.action == "notification.fallback_activated"))
+        assert audit is not None
+        assert audit.after["reason"] == "exhausted"
+        assert audit.after["recipient"] == "cust@example.com"
         session.commit()
 
 
@@ -344,16 +375,24 @@ def test_s5_reminder_without_email_permanently_fails(migrated_db, monkeypatch):
     with SessionLocal() as session:
         _install(session, "appointment_reminder")
         starts = datetime(2030, 1, 3, 14, 35, tzinfo=timezone.utc)
-        a, _ = _appt(session, starts_at=starts, created_at=datetime(2030, 1, 1, tzinfo=timezone.utc))
+        a, c = _appt(session, starts_at=starts, created_at=datetime(2030, 1, 1, tzinfo=timezone.utc))
+        c.consent_status = True
         _tpl(session, "appointment.reminder.24h")
         monkeypatch.setattr(notify, "send_template",
                             lambda *a, **k: (_ for _ in ()).throw(OSError("Meta down")))
         evaluate_time_triggers(session, starts - timedelta(hours=23))
         evaluate_event(session, _reminder_ev(session, a))
         op = _appt_op(session, a)
+        op.max_attempts = 1
+        session.flush()
         assert notifications.process_operation(session, op.id, now=op.next_attempt_at) is False
         assert op.status == "permanently_failed"
         session.flush()
+        assert session.scalars(select(NotificationOperation).where(
+            NotificationOperation.source_entity == "appointment",
+            NotificationOperation.source_id == str(a.id),
+            NotificationOperation.channel == "email",
+        )).all() == []
         assert session.scalar(select(AuditLog).where(
             AuditLog.action == "notification.reminder_no_email")) is not None
         session.commit()

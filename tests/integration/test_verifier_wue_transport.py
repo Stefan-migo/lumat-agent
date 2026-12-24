@@ -33,7 +33,7 @@ def _key(monkeypatch):
 
 def _fake(record, ctor="SMTP"):
     class Fake:
-        def __init__(self, host, port=None):
+        def __init__(self, host, port=None, timeout=None):
             record.setdefault("ctor", []).append(ctor)
             record["host"] = host
             record["port"] = port

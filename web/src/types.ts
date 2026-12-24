@@ -82,12 +82,46 @@ export interface AutomationRulesResponse { rules: Rule[]; }
 export interface AutomationRuleResponse { rule: Rule; }
 
 export interface AutomationRecipeParameter { key: string; label: string; type: string; required: boolean; default: unknown; }
-export interface AutomationRecipe { recipe_id: string; name: string; description: string; category: string; trigger_kind: string; event_type: string; channel_allowed: string[]; recipient_target: string; content: string; cooldown_seconds: number; parameters: AutomationRecipeParameter[]; }
-export interface AutomationInstallation { id: number; recipe_id: string; parameters: Record<string, unknown>; enabled: boolean; created_by: string; created_at: string | null; updated_at: string | null; }
+export interface AutomationRecipe { recipe_id: string; name: string; description: string; category: string; trigger_kind: string; event_type: string; channel_allowed: string[]; recipient_target: string; content: string; cooldown_seconds: number; parameters: AutomationRecipeParameter[]; email_backup_allowed?: boolean; }
+export type AutomationSendModality = 'single' | 'simultaneous' | 'fallback';
+export interface AutomationInstallation { id: number; recipe_id: string; parameters: Record<string, unknown>; enabled: boolean; send_modality?: AutomationSendModality; primary_channel?: string | null; created_by: string; created_at: string | null; updated_at: string | null; }
 export interface AutomationRecipesResponse { recipes: AutomationRecipe[]; }
 export interface AutomationInstallationsResponse { installations: AutomationInstallation[]; }
 export interface AutomationInstallationResponse { installation: AutomationInstallation; }
 export interface AutomationImpact { cancelled: number; in_flight: number; }
+export interface AutomationPreviewDestination {
+  channel: string;
+  role: 'channel' | 'primary' | 'secondary' | 'backup';
+  recipients: string[];
+  dynamic: boolean;
+  empty_reason: 'missing_recipient' | 'inherited_category_empty' | null;
+}
+export interface AutomationPreviewItem {
+  event_type: string;
+  entity_type: string;
+  entity_id: string;
+  dedupe_key: string;
+  recipient: string | null;
+  channel?: string | null;
+  customer_id: number | null;
+  appointment_id: number | null;
+  due_at: string | null;
+  outcome: 'enqueue' | 'skip';
+  reason: string | null;
+}
+export interface AutomationPreviewResponse {
+  installation_id: number;
+  recipe_id: string;
+  trigger_kind: string | null;
+  enabled: boolean;
+  send_modality?: AutomationSendModality;
+  primary_channel?: string | null;
+  destinations?: AutomationPreviewDestination[];
+  generated_at: string;
+  eligibility_floor: string;
+  items: AutomationPreviewItem[];
+  summary: { total: number; enqueue: number; skip: number };
+}
 
 export interface MetaTemplateRegistryStatus { present: boolean; approved: boolean; version: number | null; id: number | null; }
 export interface MetaTemplateEntry {
@@ -166,7 +200,22 @@ export interface NotificationOperation {
   attempts_log: NotificationOperationAttempt[];
 }
 
-export interface NotificationOperationsResponse { operations: NotificationOperation[]; }
+export interface NotificationOperationGroupFailure {
+  operation_id: number;
+  channel: string;
+  recipient: string;
+  error: string | null;
+}
+export interface NotificationOperationGroup {
+  event_id: number;
+  operation_ids: number[];
+  status: 'partial' | 'failed' | 'complete' | 'in_progress';
+  total: number;
+  sent: number;
+  failed: number;
+  failures: NotificationOperationGroupFailure[];
+}
+export interface NotificationOperationsResponse { operations: NotificationOperation[]; groups?: NotificationOperationGroup[]; }
 export interface NotificationOperationResponse { ok: true; operation: NotificationOperation; }
 export interface SendTestNotificationRequest { channel: 'whatsapp' | 'email'; recipient: string; message: string; }
 export interface AuthorizedTestRecipient { name: string; channel: 'whatsapp' | 'email'; recipient: string; }
@@ -307,6 +356,39 @@ export interface PanelNotification { id: number; user_id: number; operation_id: 
 export interface NotificationsResponse { notifications: PanelNotification[]; }
 export interface NotificationPreference { event: string; enabled: boolean; updated_at: string | null; }
 export interface NotificationPreferencesResponse { preferences: NotificationPreference[]; }
+
+export type NotificationRecipientChannel = 'whatsapp' | 'email';
+export interface NotificationRecipient {
+  id: number;
+  category: string;
+  name: string;
+  channel: NotificationRecipientChannel;
+  value: string;
+  created_by: string;
+  updated_by: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+export interface NotificationRecipientCategory {
+  category: string;
+  label: string;
+  missing: boolean;
+  recipients: NotificationRecipient[];
+}
+export interface NotificationRecipientsResponse { categories: NotificationRecipientCategory[]; }
+export interface NotificationRecipientResponse { recipient: NotificationRecipient; }
+export interface NotificationRecipientCreateRequest {
+  category: string;
+  name: string;
+  channel: NotificationRecipientChannel;
+  value: string;
+}
+export interface NotificationRecipientUpdateRequest {
+  name: string;
+  channel: NotificationRecipientChannel;
+  value: string;
+}
+export interface NotificationRecipientDeleteResponse { ok: true; }
 
 export type InternalChatStatus = 'processing' | 'processed' | 'failed' | 'approval_pending' | 'rejected' | 'cancelled';
 export interface AssistantPlan { tool?: string | null; arguments?: Record<string, unknown>; summary?: string; status?: string; requires_approval?: boolean; }

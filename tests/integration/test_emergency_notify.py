@@ -43,7 +43,7 @@ from app.models import (  # noqa: E402
     MessageType,
     NotificationOperation,
 )
-from app.services import notify  # noqa: E402
+from app.services import notifications, notify  # noqa: E402
 from app.services.customers import get_or_create_customer  # noqa: E402
 from app.services.settings import (  # noqa: E402
     DEFAULT_OWNER_EMAIL,
@@ -64,10 +64,22 @@ def clean_db(migrated_db):
     """Reset chat + settings tables before every test (shared test DB)."""
     with psycopg.connect(ADMIN_DB_URL, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE notification_attempts, notification_operations, settings, panel_secrets, audit_log, conversation_events, cases, messages, "
+            "TRUNCATE notification_recipients, notification_attempts, notification_operations, settings, panel_secrets, audit_log, conversation_events, cases, messages, "
             "conversations, customer_notes, customers RESTART IDENTITY CASCADE"
         )
     yield
+
+
+@pytest.fixture(autouse=True)
+def immediate_emergency_dispatch(monkeypatch):
+    """Test double for the after-commit worker: deliver immediately, deterministically."""
+
+    def _dispatch(operation_ids=None, **kwargs):
+        with SessionLocal() as session:
+            notifications.process_emergency_operations(session, operation_ids=operation_ids)
+            session.commit()
+
+    monkeypatch.setattr(notifications, "dispatch_emergency_operations", _dispatch)
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +185,15 @@ def _configure_owner_whatsapp(value: str = OWNER_WHATSAPP) -> None:
         session.commit()
 
 
+OWNER_EMAIL = "owner@example.com"
+
+
+def _configure_owner_email(value: str = OWNER_EMAIL) -> None:
+    with SessionLocal() as session:
+        set_setting(session, "notify.owner_email", value)
+        session.commit()
+
+
 def test_notify_settings_defaults_registered():
     # unconfigured keys must behave out of the box (SS "works first run")
     assert SETTINGS_DEFAULTS["notify.owner_email"] == DEFAULT_OWNER_EMAIL
@@ -208,8 +229,8 @@ def test_template_goes_to_owner_with_phone_and_context(mock_meta_send):
     case_id, _, _ = _seed_case()
     result = _call_notification(case_id, "hay una fuga de gas en el calefont")
 
-    assert result["channel"] == "whatsapp"
-    assert result["wamid"] == "wamid.out123"
+    assert result["channel"] == "queued"
+    assert result["wamid"] is None
 
     body = _template_body(mock_meta_send.calls.last.request)
     assert body["to"] == OWNER_WHATSAPP
@@ -250,8 +271,9 @@ def test_template_includes_location_from_captured_data(mock_meta_send):
 
 
 def test_email_fallback_on_whatsapp_failure(mock_meta_send, monkeypatch):
-    """Meta error / missing template approval -> email to notify.owner_email."""
+    """Meta error -> the explicitly configured legacy email still delivers."""
     _configure_owner_whatsapp()
+    _configure_owner_email()
     mock_meta_send.routes[0].mock(
         return_value=httpx.Response(400, json={"error": {"code": 100, "message": "invalid"}})
     )
@@ -261,10 +283,10 @@ def test_email_fallback_on_whatsapp_failure(mock_meta_send, monkeypatch):
     case_id, _, _ = _seed_case()
     result = _call_notification(case_id, "hay una fuga de gas en el calefont")
 
-    assert result["channel"] == "email"
+    assert result["channel"] == "queued"
     assert result["wamid"] is None
     assert len(sent_emails) == 1
-    assert sent_emails[0][1] == [DEFAULT_OWNER_EMAIL]
+    assert sent_emails[0][1] == [OWNER_EMAIL]
     # EmailMessage base64-encodes non-ASCII payloads — decode before asserting
     body_text = message_from_string(sent_emails[0][2]).get_payload(decode=True).decode()
     assert "fuga de gas" in body_text
@@ -274,15 +296,20 @@ def test_email_fallback_on_whatsapp_failure(mock_meta_send, monkeypatch):
         assert session.get(Case, case_id).notified_at is not None
     actions = {a.action for a in _audit_rows()}
     assert "notification.failed" in actions  # whatsapp attempt
-    assert "notification.sent" in actions  # email fallback delivered
-    email_audit = next(a for a in _audit_rows() if a.action == "notification.sent")
+    assert "notification.sent" in actions  # email delivered independently
+    email_audit = next(
+        a
+        for a in _audit_rows()
+        if a.action == "notification.sent" and a.after["channel"] == "email"
+    )
     assert email_audit.after["channel"] == "email"
-    assert email_audit.after["recipient"] == DEFAULT_OWNER_EMAIL
+    assert email_audit.after["recipient"] == OWNER_EMAIL
 
 
 def test_both_channels_fail_audits_and_never_raises(mock_meta_send, monkeypatch):
     """Total failure: audited (SH-5), notified_at stays None, no exception."""
     _configure_owner_whatsapp()
+    _configure_owner_email()
     mock_meta_send.routes[0].mock(
         return_value=httpx.Response(400, json={"error": {"code": 100, "message": "invalid"}})
     )
@@ -291,19 +318,28 @@ def test_both_channels_fail_audits_and_never_raises(mock_meta_send, monkeypatch)
     case_id, _, _ = _seed_case()
     result = _call_notification(case_id, "hay un incendio en la casa")
 
-    assert result["channel"] == "none"
+    assert result["channel"] == "queued"
     with SessionLocal() as session:
         assert session.get(Case, case_id).notified_at is None
     failed = [a for a in _audit_rows() if a.action == "notification.failed"]
     assert len(failed) == 2  # whatsapp attempt + email attempt
     assert {a.after["channel"] for a in failed} == {"whatsapp", "email"}
     with SessionLocal() as session:
-        operation = session.scalar(select(NotificationOperation).where(NotificationOperation.source_id == str(case_id)))
-        assert operation.status == "retryable"
+        operations = list(
+            session.scalars(
+                select(NotificationOperation).where(NotificationOperation.source_id == str(case_id))
+            )
+        )
+        # Meta 400 is a permanent rejection (no retry); the SMTP refusal is transient.
+        assert {(op.channel, op.status) for op in operations} == {
+            ("whatsapp", "permanently_failed"),
+            ("email", "retryable"),
+        }
 
 
 def test_unset_owner_whatsapp_skips_placeholder_and_falls_back_to_email(monkeypatch):
-    """No placeholder phone is ever a silent destination for emergencies."""
+    """No placeholder phone is a destination; explicit legacy email is email-only."""
+    _configure_owner_email()
     sent_emails: list = []
     template_calls: list = []
     monkeypatch.setattr("app.services.notify.smtplib.SMTP", _capturing_smtp(sent_emails))
@@ -318,18 +354,15 @@ def test_unset_owner_whatsapp_skips_placeholder_and_falls_back_to_email(monkeypa
 
     result = _call_notification(case_id, "hay una fuga de gas en el calefont")
 
-    assert result["channel"] == "email"
+    assert result["channel"] == "queued"
     assert result["wamid"] is None
     assert len(sent_emails) == 1
-    assert sent_emails[0][1] == [DEFAULT_OWNER_EMAIL]
+    assert sent_emails[0][1] == [OWNER_EMAIL]
     assert template_calls == []
-    failed = [a for a in _audit_rows() if a.action == "notification.failed"]
-    assert len(failed) == 1
-    assert failed[0].after["channel"] == "whatsapp"
-    assert failed[0].after["recipient"] == ""
-    assert "notify.owner_whatsapp" in failed[0].after["error"]
+    assert [a for a in _audit_rows() if a.action == "notification.failed"] == []
     with SessionLocal() as session:
-        assert session.scalars(select(NotificationOperation)).all() == []
+        operations = session.scalars(select(NotificationOperation)).all()
+        assert [(op.channel, op.recipient) for op in operations] == [("email", OWNER_EMAIL)]
 
 
 # ---------------------------------------------------------------------------
@@ -362,6 +395,7 @@ def test_emergency_node_fires_notification_on_strong_hit(mock_openai_chat, mock_
 def test_notification_failure_never_blocks_safety_reply(mock_openai_chat, mock_meta_send, monkeypatch):
     """EM-3: reply regardless — notification failures are logged, never blocking."""
     _configure_owner_whatsapp()
+    _configure_owner_email()
     mock_meta_send.routes[0].mock(
         return_value=httpx.Response(400, json={"error": {"code": 100, "message": "invalid"}})
     )
@@ -450,15 +484,21 @@ def test_emergency_failure_preserves_existing_ack_and_audits_durable_attempt(
 
     result = _call_notification(case_id, "incendio", address="Pasaje 1")
 
-    assert result["channel"] == "none"
+    assert result["channel"] == "queued"
     with SessionLocal() as session:
         case = session.get(Case, case_id)
-        operation = session.scalar(
-            select(NotificationOperation).where(NotificationOperation.source_id == str(case_id))
+        operations = list(
+            session.scalars(
+                select(NotificationOperation).where(NotificationOperation.source_id == str(case_id))
+            )
         )
         assert case.acknowledged_at == acknowledged
         assert case.ack_by == "panel"
-        assert operation.status == "retryable"
+        # Only WhatsApp is configured (explicit legacy number); Meta 400 is a
+        # permanent rejection, so the single operation is terminally failed.
+        assert {(op.channel, op.status) for op in operations} == {
+            ("whatsapp", "permanently_failed"),
+        }
 
 
 def test_ack_ignored_without_emergency_case():
@@ -528,6 +568,7 @@ def test_ack_hooked_in_ingest_process_message(mock_meta_send):
 
 
 def test_reminder_sent_after_15min_and_capped(monkeypatch):
+    _configure_owner_email("reminders@example.com")
     sent_emails: list = []
     monkeypatch.setattr("app.services.notify.smtplib.SMTP", _capturing_smtp(sent_emails))
 
@@ -539,7 +580,7 @@ def test_reminder_sent_after_15min_and_capped(monkeypatch):
         session.commit()
         assert session.get(Case, case_id).reminder_count == 1
     assert len(sent_emails) == 1
-    assert sent_emails[0][1] == [DEFAULT_OWNER_EMAIL]
+    assert sent_emails[0][1] == ["reminders@example.com"]
 
     with SessionLocal() as session:
         assert notify.send_pending_emergency_reminders(session) == 1
@@ -552,7 +593,7 @@ def test_reminder_sent_after_15min_and_capped(monkeypatch):
 
     reminders = [a for a in _audit_rows() if a.action == "notification.reminder_sent"]
     assert len(reminders) == 2
-    assert {r.after["recipient"] for r in reminders} == {DEFAULT_OWNER_EMAIL}
+    assert {r.after["recipient"] for r in reminders} == {"reminders@example.com"}
 
 
 def test_reminder_skips_fresh_acked_and_capped_cases(monkeypatch):
@@ -575,6 +616,7 @@ def test_reminder_skips_fresh_acked_and_capped_cases(monkeypatch):
 
 
 def test_reminder_tolerates_manual_case_without_conversation(monkeypatch):
+    _configure_owner_email("reminders@example.com")
     sent_emails: list = []
     monkeypatch.setattr("app.services.notify.smtplib.SMTP", _capturing_smtp(sent_emails))
     old = datetime.now(timezone.utc) - timedelta(minutes=20)
@@ -603,6 +645,7 @@ def test_reminder_tolerates_manual_case_without_conversation(monkeypatch):
 
 def test_sweep_received_triggers_reminders(monkeypatch):
     """Reminder sweep runs inside the existing webhook sweep (no scheduler)."""
+    _configure_owner_email("reminders@example.com")
     sent_emails: list = []
     monkeypatch.setattr("app.services.notify.smtplib.SMTP", _capturing_smtp(sent_emails))
 
