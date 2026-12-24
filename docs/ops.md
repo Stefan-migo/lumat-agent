@@ -520,41 +520,125 @@ SHOWS the current state in `GET /panel/api/settings` under `hours.closure_enable
 
 ### 2.7 Monitoring alert triage
 
-`infra/monitor.sh` (every 5 min) sends an SMTP alert when a check fails.
-Triage table:
+`infra/monitor.sh` (every 5 min, root cron) sends one aggregated SMTP alert
+when any check fails. Checks: public `/health`, webhook signature-gate probe,
+backup freshness, the ops runtime container (`lumat-api-1`, where the worker
+and sweep cron jobs run via `docker exec`), and the `worker`/`sweep` heartbeats
+from `ops_heartbeats` (Iniciativa 1 T3 / S16). A database that cannot be
+queried is its own failure class reported through the alert path — never
+silence. The `docker exec ... psql` heartbeat query is bounded by
+`LUMAT_MONITOR_PSQL_TIMEOUT_SECONDS` (default `10`); a hung database times out
+into the same failure class and alert path. Triage table:
 
 | Alert | Meaning | First action |
 |-------|---------|--------------|
 | `health=FAIL` | api down / 5xx | `docker compose ps` → `docker compose logs --tail 50 api` → restart (§2.1) |
 | `webhook_probe=FAIL` | Meta→webhook path broken | verify signature config + `VERIFY_TOKEN`/`APP_SECRET`; check `docker compose logs --tail 50 api \| grep -i webhook` |
 | `backup_age=FAIL` | no fresh dump | run `infra/backup.sh` manually; check `/var/log/lumat-backup.log`; verify `db-test`/prod DB is up |
+| `ops_container=FAIL(...)` | `lumat-api-1` stopped/unhealthy/unavailable | `docker inspect lumat-api-1`; restart the api container (§2.1); check worker/sweep cron jobs |
+| `worker_heartbeat=FAIL(...)` / `sweep_heartbeat=FAIL(...)` | heartbeat missing or older than `LUMAT_OPS_STALE_SECONDS` (default 900 s) | check `/home/deploy/lumat-worker.log` and `lumat-sweep.log`; check deploy crons (§2.8.1–§2.8.2) and `SELECT * FROM ops_heartbeats` |
+| `heartbeat_db=FAIL(database unreachable)` | monitor could not query `ops_heartbeats` through `lumat-db-1`, or the query hit the bounded timeout | check `lumat-db-1` health and `psql`; the monitor still alerts via snapshot/`SMTP_TO` |
 
 After fixing, run `sudo -u deploy /opt/lumat/infra/monitor.sh` → exit 0
 clears the alert (next 5-min run re-alerts if still failing). Log every
 incident + resolution in §3.
 
-#### 2.7.1 Operational recipient snapshot (Iniciativa 1 T2 / S16)
+Responsibilities stay disjoint (S16/S17): the **app** alerts on delivery and
+application failures (operational-category recipients), while the external
+monitor only reports health, webhook probe, backup freshness and worker/sweep
+liveness. The monitor's alert path never calls the API or reads the database,
+and it works with the API, database and workers stopped.
+
+#### 2.7.1 Operational recipient snapshot (Iniciativa 1 T2/T3 / S16)
 
 The external monitor reads the last valid operational-category recipients from
 a synchronized flat-text snapshot, so it never depends on the API or database
 being up. Configure the target path with the environment variable
-`OPS_RECIPIENTS_SNAPSHOT_PATH`; **empty (the default) disables writing** and no
-file is created. The app rewrites the snapshot atomically (temp file in the
-target directory + rename) whenever `notification_recipients` changes, and
-`app.services.notification_recipients.write_monitor_snapshot(session)` is exposed
-so a periodic tick can refresh it.
+`OPS_RECIPIENTS_SNAPSHOT_PATH` (same name as the app setting in `app/config.py`);
+**empty (the default) disables writing** and no file is created, which leaves
+the monitor on its `SMTP_TO` fallback. The app rewrites the snapshot atomically
+(temp file in the target directory + rename) whenever `notification_recipients`
+changes, and `app.services.notification_recipients.write_monitor_snapshot(session)`
+is exposed so a periodic tick can refresh it.
 
 Format (readable from bash without `jq`): comment lines start with `#` and carry
 `format_version: 1` plus the UTC `generated_at` timestamp, then one tab-separated
 `channel<TAB>value` line per `operational` recipient. **The monitor sends SMTP
 only, so only `email` entries are usable by it**; `whatsapp` entries are kept for
-completeness and must be ignored by the monitor. The monitor keeps `SMTP_TO` as
-its emergency fallback when the snapshot is unavailable or has no email lines.
+completeness and are ignored by the monitor. The monitor validates the header
+and every line, dedupes email entries (case-insensitively) and sends the alert
+to every unique email recipient. `SMTP_TO` remains the emergency fallback when
+the snapshot is missing, empty, malformed, has no email lines, or its path is
+unset. A malformed snapshot never crashes the monitor: it falls back to
+`SMTP_TO` and still sends the alert.
 
 ```bash
 # read usable email recipients without jq
-awk -F'\t' '!/^#/ && $1 == "email" { print $2 }' /opt/lumat/ops-recipients.tsv
+awk -F'\t' '!/^#/ && $1 == "email" { print $2 }' /var/lib/docker/volumes/lumat_media/_data/ops-recipients.tsv
 ```
+
+**Deployment steps for the owner (documented only — nothing here was executed
+in production).**
+
+1. **Choose the snapshot path and wire the app copy to the host.** The prod api
+   container is `read_only: true`; its writable `media` volume is the simplest
+   carrier (host volume `lumat_media`). Use two paths for the same file:
+   - container (app): `OPS_RECIPIENTS_SNAPSHOT_PATH=/app/media/ops-recipients.tsv`
+   - host (monitor cron): `/var/lib/docker/volumes/lumat_media/_data/ops-recipients.tsv`
+
+   The app rewrites the file atomically inside `lumat-api-1`, and Docker exposes
+   the same file through the `lumat_media` volume to the host monitor (root can
+   read it); no copy job is needed. If another host path is chosen, the owner
+   must mount or sync the app copy there and keep it readable by root's cron.
+   The directory must be writable by the app user so the atomic rename succeeds.
+2. **Forward the container path to the api service.** The api service declares
+   its environment explicitly, so the variable must reach the container (values
+   live only in `/opt/lumat/infra/.env`, never in git). Add to the api service
+   environment in the deployment compose (owner action, not part of this
+   change):
+   ```yaml
+   OPS_RECIPIENTS_SNAPSHOT_PATH: ${APP_OPS_RECIPIENTS_SNAPSHOT_PATH:-}
+   ```
+   and set in `/opt/lumat/infra/.env`:
+   `APP_OPS_RECIPIENTS_SNAPSHOT_PATH=/app/media/ops-recipients.tsv` (container) and
+   `OPS_RECIPIENTS_SNAPSHOT_PATH=/var/lib/docker/volumes/lumat_media/_data/ops-recipients.tsv`
+   (host monitor; `monitor.sh` sources `infra/.env`). Recreate `api` per §2.1 with
+   `GIT_SHA` exported, then verify the snapshot appears after a panel recipient
+   change and contains the `format_version: 1` header. The host path must be
+   readable by the root cron running `monitor.sh`.
+3. **Infrastructure SMTP credentials (independent from the app).** Put
+   `SMTP_HOST`, `SMTP_PORT` (default 587), `SMTP_FROM`, `SMTP_TO` and optional
+   `SMTP_USER`/`SMTP_PASS` in `/opt/lumat/infra/.env` (and/or `/etc/environment`
+   for cron). These are the monitor's own credentials, never the app settings
+   `notify.smtp_*` or `panel_secrets.smtp_password`; the alert path uses only
+   `curl` + these env vars + the snapshot file. `SMTP_TO` is the emergency
+   fallback recipient when the snapshot is unavailable.
+4. **Heartbeat threshold (optional).** `LUMAT_OPS_STALE_SECONDS` sets the
+   overdue bound for both the app (`ops_health.stale_threshold_seconds`) and the
+   monitor (default `900`). If the owner changes it, set the same value in
+   `/opt/lumat/infra/.env` for the monitor cron and in the api container env.
+5. **Cron entry.** The monitor runs every 5 minutes under **root's** crontab
+   (it reads the root-only backup and media volume paths); install it
+   append-only, never replacing existing crontab lines:
+   ```bash
+   sudo crontab -l 2>/dev/null | grep -q monitor.sh || { (sudo crontab -l 2>/dev/null; echo "*/5 * * * * /opt/lumat/infra/monitor.sh >> /var/log/lumat-monitor.log 2>&1") | sudo crontab -; }
+   sudo crontab -l | grep monitor.sh
+   ```
+   Worker/sweep heartbeats come from the `deploy` crons in §2.8.1–§2.8.2; the
+   monitor only reads them.
+6. **Verification (when authorized by the owner).** Run the monitor and inspect
+   the table and snapshot without exposing secrets:
+   ```bash
+   sudo /opt/lumat/infra/monitor.sh; echo "exit=$?"
+   sudo docker exec lumat-db-1 psql -U lumat -d lumat -Atc \
+     "SELECT process, last_ok_at, last_finished_at, last_error FROM ops_heartbeats ORDER BY process;"
+   head -5 /var/lib/docker/volumes/lumat_media/_data/ops-recipients.tsv
+   ```
+   Expected: `health=OK`, `webhook_probe=OK`, `backup_age=OK`,
+   `ops_container=OK`, `worker_heartbeat=OK`, `sweep_heartbeat=OK`, `exit=0`.
+   A failing check must exit 1 and deliver one alert to the snapshot emails or
+   `SMTP_TO`; a database outage must print `heartbeat_db=FAIL(database unreachable)`
+   and still send the alert.
 
 ### 2.8 Daily summary cron
 

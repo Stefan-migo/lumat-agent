@@ -258,3 +258,315 @@ def test_deploy_scripts_tracked_as_executable():
             f"{relative} is mode {staged} in the git index; run "
             f"`git update-index --chmod=+x {relative}`"
         )
+
+
+# ---------------------------------------------------------------------------
+# External monitor runtime (Iniciativa 1 T3 / S16)
+# ---------------------------------------------------------------------------
+
+MONITOR = REPO_ROOT / "infra" / "monitor.sh"
+CURL_SHIM = """#!/usr/bin/env bash
+set -euo pipefail
+{
+  printf 'CALL'
+  for arg in "$@"; do printf '|%s' "$arg"; done
+  printf '\\n'
+} >> "$FAKE_CURL_LOG"
+has_smtp=0
+has_health=0
+has_webhook=0
+for arg in "$@"; do
+  case "$arg" in
+    smtp://*) has_smtp=1 ;;
+    */health) has_health=1 ;;
+    */webhook/whatsapp) has_webhook=1 ;;
+  esac
+done
+if [ "$has_smtp" -eq 1 ]; then
+  exit 0
+fi
+if [ "$has_webhook" -eq 1 ]; then
+  printf '403'
+  exit 0
+fi
+if [ "$has_health" -eq 1 ]; then
+  printf '{"status":"ok"}'
+  exit 0
+fi
+exit 0
+"""
+DOCKER_SHIM = """#!/usr/bin/env bash
+set -euo pipefail
+{
+  printf 'DOCKER'
+  for arg in "$@"; do printf '|%s' "$arg"; done
+  printf '\\n'
+} >> "$FAKE_DOCKER_LOG"
+case "${1:-}" in
+  volume)
+    case "${2:-}" in
+      inspect)
+        if [ -n "${FAKE_BACKUPS_DIR:-}" ]; then
+          printf '%s\\n' "$FAKE_BACKUPS_DIR"
+          exit 0
+        fi
+        exit 1
+        ;;
+      *) exit 0 ;;
+    esac
+    ;;
+  inspect)
+    printf '%s\\n' "${FAKE_CONTAINER_STATE:-running|healthy}"
+    exit 0
+    ;;
+  exec)
+    if [ "${2:-}" = "lumat-db-1" ] && [ "${3:-}" = "psql" ]; then
+      shift 3
+      exec psql "$@"
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+"""
+PSQL_SHIM = """#!/usr/bin/env bash
+set -euo pipefail
+{
+  printf 'PSQL'
+  for arg in "$@"; do printf '|%s' "$arg"; done
+  printf '\\n'
+} >> "$FAKE_PSQL_LOG"
+if [ "${FAKE_PSQL_HANG_SECONDS:-0}" != "0" ]; then
+  sleep "$FAKE_PSQL_HANG_SECONDS"
+fi
+if [ "${FAKE_DB_UNREACHABLE:-0}" = "1" ]; then
+  exit 1
+fi
+printf '%s\\n' "${FAKE_HEARTBEATS:-}"
+"""
+VALID_SNAPSHOT_HEADER = (
+    "# lumat-ops-recipients format_version: 1\n"
+    "# generated_at: 2026-01-01T00:00:00Z\n"
+    "# note: the external monitor sends SMTP only; email entries are usable\n"
+)
+
+
+def _write_shim(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _run_monitor(
+    tmp_path: Path,
+    *,
+    container_state: str = "running|healthy",
+    heartbeats: str = "sweep|30\nworker|40",
+    db_unreachable: bool = False,
+    psql_hang_seconds: int = 0,
+    process_timeout: float | None = None,
+    backups_fresh: bool = True,
+    snapshot_content: str | None = None,
+    env_overrides: dict[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess, list[str]]:
+    shim_dir = tmp_path / "bin"
+    shim_dir.mkdir()
+    _write_shim(shim_dir / "curl", CURL_SHIM)
+    _write_shim(shim_dir / "docker", DOCKER_SHIM)
+    _write_shim(shim_dir / "psql", PSQL_SHIM)
+
+    infra_dir = tmp_path / "infra"
+    infra_dir.mkdir()
+    script = infra_dir / "monitor.sh"
+    script.write_text(MONITOR.read_text(encoding="utf-8"), encoding="utf-8")
+
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    if backups_fresh:
+        (backups / "lumat-20260101T030000Z.sql.gz").write_bytes(b"dump")
+
+    curl_log = tmp_path / "curl.log"
+    docker_log = tmp_path / "docker.log"
+    psql_log = tmp_path / "psql.log"
+    for log in (curl_log, docker_log, psql_log):
+        log.write_text("", encoding="utf-8")
+
+    env = {
+        "PATH": f"{shim_dir}:/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "FAKE_CURL_LOG": str(curl_log),
+        "FAKE_DOCKER_LOG": str(docker_log),
+        "FAKE_PSQL_LOG": str(psql_log),
+        "FAKE_BACKUPS_DIR": str(backups),
+        "FAKE_CONTAINER_STATE": container_state,
+        "FAKE_HEARTBEATS": heartbeats,
+        "FAKE_DB_UNREACHABLE": "1" if db_unreachable else "0",
+        "FAKE_PSQL_HANG_SECONDS": str(psql_hang_seconds),
+        "SMTP_HOST": "smtp.test.invalid",
+        "SMTP_PORT": "587",
+        "SMTP_FROM": "monitor@lumat.test",
+        "SMTP_TO": "fallback@example.com",
+    }
+    if snapshot_content is not None:
+        snapshot = tmp_path / "ops-recipients.tsv"
+        snapshot.write_text(snapshot_content, encoding="utf-8")
+        env["OPS_RECIPIENTS_SNAPSHOT_PATH"] = str(snapshot)
+    if env_overrides:
+        env.update(env_overrides)
+
+    result = subprocess.run(
+        ["bash", str(script)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=process_timeout,
+    )
+
+    recipients: list[str] = []
+    for line in curl_log.read_text(encoding="utf-8").splitlines():
+        parts = line.split("|")
+        if not any(part.startswith("smtp://") for part in parts):
+            continue
+        for index, part in enumerate(parts):
+            if part == "--mail-rcpt" and index + 1 < len(parts):
+                recipients.append(parts[index + 1])
+    return result, recipients
+
+
+def test_monitor_all_healthy_exits_zero_without_alert(tmp_path: Path):
+    result, recipients = _run_monitor(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "health=OK" in result.stdout
+    assert "webhook_probe=OK" in result.stdout
+    assert "backup_age=OK" in result.stdout
+    assert "ops_container=OK" in result.stdout
+    assert "worker_heartbeat=OK" in result.stdout
+    assert "sweep_heartbeat=OK" in result.stdout
+    assert recipients == []
+
+
+def test_monitor_fails_when_worker_container_is_stopped(tmp_path: Path):
+    result, recipients = _run_monitor(tmp_path, container_state="exited|")
+
+    assert result.returncode == 1
+    assert "ops_container=FAIL(stopped)" in result.stderr
+    assert recipients == ["fallback@example.com"]
+
+
+def test_monitor_fails_when_worker_container_is_unhealthy(tmp_path: Path):
+    result, recipients = _run_monitor(tmp_path, container_state="running|unhealthy")
+
+    assert result.returncode == 1
+    assert "ops_container=FAIL(unhealthy)" in result.stderr
+    assert recipients == ["fallback@example.com"]
+
+
+def test_monitor_fails_when_worker_heartbeat_is_overdue(tmp_path: Path):
+    result, recipients = _run_monitor(
+        tmp_path, heartbeats="sweep|30\nworker|1200"
+    )
+
+    assert result.returncode == 1
+    assert "worker_heartbeat=FAIL(overdue 1200s)" in result.stderr
+    assert "sweep_heartbeat=OK" in result.stdout
+    assert recipients == ["fallback@example.com"]
+
+
+def test_monitor_fails_when_sweep_heartbeat_is_overdue(tmp_path: Path):
+    result, recipients = _run_monitor(
+        tmp_path, heartbeats="sweep|1200\nworker|30"
+    )
+
+    assert result.returncode == 1
+    assert "worker_heartbeat=OK" in result.stdout
+    assert "sweep_heartbeat=FAIL(overdue 1200s)" in result.stderr
+    assert recipients == ["fallback@example.com"]
+
+
+def test_monitor_reports_database_unreachable_as_a_failure(tmp_path: Path):
+    result, recipients = _run_monitor(tmp_path, db_unreachable=True)
+
+    assert result.returncode == 1
+    assert "heartbeat_db=FAIL(database unreachable)" in result.stderr
+    assert recipients == ["fallback@example.com"]
+
+
+def test_monitor_bounds_hung_database_query_and_reports_unreachable(tmp_path: Path):
+    result, recipients = _run_monitor(
+        tmp_path,
+        psql_hang_seconds=5,
+        process_timeout=4,
+        env_overrides={"LUMAT_MONITOR_PSQL_TIMEOUT_SECONDS": "1"},
+    )
+
+    assert result.returncode == 1
+    assert "heartbeat_db=FAIL(database unreachable)" in result.stderr
+    assert recipients == ["fallback@example.com"]
+
+
+def test_monitor_sends_alert_to_both_snapshot_email_recipients(tmp_path: Path):
+    snapshot = (
+        VALID_SNAPSHOT_HEADER
+        + "email\tone@example.com\n"
+        + "whatsapp\t+56912345678\n"
+        + "email\ttwo@example.com\n"
+    )
+    result, recipients = _run_monitor(
+        tmp_path, container_state="exited|", snapshot_content=snapshot
+    )
+
+    assert result.returncode == 1
+    assert sorted(recipients) == ["one@example.com", "two@example.com"]
+    assert "fallback@example.com" not in recipients
+
+
+def test_monitor_uses_smtp_to_when_snapshot_is_missing(tmp_path: Path):
+    result, recipients = _run_monitor(
+        tmp_path,
+        container_state="exited|",
+        env_overrides={
+            "OPS_RECIPIENTS_SNAPSHOT_PATH": str(tmp_path / "missing.tsv")
+        },
+    )
+
+    assert result.returncode == 1
+    assert recipients == ["fallback@example.com"]
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        "not a snapshot at all\nemail\tbroken\n",
+        VALID_SNAPSHOT_HEADER
+        + "email\tvalid@example.com\n"
+        + "this line has no tab\n",
+        VALID_SNAPSHOT_HEADER + "email\tnot-an-email\n",
+        "",
+        VALID_SNAPSHOT_HEADER + "whatsapp\t+56912345678\n",
+    ],
+)
+def test_monitor_falls_back_to_smtp_to_when_snapshot_is_unusable(
+    tmp_path: Path, snapshot: str
+):
+    result, recipients = _run_monitor(
+        tmp_path, container_state="exited|", snapshot_content=snapshot
+    )
+
+    assert result.returncode == 1
+    assert "ALERT:" in result.stderr
+    assert recipients == ["fallback@example.com"]
+
+
+def test_monitor_sends_duplicate_snapshot_recipient_only_once(tmp_path: Path):
+    snapshot = (
+        VALID_SNAPSHOT_HEADER
+        + "email\tdup@example.com\n"
+        + "email\tdup@example.com\n"
+    )
+    result, recipients = _run_monitor(
+        tmp_path, container_state="exited|", snapshot_content=snapshot
+    )
+
+    assert result.returncode == 1
+    assert recipients == ["dup@example.com"]
