@@ -194,6 +194,15 @@ def test_preview_lists_due_occurrence_without_writing_and_matches_activation_cyc
             "recipe_id": "appointment_review_request",
             "trigger_kind": "offset",
             "enabled": False,
+            "send_modality": "single",
+            "primary_channel": None,
+            "destinations": [{
+                "channel": "whatsapp",
+                "role": "channel",
+                "recipients": [],
+                "dynamic": True,
+                "empty_reason": None,
+            }],
             "generated_at": moment.isoformat(),
             "eligibility_floor": moment.isoformat(),
             "items": [{

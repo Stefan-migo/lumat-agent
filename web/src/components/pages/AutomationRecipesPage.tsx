@@ -1,9 +1,9 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
-import { CalendarCheck, CalendarClock, CalendarDays, CalendarX, FileText, Info, Mail, MessageCircle, Plus, RefreshCw, Send, Star, Timer, Trash2, UserX, Users, Wrench } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { CalendarCheck, CalendarClock, CalendarDays, CalendarX, Eye, FileText, Info, Mail, MessageCircle, Plus, RefreshCw, Send, Star, Timer, Trash2, UserX, Users, Wrench } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import { ApiError, createAutomationInstallation, deleteAutomationInstallation, disableAutomationInstallation, enableAutomationInstallation, getAutomationInstallationImpact, listAuthorizedTestRecipients, listAutomationInstallations, listAutomationRecipes, listMetaTemplates, listNotificationOperations, listNotificationRecipients, registerLocalMetaTemplate, retryNotificationOperation, saveAuthorizedTestRecipients, sendTestNotification, syncMetaTemplates, updateAutomationInstallation } from '../../api';
+import { ApiError, createAutomationInstallation, deleteAutomationInstallation, disableAutomationInstallation, enableAutomationInstallation, getAutomationInstallationImpact, getAutomationInstallationPreview, listAuthorizedTestRecipients, listAutomationInstallations, listAutomationRecipes, listMetaTemplates, listNotificationOperations, listNotificationRecipients, registerLocalMetaTemplate, retryNotificationOperation, saveAuthorizedTestRecipients, sendTestNotification, syncMetaTemplates, updateAutomationInstallation } from '../../api';
 import { useAsyncData } from '../../hooks/useAsyncData';
-import type { AutomationInstallation, AutomationRecipe, AutomationRecipeParameter, AutomationInstallationsResponse, AutomationRecipesResponse, AuthorizedRecipientsResponse, AuthorizedTestRecipient, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationResponse, NotificationOperationsResponse, NotificationRecipientCategory, NotificationRecipientsResponse, RegisterLocalMetaTemplateResponse, SendTestNotificationRequest } from '../../types';
+import type { AutomationInstallation, AutomationPreviewDestination, AutomationPreviewResponse, AutomationRecipe, AutomationRecipeParameter, AutomationSendModality, AutomationInstallationsResponse, AutomationRecipesResponse, AuthorizedRecipientsResponse, AuthorizedTestRecipient, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationGroup, NotificationOperationResponse, NotificationOperationsResponse, NotificationRecipientCategory, NotificationRecipientsResponse, RegisterLocalMetaTemplateResponse, SendTestNotificationRequest } from '../../types';
 import { Badge } from '../primitives/Badge';
 import { Button } from '../primitives/Button';
 import { useToast } from '../primitives/Toast';
@@ -33,6 +33,7 @@ export interface AutomationRecipesPageProps {
   loadAuthorizedRecipients?: () => Promise<AuthorizedRecipientsResponse>;
   saveAuthorizedRecipients?: (recipients: AuthorizedTestRecipient[]) => Promise<AuthorizedRecipientsResponse>;
   loadNotificationRecipients?: () => Promise<NotificationRecipientsResponse>;
+  loadAutomationPreview?: (installationId: number) => Promise<AutomationPreviewResponse>;
   initialTab?: string;
 }
 
@@ -195,8 +196,27 @@ const recipientKeyByChannel: Record<string, string> = { whatsapp: 'recipient_wha
 const activationBlockedReason = 'Agrega al menos un destinatario para poder activar esta automatización.';
 const inheritedActivationBlockedReason = 'La categoría global heredada no tiene destinatarios para este canal. Agrega destinatarios en Configuración → Notificaciones.';
 
+type AutomationChannel = 'whatsapp' | 'email';
+type RecipientAlternate = { primary: string; alternate: string };
+const channelOrder: AutomationChannel[] = ['whatsapp', 'email'];
+const hiddenSummaryKeys = new Set(['channels', 'send_modality', 'primary_channel', 'recipient_alternates', 'recipient_source', 'recipient_category', 'email_backup']);
+
+function isChannel(value: unknown): value is AutomationChannel {
+  return value === 'whatsapp' || value === 'email';
+}
+
 function isAdminRecipe(recipe?: AutomationRecipe): boolean {
   return recipe?.recipient_target === 'admin';
+}
+
+function availableRecipeChannels(recipe?: AutomationRecipe): AutomationChannel[] {
+  const allowed = recipe?.channel_allowed ?? [];
+  return channelOrder.filter((channel) => allowed.includes(channel));
+}
+
+function supportsEmailBackup(recipe?: AutomationRecipe): boolean {
+  return recipe?.email_backup_allowed === true
+    || (recipe?.parameters ?? []).some((parameter) => parameter.type === 'email_backup' || parameter.key === 'email_backup');
 }
 
 function recipientParameterKeyForChannel(recipe: AutomationRecipe | undefined, channel: string): string | null {
@@ -243,8 +263,64 @@ function matchingGlobalRecipients(categories: NotificationRecipientCategory[] | 
   };
 }
 
+function installationChannels(installation: AutomationInstallation, recipe?: AutomationRecipe): AutomationChannel[] {
+  const rawChannels = installation.parameters.channels;
+  if (Array.isArray(rawChannels)) {
+    const selected = channelOrder.filter((channel) => rawChannels.some((value) => value === channel));
+    if (selected.length > 0) return selected;
+  }
+  const legacyChannel = installation.parameters.channel;
+  if (isChannel(legacyChannel)) return [legacyChannel];
+  const available = availableRecipeChannels(recipe);
+  return available.length > 0 ? [available[0]] : [];
+}
+
+function installationModality(installation: AutomationInstallation, recipe?: AutomationRecipe): AutomationSendModality {
+  const saved = installation.send_modality ?? installation.parameters.send_modality;
+  if (saved === 'single' || saved === 'simultaneous' || saved === 'fallback') {
+    return saved;
+  }
+  return installationChannels(installation, recipe).length > 1 ? 'simultaneous' : 'single';
+}
+
+function installationPrimaryChannel(installation: AutomationInstallation, recipe?: AutomationRecipe): AutomationChannel | null {
+  if (installationModality(installation, recipe) !== 'fallback') return null;
+  const channels = installationChannels(installation, recipe);
+  const saved = installation.primary_channel ?? installation.parameters.primary_channel;
+  if (isChannel(saved) && channels.includes(saved)) return saved;
+  return channels[0] ?? null;
+}
+
+function selectedDialogChannels(recipe: AutomationRecipe, parameters: Record<string, unknown>): AutomationChannel[] {
+  const available = availableRecipeChannels(recipe);
+  const raw = parameters.channels;
+  const selected = Array.isArray(raw)
+    ? available.filter((channel) => raw.some((value) => value === channel))
+    : [];
+  return selected.length > 0 ? selected : available.slice(0, 1);
+}
+
+function modalitySummary(installation: AutomationInstallation, recipe?: AutomationRecipe): string {
+  const channels = installationChannels(installation, recipe);
+  if (!isAdminRecipe(recipe)) {
+    const base = `Canal: ${channelLabel[channels[0] ?? ''] ?? channels[0] ?? '—'}`;
+    return installation.parameters.email_backup === true ? `${base} · Email de respaldo configurado` : base;
+  }
+  const modality = installationModality(installation, recipe);
+  if (modality === 'fallback' && channels.length > 1) {
+    const primary = installationPrimaryChannel(installation, recipe) ?? channels[0];
+    const secondary = channels.find((channel) => channel !== primary) ?? channels[0];
+    const alternates = Array.isArray(installation.parameters.recipient_alternates) ? installation.parameters.recipient_alternates.length : 0;
+    return `Modalidad: respaldo · Principal: ${channelLabel[primary]} · Respaldo: ${channelLabel[secondary]}${alternates > 0 ? ` · Alternativas por persona: ${alternates}` : ''}`;
+  }
+  if (modality === 'simultaneous' && channels.length > 1) {
+    return `Modalidad: envío simultáneo por ${channels.map((channel) => channelLabel[channel]).join(' y ')}`;
+  }
+  return `Modalidad: canal único (${channelLabel[channels[0] ?? ''] ?? channels[0] ?? '—'})`;
+}
+
 function initialParameters(recipe: AutomationRecipe, installation?: AutomationInstallation) {
-  return Object.fromEntries(recipe.parameters.map((parameter) => {
+  const values: Record<string, unknown> = Object.fromEntries(recipe.parameters.map((parameter) => {
     if (parameter.type === 'recipient_source') {
       const saved = installation?.parameters[parameter.key];
       return [parameter.key, saved === 'global' ? 'global' : 'own'];
@@ -257,45 +333,110 @@ function initialParameters(recipe: AutomationRecipe, installation?: AutomationIn
     }
     if (recipientTypes.has(parameter.type)) {
       const saved = installation?.parameters[parameter.key];
-      const values = Array.isArray(saved) ? saved.map((entry) => String(entry)) : [];
+      const savedValues = Array.isArray(saved) ? saved.map((entry) => String(entry)) : [];
       if (!isAdminRecipe(recipe)) return [parameter.key, []];
-      return [parameter.key, values.length > 0 ? values : ['']];
+      return [parameter.key, savedValues.length > 0 ? savedValues : ['']];
     }
     if (installation && parameter.key in installation.parameters) return [parameter.key, installation.parameters[parameter.key]];
     return [parameter.key, parameter.key === 'channel'
       ? recipe.channel_allowed.includes(String(parameter.default)) ? parameter.default : recipe.channel_allowed[0] ?? ''
       : parameter.default ?? ''];
   }));
+  if (isAdminRecipe(recipe)) {
+    const available = availableRecipeChannels(recipe);
+    const rawChannels = installation?.parameters.channels;
+    const legacyChannel = installation?.parameters.channel;
+    let channels = Array.isArray(rawChannels)
+      ? available.filter((channel) => rawChannels.some((value) => value === channel))
+      : isChannel(legacyChannel) && available.includes(legacyChannel)
+        ? [legacyChannel]
+        : [];
+    if (channels.length === 0) channels = available.length > 0 ? [available[0]] : [];
+    const savedModality = installation?.send_modality ?? installation?.parameters.send_modality;
+    let modality: AutomationSendModality = savedModality === 'single' || savedModality === 'simultaneous' || savedModality === 'fallback'
+      ? savedModality
+      : channels.length > 1 ? 'simultaneous' : 'single';
+    if (modality === 'fallback' && channels.length !== 2) modality = channels.length > 1 ? 'simultaneous' : 'single';
+    if (modality === 'single' && channels.length !== 1) modality = 'simultaneous';
+    const savedPrimary = installation?.primary_channel ?? installation?.parameters.primary_channel;
+    const rawAlternates = installation?.parameters.recipient_alternates;
+    values.channels = channels;
+    values.send_modality = modality;
+    values.primary_channel = isChannel(savedPrimary) && channels.includes(savedPrimary) ? savedPrimary : channels[0] ?? '';
+    values.recipient_alternates = Array.isArray(rawAlternates)
+      ? rawAlternates.flatMap((entry) => {
+        if (typeof entry !== 'object' || entry === null) return [];
+        const record = entry as Record<string, unknown>;
+        return [{ primary: String(record.primary ?? ''), alternate: String(record.alternate ?? '') }];
+      })
+      : [];
+  } else {
+    values.email_backup = installation?.parameters.email_backup === true;
+  }
+  return values;
 }
 
 function configurationPayload(recipe: AutomationRecipe, parameters: Record<string, unknown>) {
-  const channel = String(parameters.channel ?? '');
-  const activeRecipientKey = isAdminRecipe(recipe) ? recipientParameterKeyForChannel(recipe, channel) : null;
-  const globalEligible = supportsGlobalRecipients(recipe);
-  const sourceSelection = globalEligible ? recipientSourceSelection(recipe, parameters) : { source: 'own' as const, category: '' };
   const payload: Record<string, unknown> = {};
+  if (isAdminRecipe(recipe)) {
+    const channels = selectedDialogChannels(recipe, parameters);
+    let modality: AutomationSendModality = parameters.send_modality === 'simultaneous' || parameters.send_modality === 'fallback' || parameters.send_modality === 'single'
+      ? parameters.send_modality
+      : channels.length > 1 ? 'simultaneous' : 'single';
+    if (channels.length < 2 && modality === 'fallback') modality = channels.length > 1 ? 'simultaneous' : 'single';
+    if (channels.length === 1 && modality !== 'single') modality = 'single';
+    payload.channels = channels;
+    payload.send_modality = modality;
+    const globalEligible = supportsGlobalRecipients(recipe);
+    const sourceSelection = globalEligible ? recipientSourceSelection(recipe, parameters) : { source: 'own' as const, category: '' };
+    if (globalEligible) {
+      payload.recipient_source = sourceSelection.source;
+      if (sourceSelection.source === 'global') payload.recipient_category = sourceSelection.category;
+    }
+    if (!globalEligible || sourceSelection.source !== 'global') {
+      for (const channel of channels) {
+        const key = recipientParameterKeyForChannel(recipe, channel);
+        if (!key) continue;
+        const raw = parameters[key];
+        payload[key] = Array.isArray(raw) ? raw.map((entry) => String(entry).trim()).filter(Boolean) : [];
+      }
+    }
+    if (modality === 'fallback') {
+      const requestedPrimary = parameters.primary_channel;
+      payload.primary_channel = isChannel(requestedPrimary) && channels.includes(requestedPrimary) ? requestedPrimary : channels[0];
+      const rawAlternates = parameters.recipient_alternates;
+      const alternates = Array.isArray(rawAlternates)
+        ? rawAlternates.flatMap((entry) => {
+          if (typeof entry !== 'object' || entry === null) return [];
+          const record = entry as Record<string, unknown>;
+          const primary = String(record.primary ?? '').trim();
+          const alternate = String(record.alternate ?? '').trim();
+          if (!primary && !alternate) return [];
+          return [{ primary, alternate }];
+        })
+        : [];
+      if (alternates.length > 0) payload.recipient_alternates = alternates;
+    }
+    for (const parameter of recipe.parameters) {
+      if (parameter.key === 'channel' || recipientTypes.has(parameter.type) || parameter.type === 'recipient_source' || parameter.type === 'recipient_category') continue;
+      if (parameter.key in parameters) payload[parameter.key] = parameters[parameter.key];
+    }
+    return payload;
+  }
   for (const parameter of recipe.parameters) {
-    if (parameter.type === 'recipient_source') {
-      if (globalEligible) payload[parameter.key] = sourceSelection.source;
-      continue;
-    }
-    if (parameter.type === 'recipient_category') {
-      if (globalEligible && sourceSelection.source === 'global') payload[parameter.key] = sourceSelection.category;
-      continue;
-    }
-    if (recipientTypes.has(parameter.type)) {
-      if (!isAdminRecipe(recipe) || sourceSelection.source === 'global' || parameter.key !== activeRecipientKey) continue;
-      const raw = parameters[parameter.key];
-      payload[parameter.key] = Array.isArray(raw) ? raw.map((entry) => String(entry).trim()).filter(Boolean) : [];
-      continue;
-    }
+    if (parameter.type === 'recipient_source' || parameter.type === 'recipient_category') continue;
+    if (recipientTypes.has(parameter.type)) continue;
+    if (parameter.type === 'email_backup' || parameter.key === 'email_backup') continue;
     if (parameter.key in parameters) payload[parameter.key] = parameters[parameter.key];
+  }
+  if (supportsEmailBackup(recipe) && parameters.email_backup === true) {
+    payload.email_backup = true;
   }
   return payload;
 }
 
-function configuredRecipients(installation: AutomationInstallation, recipe?: AutomationRecipe): string[] {
-  const channel = String(installation.parameters.channel ?? '');
+function configuredRecipients(installation: AutomationInstallation, recipe?: AutomationRecipe, requestedChannel?: string): string[] {
+  const channel = requestedChannel ?? installationChannels(installation, recipe)[0] ?? String(installation.parameters.channel ?? '');
   const key = recipientParameterKeyForChannel(recipe, channel);
   const raw = key ? installation.parameters[key] : undefined;
   return Array.isArray(raw) ? raw.map((entry) => String(entry).trim()).filter(Boolean) : [];
@@ -303,20 +444,23 @@ function configuredRecipients(installation: AutomationInstallation, recipe?: Aut
 
 function hasCompleteRecipientConfiguration(installation: AutomationInstallation, recipe?: AutomationRecipe): boolean {
   if (!isAdminRecipe(recipe)) return true;
-  const channel = String(installation.parameters.channel ?? '');
-  const key = recipientParameterKeyForChannel(recipe, channel);
-  if (!key) return false;
-  const raw = installation.parameters[key];
-  return Array.isArray(raw) && raw.length > 0 && raw.every((entry) => typeof entry === 'string' && entry.trim().length > 0);
+  const channels = installationChannels(installation, recipe);
+  if (channels.length === 0) return false;
+  return channels.every((channel) => {
+    const key = recipientParameterKeyForChannel(recipe, channel);
+    if (!key) return false;
+    const raw = installation.parameters[key];
+    return Array.isArray(raw) && raw.length > 0 && raw.every((entry) => typeof entry === 'string' && entry.trim().length > 0);
+  });
 }
 
 function activationBlockedReasonFor(installation: AutomationInstallation, recipe: AutomationRecipe | undefined, categories: NotificationRecipientCategory[] | undefined): string | null {
   if (!isAdminRecipe(recipe)) return null;
   const inheritedCategory = inheritedCategoryFor(installation);
   if (inheritedCategory) {
-    const channel = String(installation.parameters.channel ?? '');
-    const { recipients } = matchingGlobalRecipients(categories, inheritedCategory, channel);
-    return recipients.length > 0 ? null : inheritedActivationBlockedReason;
+    const channels = installationChannels(installation, recipe);
+    const complete = channels.length > 0 && channels.every((channel) => matchingGlobalRecipients(categories, inheritedCategory, channel).recipients.length > 0);
+    return complete ? null : inheritedActivationBlockedReason;
   }
   return hasCompleteRecipientConfiguration(installation, recipe) ? null : activationBlockedReason;
 }
@@ -333,6 +477,8 @@ function parameterSummary(parameters: Record<string, unknown>, recipe?: Automati
   return Object.entries(parameters).flatMap(([key, value]) => {
     const parameter = recipe?.parameters.find((candidate) => candidate.key === key);
     if (parameter && recipientTypes.has(parameter.type)) return [];
+    if (hiddenSummaryKeys.has(key)) return [];
+    if (key === 'channel' && isAdminRecipe(recipe)) return [];
     const label = parameter?.label ?? key;
     const display = key === 'channel' ? channelLabel[String(value)] ?? String(value)
       : key === 'weekday' ? weekdayOptions.find((option) => option.value === String(value))?.label ?? String(value)
@@ -343,38 +489,56 @@ function parameterSummary(parameters: Record<string, unknown>, recipe?: Automati
 
 function RecipientTarget({ installation, recipe, globalCategories, globalCategoriesReady }: { installation: AutomationInstallation; recipe?: AutomationRecipe; globalCategories?: NotificationRecipientCategory[]; globalCategoriesReady?: boolean }) {
   if (!isAdminRecipe(recipe)) {
-    return <div className="automation-recipes__va-a"><span className="automation-recipes__va-a-label">Va a</span><span className="automation-recipes__va-a-customer">el cliente</span></div>;
-  }
-  const inheritedCategory = inheritedCategoryFor(installation);
-  if (inheritedCategory) {
-    const channel = String(installation.parameters.channel ?? '');
-    const { label, recipients } = matchingGlobalRecipients(globalCategories, inheritedCategory, channel);
     return <div className="automation-recipes__va-a">
       <span className="automation-recipes__va-a-label">Va a</span>
-      <span className="automation-recipes__inherited-category">Categoría global: {label}</span>
-      {globalCategoriesReady === false
-        ? <span className="automation-recipes__recipients-help">Cargando destinatarios globales…</span>
-        : recipients.length > 0
-          ? <ul className="automation-recipes__va-a-list">{recipients.map((recipient) => <li className="automation-recipes__recipient-chip" key={`${recipient.channel}-${recipient.id}`}>{recipient.value}</li>)}</ul>
-          : <Badge tone="warning">Sin destinatarios en esta categoría</Badge>}
+      <span className="automation-recipes__va-a-customer">el cliente</span>
+      <span className="automation-recipes__modality-summary">{modalitySummary(installation, recipe)}</span>
     </div>;
   }
-  const recipients = configuredRecipients(installation, recipe);
+  const inheritedCategory = inheritedCategoryFor(installation);
+  const channels = installationChannels(installation, recipe);
+  const modality = installationModality(installation, recipe);
+  const primary = installationPrimaryChannel(installation, recipe);
+  const inheritedLabel = inheritedCategory
+    ? globalCategories?.find((candidate) => candidate.category === inheritedCategory)?.label
+      ?? globalCategoryChoices(recipe).find((choice) => choice.value === inheritedCategory)?.label
+      ?? inheritedCategory
+    : null;
   return <div className="automation-recipes__va-a">
     <span className="automation-recipes__va-a-label">Va a</span>
-    {recipients.length > 0
-      ? <ul className="automation-recipes__va-a-list">{recipients.map((recipient, index) => <li className="automation-recipes__recipient-chip" key={`${recipient}-${index}`}>{recipient}</li>)}</ul>
-      : <Badge tone="warning">Sin destinatarios configurados</Badge>}
+    {inheritedCategory ? <span className="automation-recipes__inherited-category">Categoría global: {inheritedLabel}</span> : null}
+    <span className="automation-recipes__modality-summary">{modalitySummary(installation, recipe)}</span>
+    <div className="automation-recipes__destinations">
+      {channels.map((channel) => {
+        const roleLabel = modality === 'fallback' ? (channel === primary ? 'Principal' : 'Respaldo') : null;
+        const recipients = inheritedCategory
+          ? matchingGlobalRecipients(globalCategories, inheritedCategory, channel).recipients
+          : configuredRecipients(installation, recipe, channel).map((value) => ({ channel, id: value, value }));
+        const loading = Boolean(inheritedCategory) && globalCategoriesReady === false;
+        const emptyLabel = inheritedCategory ? 'Sin destinatarios en esta categoría' : 'Sin destinatarios configurados';
+        return <div className="automation-recipes__destination" key={channel}>
+          <span className="automation-recipes__destination-channel">
+            <Icon icon={channelIcon[channel] ?? MessageCircle} size="sm" />
+            {channelLabel[channel]}{roleLabel ? ` · ${roleLabel}` : ''}
+          </span>
+          {loading
+            ? <span className="automation-recipes__recipients-help">Cargando destinatarios globales…</span>
+            : recipients.length > 0
+              ? <ul className="automation-recipes__va-a-list">{recipients.map((recipient) => <li className="automation-recipes__recipient-chip" key={`${recipient.channel}-${recipient.id}-${recipient.value}`}>{recipient.value}</li>)}</ul>
+              : <Badge tone="warning">{emptyLabel}</Badge>}
+        </div>;
+      })}
+    </div>
   </div>;
 }
 
-function RecipientsEditor({ parameter, channel, values, disabled, onChange }: { parameter: AutomationRecipeParameter; channel: 'whatsapp' | 'email'; values: string[]; disabled: boolean; onChange: (values: string[]) => void }) {
+function RecipientsEditor({ parameter, channel, values, disabled, onChange, help }: { parameter: AutomationRecipeParameter; channel: AutomationChannel; values: string[]; disabled: boolean; onChange: (values: string[]) => void; help?: string }) {
   const isWhatsapp = channel === 'whatsapp';
   const singular = isWhatsapp ? 'teléfono' : 'correo';
   const singularCapitalized = isWhatsapp ? 'Teléfono' : 'Correo';
   return <fieldset className="automation-recipes__recipients">
     <legend className="automation-recipes__recipients-legend">{parameter.label}</legend>
-    <p className="automation-recipes__recipients-help">{isWhatsapp ? 'Estos números recibirán la automatización por WhatsApp.' : 'Estos correos recibirán la automatización por email.'}</p>
+    <p className="automation-recipes__recipients-help">{help ?? (isWhatsapp ? 'Estos números recibirán la automatización por WhatsApp.' : 'Estos correos recibirán la automatización por email.')}</p>
     {values.length === 0
       ? <p className="automation-recipes__recipients-empty">Aún no agregas destinatarios.</p>
       : <div className="automation-recipes__recipient-rows">{values.map((value, index) => <div className="automation-recipes__recipient-row" key={index}>
@@ -383,6 +547,113 @@ function RecipientsEditor({ parameter, channel, values, disabled, onChange }: { 
       </div>)}</div>}
     <Button variant="secondary" disabled={disabled} onClick={() => onChange([...values, ''])}><Icon icon={Plus} size="sm" />{isWhatsapp ? 'Agregar teléfono' : 'Agregar correo'}</Button>
   </fieldset>;
+}
+
+function AlternatesEditor({ primaryChannel, secondaryChannel, values, disabled, onChange }: { primaryChannel: AutomationChannel; secondaryChannel: AutomationChannel; values: RecipientAlternate[]; disabled: boolean; onChange: (values: RecipientAlternate[]) => void }) {
+  const primaryIsWhatsapp = primaryChannel === 'whatsapp';
+  const secondaryIsWhatsapp = secondaryChannel === 'whatsapp';
+  return <fieldset className="automation-recipes__recipients automation-recipes__alternates">
+    <legend className="automation-recipes__recipients-legend">Alternativas por persona</legend>
+    <p className="automation-recipes__recipients-help">Asocia explícitamente un contacto de {channelLabel[primaryChannel]} con un contacto alternativo de {channelLabel[secondaryChannel]}. Se prioriza la alternativa de la misma persona y, si no existe, se usa la lista de respaldo.</p>
+    {values.length === 0
+      ? <p className="automation-recipes__recipients-empty">Sin alternativas por persona configuradas.</p>
+      : <div className="automation-recipes__recipient-rows">{values.map((entry, index) => <div className="automation-recipes__alternate-row" key={index}>
+        <Input label={`Contacto principal ${index + 1}`} type={primaryIsWhatsapp ? 'tel' : 'email'} value={entry.primary} placeholder={primaryIsWhatsapp ? '+56 9 1234 5678' : 'nombre@dominio.cl'} disabled={disabled} onChange={(event) => onChange(values.map((item, itemIndex) => itemIndex === index ? { ...item, primary: event.target.value } : item))} />
+        <Input label={`Contacto alternativo ${index + 1}`} type={secondaryIsWhatsapp ? 'tel' : 'email'} value={entry.alternate} placeholder={secondaryIsWhatsapp ? '+56 9 1234 5678' : 'nombre@dominio.cl'} disabled={disabled} onChange={(event) => onChange(values.map((item, itemIndex) => itemIndex === index ? { ...item, alternate: event.target.value } : item))} />
+        <Button variant="secondary" aria-label={`Quitar alternativa ${index + 1}`} disabled={disabled} onClick={() => onChange(values.filter((_, itemIndex) => itemIndex !== index))}>Quitar</Button>
+      </div>)}</div>}
+    <Button variant="secondary" disabled={disabled} onClick={() => onChange([...values, { primary: '', alternate: '' }])}><Icon icon={Plus} size="sm" />Agregar alternativa</Button>
+  </fieldset>;
+}
+
+const previewRoleLabels: Record<AutomationPreviewDestination['role'], string> = {
+  channel: 'Canal',
+  primary: 'Canal principal',
+  secondary: 'Canal de respaldo',
+  backup: 'Respaldo por email',
+};
+const previewReasonLabels: Record<string, string> = {
+  missing_recipient: 'Sin destinatario configurado',
+  inherited_category_empty: 'Categoría global sin destinatarios',
+  already_emitted: 'Ya emitido',
+  cooldown: 'En periodo de espera',
+};
+
+function previewDestinationWarning(destination: AutomationPreviewDestination): string {
+  const label = channelLabel[destination.channel] ?? destination.channel;
+  return destination.empty_reason === 'inherited_category_empty'
+    ? `La categoría global heredada no tiene destinatarios para ${label}.`
+    : `Sin destinatarios configurados para ${label}.`;
+}
+
+function previewOutcomeLabel(outcome: string): string {
+  return outcome === 'enqueue' ? 'Se enviaría' : 'Se omite';
+}
+
+function previewReasonLabel(reason: string | null): string {
+  if (!reason) return '—';
+  return previewReasonLabels[reason] ?? reason;
+}
+
+function previewDestinationCopy(destination: AutomationPreviewDestination): string {
+  if (!destination.dynamic) return '';
+  if (destination.role === 'backup') return 'Correo registrado del cliente, solo si falla WhatsApp.';
+  return 'Destinatario: el cliente.';
+}
+
+type EventDeliverySummary = { eventId: number; total: number; sent: number; label: string; tone: 'neutral' | 'success' | 'warning' | 'danger'; failures: string | null };
+type OperationGroupFailureDetail = NotificationOperationGroup['failures'][number] & {
+  status?: string;
+  provider_status?: string | null;
+  recovered?: boolean;
+  recovery?: { operation_id: number; channel: string; recipient: string } | null;
+};
+type OperationDeliveryGroup = Omit<NotificationOperationGroup, 'failures'> & {
+  recovered?: number;
+  failures: OperationGroupFailureDetail[];
+};
+
+function eventDeliverySummary(operation: NotificationOperation, groups: NotificationOperationGroup[]): EventDeliverySummary | null {
+  const group = groups.find((candidate) => candidate.operation_ids.includes(operation.id)) as OperationDeliveryGroup | undefined;
+  if (!group || group.operation_ids.length <= 1) return null;
+  const { sent, failed, total } = group;
+  const recovered = group.recovered ?? group.failures.filter((failure) => failure.recovered).length;
+  let label: string;
+  let tone: EventDeliverySummary['tone'];
+  if (sent > 0 && failed > 0) {
+    if (recovered > 0 && recovered >= failed) {
+      label = `Entrega parcial · recuperada por respaldo (${sent}/${total} enviados)`;
+    } else if (recovered > 0) {
+      label = `Entrega parcial (${sent}/${total} enviados · ${recovered} ${recovered === 1 ? 'recuperada' : 'recuperadas'} por respaldo)`;
+    } else {
+      label = `Entrega parcial (${sent}/${total} enviados)`;
+    }
+    tone = 'warning';
+  } else if (failed > 0) {
+    label = recovered > 0
+      ? `Con fallos (${failed}/${total} · ${recovered} ${recovered === 1 ? 'recuperada' : 'recuperadas'} por respaldo)`
+      : `Con fallos (${failed}/${total})`;
+    tone = 'danger';
+  } else if (sent === total) {
+    label = `Entrega completa (${sent}/${total})`;
+    tone = 'success';
+  } else {
+    label = `En curso (${sent}/${total} enviados)`;
+    tone = 'neutral';
+  }
+  const failures = group.failures.length > 0
+    ? group.failures
+      .map((failure) => {
+        const detail = `${operationChannelLabel(failure.channel)} ${failure.recipient}: ${failure.error ?? 'sin detalle'}`;
+        const recovery = failure.recovery;
+        if (failure.recovered && recovery) {
+          return `${detail} (recuperada por respaldo: ${operationChannelLabel(recovery.channel)} ${recovery.recipient})`;
+        }
+        return `${detail} (sin recuperación)`;
+      })
+      .join(' · ')
+    : null;
+  return { eventId: group.event_id, total, sent, label, tone, failures };
 }
 
 /** Spanish counts read wrong at one: "1 operaciones" is a defect, not a style choice. */
@@ -410,6 +681,7 @@ export function AutomationRecipesPage({
   loadAuthorizedRecipients: fetchAuthorizedRecipients = listAuthorizedTestRecipients,
   saveAuthorizedRecipients: requestSaveAuthorizedRecipients = saveAuthorizedTestRecipients,
   loadNotificationRecipients: fetchGlobalRecipients = listNotificationRecipients,
+  loadAutomationPreview: fetchAutomationPreview = getAutomationInstallationPreview,
   initialTab = 'catalog',
 }: AutomationRecipesPageProps) {
   const toast = useToast();
@@ -444,6 +716,10 @@ export function AutomationRecipesPage({
   const [authorizedDraft, setAuthorizedDraft] = useState<AuthorizedTestRecipient[]>([]);
   const [authorizedError, setAuthorizedError] = useState('');
   const [savingAuthorized, setSavingAuthorized] = useState(false);
+  const [previewInstallation, setPreviewInstallation] = useState<AutomationInstallation | null>(null);
+  const [previewData, setPreviewData] = useState<AutomationPreviewResponse | null>(null);
+  const [previewState, setPreviewState] = useState<'idle' | 'loading' | 'ready' | 'error' | 'denied'>('idle');
+  const [previewError, setPreviewError] = useState('');
   const loadRecipes = useCallback(() => fetchRecipes(), [fetchRecipes]);
   const loadInstallations = useCallback(() => fetchInstallations(), [fetchInstallations]);
   const loadMetaTemplates = useCallback(() => fetchMetaTemplates(), [fetchMetaTemplates]);
@@ -462,6 +738,7 @@ export function AutomationRecipesPage({
   const globalCategoriesReady = globalRecipients.state === 'ready' || globalRecipients.state === 'error' || globalRecipients.state === 'denied';
   const operationsState = operationsDenied ? 'denied' : notificationOperations.state;
   const operationList = notificationOperations.data?.operations ?? [];
+  const operationGroups = notificationOperations.data?.groups ?? [];
   const authorizedState = authorizedRecipients.state;
   const authorizedData = authorizedRecipients.data;
   const authorizedList = authorizedData?.recipients ?? [];
@@ -500,6 +777,33 @@ export function AutomationRecipesPage({
     setSelected({ recipe, installation });
     setParameters(initialParameters(recipe, installation));
     setActionError('');
+  };
+  const loadPreview = async (installation: AutomationInstallation) => {
+    setPreviewState('loading');
+    setPreviewError('');
+    try {
+      const result = await fetchAutomationPreview(installation.id);
+      setPreviewData(result);
+      setPreviewState('ready');
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 403) {
+        setPreviewState('denied');
+        return;
+      }
+      setPreviewError(honestErrorDetail(error, 'No pudimos cargar la vista previa.'));
+      setPreviewState('error');
+    }
+  };
+  const openPreview = (installation: AutomationInstallation) => {
+    setPreviewInstallation(installation);
+    setPreviewData(null);
+    void loadPreview(installation);
+  };
+  const closePreview = () => {
+    setPreviewInstallation(null);
+    setPreviewData(null);
+    setPreviewState('idle');
+    setPreviewError('');
   };
   const submitConfiguration = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -677,12 +981,25 @@ export function AutomationRecipesPage({
     {isRetryableOperation(operation) ? <Button variant="secondary" disabled={retryingOperationId !== null} onClick={() => void retryOperation(operation)}>{retryingOperationId === operation.id ? 'Reintentando…' : 'Reintentar'}</Button> : null}
     {retryOperationErrors[operation.id] ? <p role="alert" className="automation-recipes__template-action-error">{retryOperationErrors[operation.id]}</p> : null}
   </div>;
+  const renderOperationEventCell = (operation: NotificationOperation) => {
+    const summary = eventDeliverySummary(operation, operationGroups);
+    if (!summary) return null;
+    return <div className="automation-recipes__operation-group">
+      <span className="automation-recipes__template-mono">Evento #{summary.eventId}</span>
+      <Badge tone={summary.tone}>{summary.label}</Badge>
+      {summary.failures ? <span className="automation-recipes__operation-provider-error">{summary.failures}</span> : null}
+    </div>;
+  };
   const operationColumns: Column<NotificationOperation>[] = [
     { key: 'created_at', header: 'Fecha', render: (operation) => operation.created_at ? <time dateTime={operation.created_at}>{formatOperationTimestamp(operation.created_at)}</time> : <span className="automation-recipes__template-muted">—</span> },
     { key: 'recipient', header: 'Destinatario', render: (operation) => <span className="automation-recipes__operation-recipient">{operation.recipient}</span> },
     { key: 'channel', header: 'Canal', render: (operation) => operationChannelLabel(operation.channel) },
     { key: 'origin', header: 'Origen', render: (operation) => operationOriginLabel(operation) },
-    { key: 'status', header: 'Estado', render: (operation) => <Badge tone={operationStatusTone(operation.status)}>{operationStatusLabel(operation.status)}</Badge> },
+    { key: 'group', header: 'Evento y entrega', render: renderOperationEventCell },
+    { key: 'status', header: 'Estado', render: (operation) => <div className="automation-recipes__template-status">
+      <Badge tone={operationStatusTone(operation.status)}>{operationStatusLabel(operation.status)}</Badge>
+      {operation.error ? <span className="automation-recipes__operation-error">{operation.error}</span> : null}
+    </div> },
     { key: 'provider', header: 'Estado de proveedor', render: (operation) => <ProviderStatusCell operation={operation} /> },
     { key: 'attempts', header: 'Intentos', render: (operation) => <span className="automation-recipes__template-mono">{operation.attempts}/{operation.max_attempts}</span> },
   ];
@@ -695,6 +1012,8 @@ export function AutomationRecipesPage({
       <div><dt>Fecha</dt><dd>{operation.created_at ? <time dateTime={operation.created_at}>{formatOperationTimestamp(operation.created_at)}</time> : '—'}</dd></div>
       <div><dt>Canal</dt><dd>{operationChannelLabel(operation.channel)}</dd></div>
       <div><dt>Origen</dt><dd>{operationOriginLabel(operation)}</dd></div>
+      {eventDeliverySummary(operation, operationGroups) ? <div><dt>Evento y entrega</dt><dd>{renderOperationEventCell(operation)}</dd></div> : null}
+      {operation.error ? <div><dt>Error</dt><dd>{operation.error}</dd></div> : null}
       <div><dt>Estado de proveedor</dt><dd><ProviderStatusCell operation={operation} /></dd></div>
       <div><dt>Intentos</dt><dd>{operation.attempts}/{operation.max_attempts}</dd></div>
     </dl>
@@ -774,9 +1093,10 @@ export function AutomationRecipesPage({
             const blockedReason = !installation.enabled ? activationBlockedReasonFor(installation, recipe, globalCategories) : null;
             const activationBlocked = blockedReason !== null;
             return <article className="automation-recipes__row automation-recipes__installed-row" key={installation.id}>
-              <div className="automation-recipes__recipe-copy"><h3>{recipe?.name ?? installation.recipe_id}</h3><p>{parameterSummary(installation.parameters, recipe) || 'Sin parámetros configurados'}</p><RecipientTarget installation={installation} recipe={recipe} globalCategories={globalCategories} globalCategoriesReady={globalCategoriesReady} /></div>
+              <div className="automation-recipes__recipe-copy"><h3>{recipe?.name ?? installation.recipe_id}</h3>{parameterSummary(installation.parameters, recipe) ? <p>{parameterSummary(installation.parameters, recipe)}</p> : null}<RecipientTarget installation={installation} recipe={recipe} globalCategories={globalCategories} globalCategoriesReady={globalCategoriesReady} /></div>
               <Badge tone={installation.enabled ? 'success' : 'neutral'}>{installation.enabled ? 'Activa' : 'Inactiva'}</Badge>
               <Button variant="secondary" disabled={pending !== null || activationBlocked} title={blockedReason ?? undefined} onClick={() => installation.enabled ? void openImpactDialog(installation, 'disable') : void run(installation.id, () => enableAutomationInstallation(installation.id), 'Automatización activada.')}>{pending === installation.id ? 'Guardando…' : installation.enabled ? 'Desactivar' : 'Activar'}</Button>
+              <Button variant="secondary" disabled={pending !== null} onClick={() => openPreview(installation)}><Icon icon={Eye} size="sm" />Vista previa</Button>
               {recipe ? <Button variant="secondary" disabled={pending !== null} onClick={() => openConfiguration(recipe, installation)}>Editar</Button> : null}
               <Button variant="secondary" disabled={pending !== null} onClick={() => void openImpactDialog(installation, 'remove')}>Quitar</Button>
               {blockedReason ? <p className="automation-recipes__activation-reason" role="status">{blockedReason}</p> : null}
@@ -873,16 +1193,123 @@ export function AutomationRecipesPage({
       {selected ? <form className="automation-recipes__form" onSubmit={submitConfiguration}>
         {actionError ? <StateMessage tone="danger" role="alert" title="No se guardaron los cambios" detail={actionError} /> : null}
         {(() => {
-          const globalEligible = supportsGlobalRecipients(selected.recipe);
-          const globalChoices = globalCategoryChoices(selected.recipe);
-          const sourceSelection = recipientSourceSelection(selected.recipe, parameters);
-          const selectedChannel = String(parameters.channel ?? '');
-          const selectedGlobal = sourceSelection.category
-            ? matchingGlobalRecipients(globalCategories, sourceSelection.category, selectedChannel)
-            : { label: globalChoices[0]?.label ?? '', recipients: [] as NotificationRecipientCategory['recipients'] };
-          return selected.recipe.parameters.map((parameter) => {
-          if (parameter.key === 'channel') return <Fragment key={parameter.key}>
-            <Select label={parameter.label} required={parameter.required} value={String(parameters[parameter.key] ?? '')} disabled={pending !== null} onChange={(event) => setParameters((current) => ({ ...current, [parameter.key]: event.target.value }))} options={selected.recipe.channel_allowed.map((value) => ({ value, label: channelLabel[value] ?? value }))} />
+          const recipe = selected.recipe;
+          const adminRecipe = isAdminRecipe(recipe);
+          const availableChannels = availableRecipeChannels(recipe);
+          const selectedChannels = adminRecipe ? selectedDialogChannels(recipe, parameters) : [];
+          const modality: AutomationSendModality = adminRecipe
+            ? (parameters.send_modality === 'fallback' && selectedChannels.length === 2
+              ? 'fallback'
+              : parameters.send_modality === 'simultaneous' && selectedChannels.length > 1
+                ? 'simultaneous'
+                : selectedChannels.length > 1 ? 'simultaneous' : 'single')
+            : 'single';
+          const requestedPrimary = parameters.primary_channel;
+          const primaryChannel: AutomationChannel = isChannel(requestedPrimary) && selectedChannels.includes(requestedPrimary)
+            ? requestedPrimary
+            : selectedChannels[0] ?? 'whatsapp';
+          const secondaryChannel = selectedChannels.find((channel) => channel !== primaryChannel);
+          const globalEligible = supportsGlobalRecipients(recipe);
+          const globalChoices = globalCategoryChoices(recipe);
+          const sourceSelection = recipientSourceSelection(recipe, parameters);
+          const inheritedChannels = selectedChannels.length > 0 ? selectedChannels : availableChannels.slice(0, 1);
+          const alternates: RecipientAlternate[] = Array.isArray(parameters.recipient_alternates)
+            ? parameters.recipient_alternates.flatMap((entry) => {
+              if (typeof entry !== 'object' || entry === null) return [];
+              const record = entry as Record<string, unknown>;
+              return [{ primary: String(record.primary ?? ''), alternate: String(record.alternate ?? '') }];
+            })
+            : [];
+          const extraParameters = recipe.parameters.filter((parameter) => parameter.key !== 'channel'
+            && !recipientTypes.has(parameter.type)
+            && parameter.type !== 'recipient_source'
+            && parameter.type !== 'recipient_category'
+            && parameter.type !== 'email_backup'
+            && parameter.key !== 'email_backup');
+          const toggleChannel = (channel: AutomationChannel, checked: boolean) => {
+            setParameters((current) => {
+              const currentChannels = selectedDialogChannels(recipe, current);
+              const next = channelOrder.filter((candidate) => (candidate === channel ? checked : currentChannels.includes(candidate)));
+              if (next.length === 0) return current;
+              let nextModality: AutomationSendModality = current.send_modality === 'fallback' || current.send_modality === 'simultaneous'
+                ? current.send_modality
+                : 'single';
+              if (next.length === 1) nextModality = 'single';
+              else if (nextModality === 'single') nextModality = 'simultaneous';
+              const nextPrimary = isChannel(current.primary_channel) && next.includes(current.primary_channel)
+                ? current.primary_channel
+                : next[0];
+              return { ...current, channels: next, send_modality: nextModality, primary_channel: nextPrimary };
+            });
+          };
+          return <>
+            {adminRecipe ? <>
+              <fieldset className="automation-recipes__channel-options">
+                <legend className="automation-recipes__recipients-legend">Canales habilitados</legend>
+                <p className="automation-recipes__recipients-help">Habilita uno o ambos canales. Cada canal usa su propia lista de destinatarios.</p>
+                <div className="automation-recipes__channel-grid">
+                  {availableChannels.map((channel) => {
+                    const checked = selectedChannels.includes(channel);
+                    const isLastSelected = checked && selectedChannels.length === 1;
+                    return <label className="automation-recipes__channel-option" key={channel}>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={pending !== null || isLastSelected}
+                        onChange={(event) => toggleChannel(channel, event.target.checked)}
+                      />
+                      <Icon icon={channelIcon[channel] ?? MessageCircle} size="sm" />
+                      <span>{channel === 'whatsapp' ? 'WhatsApp' : 'Correo electrónico'}</span>
+                    </label>;
+                  })}
+                </div>
+                <p className="automation-recipes__recipients-help">Debe quedar al menos un canal habilitado.</p>
+                {availableChannels.length === 1 ? <p className="automation-recipes__recipients-help">Solo está disponible {channelLabel[availableChannels[0]]} para esta automatización según sus requisitos.</p> : null}
+              </fieldset>
+              {selectedChannels.length === 2 ? <Select
+                label="Modalidad de envío"
+                value={modality}
+                disabled={pending !== null}
+                options={[
+                  { value: 'simultaneous', label: 'Enviar por todos los canales habilitados' },
+                  { value: 'fallback', label: 'Utilizar canal secundario como respaldo' },
+                ]}
+                onChange={(event) => {
+                  const nextModality: AutomationSendModality = event.target.value === 'fallback' ? 'fallback' : 'simultaneous';
+                  setParameters((current) => ({
+                    ...current,
+                    send_modality: nextModality,
+                    primary_channel: nextModality === 'fallback'
+                      ? (isChannel(current.primary_channel) && selectedChannels.includes(current.primary_channel) ? current.primary_channel : selectedChannels[0])
+                      : current.primary_channel,
+                  }));
+                }}
+              /> : <p className="automation-recipes__recipients-help">Modalidad: canal único ({channelLabel[selectedChannels[0] ?? ''] ?? '—'}).</p>}
+              {modality === 'fallback' && secondaryChannel ? <>
+                <Select
+                  label="Canal principal"
+                  value={primaryChannel}
+                  disabled={pending !== null}
+                  options={selectedChannels.map((channel) => ({ value: channel, label: channelLabel[channel] }))}
+                  onChange={(event) => setParameters((current) => ({ ...current, primary_channel: event.target.value as AutomationChannel }))}
+                />
+                <p className="automation-recipes__recipients-help">El canal {channelLabel[secondaryChannel]} se usará como respaldo si {channelLabel[primaryChannel]} agota sus reintentos o falla de forma permanente.</p>
+              </> : null}
+            </> : <>
+              <Select label="Canal" required value={String(parameters.channel ?? '')} disabled={pending !== null} onChange={(event) => setParameters((current) => ({ ...current, channel: event.target.value }))} options={availableChannels.map((value) => ({ value, label: channelLabel[value] ?? value }))} />
+              {supportsEmailBackup(recipe) ? <div className="automation-recipes__backup-option">
+                <label className="automation-recipes__channel-option">
+                  <input type="checkbox" checked={parameters.email_backup === true} disabled={pending !== null} onChange={(event) => setParameters((current) => ({ ...current, email_backup: event.target.checked }))} />
+                  <Icon icon={Mail} size="sm" />
+                  <span>Correo electrónico como respaldo</span>
+                </label>
+                <p className="automation-recipes__recipients-help">Se envía al correo registrado del cliente solo si falla WhatsApp. Nunca se envía en paralelo ni a destinatarios internos.</p>
+              </div> : null}
+            </>}
+            {extraParameters.map((parameter) => {
+              if (parameter.type === 'weekday') return <Select key={parameter.key} label={parameter.label} required={parameter.required} value={String(parameters[parameter.key] ?? '')} disabled={pending !== null} onChange={(event) => setParameters((current) => ({ ...current, [parameter.key]: Number(event.target.value) }))} options={weekdayOptions} />;
+              return <Input key={parameter.key} label={parameter.label} type={parameter.type === 'time' ? 'time' : parameter.type === 'number' ? 'number' : 'text'} required={parameter.required} value={String(parameters[parameter.key] ?? '')} disabled={pending !== null} onChange={(event) => setParameters((current) => ({ ...current, [parameter.key]: parameter.type === 'number' ? Number(event.target.value) : event.target.value }))} />;
+            })}
             {globalEligible ? <>
               <Select
                 label="Origen de destinatarios"
@@ -899,30 +1326,102 @@ export function AutomationRecipesPage({
                 }}
               />
               {sourceSelection.source === 'global' ? (globalCategoriesReady
-                ? selectedGlobal.recipients.length > 0
-                  ? <div className="automation-recipes__recipients">
-                    <p className="automation-recipes__recipients-help">Destinatarios actuales de {selectedGlobal.label} para {channelLabel[selectedChannel] ?? selectedChannel}:</p>
-                    <ul className="automation-recipes__va-a-list">{selectedGlobal.recipients.map((recipient) => <li className="automation-recipes__recipient-chip" key={`${recipient.channel}-${recipient.id}`}>{recipient.value}</li>)}</ul>
-                  </div>
-                  : <StateMessage tone="warning" role="status" title="Categoría global sin destinatarios" detail={`La categoría global heredada no tiene destinatarios para ${channelLabel[selectedChannel] ?? selectedChannel}. El envío quedará bloqueado hasta agregar destinatarios.`} />
+                ? <div className="automation-recipes__destinations">
+                  {inheritedChannels.map((channel) => {
+                    const matching = matchingGlobalRecipients(globalCategories, sourceSelection.category, channel);
+                    return <div className="automation-recipes__destination" key={channel}>
+                      <span className="automation-recipes__destination-channel"><Icon icon={channelIcon[channel] ?? MessageCircle} size="sm" />{channelLabel[channel]}</span>
+                      {matching.recipients.length > 0
+                        ? <ul className="automation-recipes__va-a-list">{matching.recipients.map((recipient) => <li className="automation-recipes__recipient-chip" key={`${recipient.channel}-${recipient.id}`}>{recipient.value}</li>)}</ul>
+                        : <StateMessage tone="warning" role="status" title="Categoría global sin destinatarios" detail={`La categoría global heredada no tiene destinatarios para ${channelLabel[channel]}. El envío quedará bloqueado hasta agregar destinatarios.`} />}
+                    </div>;
+                  })}
+                </div>
                 : <p className="automation-recipes__recipients-help">Cargando destinatarios globales…</p>) : null}
             </> : null}
-          </Fragment>;
-          if (parameter.type === 'recipient_source' || parameter.type === 'recipient_category') return null;
-          if (isAdminRecipe(selected.recipe) && recipientTypes.has(parameter.type)) {
-            if (globalEligible && sourceSelection.source === 'global') return null;
-            const parameterChannel = parameter.type === 'whatsapp_recipients' ? 'whatsapp' : 'email';
-            if (String(parameters.channel ?? '') !== parameterChannel) return null;
-            const raw = parameters[parameter.key];
-            const values = Array.isArray(raw) ? raw.map((entry) => String(entry)) : [];
-            return <RecipientsEditor key={parameter.key} parameter={parameter} channel={parameterChannel} values={values} disabled={pending !== null} onChange={(next) => setParameters((current) => ({ ...current, [parameter.key]: next }))} />;
-          }
-          if (parameter.type === 'weekday') return <Select key={parameter.key} label={parameter.label} required={parameter.required} value={String(parameters[parameter.key] ?? '')} disabled={pending !== null} onChange={(event) => setParameters((current) => ({ ...current, [parameter.key]: Number(event.target.value) }))} options={weekdayOptions} />;
-          return <Input key={parameter.key} label={parameter.label} type={parameter.type === 'time' ? 'time' : parameter.type === 'number' ? 'number' : 'text'} required={parameter.required} value={String(parameters[parameter.key] ?? '')} disabled={pending !== null} onChange={(event) => setParameters((current) => ({ ...current, [parameter.key]: parameter.type === 'number' ? Number(event.target.value) : event.target.value }))} />;
-          });
+            {adminRecipe && (!globalEligible || sourceSelection.source !== 'global') ? selectedChannels.map((channel) => {
+              const key = recipientParameterKeyForChannel(recipe, channel);
+              if (!key) return null;
+              const parameter = recipe.parameters.find((candidate) => candidate.key === key);
+              if (!parameter) return null;
+              const raw = parameters[key];
+              const values = Array.isArray(raw) ? raw.map((entry) => String(entry)) : [];
+              const help = modality === 'fallback'
+                ? channel === primaryChannel
+                  ? `Destinatarios principales de ${channelLabel[channel]}.`
+                  : `Lista de respaldo de ${channelLabel[channel]}: se usa cuando la persona no tiene un contacto alternativo configurado.`
+                : undefined;
+              return <RecipientsEditor key={key} parameter={parameter} channel={channel} values={values} disabled={pending !== null} help={help} onChange={(next) => setParameters((current) => ({ ...current, [key]: next }))} />;
+            }) : null}
+            {adminRecipe && modality === 'fallback' && secondaryChannel ? <AlternatesEditor
+              primaryChannel={primaryChannel}
+              secondaryChannel={secondaryChannel}
+              values={alternates}
+              disabled={pending !== null}
+              onChange={(next) => setParameters((current) => ({ ...current, recipient_alternates: next }))}
+            /> : null}
+          </>;
         })()}
         <div className="automation-recipes__dialog-actions"><Button type="submit" disabled={pending !== null}>{pending ? selected.installation ? 'Guardando…' : 'Configurando…' : selected.installation ? 'Guardar cambios' : 'Configurar'}</Button><Button type="button" variant="secondary" disabled={pending !== null} onClick={() => setSelected(null)}>Cancelar</Button></div>
       </form> : null}
+    </Dialog>
+    <Dialog open={previewInstallation !== null} onClose={closePreview} title={previewInstallation ? `Vista previa de ${recipeName(previewInstallation)}` : 'Vista previa'} description="Envíos que se realizarían con la configuración actual. Es una consulta de solo lectura." icon={Eye} variant="sheet">
+      {previewInstallation ? <div className="automation-recipes__form">
+        {previewState === 'loading' ? <StateMessage tone="info" role="status" title="Cargando la vista previa…" spinner /> : null}
+        {previewState === 'denied' ? <StateMessage tone="warning" role="alert" title="No tienes permiso para ver la vista previa" detail="Esta sección es solo para administradores." /> : null}
+        {previewState === 'error' ? <div className="automation-recipes__load-error">
+          <StateMessage tone="danger" role="alert" title="No pudimos cargar la vista previa" detail={previewError} />
+          <Button variant="secondary" onClick={() => void loadPreview(previewInstallation)}>Reintentar</Button>
+        </div> : null}
+        {previewState === 'ready' && previewData ? <>
+          <p className="automation-recipes__confirm-copy">Se realizarían {countLabel(previewData.summary.enqueue, 'envío', 'envíos')} y se omitirían {countLabel(previewData.summary.skip, 'envío', 'envíos')}. Generada {formatOperationTimestamp(previewData.generated_at)}.</p>
+          <section className="automation-recipes__preview-section" aria-label="Destinos por canal">
+            <h3 className="automation-recipes__preview-title">Destinos por canal</h3>
+            {(previewData.destinations ?? []).length === 0
+              ? <StateMessage tone="info" role="status" title="Esta instalación no tiene canales configurados." />
+              : <ul className="automation-recipes__preview-destinations">
+                {(previewData.destinations ?? []).map((destination) => <li className="automation-recipes__preview-destination" key={`${destination.channel}-${destination.role}`}>
+                  <div className="automation-recipes__destination-channel">
+                    <Icon icon={channelIcon[destination.channel] ?? MessageCircle} size="sm" />
+                    <span>{channelLabel[destination.channel] ?? destination.channel}</span>
+                    <Badge tone="neutral">{previewRoleLabels[destination.role]}</Badge>
+                  </div>
+                  {destination.empty_reason
+                    ? <StateMessage tone="warning" role="status" title={`Sin destinatarios para ${channelLabel[destination.channel] ?? destination.channel}`} detail={previewDestinationWarning(destination)} />
+                    : destination.dynamic
+                      ? <p className="automation-recipes__recipients-help">{previewDestinationCopy(destination)}</p>
+                      : destination.recipients.length > 0
+                        ? <ul className="automation-recipes__va-a-list">{destination.recipients.map((recipient) => <li className="automation-recipes__recipient-chip" key={`${destination.channel}-${recipient}`}>{recipient}</li>)}</ul>
+                        : <StateMessage tone="info" role="status" title="Sin destinatarios" />}
+                  {destination.role === 'secondary' ? <p className="automation-recipes__recipients-help">Se usará solo si falla el canal principal.</p> : null}
+                </li>)}
+              </ul>}
+          </section>
+          <section className="automation-recipes__preview-section" aria-label="Envíos previstos">
+            <h3 className="automation-recipes__preview-title">Envíos previstos</h3>
+            {previewData.items.length === 0
+              ? <StateMessage tone="info" role="status" title="No hay envíos pendientes para este momento" detail={previewData.trigger_kind === 'event' ? 'Esta automatización responde a eventos; la vista previa muestra lo que se enviaría si se configurara ahora.' : 'No hay ocurrencias pendientes con la configuración actual.'} />
+              : <ul className="automation-recipes__preview-items">
+                {previewData.items.map((item, index) => {
+                  const recipe = recipeList.find((candidate) => candidate.recipe_id === previewInstallation.recipe_id);
+                  const itemChannel = item.channel ?? installationChannels(previewInstallation, recipe)[0] ?? '';
+                  return <li className="automation-recipes__preview-item" key={`${item.dedupe_key}-${itemChannel}-${item.recipient ?? 'none'}-${index}`}>
+                    <div className="automation-recipes__preview-item-head">
+                      <Badge tone={item.outcome === 'enqueue' ? 'neutral' : 'warning'}>{previewOutcomeLabel(item.outcome)}</Badge>
+                      <span className="automation-recipes__operation-recipient">{item.recipient ?? 'Sin destinatario'}</span>
+                    </div>
+                    <dl className="automation-recipes__template-facts">
+                      <div><dt>Canal</dt><dd>{operationChannelLabel(itemChannel)}</dd></div>
+                      <div><dt>Motivo</dt><dd>{previewReasonLabel(item.reason)}</dd></div>
+                      {item.due_at ? <div><dt>Programado</dt><dd>{formatOperationTimestamp(item.due_at)}</dd></div> : null}
+                    </dl>
+                  </li>;
+                })}
+              </ul>}
+          </section>
+        </> : null}
+        <div className="automation-recipes__dialog-actions"><Button type="button" variant="secondary" onClick={closePreview}>Cerrar</Button></div>
+      </div> : null}
     </Dialog>
     <Dialog open={confirmDisable !== null} onClose={() => { setConfirmDisable(null); setImpact(null); }} title={confirmDisable ? `Desactivar ${recipeName(confirmDisable)}` : 'Desactivar automatización'} description="Se detendrán nuevas programaciones y se cancelarán las operaciones que aún no comienzan a enviarse." icon={Info} variant="sheet">
       {confirmDisable ? <div className="automation-recipes__form">

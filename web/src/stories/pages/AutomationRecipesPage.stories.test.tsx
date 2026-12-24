@@ -17,8 +17,13 @@ describe('AutomationRecipesPage Storybook state matrix', () => {
     expect(stories.AuthorizedRecipientsError).toBeDefined();
     expect(stories.AuthorizedRecipientsDenied).toBeDefined();
     expect(stories.TestSendEmpty).toBeDefined();
+    expect(stories.OperationsPartial).toBeDefined();
+    expect(stories.MultichannelConfiguration).toBeDefined();
+    expect(stories.Preview).toBeDefined();
     expect(stories.AuthorizedRecipients.play).toBeDefined();
     expect(stories.TestSendEmpty.play).toBeDefined();
+    expect(stories.MultichannelConfiguration.play).toBeDefined();
+    expect(stories.Preview.play).toBeDefined();
   });
 
   it('passes explicit mocks for every page data source so stories never fetch unmocked', () => {

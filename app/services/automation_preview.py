@@ -35,9 +35,14 @@ from sqlalchemy.orm import Session
 from app.models import AutomationInstallation, AutomationRule, DomainEvent
 from app.services.automation import cooldown_blocks, resolve_recipients
 from app.services.recipes import (
+    EMAIL_BACKUP_KEY,
+    PRIMARY_CHANNEL_KEY,
     RECIPIENT_SOURCE_GLOBAL,
+    SEND_MODALITY_FALLBACK,
     active_channels,
+    configured_channels,
     get_recipe,
+    parameters_send_modality,
     recipient_source_and_category,
     uses_multichannel_configuration,
 )
@@ -84,6 +89,75 @@ def _outcome(
     return "enqueue", None
 
 
+def _preview_destinations(
+    session: Session,
+    *,
+    recipe,
+    parameters: dict,
+    configured: list[str],
+    source: str,
+    modality: str,
+    primary: str | None,
+) -> list[dict]:
+    """Resolved destination per configured channel, including fallback channels.
+
+    Read-only: never records a missing-recipient incident (record_missing=False),
+    and never infers a secondary contact from another channel (S21).
+    """
+    destinations: list[dict] = []
+    is_customer = recipe is not None and recipe.recipient_target == "customer"
+    for channel in configured:
+        role = "channel"
+        if modality == SEND_MODALITY_FALLBACK:
+            role = "primary" if channel == primary else "secondary"
+        if is_customer:
+            destinations.append(
+                {
+                    "channel": channel,
+                    "role": role,
+                    "recipients": [],
+                    "dynamic": True,
+                    "empty_reason": None,
+                }
+            )
+            continue
+        recipients = resolve_recipients(
+            session,
+            recipient_target=recipe.recipient_target if recipe is not None else "admin",
+            channel=channel,
+            payload=None,
+            parameters=parameters,
+            record_missing=False,
+        )
+        if recipients:
+            empty_reason = None
+        elif source == RECIPIENT_SOURCE_GLOBAL:
+            empty_reason = "inherited_category_empty"
+        else:
+            empty_reason = "missing_recipient"
+        destinations.append(
+            {
+                "channel": channel,
+                "role": role,
+                "recipients": recipients,
+                "dynamic": False,
+                "empty_reason": empty_reason,
+            }
+        )
+    if is_customer and parameters.get(EMAIL_BACKUP_KEY) is True:
+        if not any(entry["channel"] == "email" for entry in destinations):
+            destinations.append(
+                {
+                    "channel": "email",
+                    "role": "backup",
+                    "recipients": [],
+                    "dynamic": True,
+                    "empty_reason": None,
+                }
+            )
+    return destinations
+
+
 def preview_pending(
     session: Session,
     installation: AutomationInstallation,
@@ -106,6 +180,30 @@ def preview_pending(
         category if recipe is not None and recipe.recipient_target == "admin" and source == RECIPIENT_SOURCE_GLOBAL else None
     )
     missing_reason = "inherited_category_empty" if inherited_category else "missing_recipient"
+    modality = parameters_send_modality(parameters)
+    configured = configured_channels(parameters)
+    if not configured and rule is not None and rule.channel:
+        configured = [rule.channel]
+    primary_channel = None
+    if modality == SEND_MODALITY_FALLBACK:
+        raw_primary = parameters.get(PRIMARY_CHANNEL_KEY)
+        if isinstance(raw_primary, str) and raw_primary in configured:
+            primary_channel = raw_primary
+        elif configured:
+            primary_channel = configured[0]
+    destinations = (
+        _preview_destinations(
+            session,
+            recipe=recipe,
+            parameters=parameters,
+            configured=configured,
+            source=source,
+            modality=modality,
+            primary=primary_channel,
+        )
+        if recipe is not None
+        else []
+    )
     if recipe is not None:
         channels = active_channels(
             installation.parameters or {},
@@ -161,6 +259,9 @@ def preview_pending(
         "recipe_id": installation.recipe_id,
         "trigger_kind": recipe.trigger_kind if recipe is not None else None,
         "enabled": installation.enabled,
+        "send_modality": modality,
+        "primary_channel": primary_channel,
+        "destinations": destinations,
         "generated_at": moment.isoformat(),
         "eligibility_floor": floor.isoformat(),
         "items": items,
