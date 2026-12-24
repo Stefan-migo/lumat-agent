@@ -54,7 +54,7 @@ from app.services.settings import get_burst_idle_seconds, get_emergency_keywords
 from app.services.customers import get_or_create_customer, normalize_phone_e164
 from app.services.events import publish_event
 from app.services.notify import acknowledge_emergency_if_ack, send_pending_emergency_reminders
-from app.services.notifications import emit_operational_alert
+from app.services.notifications import activate_fallback_for_operation, emit_operational_alert
 from app.services.audit import record_audit
 from app.services.send import deliver_outbound
 
@@ -521,13 +521,17 @@ def _apply_operation_delivery_status(
                 "error_code": audit_code,
             },
         )
-        if effective_state == "failed" and operation.source_entity != "operational_alert":
-            emit_operational_alert(
-                session,
-                "provider_rejection",
-                f"Meta rechazó la entrega de la operación {attempt.operation_id} "
-                f"(wamid {wamid}): {operation.provider_error or 'sin detalle'}",
+        if effective_state == "failed":
+            activate_fallback_for_operation(
+                session, operation, reason="provider_failed"
             )
+            if operation.source_entity != "operational_alert":
+                emit_operational_alert(
+                    session,
+                    "provider_rejection",
+                    f"Meta rechazó la entrega de la operación {attempt.operation_id} "
+                    f"(wamid {wamid}): {operation.provider_error or 'sin detalle'}",
+                )
 
 
 def apply_delivery_statuses(statuses: list[dict]) -> None:

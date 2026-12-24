@@ -11,7 +11,7 @@ from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.db import session_scope
-from app.models import Appointment, AutomationExecution, AutomationInstallation, AutomationRule, Case, Customer, DomainEvent, NotificationAttempt, NotificationOperation, NotificationPreference, NotificationTemplateVersion, PanelNotification, PushSubscription, User, UserRole
+from app.models import Appointment, AuditLog, AutomationExecution, AutomationInstallation, AutomationRule, Case, Customer, DomainEvent, NotificationAttempt, NotificationOperation, NotificationPreference, NotificationTemplateVersion, PanelNotification, PushSubscription, User, UserRole
 from app.services.audit import record_audit
 from app.services.notification_recipients import CATEGORY_OPERATIONAL, resolve_recipients
 from app.services.send import send_text
@@ -40,6 +40,40 @@ class MissingReminderEmail(Exception):
     pass
 
 
+class CustomerEmailBackupBlocked(Exception):
+    """The customer's recorded communication preference blocks the email backup."""
+
+
+def _validated_customer_email(customer: Customer) -> tuple[str | None, str | None]:
+    """Return (normalized_email, None) or (None, failure_reason) for a backup send."""
+    from app.services.recipient_contacts import normalize_email
+
+    if not customer.consent_status:
+        return None, "customer_preference_blocked"
+    raw_email = customer.email
+    if not isinstance(raw_email, str) or not raw_email.strip():
+        return None, "missing_customer_email"
+    try:
+        return normalize_email(raw_email), None
+    except ValueError:
+        return None, "invalid_customer_email"
+
+
+def _require_customer_email_for_backup(customer: Customer) -> str:
+    """Validate consent and the customer's registered email before every send."""
+    email, reason = _validated_customer_email(customer)
+    if reason == "customer_preference_blocked":
+        raise CustomerEmailBackupBlocked(
+            "customer communication preference blocks email backup"
+        )
+    if reason == "missing_customer_email":
+        raise MissingReminderEmail("customer has no email for appointment reminder fallback")
+    if reason == "invalid_customer_email":
+        raise MissingReminderEmail("customer email is invalid for appointment reminder fallback")
+    assert email is not None
+    return email
+
+
 def _send_appointment_reminder(session: Session, operation: NotificationOperation) -> str:
     from app.services import notify
     from app.services.settings import get_setting
@@ -59,20 +93,9 @@ def _send_appointment_reminder(session: Session, operation: NotificationOperatio
         raise TemplatePolicyError("appointment reminder WhatsApp template is not published")
     validate_channel_policy(channel="whatsapp", approved=template.approved, business_initiated=True)
     params = [appointment.local_start.strftime("%d/%m/%Y"), appointment.local_start.strftime("%H:%M")]
-    try:
-        return notify.send_template(operation.recipient, params, template_name=template_name)
-    except Exception as whatsapp_error:
-        if not customer.email:
-            raise MissingReminderEmail("customer has no email for appointment reminder fallback") from whatsapp_error
-        try:
-            notify.send_email(session, customer.email, "Recordatorio de visita Lumat",
-                              f"Te recordamos tu visita el {params[0]} a las {params[1]}.")
-        except Exception:
-            raise
-        record_audit(session, actor="system", action="notification.reminder_email_fallback",
-                     entity="notification_operation", entity_id=str(operation.id),
-                     after={"recipient": customer.email})
-        return f"email:{customer.email}"
+    # S20/S22: delivery failures flow through the shared retry/fallback policy
+    # instead of sending the customer email inline on any WhatsApp exception.
+    return notify.send_template(operation.recipient, params, template_name=template_name)
 
 
 def _send_appointment_followup(
@@ -249,6 +272,31 @@ def _send_customer_maintenance(session: Session, operation: NotificationOperatio
     )
     params = [notify.customer_display_name(customer)]
     return notify.send_template(operation.recipient, params, template_name=template_name)
+
+
+def _send_appointment_reminder_email(
+    session: Session, operation: NotificationOperation
+) -> str | None:
+    """Deliver a reminder email backup after re-validating consent and address."""
+    from app.services import notify
+
+    appointment = _resolve_appointment(session, operation)
+    customer = _resolve_customer(session, operation, appointment)
+    if appointment.status.value != "booked":
+        raise RuntimeError("appointment reminder no longer references a booked visit")
+    email = _require_customer_email_for_backup(customer)
+    operation.recipient = email
+    params = [
+        appointment.local_start.strftime("%d/%m/%Y"),
+        appointment.local_start.strftime("%H:%M"),
+    ]
+    notify.send_email(
+        session,
+        email,
+        "Recordatorio de visita Lumat",
+        f"Te recordamos tu visita el {params[0]} a las {params[1]}.",
+    )
+    return None
 
 
 def _resolve_case_customer(
@@ -519,6 +567,267 @@ def create_due_reminder(
     )
 
 
+FALLBACK_REASON_EXHAUSTED = "exhausted"
+FALLBACK_REASON_PERMANENT_REJECTION = "permanent_rejection"
+FALLBACK_REASON_PROVIDER_FAILED = "provider_failed"
+
+
+def _customer_email_backup_state(recipe, parameters: dict | None) -> str:
+    """Return 'enabled', 'disabled' or 'not_configured' for a customer recipe."""
+    from app.services.recipes import CUSTOMER_EMAIL_BACKUP_RECIPES, EMAIL_BACKUP_KEY
+
+    values = parameters or {}
+    if (
+        recipe is None
+        or recipe.recipient_target != "customer"
+        or recipe.recipe_id not in CUSTOMER_EMAIL_BACKUP_RECIPES
+    ):
+        return "not_configured"
+    if EMAIL_BACKUP_KEY in values:
+        return "enabled" if values.get(EMAIL_BACKUP_KEY) else "disabled"
+    # Pre-T7 reminder installations had no email_backup key and kept the email
+    # backup. Preserve it, under the same retry/consent/audit policy (S20/S22).
+    return "enabled" if recipe.recipe_id == "appointment_reminder" else "not_configured"
+
+
+def _operation_automation_context(
+    session: Session, operation: NotificationOperation
+):
+    from app.services.recipes import get_recipe
+
+    row = session.execute(
+        select(AutomationRule, AutomationInstallation, AutomationExecution)
+        .join(
+            AutomationExecution,
+            AutomationExecution.rule_id == AutomationRule.id,
+        )
+        .join(
+            AutomationInstallation,
+            AutomationRule.installation_id == AutomationInstallation.id,
+        )
+        .where(AutomationExecution.operation_id == operation.id)
+        .order_by(AutomationExecution.id)
+        .limit(1)
+    ).first()
+    if row is None:
+        return None
+    rule, installation, execution = row
+    recipe = get_recipe(installation.recipe_id)
+    return rule, installation, execution, recipe
+
+
+def _fallback_plan(session: Session, operation: NotificationOperation, context):
+    from app.services.recipes import (
+        PRIMARY_CHANNEL_KEY,
+        SEND_MODALITY_FALLBACK,
+        configured_channels,
+        parameters_send_modality,
+    )
+
+    rule, installation, execution, recipe = context
+    parameters = installation.parameters or {}
+    if recipe is not None and recipe.recipient_target == "customer":
+        if operation.channel != "whatsapp":
+            return None
+        state = _customer_email_backup_state(recipe, parameters)
+        if state == "disabled":
+            return {"kind": "customer_disabled", "secondary": "email"}
+        if state != "enabled":
+            return None
+        return {"kind": "customer", "secondary": "email"}
+    if recipe is None or recipe.recipient_target != "admin":
+        return None
+    if parameters_send_modality(parameters) != SEND_MODALITY_FALLBACK:
+        return None
+    primary = parameters.get(PRIMARY_CHANNEL_KEY)
+    if not isinstance(primary, str) or operation.channel != primary:
+        return None
+    channels = configured_channels(parameters)
+    secondary = next(
+        (
+            channel
+            for channel in channels
+            if channel != primary and channel in {"whatsapp", "email"}
+        ),
+        None,
+    )
+    if secondary is None:
+        return None
+    return {"kind": "admin", "primary": primary, "secondary": secondary}
+
+
+def _admin_fallback_targets(
+    session: Session, operation: NotificationOperation, context, plan
+) -> tuple[list[str], str]:
+    from app.services.recipes import RECIPIENT_ALTERNATES_KEY
+
+    rule, installation, execution, recipe = context
+    parameters = installation.parameters or {}
+    alternates = parameters.get(RECIPIENT_ALTERNATES_KEY) or []
+    for entry in alternates:
+        if isinstance(entry, dict) and entry.get("primary") == operation.recipient:
+            alternate = entry.get("alternate")
+            if isinstance(alternate, str) and alternate:
+                return [alternate], "alternate"
+            return [], "invalid_alternate"
+    from app.services.automation import resolve_recipients
+
+    resolved = resolve_recipients(
+        session,
+        recipient_target=rule.recipient_target,
+        channel=plan["secondary"],
+        payload=_operation_payload(session, operation),
+        parameters=parameters,
+    )
+    targets: list[str] = []
+    seen: set[str] = set()
+    for target in resolved:
+        if isinstance(target, str) and target and target not in seen:
+            seen.add(target)
+            targets.append(target)
+    return targets, "backup_list"
+
+
+def _customer_fallback_targets(
+    session: Session, operation: NotificationOperation
+) -> tuple[list[str], str]:
+    try:
+        appointment = _resolve_appointment(session, operation)
+        customer = _resolve_customer(session, operation, appointment)
+    except RuntimeError:
+        return [], "missing_customer"
+    email, reason = _validated_customer_email(customer)
+    if reason is not None:
+        return [], reason
+    assert email is not None
+    return [email], "customer_email"
+
+
+def activate_fallback_for_operation(
+    session: Session,
+    operation: NotificationOperation,
+    *,
+    reason: str,
+    now: datetime | None = None,
+) -> dict | None:
+    """Create the deduped fallback operation(s) for one failed primary delivery."""
+    context = _operation_automation_context(session, operation)
+    if context is None:
+        return None
+    plan = _fallback_plan(session, operation, context)
+    if plan is None:
+        return None
+    rule, installation, execution, recipe = context
+    event_id = operation.event_id or execution.event_id
+    if plan["kind"] == "customer_disabled":
+        targets, source = [], "email_backup_disabled"
+    elif plan["kind"] == "customer":
+        targets, source = _customer_fallback_targets(session, operation)
+    else:
+        targets, source = _admin_fallback_targets(session, operation, context, plan)
+    if not targets:
+        detail = source
+        if plan["kind"] == "admin" and source == "backup_list":
+            detail = "missing_backup_recipients"
+        already_recorded = session.scalar(
+            select(AuditLog.id)
+            .where(
+                AuditLog.action == "notification.fallback_unavailable",
+                AuditLog.entity == "notification_operation",
+                AuditLog.entity_id == str(operation.id),
+            )
+            .limit(1)
+        )
+        if already_recorded is None:
+            record_audit(
+                session,
+                actor="system",
+                action="notification.fallback_unavailable",
+                entity="notification_operation",
+                entity_id=str(operation.id),
+                after={
+                    "reason": reason,
+                    "detail": detail,
+                    "channel": plan["secondary"],
+                    "recipient": operation.recipient,
+                },
+            )
+            if (
+                recipe is not None
+                and recipe.recipe_id == "appointment_reminder"
+                and detail in {"missing_customer_email", "invalid_customer_email"}
+            ):
+                record_audit(
+                    session,
+                    actor="system",
+                    action="notification.reminder_no_email",
+                    entity="notification_operation",
+                    entity_id=str(operation.id),
+                    after={"appointment_id": operation.source_id, "error": detail},
+                )
+        return {"status": "unavailable", "detail": detail}
+
+    created = 0
+    already_present = False
+    secondary = plan["secondary"]
+    for target in targets:
+        key = f"automation:{rule.id}:event:{event_id}:{secondary}:{target}"
+        existing_operation = session.scalar(
+            select(NotificationOperation).where(
+                NotificationOperation.idempotency_key == key
+            )
+        )
+        existing_execution = session.scalar(
+            select(AutomationExecution).where(AutomationExecution.execution_key == key)
+        )
+        if existing_operation is not None or existing_execution is not None:
+            already_present = True
+            continue
+        fallback = create_operation(
+            session,
+            recipient=target,
+            channel=secondary,
+            content=operation.content,
+            source_entity=operation.source_entity,
+            source_id=operation.source_id,
+            idempotency_key=key,
+            event_id=event_id,
+            next_attempt_at=now,
+        )
+        session.add(
+            AutomationExecution(
+                rule_id=rule.id,
+                event_id=event_id,
+                execution_key=key,
+                outcome="enqueued",
+                reason=f"fallback:{reason}",
+                operation_id=fallback.id,
+            )
+        )
+        record_audit(
+            session,
+            actor="system",
+            action="notification.fallback_activated",
+            entity="notification_operation",
+            entity_id=str(fallback.id),
+            after={
+                "primary_operation_id": operation.id,
+                "reason": reason,
+                "channel": secondary,
+                "recipient": target,
+                "source": source,
+                "primary_channel": operation.channel,
+                "primary_recipient": operation.recipient,
+                "rule_id": rule.id,
+                "event_id": event_id,
+            },
+        )
+        created += 1
+    if created or already_present:
+        return {"status": "activated", "created": created}
+    return {"status": "unavailable", "detail": "no_backup_recipients"}
+
+
 def _fallback_channel(session: Session, operation: NotificationOperation) -> str | None:
     """Return the first enabled fallback channel allowed by the operation's rule."""
     if operation.event_id is None:
@@ -647,6 +956,8 @@ def _permanent_rejection_class(exc: Exception) -> str | None:
     """Classify a permanent provider/SMTP/template rejection, else None."""
     from app.services.templates import TemplatePolicyError
 
+    if isinstance(exc, CustomerEmailBackupBlocked):
+        return "customer_preference_blocked"
     if isinstance(exc, TemplatePolicyError):
         return "template_policy_rejection"
     if isinstance(exc, smtplib.SMTPResponseException):
@@ -755,6 +1066,8 @@ def process_operation(
                     from app.services.templates import TemplatePolicyError
                     raise TemplatePolicyError(f"no renderer registered for template event {template_event}")
                 external_id = renderer(session, operation)
+            elif operation.channel == "email" and template_event == "appointment.reminder.24h":
+                external_id = _send_appointment_reminder_email(session, operation)
             elif operation.channel == "push":
                 external_id = (deliver or send_push)(operation.recipient, operation.content)
             elif deliver is not None:
@@ -807,13 +1120,6 @@ def process_operation(
                     "error": error,
                 },
             )
-            if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
-                emit_operational_alert(
-                    session,
-                    permanent_class,
-                    f"Rechazo permanente ({permanent_class}) en operación {operation.id}: {error}",
-                    now=now,
-                )
         outcome_unknown = (
             (isinstance(exc, httpx.TransportError) and not isinstance(exc, httpx.HTTPStatusError))
             or "outcome is unknown" in error.lower()
@@ -832,39 +1138,61 @@ def process_operation(
                     f"Resultado de entrega desconocido en operación {operation.id}: {operation.error}",
                     now=now,
                 )
-        elif installation is not None:
-            installation = session.scalar(select(AutomationInstallation).where(AutomationInstallation.id == installation.id).with_for_update().execution_options(populate_existing=True))
-            if installation.removed_at is not None or not installation.enabled:
+        else:
+            deactivated = False
+            if installation is not None:
+                installation = session.scalar(select(AutomationInstallation).where(AutomationInstallation.id == installation.id).with_for_update().execution_options(populate_existing=True))
+                deactivated = installation.removed_at is not None or not installation.enabled
+            terminal_reason = None
+            if deactivated:
                 operation.status = "cancelled"
                 operation.error = "Automation deactivated before retry scheduling"
+            elif permanent_class is not None:
+                operation.status = "permanently_failed"
+                terminal_reason = FALLBACK_REASON_PERMANENT_REJECTION
             elif operation.attempts >= operation.max_attempts:
                 operation.status = "permanently_failed"
                 record_audit(session, actor="system", action="notification.exhausted", entity="notification_operation", entity_id=str(operation.id), after={"attempts": operation.attempts, "error": error})
-                _notify_admins_of_permanent_failure(session, operation)
-                if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
-                    emit_operational_alert(
-                        session,
-                        "delivery_exhausted",
-                        f"La operación de notificación {operation.id} agotó sus reintentos: {error}",
-                        now=now,
-                    )
+                terminal_reason = FALLBACK_REASON_EXHAUSTED
             else:
                 operation.status = "retryable"
                 operation.next_attempt_at = now + timedelta(minutes=2 ** (operation.attempts - 1))
-        elif operation.attempts >= operation.max_attempts:
-            operation.status = "permanently_failed"
-            record_audit(session, actor="system", action="notification.exhausted", entity="notification_operation", entity_id=str(operation.id), after={"attempts": operation.attempts, "error": error})
-            _notify_admins_of_permanent_failure(session, operation)
-            if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
-                emit_operational_alert(
-                    session,
-                    "delivery_exhausted",
-                    f"La operación de notificación {operation.id} agotó sus reintentos: {error}",
-                    now=now,
-                )
-        else:
-            operation.status = "retryable"
-            operation.next_attempt_at = now + timedelta(minutes=2 ** (operation.attempts - 1))
+            if terminal_reason is not None:
+                activation = None
+                if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
+                    activation = activate_fallback_for_operation(
+                        session, operation, reason=terminal_reason, now=now
+                    )
+                if activation is not None and activation["status"] == "activated":
+                    pass
+                elif activation is not None:
+                    _notify_admins_of_permanent_failure(session, operation)
+                    if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
+                        emit_operational_alert(
+                            session,
+                            "fallback_unavailable",
+                            f"La operación de notificación {operation.id} falló sin un respaldo válido "
+                            f"({activation['detail']}): {error}",
+                            now=now,
+                        )
+                elif permanent_class is not None:
+                    _notify_admins_of_permanent_failure(session, operation)
+                    if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
+                        emit_operational_alert(
+                            session,
+                            permanent_class,
+                            f"Rechazo permanente ({permanent_class}) en operación {operation.id}: {error}",
+                            now=now,
+                        )
+                else:
+                    _notify_admins_of_permanent_failure(session, operation)
+                    if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
+                        emit_operational_alert(
+                            session,
+                            "delivery_exhausted",
+                            f"La operación de notificación {operation.id} agotó sus reintentos: {error}",
+                            now=now,
+                        )
         record_audit(session, actor="system", action="notification.attempt_failed", entity="notification_operation", entity_id=str(operation.id), after={"attempt": operation.attempts, "error": error, "status": operation.status})
         for panel_row in session.scalars(select(PanelNotification).where(PanelNotification.operation_id == operation.id)):
             panel_row.status = operation.status

@@ -343,16 +343,49 @@ def test_reminder_whatsapp_failure_falls_back_to_customer_email_not_owner(migrat
     )
     with SessionLocal() as session:
         customer, appointment, operation = _reminder_operation(session, customer_email="cust@example.com")
+        customer.consent_status = True
+        operation.max_attempts = 2
+        session.flush()
         assert notifications.process_operation(
             session, operation.id, now=operation.next_attempt_at
+        ) is False
+        session.flush()
+        assert session.get(NotificationOperation, operation.id).status == "retryable"
+        assert emails == []
+        assert session.scalars(
+            select(NotificationOperation).where(
+                NotificationOperation.source_entity == "appointment",
+                NotificationOperation.source_id == str(appointment.id),
+                NotificationOperation.channel == "email",
+            )
+        ).all() == []
+        retry_at = session.get(NotificationOperation, operation.id).next_attempt_at
+        assert notifications.process_operation(
+            session, operation.id, now=retry_at + timedelta(seconds=1)
+        ) is False
+        session.flush()
+        assert session.get(NotificationOperation, operation.id).status == "permanently_failed"
+        assert emails == []
+        fallback = session.scalar(
+            select(NotificationOperation).where(
+                NotificationOperation.source_entity == "appointment",
+                NotificationOperation.source_id == str(appointment.id),
+                NotificationOperation.channel == "email",
+            )
+        )
+        assert fallback is not None and fallback.status == "pending"
+        assert fallback.recipient == "cust@example.com"
+        assert notifications.process_operation(
+            session, fallback.id, now=fallback.next_attempt_at + timedelta(seconds=1)
         ) is True
         session.commit()
         assert emails and emails[0][0] == "cust@example.com"
         assert emails[0][0] != "owner@global.example"
         audit = session.scalar(
-            select(AuditLog).where(AuditLog.action == "notification.reminder_email_fallback")
+            select(AuditLog).where(AuditLog.action == "notification.fallback_activated")
         )
         assert audit is not None
+        assert audit.after["reason"] == "exhausted"
         assert audit.after["recipient"] == "cust@example.com"
 
 
@@ -369,6 +402,9 @@ def test_reminder_without_customer_email_never_redirects_to_owner(migrated_db, m
     with SessionLocal() as session:
         _admin(session)
         customer, appointment, operation = _reminder_operation(session, customer_email=None)
+        customer.consent_status = True
+        operation.max_attempts = 1
+        session.flush()
         assert notifications.process_operation(
             session, operation.id, now=operation.next_attempt_at
         ) is False
