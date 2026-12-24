@@ -25,6 +25,15 @@ SEND_MODALITY_KEY = "send_modality"
 CHANNELS_KEY = "channels"
 PRIMARY_CHANNEL_KEY = "primary_channel"
 MULTICHANNEL_KEYS = {SEND_MODALITY_KEY, CHANNELS_KEY, PRIMARY_CHANNEL_KEY}
+RECIPIENT_ALTERNATES_KEY = "recipient_alternates"
+EMAIL_BACKUP_KEY = "email_backup"
+CUSTOMER_EMAIL_BACKUP_RECIPES = frozenset(
+    {
+        "appointment_confirmation",
+        "appointment_cancellation",
+        "appointment_reminder",
+    }
+)
 SEND_MODALITY_SINGLE = "single"
 SEND_MODALITY_SIMULTANEOUS = "simultaneous"
 SEND_MODALITY_FALLBACK = "fallback"
@@ -236,6 +245,50 @@ def _normalize_email(value: object, *, key: str, index: int) -> str:
     return normalized
 
 
+def normalize_recipient_alternates(
+    values: object, *, primary_channel: str, secondary_channel: str
+) -> list[dict[str, str]]:
+    """Validate and normalize explicit per-person primary -> secondary pairs."""
+    if not isinstance(values, list):
+        raise ValueError(f"parameter {RECIPIENT_ALTERNATES_KEY} must be a list")
+    normalize_primary = _normalize_phone if primary_channel == "whatsapp" else _normalize_email
+    normalize_secondary = (
+        _normalize_phone if secondary_channel == "whatsapp" else _normalize_email
+    )
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(values):
+        if not isinstance(entry, dict) or set(entry) != {"primary", "alternate"}:
+            raise ValueError(
+                f"parameter {RECIPIENT_ALTERNATES_KEY}[{index}] must contain primary and alternate"
+            )
+        try:
+            primary = normalize_primary(
+                entry["primary"], key=RECIPIENT_ALTERNATES_KEY, index=index
+            )
+        except ValueError as error:
+            raise ValueError(
+                f"parameter {RECIPIENT_ALTERNATES_KEY}[{index}].primary is not a valid "
+                f"{primary_channel} contact"
+            ) from error
+        try:
+            alternate = normalize_secondary(
+                entry["alternate"], key=RECIPIENT_ALTERNATES_KEY, index=index
+            )
+        except ValueError as error:
+            raise ValueError(
+                f"parameter {RECIPIENT_ALTERNATES_KEY}[{index}].alternate is not a valid "
+                f"{secondary_channel} contact"
+            ) from error
+        if primary in seen:
+            raise ValueError(
+                f"parameter {RECIPIENT_ALTERNATES_KEY}[{index}] duplicates primary {primary}"
+            )
+        seen.add(primary)
+        result.append({"primary": primary, "alternate": alternate})
+    return result
+
+
 def normalize_recipient_list(channel: str | None, values: object) -> list[str]:
     """Validate, normalize and dedupe the recipient list for a channel."""
     key = recipient_parameter_key(channel)
@@ -283,12 +336,22 @@ class RecipeDefinition:
     conditions: dict = field(default_factory=dict)
     template_event: str | None = None
     delay_seconds: int = 0
+    email_backup_allowed: bool = False
 
     def validate_parameters(self, values: dict, *, require_recipients: bool = True) -> dict:
         if not isinstance(values, dict):
             raise ValueError("parameters must be an object")
         specs = {parameter.key: parameter for parameter in self.parameters}
         multichannel = any(key in values for key in MULTICHANNEL_KEYS)
+        backup_enabled = EMAIL_BACKUP_KEY in values
+        if backup_enabled:
+            if self.recipient_target != "customer" or not self.email_backup_allowed:
+                raise ValueError(
+                    "parameter email_backup is only allowed for customer confirmation, "
+                    "cancellation and reminder recipes"
+                )
+            if not isinstance(values.get(EMAIL_BACKUP_KEY), bool):
+                raise ValueError("parameter email_backup must be a boolean")
         if multichannel:
             if self.recipient_target != "admin" or not {"whatsapp", "email"}.issubset(
                 self.channel_allowed
@@ -297,9 +360,9 @@ class RecipeDefinition:
                     "multi-channel configuration is only allowed for admin-targeted "
                     "recipes supporting WhatsApp and email channels"
                 )
-            allowed_keys = specs.keys() | MULTICHANNEL_KEYS
+            allowed_keys = specs.keys() | MULTICHANNEL_KEYS | {RECIPIENT_ALTERNATES_KEY}
         else:
-            allowed_keys = specs.keys()
+            allowed_keys = specs.keys() | ({EMAIL_BACKUP_KEY} if backup_enabled else set())
         unknown = values.keys() - allowed_keys
         if unknown:
             raise ValueError(f"unknown parameter: {sorted(unknown)[0]}")
@@ -417,10 +480,23 @@ class RecipeDefinition:
                 raise ValueError(
                     "parameter primary_channel is only allowed when send_modality is 'fallback'"
                 )
+            if RECIPIENT_ALTERNATES_KEY in values and modality != SEND_MODALITY_FALLBACK:
+                raise ValueError(
+                    "parameter recipient_alternates is only allowed when send_modality is 'fallback'"
+                )
             result[SEND_MODALITY_KEY] = modality
             result[CHANNELS_KEY] = channels
             if primary is not None:
                 result[PRIMARY_CHANNEL_KEY] = primary
+            if RECIPIENT_ALTERNATES_KEY in values:
+                secondary = next(
+                    channel for channel in channels if channel != primary
+                )
+                result[RECIPIENT_ALTERNATES_KEY] = normalize_recipient_alternates(
+                    values[RECIPIENT_ALTERNATES_KEY],
+                    primary_channel=primary,
+                    secondary_channel=secondary,
+                )
             if source_present:
                 result[RECIPIENT_SOURCE_KEY] = values[RECIPIENT_SOURCE_KEY]
             if category_present:
@@ -502,6 +578,8 @@ class RecipeDefinition:
                         raise ValueError(f"parameter {key} is not allowed for channel {channel}")
                 if active_key is not None and active_key not in result and require_recipients:
                     raise ValueError(f"parameter {active_key} is required for channel {channel}")
+        if backup_enabled:
+            result[EMAIL_BACKUP_KEY] = values[EMAIL_BACKUP_KEY]
         return result
 
     @staticmethod
@@ -587,6 +665,7 @@ def _event_recipe(
     conditions: dict | None = None,
     template_event: str | None = None,
     global_recipient_categories: frozenset[str] = frozenset(),
+    email_backup_allowed: bool = False,
 ) -> RecipeDefinition:
     return RecipeDefinition(
         recipe_id=recipe_id,
@@ -607,6 +686,7 @@ def _event_recipe(
         content=content,
         conditions=conditions or {},
         template_event=template_event,
+        email_backup_allowed=email_backup_allowed,
     )
 
 
@@ -694,6 +774,7 @@ RECIPES: dict[str, RecipeDefinition] = {
             cooldown_scope="source_entity",
             conditions={"origin": "panel"},
             template_event="appointment.confirmation",
+            email_backup_allowed=True,
         ),
         _event_recipe(
             "appointment_cancellation", "Aviso de cancelación", "reservas",
@@ -704,6 +785,7 @@ RECIPES: dict[str, RecipeDefinition] = {
             cooldown_scope="source_entity",
             conditions={"origin": "panel"},
             template_event="appointment.cancellation",
+            email_backup_allowed=True,
         ),
         _event_recipe(
             "appointment_no_show", "Aviso de no presentación", "reservas",
@@ -729,6 +811,7 @@ RECIPES: dict[str, RecipeDefinition] = {
             recipient_target="customer",
             content="Appointment reminder",
             template_event="appointment.reminder.24h",
+            email_backup_allowed=True,
         ),
         RecipeDefinition(
             recipe_id="appointment_followup",

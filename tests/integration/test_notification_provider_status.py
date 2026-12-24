@@ -922,3 +922,378 @@ def test_replayed_failed_repairs_lagging_mirror_from_attempt_error(client, monke
         assert len(audits) == 1
         assert audits[0].after["status"] == "failed"
         assert audits[0].after["error_code"] == "131053"
+
+
+def _fallback_primary_for_provider_callback(wamid: str) -> tuple[int, int, int]:
+    from app.models import NotificationTemplateVersion
+    from app.services import notifications
+    from app.services.automation import evaluate_event
+    from app.services.automation_installations import install, set_enabled
+    from app.services.events import publish_event
+
+    with SessionLocal() as session:
+        session.add(
+            NotificationTemplateVersion(
+                event="case.new_request",
+                channel="whatsapp",
+                locale="es",
+                version=1,
+                content="Template",
+                required_variables=[],
+                approved=True,
+                smtp_allowed=True,
+                created_by="test",
+            )
+        )
+        session.flush()
+        installation = install(
+            session,
+            "case_new_request",
+            {
+                "send_modality": "fallback",
+                "channels": ["whatsapp", "email"],
+                "primary_channel": "whatsapp",
+                "recipient_whatsapps": ["+56911111111"],
+                "recipient_emails": ["backup@example.com"],
+                "recipient_alternates": [
+                    {"primary": "+56911111111", "alternate": "alt@example.com"}
+                ],
+            },
+            actor="admin",
+        )
+        set_enabled(session, installation, True, actor="admin")
+        from app.models import AutomationRule
+
+        rule = session.scalar(
+            select(AutomationRule).where(AutomationRule.installation_id == installation.id)
+        )
+        event = publish_event(
+            session,
+            event_type="case.created",
+            entity_type="case",
+            entity_id="provider-fallback-case",
+            payload={"content": "Nueva solicitud"},
+            dedupe_key=f"provider-fallback:{wamid}",
+        )
+        assert evaluate_event(session, event) == [rule.id]
+        session.flush()
+        primary = session.scalar(
+            select(NotificationOperation).where(NotificationOperation.event_id == event.id)
+        )
+        primary_id = primary.id
+        event_id = event.id
+        session.commit()
+
+    original = notifications._TEMPLATE_RENDERERS["case.new_request"]
+    notifications._TEMPLATE_RENDERERS["case.new_request"] = (
+        lambda session, operation: wamid
+    )
+    try:
+        with SessionLocal() as session:
+            assert notifications.process_operation(session, primary_id, now=datetime.now(timezone.utc)) is True
+            session.commit()
+            primary = session.get(NotificationOperation, primary_id)
+            assert (primary.status, primary.channel, primary.recipient) == (
+                "sent",
+                "whatsapp",
+                "+56911111111",
+            )
+    finally:
+        notifications._TEMPLATE_RENDERERS["case.new_request"] = original
+    return primary_id, event_id, rule.id
+
+
+def test_provider_failed_callback_activates_fallback_once_and_late_callbacks_never_duplicate(
+    migrated_db,
+):
+    primary_id, event_id, rule_id = _fallback_primary_for_provider_callback(
+        "wamid.fallback-op-failed"
+    )
+    failed = {
+        "id": "wamid.fallback-op-failed",
+        "status": "failed",
+        "timestamp": "1723000100",
+        "errors": [{"code": 131053, "title": "Media upload error", "message": "rejected"}],
+    }
+    apply_delivery_statuses([failed])
+    apply_delivery_statuses([failed])
+    # Late statuses after a definitive failure must never reopen or duplicate.
+    apply_delivery_statuses(
+        [{"id": "wamid.fallback-op-failed", "status": "delivered", "timestamp": "1723000200"}]
+    )
+    apply_delivery_statuses(
+        [{"id": "wamid.fallback-op-failed", "status": "sent", "timestamp": "1723000300"}]
+    )
+
+    with SessionLocal() as session:
+        primary = session.get(NotificationOperation, primary_id)
+        assert primary.status == "sent"
+        assert primary.provider_status == "failed"
+        fallbacks = session.scalars(
+            select(NotificationOperation).where(
+                NotificationOperation.event_id == event_id,
+                NotificationOperation.channel == "email",
+            )
+        ).all()
+        assert [(op.recipient, op.idempotency_key) for op in fallbacks] == [
+            ("alt@example.com", f"automation:{rule_id}:event:{event_id}:email:alt@example.com")
+        ]
+        activations = session.scalars(
+            select(AuditLog).where(AuditLog.action == "notification.fallback_activated")
+        ).all()
+        assert len(activations) == 1
+        assert activations[0].after["reason"] == "provider_failed"
+        assert activations[0].after["primary_operation_id"] == primary_id
+        from app.models import AutomationExecution
+
+        execution = session.scalar(
+            select(AutomationExecution).where(
+                AutomationExecution.operation_id == fallbacks[0].id
+            )
+        )
+        assert execution.reason == "fallback:provider_failed"
+        assert primary.attempts == 1
+
+
+def test_delivered_or_read_provider_status_never_activates_fallback(migrated_db):
+    primary_id, event_id, _rule_id = _fallback_primary_for_provider_callback(
+        "wamid.fallback-op-delivered"
+    )
+    apply_delivery_statuses(
+        [{"id": "wamid.fallback-op-delivered", "status": "delivered", "timestamp": "1723000100"}]
+    )
+    apply_delivery_statuses(
+        [{"id": "wamid.fallback-op-delivered", "status": "read", "timestamp": "1723000200"}]
+    )
+    with SessionLocal() as session:
+        primary = session.get(NotificationOperation, primary_id)
+        assert primary.provider_status == "read"
+        assert session.scalars(
+            select(NotificationOperation).where(
+                NotificationOperation.event_id == event_id,
+                NotificationOperation.channel == "email",
+            )
+        ).all() == []
+        assert session.scalar(
+            select(AuditLog).where(AuditLog.action == "notification.fallback_activated")
+        ) is None
+
+
+def _reminder_primary_for_provider_callback(wamid: str) -> tuple[int, int, int]:
+    from datetime import timedelta
+    from uuid import uuid4
+
+    from app.models import (
+        Appointment,
+        AppointmentStatus,
+        AutomationRule,
+        Case,
+        NotificationTemplateVersion,
+        User,
+        UserRole,
+    )
+    from app.services import notifications
+    from app.services.automation import evaluate_event
+    from app.services.automation_installations import install, set_enabled
+    from app.services.events import publish_event
+
+    with SessionLocal() as session:
+        suffix = uuid4().int % 10**8
+        customer = Customer(
+            phone_e164=f"+569{suffix:08d}",
+            name="Ana",
+            email="Customer@Example.com",
+            consent_status=True,
+        )
+        technician = User(
+            username=f"provider-tech-{uuid4().hex[:8]}",
+            password_hash="x",
+            role=UserRole.TECNICO,
+        )
+        session.add_all([customer, technician])
+        session.flush()
+        case = Case(customer_id=customer.id, service="calefont")
+        session.add(case)
+        session.flush()
+        starts_at = datetime.now(timezone.utc) + timedelta(days=3)
+        appointment = Appointment(
+            service="calefont",
+            customer_id=customer.id,
+            case_id=case.id,
+            technician_id=technician.id,
+            local_start=starts_at.astimezone(timezone.utc).replace(tzinfo=None),
+            timezone="UTC",
+            starts_at=starts_at,
+            ends_at=starts_at + timedelta(hours=1),
+            duration_minutes=60,
+            status=AppointmentStatus.BOOKED,
+        )
+        session.add(appointment)
+        session.add(
+            NotificationTemplateVersion(
+                event="appointment.reminder.24h",
+                channel="whatsapp",
+                locale="es",
+                version=1,
+                content="Visita {date} {time}",
+                required_variables=["date", "time"],
+                approved=True,
+                smtp_allowed=True,
+                created_by="test",
+            )
+        )
+        session.flush()
+        installation = install(
+            session, "appointment_reminder", {"channel": "whatsapp"}, actor="admin"
+        )
+        set_enabled(session, installation, True, actor="admin")
+        rule = session.scalar(
+            select(AutomationRule).where(
+                AutomationRule.installation_id == installation.id
+            )
+        )
+        event = publish_event(
+            session,
+            event_type="appointment.reminder_due",
+            entity_type="appointment",
+            entity_id=str(appointment.id),
+            payload={
+                "customer_id": customer.id,
+                "appointment_id": appointment.id,
+                "recipient": customer.phone_e164,
+            },
+            dedupe_key=f"provider-reminder:{wamid}:{appointment.id}",
+        )
+        assert evaluate_event(session, event) == [rule.id]
+        session.flush()
+        primary = session.scalar(
+            select(NotificationOperation).where(
+                NotificationOperation.event_id == event.id
+            )
+        )
+        primary_id = primary.id
+        event_id = event.id
+        rule_id = rule.id
+        session.commit()
+
+    original = notifications._TEMPLATE_RENDERERS["appointment.reminder.24h"]
+    notifications._TEMPLATE_RENDERERS["appointment.reminder.24h"] = (
+        lambda session, operation: wamid
+    )
+    try:
+        with SessionLocal() as session:
+            assert notifications.process_operation(
+                session, primary_id, now=datetime.now(timezone.utc)
+            ) is True
+            session.commit()
+            primary = session.get(NotificationOperation, primary_id)
+            assert (primary.status, primary.channel) == ("sent", "whatsapp")
+    finally:
+        notifications._TEMPLATE_RENDERERS["appointment.reminder.24h"] = original
+    return primary_id, event_id, rule_id
+
+
+def test_reminder_provider_failed_callback_activates_customer_email_backup_once(
+    migrated_db, monkeypatch
+):
+    from app.services import notifications, notify
+
+    sent = []
+    monkeypatch.setattr(
+        notify,
+        "send_email",
+        lambda session, to, subject, body, **kwargs: sent.append(to) or "smtp:ok",
+    )
+    primary_id, event_id, rule_id = _reminder_primary_for_provider_callback(
+        "wamid.reminder-provider-failed"
+    )
+    failed = {
+        "id": "wamid.reminder-provider-failed",
+        "status": "failed",
+        "timestamp": "1723000100",
+        "errors": [{"code": 131053, "title": "Media error", "message": "rejected"}],
+    }
+    apply_delivery_statuses([failed])
+    apply_delivery_statuses([failed])
+
+    from app.models import AutomationExecution
+
+    with SessionLocal() as session:
+        primary = session.get(NotificationOperation, primary_id)
+        assert primary.status == "sent"
+        assert primary.provider_status == "failed"
+        assert primary.attempts == 1
+        fallbacks = session.scalars(
+            select(NotificationOperation).where(
+                NotificationOperation.event_id == event_id,
+                NotificationOperation.channel == "email",
+                NotificationOperation.source_entity != "operational_alert",
+            )
+        ).all()
+        assert [(op.recipient, op.status) for op in fallbacks] == [
+            ("customer@example.com", "pending")
+        ]
+        assert fallbacks[0].idempotency_key == (
+            f"automation:{rule_id}:event:{event_id}:email:customer@example.com"
+        )
+        activations = session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "notification.fallback_activated"
+            )
+        ).all()
+        assert len(activations) == 1
+        assert activations[0].after["reason"] == "provider_failed"
+        assert activations[0].after["primary_operation_id"] == primary_id
+        execution = session.scalar(
+            select(AutomationExecution).where(
+                AutomationExecution.operation_id == fallbacks[0].id
+            )
+        )
+        assert execution.reason == "fallback:provider_failed"
+        assert notifications.process_operation(
+            session, fallbacks[0].id, now=fallbacks[0].next_attempt_at
+        ) is True
+        assert sent == ["customer@example.com"]
+        assert notifications.process_operation(
+            session, fallbacks[0].id, now=datetime.now(timezone.utc)
+        ) is False
+        assert sent == ["customer@example.com"]
+        session.commit()
+
+
+def test_reminder_delivered_or_read_provider_status_never_activates_email_backup(
+    migrated_db,
+):
+    primary_id, event_id, _rule_id = _reminder_primary_for_provider_callback(
+        "wamid.reminder-provider-delivered"
+    )
+    apply_delivery_statuses(
+        [
+            {
+                "id": "wamid.reminder-provider-delivered",
+                "status": "delivered",
+                "timestamp": "1723000100",
+            }
+        ]
+    )
+    apply_delivery_statuses(
+        [
+            {
+                "id": "wamid.reminder-provider-delivered",
+                "status": "read",
+                "timestamp": "1723000200",
+            }
+        ]
+    )
+    with SessionLocal() as session:
+        primary = session.get(NotificationOperation, primary_id)
+        assert primary.provider_status == "read"
+        assert session.scalars(
+            select(NotificationOperation).where(
+                NotificationOperation.event_id == event_id,
+                NotificationOperation.channel == "email",
+            )
+        ).all() == []
+        assert session.scalar(
+            select(AuditLog).where(AuditLog.action == "notification.fallback_activated")
+        ) is None

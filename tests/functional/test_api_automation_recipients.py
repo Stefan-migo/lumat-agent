@@ -420,3 +420,84 @@ def test_api_multichannel_requires_approved_whatsapp_template_and_offers_channel
         assert updated_installation["parameters"]["recipient_emails"] == ["ops@example.com"]
     finally:
         clean_templates()
+
+
+def test_api_fallback_alternates_and_customer_email_backup_validation(client, make_user):
+    _login(client, make_user, "recipient-admin", "admin-pass", "admin")
+    url = "/panel/api/automation-installations"
+    with SessionLocal() as session:
+        session.add(NotificationTemplateVersion(
+            event="case.new_request",
+            channel="whatsapp",
+            locale="es",
+            version=1,
+            content="Template",
+            required_variables=[],
+            approved=True,
+            smtp_allowed=True,
+            created_by="test",
+        ))
+        session.commit()
+
+    created = client.post(
+        url,
+        json={
+            "recipe_id": "case_new_request",
+            "parameters": {
+                "send_modality": "fallback",
+                "channels": ["whatsapp", "email"],
+                "primary_channel": "whatsapp",
+                "recipient_whatsapps": ["+56911111111"],
+                "recipient_emails": ["backup@example.com"],
+                "recipient_alternates": [
+                    {"primary": "+56 9 1111 1111", "alternate": " Person@Example.COM "}
+                ],
+            },
+        },
+    )
+    assert created.status_code == 201, created.text
+    installation = created.json()["installation"]
+    assert installation["parameters"]["recipient_alternates"] == [
+        {"primary": "+56911111111", "alternate": "person@example.com"}
+    ]
+
+    invalid_alternate = client.patch(
+        f"{url}/{installation['id']}",
+        json={
+            "parameters": {
+                "send_modality": "fallback",
+                "channels": ["whatsapp", "email"],
+                "primary_channel": "whatsapp",
+                "recipient_whatsapps": ["+56911111111"],
+                "recipient_emails": ["backup@example.com"],
+                "recipient_alternates": [
+                    {"primary": "+56911111111", "alternate": "not-an-email"}
+                ],
+            }
+        },
+    )
+    assert invalid_alternate.status_code == 422
+    assert "recipient_alternates" in invalid_alternate.json()["detail"]
+
+    customer_backup = client.post(
+        url,
+        json={
+            "recipe_id": "appointment_confirmation",
+            "parameters": {"channel": "whatsapp", "email_backup": True},
+        },
+    )
+    assert customer_backup.status_code == 201, customer_backup.text
+    assert customer_backup.json()["installation"]["parameters"] == {
+        "channel": "whatsapp",
+        "email_backup": True,
+    }
+
+    rejected = client.post(
+        url,
+        json={
+            "recipe_id": "appointment_review_request",
+            "parameters": {"channel": "whatsapp", "email_backup": True},
+        },
+    )
+    assert rejected.status_code == 422
+    assert "email_backup" in rejected.json()["detail"]
