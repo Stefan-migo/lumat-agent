@@ -308,6 +308,39 @@ export interface NotificationsResponse { notifications: PanelNotification[]; }
 export interface NotificationPreference { event: string; enabled: boolean; updated_at: string | null; }
 export interface NotificationPreferencesResponse { preferences: NotificationPreference[]; }
 
+export type NotificationRecipientChannel = 'whatsapp' | 'email';
+export interface NotificationRecipient {
+  id: number;
+  category: string;
+  name: string;
+  channel: NotificationRecipientChannel;
+  value: string;
+  created_by: string;
+  updated_by: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+export interface NotificationRecipientCategory {
+  category: string;
+  label: string;
+  missing: boolean;
+  recipients: NotificationRecipient[];
+}
+export interface NotificationRecipientsResponse { categories: NotificationRecipientCategory[]; }
+export interface NotificationRecipientResponse { recipient: NotificationRecipient; }
+export interface NotificationRecipientCreateRequest {
+  category: string;
+  name: string;
+  channel: NotificationRecipientChannel;
+  value: string;
+}
+export interface NotificationRecipientUpdateRequest {
+  name: string;
+  channel: NotificationRecipientChannel;
+  value: string;
+}
+export interface NotificationRecipientDeleteResponse { ok: true; }
+
 export type InternalChatStatus = 'processing' | 'processed' | 'failed' | 'approval_pending' | 'rejected' | 'cancelled';
 export interface AssistantPlan { tool?: string | null; arguments?: Record<string, unknown>; summary?: string; status?: string; requires_approval?: boolean; }
 export type ProjectDecisionOption = 'selected_slug' | 'create_distinct' | 'create_anyway';
