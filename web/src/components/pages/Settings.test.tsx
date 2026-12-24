@@ -90,6 +90,16 @@ const groupForSection: Record<string, string> = {
   Capacidades: "Integraciones", "API key de modelos": "Integraciones", Correo: "Integraciones", Costos: "Costos",
   Dispositivos: "Cuenta", Notificaciones: "Integraciones",
 };
+const recipientRow = (id: number, category: string, name: string, channel: "whatsapp" | "email", value: string) => ({
+  id, category, name, channel, value, created_by: "admin", updated_by: "admin",
+  created_at: "2026-12-01T10:00:00Z", updated_at: "2026-12-01T10:00:00Z",
+});
+const recipientCategories = () => [
+  { category: "emergencies", label: "Emergencias", missing: false, recipients: [recipientRow(1, "emergencies", "Guardia", "whatsapp", "+56912345678")] },
+  { category: "emergency_reminders", label: "Recordatorios y escalamiento de emergencias", missing: false, recipients: [recipientRow(2, "emergency_reminders", "Supervisor", "email", "supervisor@example.com")] },
+  { category: "costs", label: "Alertas de costos", missing: false, recipients: [recipientRow(3, "costs", "Costos", "email", "costos@example.com")] },
+  { category: "operational", label: "Alertas operativas", missing: false, recipients: [recipientRow(4, "operational", "Operaciones", "whatsapp", "+56987654321")] },
+];
 async function selectSection(user: ReturnType<typeof userEvent.setup>, label: string) {
   await user.click(within(screen.getByRole("tablist", { name: "Super-secciones de configuración" })).getByRole("tab", { name: groupForSection[label] }));
   await user.click(within(screen.getByRole("tablist", { name: "Secciones de configuración" })).getByRole("tab", { name: label }));
@@ -319,6 +329,9 @@ describe("Settings", () => {
     const user = userEvent.setup();
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
+      if (url === "/panel/api/notification-recipients" && !init?.method) {
+        return new Response(JSON.stringify({ categories: recipientCategories() }), { status: 200 });
+      }
       if (url.endsWith("/notifications/preferences") && !init?.method) {
         return new Response(JSON.stringify({ preferences: [
           { event: "visits.booked", enabled: false, updated_at: null },
@@ -334,28 +347,66 @@ describe("Settings", () => {
     });
     renderSettings(<Settings data={settings()} state="ready" capabilities={capabilities} />);
     await selectSection(user, "Notificaciones");
-    expect(await screen.findByRole("heading", { name: "Visitas" })).toBeInTheDocument();
-    expect(screen.getByRole("checkbox", { name: "Reservas" })).not.toBeChecked();
-    expect(screen.getByRole("checkbox", { name: "Cancelaciones" })).toBeChecked();
-    expect(screen.getByRole("heading", { name: "Emergencias" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Costos" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Fallos de entrega" })).toBeInTheDocument();
-    expect(screen.getByText(/solo afectan las notificaciones internas del panel/i)).toBeInTheDocument();
+    const preferences = (await screen.findByRole("heading", { name: "Visitas" })).closest(".settings-notifications") as HTMLElement;
+    expect(within(preferences).getByRole("checkbox", { name: "Reservas" })).not.toBeChecked();
+    expect(within(preferences).getByRole("checkbox", { name: "Cancelaciones" })).toBeChecked();
+    expect(within(preferences).getByRole("heading", { name: "Emergencias" })).toBeInTheDocument();
+    expect(within(preferences).getByRole("heading", { name: "Costos" })).toBeInTheDocument();
+    expect(within(preferences).getByRole("heading", { name: "Fallos de entrega" })).toBeInTheDocument();
+    expect(within(preferences).getByText(/solo afectan las notificaciones internas del panel/i)).toBeInTheDocument();
     await user.click(screen.getByRole("checkbox", { name: "Reservas" }));
     await waitFor(() => expect(fetchSpy).toHaveBeenCalledWith("/panel/api/notifications/preferences/visits.booked", expect.objectContaining({ method: "PUT", body: JSON.stringify({ enabled: true }) })));
   });
 
   it("shows a recoverable error when saving notification preferences fails", async () => {
     const user = userEvent.setup();
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => init?.method === "PUT"
-      ? new Response(JSON.stringify({ detail: "Preference unavailable" }), { status: 503 })
-      : new Response(JSON.stringify({ preferences: [{ event: "visits.booked", enabled: false, updated_at: null }] }), { status: 200 }));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (init?.method === "PUT") return new Response(JSON.stringify({ detail: "Preference unavailable" }), { status: 503 });
+      if (String(input) === "/panel/api/notification-recipients") {
+        return new Response(JSON.stringify({ categories: recipientCategories() }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ preferences: [{ event: "visits.booked", enabled: false, updated_at: null }] }), { status: 200 });
+    });
     renderSettings(<Settings data={settings()} state="ready" capabilities={capabilities} />);
     await selectSection(user, "Notificaciones");
     const toggle = await screen.findByRole("checkbox", { name: "Reservas" });
     await user.click(toggle);
     expect(await screen.findByRole("alert")).toHaveTextContent("Preference unavailable");
     expect(toggle).not.toBeChecked();
+  });
+
+  it("renders global notification recipients inside Configuración → Integraciones → Notificaciones", async () => {
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/panel/api/notification-recipients") {
+        return new Response(JSON.stringify({ categories: recipientCategories() }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ preferences: [] }), { status: 200 });
+    });
+    renderSettings(<Settings data={settings()} state="ready" capabilities={capabilities} />);
+    await selectSection(user, "Notificaciones");
+
+    const section = (await screen.findByRole("heading", { name: "Destinatarios de notificaciones" })).closest(".notification-recipients") as HTMLElement;
+    expect(within(section).getByRole("heading", { name: "Emergencias" })).toBeInTheDocument();
+    expect(within(section).getByRole("heading", { name: "Recordatorios y escalamiento de emergencias" })).toBeInTheDocument();
+    expect(within(section).getByRole("heading", { name: "Alertas de costos" })).toBeInTheDocument();
+    expect(within(section).getByRole("heading", { name: "Alertas operativas" })).toBeInTheDocument();
+    expect(within(section).getByText("Guardia")).toBeInTheDocument();
+    expect(within(section).getAllByRole("button", { name: "Agregar destinatario" })).toHaveLength(4);
+    expect(fetchSpy).toHaveBeenCalledWith("/panel/api/notification-recipients", expect.objectContaining({ credentials: "include" }));
+  });
+
+  it("hides recipient mutating controls for a non-admin role", async () => {
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(JSON.stringify({ preferences: [] }), { status: 200 }));
+    renderSettings(<Settings data={settings()} state="ready" capabilities={capabilities} role="operador" />);
+    await selectSection(user, "Notificaciones");
+
+    expect(await screen.findByText("No tienes permiso para configurar los destinatarios")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Agregar destinatario" })).not.toBeInTheDocument();
+    expect(fetchSpy.mock.calls.some(([input]) => String(input) === "/panel/api/notification-recipients")).toBe(false);
   });
 
   it("renders the caller's devices in Cuenta → Dispositivos", async () => {
