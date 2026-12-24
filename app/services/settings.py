@@ -1787,10 +1787,18 @@ def validate_assistant_setting(
 
 
 def normalize_test_recipient(channel: str, recipient: Any) -> str:
-    """Normalize one test-send recipient with the recipe channel rules (F2 S19)."""
-    from app.services.recipes import normalize_recipient_list
+    """Normalize one test-send recipient with the shared contact rules (F8 S19)."""
+    from app.services import recipient_contacts
 
-    return normalize_recipient_list(channel, [recipient])[0]
+    if channel == "whatsapp":
+        return recipient_contacts.normalize_phone(
+            recipient, key="recipient_whatsapps", index=0
+        )
+    if channel == "email":
+        return recipient_contacts.normalize_email(
+            recipient, key="recipient_emails", index=0
+        )
+    raise ValueError("unsupported channel")
 
 
 def validate_test_authorized_recipients(value: Any) -> list[dict[str, str]]:
