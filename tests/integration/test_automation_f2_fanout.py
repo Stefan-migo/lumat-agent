@@ -108,7 +108,7 @@ def test_partial_recipient_fanout_resumes_only_missing_recipient(migrated_db):
         )
         session.flush()
 
-        key_a = f"automation:{rule.id}:event:{event.id}:+56911111111"
+        key_a = f"automation:{rule.id}:event:{event.id}:whatsapp:+56911111111"
         operation_a = notifications.create_operation(
             session,
             recipient="+56911111111",
@@ -138,14 +138,14 @@ def test_partial_recipient_fanout_resumes_only_missing_recipient(migrated_db):
         ]
         assert [operation.idempotency_key for operation in operations] == [
             key_a,
-            f"automation:{rule.id}:event:{event.id}:+56922222222",
+            f"automation:{rule.id}:event:{event.id}:whatsapp:+56922222222",
         ]
         executions = session.scalars(
             select(AutomationExecution).order_by(AutomationExecution.id)
         ).all()
         assert [execution.execution_key for execution in executions] == [
             key_a,
-            f"automation:{rule.id}:event:{event.id}:+56922222222",
+            f"automation:{rule.id}:event:{event.id}:whatsapp:+56922222222",
         ]
         assert all(execution.operation_id is not None for execution in executions)
 

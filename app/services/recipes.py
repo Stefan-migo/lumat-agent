@@ -21,6 +21,151 @@ RECIPIENT_SOURCE_OWN = "own"
 RECIPIENT_SOURCE_GLOBAL = "global"
 RECIPIENT_PARAMETER_TYPES = {"whatsapp_recipients", "email_recipients"}
 GLOBAL_RECIPIENT_PARAMETER_TYPES = {"recipient_source", "recipient_category"}
+SEND_MODALITY_KEY = "send_modality"
+CHANNELS_KEY = "channels"
+PRIMARY_CHANNEL_KEY = "primary_channel"
+MULTICHANNEL_KEYS = {SEND_MODALITY_KEY, CHANNELS_KEY, PRIMARY_CHANNEL_KEY}
+SEND_MODALITY_SINGLE = "single"
+SEND_MODALITY_SIMULTANEOUS = "simultaneous"
+SEND_MODALITY_FALLBACK = "fallback"
+SEND_MODALITIES = {
+    SEND_MODALITY_SINGLE,
+    SEND_MODALITY_SIMULTANEOUS,
+    SEND_MODALITY_FALLBACK,
+}
+
+
+def uses_multichannel_configuration(parameters: dict | None) -> bool:
+    """True when the installation uses the explicit multi-channel shape."""
+    values = parameters or {}
+    return any(key in values for key in MULTICHANNEL_KEYS)
+
+
+def parameters_send_modality(parameters: dict | None) -> str:
+    values = parameters or {}
+    if uses_multichannel_configuration(values):
+        modality = values.get(SEND_MODALITY_KEY)
+        if modality in SEND_MODALITIES:
+            return modality
+    return SEND_MODALITY_SINGLE
+
+
+def configured_channels(parameters: dict | None) -> list[str]:
+    """Every enabled channel configured on the installation, in order."""
+    values = parameters or {}
+    if uses_multichannel_configuration(values):
+        channels = values.get(CHANNELS_KEY)
+        if isinstance(channels, list):
+            return [channel for channel in channels if isinstance(channel, str)]
+        channel = values.get("channel")
+        return [channel] if isinstance(channel, str) else []
+    channel = values.get("channel")
+    return [channel] if isinstance(channel, str) else []
+
+
+def recipe_rule_channel(parameters: dict | None) -> str | None:
+    """Channel stored on the legacy single-channel rule row.
+
+    For fallback this is the primary channel; for simultaneous/single it is the
+    first enabled channel. Legacy rows keep their existing `channel` value.
+    """
+    values = parameters or {}
+    channels = configured_channels(values)
+    if uses_multichannel_configuration(values):
+        if parameters_send_modality(values) == SEND_MODALITY_FALLBACK:
+            primary = values.get(PRIMARY_CHANNEL_KEY)
+            if isinstance(primary, str) and primary in channels:
+                return primary
+        return channels[0] if channels else None
+    channel = values.get("channel")
+    return channel if isinstance(channel, str) else None
+
+
+def active_channels(parameters: dict | None, *, fallback_channel: str | None = None) -> list[str]:
+    """Channels enqueued by the T6 engine for this installation configuration.
+
+    Legacy/single and simultaneous deliver on every configured channel;
+    fallback stores both channels but enqueues only the primary channel until
+    the T7 activation rules arrive.
+    """
+    values = parameters or {}
+    channels = configured_channels(values)
+    if not channels:
+        if isinstance(fallback_channel, str) and fallback_channel:
+            return [fallback_channel]
+        return []
+    if parameters_send_modality(values) == SEND_MODALITY_FALLBACK:
+        primary = values.get(PRIMARY_CHANNEL_KEY)
+        if isinstance(primary, str) and primary in channels:
+            return [primary]
+        return [channels[0]]
+    return channels
+
+
+def primary_channel_for_parameters(parameters: dict | None) -> str | None:
+    if parameters_send_modality(parameters) == SEND_MODALITY_FALLBACK:
+        return recipe_rule_channel(parameters)
+    return None
+
+
+def _latest_whatsapp_template(session, event: str):
+    from sqlalchemy import select
+
+    from app.models import NotificationTemplateVersion
+
+    return session.scalar(
+        select(NotificationTemplateVersion)
+        .where(
+            NotificationTemplateVersion.event == event,
+            NotificationTemplateVersion.channel == "whatsapp",
+            NotificationTemplateVersion.locale == "es",
+        )
+        .order_by(NotificationTemplateVersion.version.desc())
+        .limit(1)
+    )
+
+
+def whatsapp_template_requirement_error(session, recipe: "RecipeDefinition") -> str | None:
+    """S23: WhatsApp availability depends on an approved Meta template; email does not."""
+    if recipe.template_event is None:
+        return None
+    template = _latest_whatsapp_template(session, recipe.template_event)
+    if template is None:
+        return (
+            f"channel whatsapp requires an approved Meta template for {recipe.template_event}"
+        )
+    if not template.approved:
+        return (
+            f"channel whatsapp requires an approved Meta template for {recipe.template_event}"
+        )
+    return None
+
+
+def validate_channel_requirements(session, recipe: "RecipeDefinition", parameters: dict) -> None:
+    """Validate each explicitly configured channel against its own requirement.
+
+    Applied to the new multi-channel configuration shape. Legacy single-channel
+    installations keep their historical validation and delivery policy.
+    """
+    if not uses_multichannel_configuration(parameters):
+        return
+    for channel in configured_channels(parameters):
+        if channel == "whatsapp":
+            error = whatsapp_template_requirement_error(session, recipe)
+            if error is not None:
+                raise ValueError(error)
+
+
+def available_channels(session, recipe: "RecipeDefinition") -> set[str]:
+    """Channels the recipe catalog may offer for this session's configuration."""
+    available: set[str] = set()
+    for channel in recipe.channel_allowed:
+        if channel not in ALLOWED_CHANNELS:
+            continue
+        if channel == "whatsapp" and whatsapp_template_requirement_error(session, recipe) is not None:
+            continue
+        available.add(channel)
+    return available
 
 
 def recipient_source_and_category(parameters: dict | None) -> tuple[str, str | None]:
@@ -143,16 +288,30 @@ class RecipeDefinition:
         if not isinstance(values, dict):
             raise ValueError("parameters must be an object")
         specs = {parameter.key: parameter for parameter in self.parameters}
-        unknown = values.keys() - specs.keys()
+        multichannel = any(key in values for key in MULTICHANNEL_KEYS)
+        if multichannel:
+            if self.recipient_target != "admin" or not {"whatsapp", "email"}.issubset(
+                self.channel_allowed
+            ):
+                raise ValueError(
+                    "multi-channel configuration is only allowed for admin-targeted "
+                    "recipes supporting WhatsApp and email channels"
+                )
+            allowed_keys = specs.keys() | MULTICHANNEL_KEYS
+        else:
+            allowed_keys = specs.keys()
+        unknown = values.keys() - allowed_keys
         if unknown:
             raise ValueError(f"unknown parameter: {sorted(unknown)[0]}")
-        result = {}
+        result: dict = {}
         recipient_keys = {
-            parameter.key for parameter in self.parameters
+            parameter.key
+            for parameter in self.parameters
             if parameter.type in RECIPIENT_PARAMETER_TYPES
         }
         global_keys = {
-            parameter.key for parameter in self.parameters
+            parameter.key
+            for parameter in self.parameters
             if parameter.type in GLOBAL_RECIPIENT_PARAMETER_TYPES
         }
         source_present = RECIPIENT_SOURCE_KEY in values
@@ -185,6 +344,123 @@ class RecipeDefinition:
                 raise ValueError(
                     "recipient lists are not allowed when recipient_source is 'global'"
                 )
+
+        if multichannel:
+            raw_channels = values.get(CHANNELS_KEY)
+            if raw_channels is not None:
+                if not isinstance(raw_channels, list) or not raw_channels:
+                    raise ValueError("parameter channels must be a non-empty list")
+                channels: list[str] = []
+                seen_channels: set[str] = set()
+                for index, channel in enumerate(raw_channels):
+                    if (
+                        not isinstance(channel, str)
+                        or channel not in self.channel_allowed
+                        or channel not in ALLOWED_CHANNELS
+                    ):
+                        raise ValueError(
+                            f"parameter channels[{index}] contains an unsupported channel for this recipe"
+                        )
+                    if channel not in seen_channels:
+                        seen_channels.add(channel)
+                        channels.append(channel)
+            else:
+                channel_value = values.get("channel")
+                if channel_value is None:
+                    raise ValueError("parameter channels is required")
+                if (
+                    not isinstance(channel_value, str)
+                    or channel_value not in self.channel_allowed
+                    or channel_value not in ALLOWED_CHANNELS
+                ):
+                    raise ValueError("unsupported channel for parameter channel")
+                channels = [channel_value]
+            if "channel" in values:
+                channel_value = values["channel"]
+                if (
+                    not isinstance(channel_value, str)
+                    or channel_value not in self.channel_allowed
+                    or channel_value not in ALLOWED_CHANNELS
+                ):
+                    raise ValueError("unsupported channel for parameter channel")
+                if channel_value not in channels:
+                    raise ValueError("parameter channel must be one of the enabled channels")
+            modality = values.get(SEND_MODALITY_KEY)
+            if modality is None:
+                modality = (
+                    SEND_MODALITY_SIMULTANEOUS
+                    if len(channels) > 1
+                    else SEND_MODALITY_SINGLE
+                )
+            if modality not in SEND_MODALITIES:
+                raise ValueError(
+                    "parameter send_modality must be 'single', 'simultaneous' or 'fallback'"
+                )
+            if modality == SEND_MODALITY_SINGLE and len(channels) != 1:
+                raise ValueError(
+                    "parameter send_modality 'single' requires exactly one enabled channel"
+                )
+            primary: str | None = None
+            if modality == SEND_MODALITY_FALLBACK:
+                if len(channels) != 2:
+                    raise ValueError(
+                        "parameter send_modality 'fallback' requires a primary and a secondary channel"
+                    )
+                primary = values.get(PRIMARY_CHANNEL_KEY)
+                if primary is None and "channel" in values:
+                    primary = values.get("channel")
+                if not isinstance(primary, str) or primary not in channels:
+                    raise ValueError(
+                        "parameter primary_channel must be one of the enabled channels when send_modality is 'fallback'"
+                    )
+            elif PRIMARY_CHANNEL_KEY in values:
+                raise ValueError(
+                    "parameter primary_channel is only allowed when send_modality is 'fallback'"
+                )
+            result[SEND_MODALITY_KEY] = modality
+            result[CHANNELS_KEY] = channels
+            if primary is not None:
+                result[PRIMARY_CHANNEL_KEY] = primary
+            if source_present:
+                result[RECIPIENT_SOURCE_KEY] = values[RECIPIENT_SOURCE_KEY]
+            if category_present:
+                result[RECIPIENT_CATEGORY_KEY] = values[RECIPIENT_CATEGORY_KEY]
+            if source != RECIPIENT_SOURCE_GLOBAL:
+                channel_by_recipient_key = {
+                    WHATSAPP_RECIPIENTS_KEY: "whatsapp",
+                    EMAIL_RECIPIENTS_KEY: "email",
+                }
+                for key in sorted(recipient_keys):
+                    key_channel = channel_by_recipient_key.get(key)
+                    if key_channel not in channels:
+                        if key in values:
+                            raise ValueError(
+                                f"parameter {key} is not allowed for enabled channels"
+                            )
+                        continue
+                    if key in values:
+                        result[key] = normalize_recipient_list(key_channel, values[key])
+                    elif require_recipients:
+                        raise ValueError(
+                            f"parameter {key} is required for channel {key_channel}"
+                        )
+            for key, parameter in specs.items():
+                if (
+                    key == "channel"
+                    or key in recipient_keys
+                    or key in global_keys
+                ):
+                    continue
+                if key in values:
+                    value = values[key]
+                elif parameter.required and parameter.default is None:
+                    raise ValueError(f"parameter {key} is required")
+                else:
+                    value = parameter.default
+                self._validate_parameter_value(key, parameter, value)
+                result[key] = value
+            return result
+
         for key, parameter in specs.items():
             if key in values:
                 value = values[key]
@@ -228,6 +504,21 @@ class RecipeDefinition:
                     raise ValueError(f"parameter {active_key} is required for channel {channel}")
         return result
 
+    @staticmethod
+    def _validate_parameter_value(key: str, parameter: RecipeParameter, value) -> None:
+        if parameter.type == "string" and value is not None and not isinstance(value, str):
+            raise ValueError(f"parameter {key} must be a string")
+        if parameter.type == "number" and (
+            isinstance(value, bool) or not isinstance(value, int) or value <= 0
+        ):
+            raise ValueError(f"parameter {key} must be a positive integer")
+        if parameter.type == "time":
+            if not isinstance(value, str) or not _TIME_RE.fullmatch(value):
+                raise ValueError(f"parameter {key} must be a HH:MM time")
+        if parameter.type == "weekday":
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 7:
+                raise ValueError(f"parameter {key} must be a weekday 1-7")
+
     def compile_rule_fields(self, parameters: dict) -> dict:
         if self.trigger_kind not in {"event", "offset", "schedule"} or self.event_type not in ALLOWED_EVENTS:
             raise ValueError("recipe event is not supported")
@@ -236,12 +527,13 @@ class RecipeDefinition:
             raise ValueError("unsupported recipient target")
         if self.cooldown_scope not in {"source_entity", "customer"}:
             raise ValueError("unsupported cooldown scope")
-        if "channel" not in values:
+        channel = recipe_rule_channel(values)
+        if channel is None:
             raise ValueError("recipe has no channel parameter")
         fields = {
             "event_type": self.event_type,
             "conditions": dict(self.conditions),
-            "channel": values.get("channel"),
+            "channel": channel,
             # The legacy automation_rules column and its CHECK constraint are
             # bounded to MAX_AUTHORING_COOLDOWN_SECONDS. Longer customer-scoped
             # policies (review: 90 days) resolve their effective window from

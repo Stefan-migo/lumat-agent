@@ -20,7 +20,12 @@ from app.models import (
     Appointment, AppointmentStatus, AutomationInstallation, Customer,
 )
 from app.services.events import publish_event
-from app.services.recipes import RecipeDefinition, get_recipe, recipient_parameter_key
+from app.services.recipes import (
+    RecipeDefinition,
+    active_channels,
+    get_recipe,
+    recipient_parameter_key,
+)
 from app.services.schedule_time import resolve_local_instant
 from app.services.settings import get_hours_timezone
 
@@ -166,8 +171,17 @@ def _summary_due(session: Session, installation: AutomationInstallation, recipe:
     from app.ops.daily_summary import build_digest
 
     content = build_digest(session, period=period, now=now)
-    recipient_key = recipient_parameter_key(parameters.get("channel"))
-    recipients = list(parameters.get(recipient_key) or []) if recipient_key else []
+    recipients: list[str] = []
+    seen_recipients: set[str] = set()
+    for channel in active_channels(parameters, fallback_channel=parameters.get("channel")):
+        recipient_key = recipient_parameter_key(channel)
+        values = parameters.get(recipient_key) if recipient_key else None
+        if not isinstance(values, list):
+            continue
+        for recipient in values:
+            if recipient not in seen_recipients:
+                seen_recipients.add(recipient)
+                recipients.append(recipient)
     if not recipients:
         # Legacy incomplete admin configuration: emit one occurrence so the
         # evaluation records `missing_recipient` without inventing a recipient.

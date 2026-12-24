@@ -1,9 +1,17 @@
 """F2/T1 API coverage — recipient validation, persistence, audit and auth."""
 
+import psycopg
 import pytest
 
+from _testdb import admin_database_url
+
 from app.db import SessionLocal
-from app.models import AuditLog, AutomationInstallation, NotificationRecipient
+from app.models import (
+    AuditLog,
+    AutomationInstallation,
+    NotificationRecipient,
+    NotificationTemplateVersion,
+)
 
 
 def _login(client, make_user, username, password, role):
@@ -313,3 +321,102 @@ def test_api_global_inheritance_configuration_activation_and_customer_rejection(
         assert "recipient" in rejected.json()["detail"].lower()
     finally:
         clean_recipients()
+
+
+def test_api_multichannel_requires_approved_whatsapp_template_and_offers_channels_per_requirement(
+    client, make_user
+):
+    def clean_templates():
+        with psycopg.connect(admin_database_url(), autocommit=True) as conn:
+            conn.execute(
+                "DELETE FROM notification_template_versions "
+                "WHERE event = 'case.new_request' AND channel = 'whatsapp'"
+            )
+
+    clean_templates()
+    try:
+        _login(client, make_user, "multi-admin", "admin-pass", "admin")
+        recipes_payload = client.get("/panel/api/automation-recipes").json()["recipes"]
+        recipe = next(
+            item for item in recipes_payload if item["recipe_id"] == "case_new_request"
+        )
+        assert recipe["channel_allowed"] == ["email"]
+
+        url = "/panel/api/automation-installations"
+        created = client.post(
+            url,
+            json={
+                "recipe_id": "case_new_request",
+                "parameters": {
+                    "send_modality": "single",
+                    "channels": ["email"],
+                    "recipient_emails": ["ops@example.com"],
+                },
+            },
+        )
+        assert created.status_code == 201, created.text
+        installation = created.json()["installation"]
+        assert installation["send_modality"] == "single"
+        assert installation["primary_channel"] is None
+        assert installation["parameters"] == {
+            "send_modality": "single",
+            "channels": ["email"],
+            "recipient_emails": ["ops@example.com"],
+        }
+
+        rejected = client.patch(
+            f"{url}/{installation['id']}",
+            json={
+                "parameters": {
+                    "send_modality": "simultaneous",
+                    "channels": ["whatsapp", "email"],
+                    "recipient_whatsapps": ["+56911111111"],
+                    "recipient_emails": ["ops@example.com"],
+                }
+            },
+        )
+        assert rejected.status_code == 422, rejected.text
+        assert "template" in rejected.json()["detail"].lower()
+        assert "whatsapp" in rejected.json()["detail"].lower()
+
+        with SessionLocal() as session:
+            session.add(NotificationTemplateVersion(
+                event="case.new_request",
+                channel="whatsapp",
+                locale="es",
+                version=1,
+                content="Template",
+                required_variables=[],
+                approved=True,
+                smtp_allowed=True,
+                created_by="test",
+            ))
+            session.commit()
+
+        recipe = next(
+            item
+            for item in client.get("/panel/api/automation-recipes").json()["recipes"]
+            if item["recipe_id"] == "case_new_request"
+        )
+        assert recipe["channel_allowed"] == ["email", "whatsapp"]
+
+        updated = client.patch(
+            f"{url}/{installation['id']}",
+            json={
+                "parameters": {
+                    "send_modality": "fallback",
+                    "channels": ["whatsapp", "email"],
+                    "primary_channel": "email",
+                    "recipient_whatsapps": ["+56911111111"],
+                    "recipient_emails": ["ops@example.com"],
+                }
+            },
+        )
+        assert updated.status_code == 200, updated.text
+        updated_installation = updated.json()["installation"]
+        assert updated_installation["send_modality"] == "fallback"
+        assert updated_installation["primary_channel"] == "email"
+        assert updated_installation["parameters"]["recipient_whatsapps"] == ["+56911111111"]
+        assert updated_installation["parameters"]["recipient_emails"] == ["ops@example.com"]
+    finally:
+        clean_templates()

@@ -258,8 +258,8 @@ def test_two_admin_recipients_enqueue_two_independent_operations(migrated_db):
             "+56911111111", "+56922222222",
         ]
         assert [operation.idempotency_key for operation in operations] == [
-            f"automation:{rule_id}:event:{event.id}:+56911111111",
-            f"automation:{rule_id}:event:{event.id}:+56922222222",
+            f"automation:{rule_id}:event:{event.id}:whatsapp:+56911111111",
+            f"automation:{rule_id}:event:{event.id}:whatsapp:+56922222222",
         ]
         assert len({operation.id for operation in operations}) == 2
         session.commit()

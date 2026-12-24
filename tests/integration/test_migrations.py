@@ -851,7 +851,101 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("085_notification_provider_status",),
         ("086_conversation_previous",),
         ("087_notification_recipients",),
+        ("088_automation_multichannel",),
     ]
+
+
+def test_migration_088_adds_multichannel_policy_without_inventing_channels_or_recipients(tmp_path):
+    with _scratch_migration_db(tmp_path, 87, 88) as (conn, apply_088, migrations):
+        legacy_parameters = {
+            "channel": "whatsapp",
+            "recipient_whatsapps": ["+56911111111", "+56922222222"],
+        }
+        other_parameters = {
+            "channel": "email",
+            "recipient_emails": ["ops@example.com"],
+        }
+        conn.execute(
+            "INSERT INTO automation_installations "
+            "(recipe_id, parameters, enabled, created_by) "
+            "VALUES ('mig088-whatsapp', %s::jsonb, true, 'legacy')",
+            (str(legacy_parameters).replace("'", '"'),),
+        )
+        conn.execute(
+            "INSERT INTO automation_installations "
+            "(recipe_id, parameters, enabled, created_by) "
+            "VALUES ('mig088-email', %s::jsonb, false, 'legacy')",
+            (str(other_parameters).replace("'", '"'),),
+        )
+        conn.execute(
+            "INSERT INTO automation_installations "
+            "(recipe_id, parameters, enabled, created_by) "
+            "VALUES ('mig088-incomplete', '{\"channel\": \"whatsapp\"}'::jsonb, false, 'legacy')"
+        )
+        recipients_before = conn.execute(
+            "SELECT count(*) FROM notification_recipients"
+        ).fetchone()[0]
+
+        result = apply_088()
+        assert result.returncode == 0, f"088 failed:\n{result.stdout}\n{result.stderr}"
+
+        columns = conn.execute(
+            "SELECT column_name, data_type, is_nullable, column_default "
+            "FROM information_schema.columns "
+            "WHERE table_name = 'automation_installations' "
+            "AND column_name IN ('send_modality', 'primary_channel') "
+            "ORDER BY column_name"
+        ).fetchall()
+        assert columns == [
+            ("primary_channel", "text", "YES", None),
+            ("send_modality", "text", "NO", "'single'::text"),
+        ]
+        rows = conn.execute(
+            "SELECT recipe_id, parameters, send_modality, primary_channel "
+            "FROM automation_installations ORDER BY recipe_id"
+        ).fetchall()
+        assert rows == [
+            ("mig088-email", other_parameters, "single", None),
+            ("mig088-incomplete", {"channel": "whatsapp"}, "single", None),
+            ("mig088-whatsapp", legacy_parameters, "single", None),
+        ]
+        assert conn.execute(
+            "SELECT count(*) FROM notification_recipients"
+        ).fetchone()[0] == recipients_before
+
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                "UPDATE automation_installations SET send_modality = 'broadcast' "
+                "WHERE recipe_id = 'mig088-whatsapp'"
+            )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                "UPDATE automation_installations SET send_modality = 'fallback' "
+                "WHERE recipe_id = 'mig088-whatsapp'"
+            )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                "UPDATE automation_installations SET primary_channel = 'whatsapp' "
+                "WHERE recipe_id = 'mig088-whatsapp'"
+            )
+        conn.execute(
+            "UPDATE automation_installations "
+            "SET send_modality = 'fallback', primary_channel = 'email' "
+            "WHERE recipe_id = 'mig088-whatsapp'"
+        )
+        rollback = "\n".join(
+            line.split("-- Rollback: ", 1)[1]
+            for migration in migrations
+            if _migration_number(migration) == 88
+            for line in migration.read_text().splitlines()
+            if line.startswith("-- Rollback: ")
+        )
+        conn.execute(rollback)
+        assert conn.execute(
+            "SELECT count(*) FROM information_schema.columns "
+            "WHERE table_name = 'automation_installations' "
+            "AND column_name IN ('send_modality', 'primary_channel')"
+        ).fetchone() == (0,)
 
 
 def test_migration_087_creates_notification_recipients_table(migrated_db, admin_conn):
