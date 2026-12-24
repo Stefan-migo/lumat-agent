@@ -34,7 +34,11 @@ from sqlalchemy.orm import Session
 
 from app.models import AutomationInstallation, AutomationRule, DomainEvent
 from app.services.automation import cooldown_blocks, resolve_recipients
-from app.services.recipes import get_recipe
+from app.services.recipes import (
+    RECIPIENT_SOURCE_GLOBAL,
+    get_recipe,
+    recipient_source_and_category,
+)
 from app.services.time_triggers import due_occurrences, last_activation
 
 
@@ -53,10 +57,11 @@ def _outcome(
     occurrence,
     recipient: str | None,
     now: datetime,
+    missing_reason: str = "missing_recipient",
 ) -> tuple[str, str | None]:
     """Classify one due occurrence exactly as the real path would treat it."""
     if not recipient:
-        return "skip", "missing_recipient"
+        return "skip", missing_reason
     already_emitted = session.scalar(
         select(DomainEvent.id).where(DomainEvent.dedupe_key == occurrence.dedupe_key).limit(1)
     )
@@ -93,6 +98,12 @@ def preview_pending(
         select(AutomationRule).where(AutomationRule.installation_id == installation.id)
     )
     items: list[dict] = []
+    parameters = installation.parameters or {}
+    source, category = recipient_source_and_category(parameters)
+    inherited_category = (
+        category if recipe is not None and recipe.recipient_target == "admin" and source == RECIPIENT_SOURCE_GLOBAL else None
+    )
+    missing_reason = "inherited_category_empty" if inherited_category else "missing_recipient"
     if recipe is not None:
         for occurrence in due_occurrences(session, installation, recipe, moment, floor=floor):
             payload = occurrence.payload or {}
@@ -102,6 +113,7 @@ def preview_pending(
                 channel=rule.channel if rule is not None else None,
                 payload=payload,
                 parameters=installation.parameters,
+                record_missing=False,
             )
             if recipe.trigger_kind == "schedule" and payload.get("recipient"):
                 # Scheduled summaries already yield one recipient-scoped
@@ -117,6 +129,7 @@ def preview_pending(
                     occurrence=occurrence,
                     recipient=recipient,
                     now=moment,
+                    missing_reason=missing_reason,
                 )
                 items.append({
                     "event_type": recipe.event_type,

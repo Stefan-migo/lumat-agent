@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from app.services.automation import ALLOWED_CHANNELS, ALLOWED_EVENTS, MAX_AUTHORING_COOLDOWN_SECONDS
+from app.services.notification_recipients import CATEGORY_OPERATIONAL
 
 _TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 _EMAIL_LOCAL_RE = re.compile(r"^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*$")
@@ -14,7 +15,22 @@ _PHONE_ALLOWED_RE = re.compile(r"^\+?[0-9\s-]+$")
 
 WHATSAPP_RECIPIENTS_KEY = "recipient_whatsapps"
 EMAIL_RECIPIENTS_KEY = "recipient_emails"
+RECIPIENT_SOURCE_KEY = "recipient_source"
+RECIPIENT_CATEGORY_KEY = "recipient_category"
+RECIPIENT_SOURCE_OWN = "own"
+RECIPIENT_SOURCE_GLOBAL = "global"
 RECIPIENT_PARAMETER_TYPES = {"whatsapp_recipients", "email_recipients"}
+GLOBAL_RECIPIENT_PARAMETER_TYPES = {"recipient_source", "recipient_category"}
+
+
+def recipient_source_and_category(parameters: dict | None) -> tuple[str, str | None]:
+    """Return the stored recipient mode; absent fields mean own recipients."""
+    values = parameters or {}
+    source = values.get(RECIPIENT_SOURCE_KEY)
+    category = values.get(RECIPIENT_CATEGORY_KEY)
+    if source == RECIPIENT_SOURCE_GLOBAL and isinstance(category, str) and category:
+        return RECIPIENT_SOURCE_GLOBAL, category
+    return RECIPIENT_SOURCE_OWN, None
 
 
 def recipient_parameter_key(channel: str | None) -> str | None:
@@ -117,6 +133,7 @@ class RecipeDefinition:
     cooldown_seconds: int = 0
     cooldown_scope: str = "source_entity"
     recipient_target: str = "customer"
+    global_recipient_categories: frozenset[str] = frozenset()
     content: str = ""
     conditions: dict = field(default_factory=dict)
     template_event: str | None = None
@@ -134,6 +151,40 @@ class RecipeDefinition:
             parameter.key for parameter in self.parameters
             if parameter.type in RECIPIENT_PARAMETER_TYPES
         }
+        global_keys = {
+            parameter.key for parameter in self.parameters
+            if parameter.type in GLOBAL_RECIPIENT_PARAMETER_TYPES
+        }
+        source_present = RECIPIENT_SOURCE_KEY in values
+        source = values.get(RECIPIENT_SOURCE_KEY, RECIPIENT_SOURCE_OWN)
+        category_present = RECIPIENT_CATEGORY_KEY in values
+        category = values.get(RECIPIENT_CATEGORY_KEY)
+        if global_keys and self.recipient_target != "admin":
+            raise ValueError("global notification recipients are only allowed for admin-targeted recipes")
+        if source_present and source not in {RECIPIENT_SOURCE_OWN, RECIPIENT_SOURCE_GLOBAL}:
+            raise ValueError(
+                f"parameter {RECIPIENT_SOURCE_KEY} must be '{RECIPIENT_SOURCE_OWN}' or '{RECIPIENT_SOURCE_GLOBAL}'"
+            )
+        if source != RECIPIENT_SOURCE_GLOBAL and category_present:
+            raise ValueError(
+                f"parameter {RECIPIENT_CATEGORY_KEY} requires {RECIPIENT_SOURCE_KEY} '{RECIPIENT_SOURCE_GLOBAL}'"
+            )
+        if source == RECIPIENT_SOURCE_GLOBAL:
+            if self.recipient_target != "admin":
+                raise ValueError("global notification recipients are only allowed for admin-targeted recipes")
+            if not category_present or not isinstance(category, str) or not category:
+                raise ValueError(
+                    f"parameter {RECIPIENT_CATEGORY_KEY} is required when {RECIPIENT_SOURCE_KEY} is '{RECIPIENT_SOURCE_GLOBAL}'"
+                )
+            if category not in self.global_recipient_categories:
+                allowed = sorted(self.global_recipient_categories)
+                raise ValueError(
+                    f"parameter {RECIPIENT_CATEGORY_KEY} must be one of {allowed} for this recipe"
+                )
+            if any(key in values for key in recipient_keys):
+                raise ValueError(
+                    "recipient lists are not allowed when recipient_source is 'global'"
+                )
         for key, parameter in specs.items():
             if key in values:
                 value = values[key]
@@ -146,6 +197,11 @@ class RecipeDefinition:
                     continue
                 expected_channel = "whatsapp" if parameter.type == "whatsapp_recipients" else "email"
                 result[key] = normalize_recipient_list(expected_channel, value)
+                continue
+            if parameter.type in GLOBAL_RECIPIENT_PARAMETER_TYPES:
+                if key not in values:
+                    continue
+                result[key] = value
                 continue
             if parameter.type == "channel":
                 if not isinstance(value, str) or value not in self.channel_allowed or value not in ALLOWED_CHANNELS:
@@ -164,11 +220,12 @@ class RecipeDefinition:
         if recipient_keys or self.recipient_target == "admin":
             channel = result.get("channel")
             active_key = recipient_parameter_key(channel)
-            for key in sorted(recipient_keys - ({active_key} if active_key else set())):
-                if key in values:
-                    raise ValueError(f"parameter {key} is not allowed for channel {channel}")
-            if active_key is not None and active_key not in result and require_recipients:
-                raise ValueError(f"parameter {active_key} is required for channel {channel}")
+            if source != RECIPIENT_SOURCE_GLOBAL:
+                for key in sorted(recipient_keys - ({active_key} if active_key else set())):
+                    if key in values:
+                        raise ValueError(f"parameter {key} is not allowed for channel {channel}")
+                if active_key is not None and active_key not in result and require_recipients:
+                    raise ValueError(f"parameter {active_key} is required for channel {channel}")
         return result
 
     def compile_rule_fields(self, parameters: dict) -> dict:
@@ -203,11 +260,24 @@ _RECIPIENT_PARAMETERS = (
     RecipeParameter(WHATSAPP_RECIPIENTS_KEY, "Teléfonos de WhatsApp", "whatsapp_recipients", False),
     RecipeParameter(EMAIL_RECIPIENTS_KEY, "Correos electrónicos", "email_recipients", False),
 )
+_GLOBAL_RECIPIENT_PARAMETERS = (
+    RecipeParameter(RECIPIENT_SOURCE_KEY, "Origen de destinatarios", "recipient_source", False, RECIPIENT_SOURCE_OWN),
+    RecipeParameter(RECIPIENT_CATEGORY_KEY, "Categoría de destinatarios globales", "recipient_category", False),
+)
 
 
-def _parameters_for(recipient_target: str, *extra: RecipeParameter) -> tuple[RecipeParameter, ...]:
+def _parameters_for(
+    recipient_target: str,
+    *extra: RecipeParameter,
+    global_recipient_categories: frozenset[str] = frozenset(),
+) -> tuple[RecipeParameter, ...]:
     recipient_parameters = _RECIPIENT_PARAMETERS if recipient_target == "admin" else ()
-    return (*_EVENT_CHANNEL, *extra, *recipient_parameters)
+    global_parameters = (
+        _GLOBAL_RECIPIENT_PARAMETERS
+        if recipient_target == "admin" and global_recipient_categories
+        else ()
+    )
+    return (*_EVENT_CHANNEL, *extra, *recipient_parameters, *global_parameters)
 
 
 def _event_recipe(
@@ -224,6 +294,7 @@ def _event_recipe(
     cooldown_scope: str = "source_entity",
     conditions: dict | None = None,
     template_event: str | None = None,
+    global_recipient_categories: frozenset[str] = frozenset(),
 ) -> RecipeDefinition:
     return RecipeDefinition(
         recipe_id=recipe_id,
@@ -233,10 +304,14 @@ def _event_recipe(
         trigger_kind="event",
         event_type=event_type,
         channel_allowed=channel_allowed,
-        parameters=_parameters_for(recipient_target),
+        parameters=_parameters_for(
+            recipient_target,
+            global_recipient_categories=global_recipient_categories,
+        ),
         cooldown_seconds=cooldown_seconds,
         cooldown_scope=cooldown_scope,
         recipient_target=recipient_target,
+        global_recipient_categories=global_recipient_categories,
         content=content,
         conditions=conditions or {},
         template_event=template_event,
@@ -257,6 +332,7 @@ def _offset_recipe(
     cooldown_seconds: int,
     cooldown_scope: str = "source_entity",
     template_event: str | None = None,
+    global_recipient_categories: frozenset[str] = frozenset(),
 ) -> RecipeDefinition:
     return RecipeDefinition(
         recipe_id=recipe_id,
@@ -266,10 +342,15 @@ def _offset_recipe(
         trigger_kind="offset",
         event_type=trigger_event,
         channel_allowed=channel_allowed,
-        parameters=_parameters_for(recipient_target, offset_parameter),
+        parameters=_parameters_for(
+            recipient_target,
+            offset_parameter,
+            global_recipient_categories=global_recipient_categories,
+        ),
         cooldown_seconds=cooldown_seconds,
         cooldown_scope=cooldown_scope,
         recipient_target=recipient_target,
+        global_recipient_categories=global_recipient_categories,
         content=content,
         template_event=template_event,
     )
@@ -286,6 +367,7 @@ def _schedule_recipe(
     *,
     cooldown_seconds: int,
     cooldown_scope: str = "source_entity",
+    global_recipient_categories: frozenset[str] = frozenset(),
 ) -> RecipeDefinition:
     return RecipeDefinition(
         recipe_id=recipe_id,
@@ -295,10 +377,15 @@ def _schedule_recipe(
         trigger_kind="schedule",
         event_type=trigger_event,
         channel_allowed=frozenset({"whatsapp", "email"}),
-        parameters=_parameters_for("admin", *schedule_parameters),
+        parameters=_parameters_for(
+            "admin",
+            *schedule_parameters,
+            global_recipient_categories=global_recipient_categories,
+        ),
         cooldown_seconds=cooldown_seconds,
         cooldown_scope=cooldown_scope,
         recipient_target="admin",
+        global_recipient_categories=global_recipient_categories,
         content=content,
     )
 
@@ -334,6 +421,7 @@ RECIPES: dict[str, RecipeDefinition] = {
             cooldown_seconds=0,
             cooldown_scope="source_entity",
             template_event="appointment.no_show",
+            global_recipient_categories=frozenset({CATEGORY_OPERATIONAL}),
         ),
         RecipeDefinition(
             recipe_id="appointment_reminder",
@@ -358,10 +446,14 @@ RECIPES: dict[str, RecipeDefinition] = {
             trigger_kind="event",
             event_type="appointment.completed",
             channel_allowed=frozenset({"whatsapp", "email"}),
-            parameters=_parameters_for("admin"),
+            parameters=_parameters_for(
+                "admin",
+                global_recipient_categories=frozenset({CATEGORY_OPERATIONAL}),
+            ),
             cooldown_seconds=0,
             cooldown_scope="source_entity",
             recipient_target="admin",
+            global_recipient_categories=frozenset({CATEGORY_OPERATIONAL}),
             content="Appointment follow-up: completed visit",
             template_event="appointment.followup.completed",
             delay_seconds=86400,
@@ -374,10 +466,14 @@ RECIPES: dict[str, RecipeDefinition] = {
             trigger_kind="event",
             event_type="appointment.no_show",
             channel_allowed=frozenset({"whatsapp", "email"}),
-            parameters=_parameters_for("admin"),
+            parameters=_parameters_for(
+                "admin",
+                global_recipient_categories=frozenset({CATEGORY_OPERATIONAL}),
+            ),
             cooldown_seconds=0,
             cooldown_scope="source_entity",
             recipient_target="admin",
+            global_recipient_categories=frozenset({CATEGORY_OPERATIONAL}),
             content="Appointment follow-up: no-show visit",
             template_event="appointment.followup.no_show",
             delay_seconds=86400,
@@ -390,6 +486,7 @@ RECIPES: dict[str, RecipeDefinition] = {
             cooldown_seconds=0,
             cooldown_scope="source_entity",
             template_event="case.new_request",
+            global_recipient_categories=frozenset({CATEGORY_OPERATIONAL}),
         ),
         _offset_recipe(
             "appointment_review_request", "Pedir evaluación", "postventa",
@@ -418,6 +515,7 @@ RECIPES: dict[str, RecipeDefinition] = {
             (RecipeParameter("time", "Hora del resumen", "time", True, "07:00"),),
             cooldown_seconds=0,
             cooldown_scope="source_entity",
+            global_recipient_categories=frozenset({CATEGORY_OPERATIONAL}),
         ),
         _schedule_recipe(
             "admin_weekly_summary", "Resumen semanal", "resumenes",
@@ -427,6 +525,7 @@ RECIPES: dict[str, RecipeDefinition] = {
              RecipeParameter("time", "Hora del resumen", "time", True, "07:00")),
             cooldown_seconds=0,
             cooldown_scope="source_entity",
+            global_recipient_categories=frozenset({CATEGORY_OPERATIONAL}),
         ),
     )
 }

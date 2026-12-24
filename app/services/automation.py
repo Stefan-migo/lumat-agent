@@ -120,15 +120,46 @@ def resolve_recipients(
     channel: str | None,
     payload: dict | None,
     parameters: dict | None = None,
+    record_missing: bool = True,
 ) -> list[str]:
     """Read-only recipient resolution shared by evaluation and the preview.
 
-    Admin-targeted recipes resolve exclusively from the installation's own
-    configuration; global owner settings are never a silent fallback (S16).
+    Admin-targeted recipes resolve from their own configuration, or dynamically
+    from the compatible global category declared in the catalog (S18). Global
+    owner settings are never a silent fallback (S16). When ``record_missing`` is
+    False (the preview path) no audit incident is written.
     """
     if recipient_target == "admin":
-        from app.services.recipes import normalize_recipient_list, recipient_parameter_key
+        from app.services.recipes import (
+            RECIPIENT_SOURCE_GLOBAL,
+            normalize_recipient_list,
+            recipient_parameter_key,
+            recipient_source_and_category,
+        )
 
+        source, category = recipient_source_and_category(parameters)
+        if source == RECIPIENT_SOURCE_GLOBAL:
+            if category is None or channel is None:
+                return []
+            if record_missing:
+                from app.services.notification_recipients import (
+                    resolve_recipients as resolve_global_recipients,
+                )
+
+                rows = resolve_global_recipients(session, category, channel)
+            else:
+                from app.services.notification_recipients import _category_rows
+
+                rows = _category_rows(session, category, channel)
+
+            resolved: list[str] = []
+            seen: set[str] = set()
+            for row in rows:
+                value = row.get("value")
+                if isinstance(value, str) and value not in seen:
+                    seen.add(value)
+                    resolved.append(value)
+            return resolved
         key = recipient_parameter_key(channel)
         if key is None:
             return []
@@ -238,7 +269,11 @@ def cooldown_blocks(
 
 def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
     """Evaluate every applicable rule and return ids that created/reused work."""
-    from app.services.recipes import get_recipe
+    from app.services.recipes import (
+        RECIPIENT_SOURCE_GLOBAL,
+        get_recipe,
+        recipient_source_and_category,
+    )
     from app.services.time_triggers import last_activation
 
     now = datetime.now(timezone.utc)
@@ -265,6 +300,14 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
             continue
 
         recipients = _resolve_recipients(session, rule, event, installation, recipe=recipe)
+        resolution_source, recipient_category = recipient_source_and_category(
+            installation.parameters if installation is not None else None
+        )
+        inherited_category = (
+            recipient_category
+            if rule.recipient_target == "admin" and resolution_source == RECIPIENT_SOURCE_GLOBAL
+            else None
+        )
         recipient_execution_keys = [
             f"{execution_key}:{recipient}" for recipient in recipients
         ]
@@ -320,7 +363,9 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
         ):
             outcome, reason = "skipped", "cooldown"
         elif not recipients:
-            outcome, reason = "skipped", "missing_recipient"
+            outcome, reason = "skipped", (
+                "inherited_category_empty" if inherited_category else "missing_recipient"
+            )
         else:
             payload = event.payload or {}
             content = payload.get("content") or payload.get("text") or rule.content
@@ -370,7 +415,10 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
                 reason=reason,
                 operation_id=None,
             ))
-            record_audit(session, actor="system", action="automation.evaluated", entity="automation_rule", entity_id=str(rule.id), after={"event_id": event.id, "outcome": outcome, "reason": reason})
+            audit_after = {"event_id": event.id, "outcome": outcome, "reason": reason}
+            if inherited_category:
+                audit_after["recipient_category"] = inherited_category
+            record_audit(session, actor="system", action="automation.evaluated", entity="automation_rule", entity_id=str(rule.id), after=audit_after)
             if has_existing_operations:
                 operation_rule_ids.append(rule.id)
     session.flush()

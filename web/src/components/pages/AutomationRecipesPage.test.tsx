@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { ApiError } from '../../api';
 import { AutomationRecipesPage } from './AutomationRecipesPage';
 import { ToastProvider } from '../primitives/Toast';
-import type { AutomationInstallation, AutomationRecipe, AuthorizedRecipientsResponse, AuthorizedTestRecipient, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationAttempt, NotificationOperationChannel, NotificationOperationsResponse, NotificationOperationStatus } from '../../types';
+import type { AutomationInstallation, AutomationRecipe, AuthorizedRecipientsResponse, AuthorizedTestRecipient, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationAttempt, NotificationOperationChannel, NotificationOperationsResponse, NotificationOperationStatus, NotificationRecipientsResponse } from '../../types';
 
 const recipes: AutomationRecipe[] = [
   { recipe_id: 'appointment_confirmation', name: 'Confirmación de reserva', description: 'Envía un mensaje automático al confirmar una reserva.', category: 'reservas', trigger_kind: 'event', event_type: 'appointment.booked', channel_allowed: ['whatsapp'], recipient_target: 'customer', content: 'Tu visita quedó registrada.', cooldown_seconds: 0, parameters: [{ key: 'channel', label: 'Canal', type: 'channel', required: true, default: 'whatsapp' }] },
@@ -20,6 +20,14 @@ const adminRecipe: AutomationRecipe = {
 };
 const installation: AutomationInstallation = { id: 8, recipe_id: recipes[0].recipe_id, parameters: { channel: 'whatsapp' }, enabled: false, created_by: 'ana', created_at: null, updated_at: null };
 const adminInstallation: AutomationInstallation = { id: 10, recipe_id: adminRecipe.recipe_id, parameters: { channel: 'whatsapp', recipient_whatsapps: ['+56912345678', '+56987654321'] }, enabled: true, created_by: 'ana', created_at: null, updated_at: null };
+const adminRecipeWithInheritance: AutomationRecipe = {
+  ...adminRecipe,
+  parameters: [
+    ...adminRecipe.parameters,
+    { key: 'recipient_source', label: 'Origen de destinatarios', type: 'recipient_source', required: false, default: 'own' },
+    { key: 'recipient_category', label: 'Categoría de destinatarios globales', type: 'recipient_category', required: false, default: null, choices: [{ value: 'operational', label: 'Alertas operativas' }] } as AutomationRecipe['parameters'][number],
+  ],
+};
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const emptyMetaTemplates: MetaTemplatesResponse = { templates: [], last_synced_at: null };
 const loadNoTemplates = async (): Promise<MetaTemplatesResponse> => emptyMetaTemplates;
@@ -29,6 +37,7 @@ const page = (
   metaTemplates: MetaTemplatesResponse = emptyMetaTemplates,
   syncTemplates: () => Promise<MetaTemplatesResponse> = async () => metaTemplates,
   registerTemplate: (name: string) => Promise<{ ok: true; template: { id: number; event: string; channel: string; locale: string; version: number; content: string; required_variables: string[]; approved: boolean; smtp_allowed: boolean; created_at: string | null } }> = async () => { throw new ApiError(500, 'unexpected register call'); },
+  notificationRecipients?: NotificationRecipientsResponse,
 ) => render(<ToastProvider><AutomationRecipesPage
   loadRecipes={async () => ({ recipes: recipeList })}
   loadInstallations={loadInstallations}
@@ -36,6 +45,7 @@ const page = (
   syncMetaTemplates={syncTemplates}
   registerLocalTemplate={registerTemplate}
   loadNotificationOperations={async () => ({ operations: [] })}
+  loadNotificationRecipients={notificationRecipients ? async () => notificationRecipients : undefined}
 /></ToastProvider>);
 const rowFor = (name: string) => {
   const article = screen.getByRole('heading', { name }).closest('article');
@@ -348,6 +358,71 @@ describe('AutomationRecipesPage', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Quitar' }));
     expect(await within(dialog).findByText('No se pudo quitar.')).toBeInTheDocument();
     expect(screen.getByRole('dialog', { name: /Quitar Confirmación de reserva/ })).toBeInTheDocument();
+  });
+
+  it('offers compatible global category inheritance and shows its current recipients', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/automation-installations') && init?.method === 'POST') {
+        return json({ installation: { ...adminInstallation, id: 41, parameters: { channel: 'whatsapp', recipient_source: 'global', recipient_category: 'operational' } } }, 201);
+      }
+      const path = String(input);
+      return json(path.endsWith('/automation-recipes') ? { recipes: [recipes[0], adminRecipeWithInheritance] } : { installations: [] });
+    });
+    const notificationRecipients: NotificationRecipientsResponse = {
+      categories: [{
+        category: 'operational',
+        label: 'Alertas operativas',
+        missing: false,
+        recipients: [{ id: 7, category: 'operational', name: 'Guardia', channel: 'whatsapp', value: '+56911112222', created_by: 'ana', updated_by: 'ana', created_at: null, updated_at: null }],
+      }],
+    };
+    page(undefined, [recipes[0], adminRecipeWithInheritance], emptyMetaTemplates, undefined, undefined, notificationRecipients);
+    await screen.findByRole('heading', { name: adminRecipeWithInheritance.name });
+    fireEvent.click(within(rowFor(adminRecipeWithInheritance.name)).getByRole('button', { name: '+ Configurar' }));
+    const dialog = await screen.findByRole('dialog');
+    const sourceSelect = within(dialog).getByLabelText('Origen de destinatarios');
+    expect(sourceSelect).toHaveValue('own');
+    expect(within(dialog).getByRole('option', { name: 'Destinatarios propios' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('option', { name: 'Categoría global: Alertas operativas' })).toBeInTheDocument();
+    fireEvent.change(sourceSelect, { target: { value: 'global:operational' } });
+    expect(within(dialog).getByText('+56911112222')).toBeInTheDocument();
+    expect(within(dialog).queryByText('Teléfonos de WhatsApp')).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Configurar' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations', expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ recipe_id: adminRecipeWithInheritance.recipe_id, parameters: { channel: 'whatsapp', recipient_source: 'global', recipient_category: 'operational' } }),
+    })));
+  });
+
+  it('shows the empty inherited category warning in the dialog and the inherited destination in the summary', async () => {
+    const inheritedInstallation: AutomationInstallation = {
+      id: 42,
+      recipe_id: adminRecipeWithInheritance.recipe_id,
+      parameters: { channel: 'whatsapp', recipient_source: 'global', recipient_category: 'operational' },
+      enabled: true,
+      created_by: 'ana',
+      created_at: null,
+      updated_at: null,
+    };
+    const notificationRecipients: NotificationRecipientsResponse = {
+      categories: [{ category: 'operational', label: 'Alertas operativas', missing: true, recipients: [] }],
+    };
+    page(async () => ({ installations: [inheritedInstallation] }), [recipes[0], adminRecipeWithInheritance], emptyMetaTemplates, undefined, undefined, notificationRecipients);
+    await screen.findByRole('heading', { name: adminRecipeWithInheritance.name });
+    const catalogRow = within(rowFor(adminRecipeWithInheritance.name));
+    expect(catalogRow.getByText('Categoría global: Alertas operativas')).toBeInTheDocument();
+    await waitFor(() => expect(catalogRow.getByText('Sin destinatarios en esta categoría')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Ver instaladas/ }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Instaladas (1)' })).toHaveAttribute('aria-selected', 'true'));
+    await screen.findByRole('heading', { name: adminRecipeWithInheritance.name });
+    const installedRow = within(rowFor(adminRecipeWithInheritance.name));
+    expect(installedRow.getByText('Categoría global: Alertas operativas')).toBeInTheDocument();
+    await waitFor(() => expect(installedRow.getByText('Sin destinatarios en esta categoría')).toBeInTheDocument());
+    fireEvent.click(installedRow.getByRole('button', { name: 'Editar' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByLabelText('Origen de destinatarios')).toHaveValue('global:operational');
+    expect(await within(dialog).findByText(/no tiene destinatarios para WhatsApp/)).toBeInTheDocument();
   });
 });
 
