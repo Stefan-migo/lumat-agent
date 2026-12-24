@@ -1139,13 +1139,31 @@ class AutomationRule(Base):
 
 class AutomationInstallation(Base):
     __tablename__ = "automation_installations"
-    __table_args__ = (Index("uq_automation_installations_live_recipe", "recipe_id", unique=True, postgresql_where=text("removed_at IS NULL")),)
+    __table_args__ = (
+        Index("uq_automation_installations_live_recipe", "recipe_id", unique=True, postgresql_where=text("removed_at IS NULL")),
+        CheckConstraint(
+            "send_modality IN ('single', 'simultaneous', 'fallback')",
+            name="ck_automation_installations_send_modality",
+        ),
+        CheckConstraint(
+            "primary_channel IS NULL OR primary_channel IN ('whatsapp', 'email')",
+            name="ck_automation_installations_primary_channel",
+        ),
+        CheckConstraint(
+            "(send_modality = 'fallback') = (primary_channel IS NOT NULL)",
+            name="ck_automation_installations_modality_primary_channel",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     recipe_id: Mapped[str] = mapped_column(String(100), nullable=False)
     parameters: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    send_modality: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="single", server_default="single"
+    )
+    primary_channel: Mapped[str | None] = mapped_column(String(20))
     created_by: Mapped[str] = mapped_column(String(100), nullable=False)
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

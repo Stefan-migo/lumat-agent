@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import AutomationExecution, AutomationInstallation, AutomationRule, DomainEvent
+from app.models import AutomationExecution, AutomationInstallation, AutomationRule, DomainEvent, NotificationOperation
 from app.services.audit import record_audit
 from app.services.notifications import create_operation
 
 ALLOWED_CHANNELS = {"whatsapp", "email"}
 ALLOWED_EVENTS = {"message.received", "case.created", "case.updated", "appointment.booked", "appointment.rescheduled", "appointment.cancelled", "appointment.completed", "appointment.no_show", "appointment.reminder_due", "appointment.review_due", "customer.maintenance_due", "admin.daily_summary_due", "admin.weekly_summary_due"}
 MAX_AUTHORING_COOLDOWN_SECONDS = 2_592_000
+MAX_IDEMPOTENCY_KEY_LENGTH = 255
+_IDEMPOTENCY_HASH_MARKER = ":sha256:"
 
 
 class RuleValidationError(ValueError):
@@ -194,28 +197,70 @@ def resolve_recipient(
     return recipients[0] if recipients else None
 
 
-def _resolve_recipients(
+def _resolve_channel_recipients(
     session: Session,
+    *,
     rule: AutomationRule,
-    event: DomainEvent,
     installation: AutomationInstallation | None,
-    recipe=None,
+    recipe,
+    channel: str,
+    payload: dict | None,
 ) -> list[str]:
     resolved = resolve_recipients(
         session,
         recipient_target=rule.recipient_target,
-        channel=rule.channel,
-        payload=event.payload,
+        channel=channel,
+        payload=payload,
         parameters=installation.parameters if installation is not None else None,
     )
     if recipe is not None and recipe.trigger_kind == "schedule":
         # Scheduled summaries publish one occurrence per recipient (S22). If the
-        # occurrence pins a recipient, keep it only while still configured so a
-        # removed recipient is never contacted.
-        pinned = (event.payload or {}).get("recipient")
+        # occurrence pins a recipient, keep it only while still configured for
+        # this channel so a removed recipient is never contacted.
+        pinned = (payload or {}).get("recipient")
         if pinned:
             return [pinned] if pinned in resolved else []
     return resolved
+
+
+def _bounded_idempotency_key(key: str) -> str:
+    """Fit an automation key inside the varchar(255) idempotency columns.
+
+    Keys that already fit are returned verbatim so every historical stored key
+    keeps matching. Longer keys keep a readable prefix plus a SHA-256 digest of
+    the full original key, so near-identical long recipients cannot collide.
+    """
+    if len(key) <= MAX_IDEMPOTENCY_KEY_LENGTH:
+        return key
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    suffix = f"{_IDEMPOTENCY_HASH_MARKER}{digest}"
+    prefix = key[: MAX_IDEMPOTENCY_KEY_LENGTH - len(suffix)]
+    return f"{prefix}{suffix}"
+
+
+def _pair_keys(
+    rule_id: int, event_id: int, channel: str, recipient: str, *, include_channel: bool
+) -> tuple[str, str]:
+    legacy_key = _bounded_idempotency_key(
+        f"automation:{rule_id}:event:{event_id}:{recipient}"
+    )
+    if include_channel:
+        channel_key = _bounded_idempotency_key(
+            f"automation:{rule_id}:event:{event_id}:{channel}:{recipient}"
+        )
+        return channel_key, legacy_key
+    return legacy_key, legacy_key
+
+
+def _legacy_served_channel(session: Session, rule: AutomationRule, legacy_execution, legacy_operation) -> str | None:
+    """Channel a pre-multichannel execution actually delivered on."""
+    if legacy_operation is None and legacy_execution is not None and legacy_execution.operation_id is not None:
+        legacy_operation = session.get(NotificationOperation, legacy_execution.operation_id)
+    if legacy_operation is not None:
+        return legacy_operation.channel
+    if legacy_execution is not None:
+        return rule.channel
+    return None
 
 
 def cooldown_blocks(
@@ -271,6 +316,7 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
     """Evaluate every applicable rule and return ids that created/reused work."""
     from app.services.recipes import (
         RECIPIENT_SOURCE_GLOBAL,
+        active_channels,
         get_recipe,
         recipient_source_and_category,
     )
@@ -292,14 +338,41 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
             ).with_for_update())
             rule = session.scalar(select(AutomationRule).where(AutomationRule.id == rule.id))
         recipe = get_recipe(installation.recipe_id) if installation is not None else None
-        execution_key = f"automation:{rule.id}:event:{event.id}"
-        existing = session.scalar(select(AutomationExecution).where(AutomationExecution.execution_key == execution_key))
-        if existing is not None:
-            if existing.operation_id is not None:
+        base_execution_key = f"automation:{rule.id}:event:{event.id}"
+        existing_base = session.scalar(
+            select(AutomationExecution).where(
+                AutomationExecution.execution_key == base_execution_key
+            )
+        )
+        if existing_base is not None:
+            if existing_base.operation_id is not None:
                 operation_rule_ids.append(rule.id)
             continue
 
-        recipients = _resolve_recipients(session, rule, event, installation, recipe=recipe)
+        if installation is not None and recipe is not None:
+            channels = active_channels(
+                installation.parameters or {},
+                fallback_channel=rule.channel,
+            )
+        else:
+            channels = [rule.channel] if rule.channel in ALLOWED_CHANNELS else []
+        include_channel = installation is not None and recipe is not None
+        pairs: list[tuple[str, str, str, str]] = []
+        for channel in channels:
+            for recipient in _resolve_channel_recipients(
+                session,
+                rule=rule,
+                installation=installation,
+                recipe=recipe,
+                channel=channel,
+                payload=event.payload,
+            ):
+                new_key, legacy_key = _pair_keys(
+                    rule.id, event.id, channel, recipient,
+                    include_channel=include_channel,
+                )
+                pairs.append((channel, recipient, new_key, legacy_key))
+
         resolution_source, recipient_category = recipient_source_and_category(
             installation.parameters if installation is not None else None
         )
@@ -308,30 +381,55 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
             if rule.recipient_target == "admin" and resolution_source == RECIPIENT_SOURCE_GLOBAL
             else None
         )
-        recipient_execution_keys = [
-            f"{execution_key}:{recipient}" for recipient in recipients
-        ]
-        existing_recipient_executions = {}
-        if recipient_execution_keys:
+
+        lookup_keys = {
+            key for _, _, new_key, legacy_key in pairs for key in (new_key, legacy_key)
+        }
+        existing_executions: dict[str, AutomationExecution] = {}
+        existing_operations: dict[str, NotificationOperation] = {}
+        if lookup_keys:
             for row in session.scalars(
                 select(AutomationExecution).where(
-                    AutomationExecution.execution_key.in_(recipient_execution_keys)
+                    AutomationExecution.execution_key.in_(lookup_keys)
                 )
             ).all():
-                existing_recipient_executions[row.execution_key] = row
-        # Recipient execution keys are the source of truth: a partially
-        # evaluated event resumes only the recipients that still have no row,
-        # and a fully evaluated one creates nothing new.
-        pending_recipients = [
-            recipient
-            for recipient in recipients
-            if f"{execution_key}:{recipient}" not in existing_recipient_executions
+                existing_executions[row.execution_key] = row
+            for row in session.scalars(
+                select(NotificationOperation).where(
+                    NotificationOperation.idempotency_key.in_(lookup_keys)
+                )
+            ).all():
+                existing_operations[row.idempotency_key] = row
+
+        def _served(channel: str, new_key: str, legacy_key: str) -> bool:
+            if new_key in existing_executions or new_key in existing_operations:
+                return True
+            if include_channel and legacy_key != new_key:
+                legacy_execution = existing_executions.get(legacy_key)
+                legacy_operation = existing_operations.get(legacy_key)
+                if legacy_execution is not None and legacy_execution.outcome == "enqueued":
+                    if _legacy_served_channel(
+                        session, rule, legacy_execution, legacy_operation
+                    ) == channel:
+                        return True
+                if legacy_operation is not None and legacy_operation.channel == channel:
+                    return True
+            return False
+
+        pending_pairs = [
+            pair for pair in pairs
+            if not _served(pair[0], pair[2], pair[3])
         ]
-        has_existing_operations = any(
-            row.operation_id is not None
-            for row in existing_recipient_executions.values()
-        )
-        if recipients and not pending_recipients:
+        if pairs and not pending_pairs:
+            has_existing_operations = any(
+                key in existing_operations
+                or (
+                    key in existing_executions
+                    and existing_executions[key].operation_id is not None
+                )
+                for _, _, new_key, legacy_key in pairs
+                for key in (new_key, legacy_key)
+            )
             if has_existing_operations:
                 operation_rule_ids.append(rule.id)
             continue
@@ -352,7 +450,9 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
         elif not rule.enabled:
             outcome, reason = "skipped", "disabled"
             record_audit(session, actor="system", action="automation.skipped", entity="automation_rule", entity_id=str(rule.id), after={"reason": reason, "event_id": event.id})
-        elif event.event_type not in ALLOWED_EVENTS or rule.channel not in ALLOWED_CHANNELS:
+        elif event.event_type not in ALLOWED_EVENTS or not channels or any(
+            channel not in ALLOWED_CHANNELS for channel in channels
+        ):
             outcome, reason = "skipped", "policy_not_allowed"
         elif not _matches(rule.conditions or {}, event.payload or {}):
             outcome, reason = "skipped", "conditions_not_matched"
@@ -362,7 +462,7 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
             exclude_event_id=event.id,
         ):
             outcome, reason = "skipped", "cooldown"
-        elif not recipients:
+        elif not pairs:
             outcome, reason = "skipped", (
                 "inherited_category_empty" if inherited_category else "missing_recipient"
             )
@@ -371,23 +471,22 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
             content = payload.get("content") or payload.get("text") or rule.content
             delay = recipe.delay_seconds if recipe else 0
             extra = {"next_attempt_at": now + timedelta(seconds=delay)} if delay else {}
-            for recipient in pending_recipients:
-                recipient_key = f"{execution_key}:{recipient}"
+            for channel, recipient, new_key, _legacy_key in pending_pairs:
                 operation = create_operation(
                     session,
                     recipient=recipient,
-                    channel=rule.channel,
+                    channel=channel,
                     content=content,
                     source_entity=event.entity_type,
                     source_id=event.entity_id,
-                    idempotency_key=recipient_key,
+                    idempotency_key=new_key,
                     event_id=event.id,
                     **extra,
                 )
                 session.add(AutomationExecution(
                     rule_id=rule.id,
                     event_id=event.id,
-                    execution_key=recipient_key,
+                    execution_key=new_key,
                     outcome="enqueued",
                     reason="matched",
                     operation_id=operation.id,
@@ -400,6 +499,7 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
                         "outcome": "enqueued",
                         "reason": "matched",
                         "recipient": recipient,
+                        "channel": channel,
                     },
                 )
             outcome, reason = "enqueued", "matched"
@@ -410,7 +510,7 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
             session.add(AutomationExecution(
                 rule_id=rule.id,
                 event_id=event.id,
-                execution_key=execution_key,
+                execution_key=base_execution_key,
                 outcome=outcome,
                 reason=reason,
                 operation_id=None,
@@ -419,7 +519,5 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
             if inherited_category:
                 audit_after["recipient_category"] = inherited_category
             record_audit(session, actor="system", action="automation.evaluated", entity="automation_rule", entity_id=str(rule.id), after=audit_after)
-            if has_existing_operations:
-                operation_rule_ids.append(rule.id)
     session.flush()
     return operation_rule_ids

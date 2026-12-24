@@ -48,6 +48,7 @@ def test_admin_ok_and_single_audit_snapshot(client, make_user):
         row = rows[0]
         assert row.entity == "automation_installation" and row.entity_id == str(created["id"]) and row.actor == "probe-admin2"
         assert row.before == {"id": created["id"], "recipe_id": A, "parameters": {"channel": "whatsapp"}, "enabled": False,
+                              "send_modality": "single", "primary_channel": None,
                               "activated_at": None, "created_by": "probe-admin2",
                               "created_at": row.before["created_at"], "updated_at": row.before["updated_at"],
                               "removed_at": None, "removed_by": None}

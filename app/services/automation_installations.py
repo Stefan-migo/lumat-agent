@@ -7,7 +7,14 @@ from sqlalchemy.orm import Session
 
 from app.models import AutomationExecution, AutomationInstallation, AutomationRule, NotificationOperation
 from app.services.audit import record_audit
-from app.services.recipes import get_recipe
+from app.services.recipes import (
+    configured_channels,
+    get_recipe,
+    parameters_send_modality,
+    primary_channel_for_parameters,
+    recipient_source_and_category,
+    validate_channel_requirements,
+)
 
 
 class RecipeAlreadyInstalled(ValueError):
@@ -61,6 +68,8 @@ def installation_snapshot(installation: AutomationInstallation) -> dict:
         "parameters": installation.parameters or {},
         "enabled": installation.enabled,
         "activated_at": installation.activated_at.isoformat() if installation.activated_at else None,
+        "send_modality": installation.send_modality,
+        "primary_channel": installation.primary_channel,
         "created_by": installation.created_by,
         "created_at": installation.created_at.isoformat() if installation.created_at else None,
         "updated_at": installation.updated_at.isoformat() if installation.updated_at else None,
@@ -79,22 +88,27 @@ def _recipient_configuration_error(
         validated = recipe.validate_parameters(installation.parameters or {})
     except ValueError as error:
         return str(error)
+    try:
+        validate_channel_requirements(session, recipe, validated)
+    except ValueError as error:
+        return str(error)
     from app.services.automation import resolve_recipients
-    from app.services.recipes import RECIPIENT_SOURCE_GLOBAL, recipient_source_and_category
+    from app.services.recipes import RECIPIENT_SOURCE_GLOBAL
 
     source, category = recipient_source_and_category(validated)
+    channels = configured_channels(validated)
     if source == RECIPIENT_SOURCE_GLOBAL:
-        channel = validated.get("channel")
-        if not resolve_recipients(
-            session,
-            recipient_target="admin",
-            channel=channel,
-            payload=None,
-            parameters=validated,
-        ):
-            return (
-                f"inherited recipient category {category} has no recipients for channel {channel}"
-            )
+        for channel in channels:
+            if not resolve_recipients(
+                session,
+                recipient_target="admin",
+                channel=channel,
+                payload=None,
+                parameters=validated,
+            ):
+                return (
+                    f"inherited recipient category {category} has no recipients for channel {channel}"
+                )
     return None
 
 
@@ -135,7 +149,15 @@ def install(
     if session.scalar(select(AutomationInstallation).where(AutomationInstallation.recipe_id == recipe_id, AutomationInstallation.removed_at.is_(None))) is not None:
         raise RecipeAlreadyInstalled("recipe already installed")
     validated = recipe.validate_parameters(parameters)
-    installation = AutomationInstallation(recipe_id=recipe_id, parameters=validated, enabled=False, created_by=actor)
+    validate_channel_requirements(session, recipe, validated)
+    installation = AutomationInstallation(
+        recipe_id=recipe_id,
+        parameters=validated,
+        enabled=False,
+        send_modality=parameters_send_modality(validated),
+        primary_channel=primary_channel_for_parameters(validated),
+        created_by=actor,
+    )
     session.add(installation)
     session.flush()
     _compile(session, installation, actor)
@@ -149,7 +171,11 @@ def update_parameters(session: Session, installation: AutomationInstallation, pa
     recipe = get_recipe(installation.recipe_id)
     if recipe is None:
         raise ValueError("unknown recipe")
-    installation.parameters = recipe.validate_parameters(parameters)
+    validated = recipe.validate_parameters(parameters)
+    validate_channel_requirements(session, recipe, validated)
+    installation.parameters = validated
+    installation.send_modality = parameters_send_modality(validated)
+    installation.primary_channel = primary_channel_for_parameters(validated)
     _compile(session, installation, actor)
     session.flush()
     record_audit(session, actor=actor, action="automation.installation.update", entity="automation_installation", entity_id=str(installation.id), before=before, after=installation_snapshot(installation))
