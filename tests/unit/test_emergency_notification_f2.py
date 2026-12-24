@@ -1,9 +1,8 @@
-"""F2 T7 / L13(a) — durable emergency alert notification contracts (unit).
+"""F2 T7 / L13(a) / T16 — durable emergency alert notification contracts (unit).
 
 DB-free contracts for the pure pieces of the emergency-alert outbox
 (NotificationOperation reuse, no new infrastructure):
-- deterministic operation identity (`case:{case_id}:emergency`)
-- operation recognition for the process/sweep dispatch
+- per (channel, recipient) operation recognition for the process/sweep dispatch
 - template parameter composition and content encode/decode (legacy pipe rows)
 - unknown delivery outcome classification
 """
@@ -23,21 +22,21 @@ from app.services import notify
 # ---------------------------------------------------------------------------
 
 
-def test_emergency_operation_key_is_deterministic_and_case_scoped():
-    assert notify.emergency_operation_key(7) == "case:7:emergency"
-    assert notify.emergency_operation_key(7) == notify.emergency_operation_key("7")
-    # Distinct cases (distinct emergency identities) never share an operation.
-    assert notify.emergency_operation_key(7) != notify.emergency_operation_key(8)
-
-
-def test_is_emergency_operation_matches_only_the_case_emergency_operation():
-    emergency = SimpleNamespace(
+def test_is_emergency_operation_matches_every_channel_and_recipient_operation():
+    whatsapp = SimpleNamespace(
         channel="whatsapp",
         source_entity="case",
         source_id="7",
-        idempotency_key="case:7:emergency",
+        idempotency_key="case:7:emergency:whatsapp:+56900000111",
     )
-    assert notify.is_emergency_operation(emergency) is True
+    email = SimpleNamespace(
+        channel="email",
+        source_entity="case",
+        source_id="7",
+        idempotency_key="case:7:emergency:email:ops@example.com",
+    )
+    assert notify.is_emergency_operation(whatsapp) is True
+    assert notify.is_emergency_operation(email) is True
 
     # Wrong source_id vs key mismatch is not an emergency operation.
     assert notify.is_emergency_operation(
@@ -45,18 +44,20 @@ def test_is_emergency_operation_matches_only_the_case_emergency_operation():
             channel="whatsapp",
             source_entity="case",
             source_id="8",
-            idempotency_key="case:7:emergency",
+            idempotency_key="case:7:emergency:whatsapp:+56900000111",
         )
     ) is False
-    # Other channels / entities / ordinary case notifications are untouched.
+    # The superseded single-operation key (no channel/recipient) is not one of
+    # the multichannel emergency operations.
     assert notify.is_emergency_operation(
         SimpleNamespace(
-            channel="email",
+            channel="whatsapp",
             source_entity="case",
             source_id="7",
             idempotency_key="case:7:emergency",
         )
     ) is False
+    # Other entities / ordinary case notifications are untouched.
     assert notify.is_emergency_operation(
         SimpleNamespace(
             channel="whatsapp",
@@ -157,14 +158,6 @@ def test_outcome_is_unknown_distinguishes_timeouts_from_definitive_errors(error,
     assert notify.outcome_is_unknown(error) is expected
 
 
-def test_emergency_alert_delivery_error_carries_outcome_flag():
-    definitive = notify.EmergencyAlertDeliveryError("both channels failed")
-    assert definitive.outcome_unknown is False
-    unknown = notify.EmergencyAlertDeliveryError("timed out", outcome_unknown=True)
-    assert unknown.outcome_unknown is True
-    assert "timed out" in str(unknown)
-
-
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
@@ -198,7 +191,7 @@ def _smtp_config(**overrides):
 
 
 class _BaseFakeSMTP:
-    def __init__(self, host, port):
+    def __init__(self, host, port, timeout=None):
         pass
 
     def __enter__(self):
@@ -223,7 +216,7 @@ def test_send_email_connect_phase_disconnect_is_definitively_not_sent(monkeypatc
     )
 
     class _DisconnectingSMTP(_BaseFakeSMTP):
-        def __init__(self, host, port):
+        def __init__(self, host, port, timeout=None):
             raise smtplib.SMTPServerDisconnected("connection closed during greeting")
 
     monkeypatch.setattr(notify.smtplib, "SMTP", _DisconnectingSMTP)

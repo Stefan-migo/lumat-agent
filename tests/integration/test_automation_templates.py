@@ -817,7 +817,11 @@ def test_emergency_alert_contract_sends_fixed_four_positional_params(migrated_db
         result = notify.send_emergency_notification(
             session, case, customer, conversation, context="fuga de gas",
         )
-        assert result["channel"] == "whatsapp"
+        assert result["channel"] == "queued"
+        assert calls == []
+        pending = session.scalars(select(NotificationOperation)).all()
+        assert [(op.channel, op.status) for op in pending] == [("whatsapp", "pending")]
+        assert notifications.process_emergency_operations(session) == 1
         assert calls == [
             (
                 "+56900000999",
@@ -833,9 +837,12 @@ def test_emergency_alert_contract_sends_fixed_four_positional_params(migrated_db
         result = notify.send_emergency_notification(
             session, located_case, located_customer, located_conv, context="incendio",
         )
-        assert result["channel"] == "whatsapp"
+        assert result["channel"] == "queued"
+        assert len(calls) == 1
+        assert notifications.process_emergency_operations(session) == 1
         assert calls[-1] == (
             "+56900000999",
             ["Ana", "+56945777888", "Av. Siempre Viva 123", "incendio"],
             "emergency_alert",
         )
+        assert notifications.process_emergency_operations(session) == 0

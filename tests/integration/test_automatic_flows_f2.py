@@ -377,8 +377,20 @@ def test_postventa_known_intent_reopens_with_lineage_and_no_new_states(
 
 
 def test_emergency_reopens_closed_customer_with_cause_and_dedupes_retry_alerts(
-    migrated_db, mock_meta_send
+    migrated_db, mock_meta_send, monkeypatch
 ):
+    from app.services import notifications
+
+    def _dispatch(operation_ids=None, **kwargs):
+        # Merged contract: the emergency enqueue is durable and delivered after
+        # commit; deliver deterministically here instead of a background thread.
+        with SessionLocal() as session:
+            notifications.process_emergency_operations(
+                session, operation_ids=operation_ids
+            )
+            session.commit()
+
+    monkeypatch.setattr(notifications, "dispatch_emergency_operations", _dispatch)
     with SessionLocal() as session:
         set_setting(session, "notify.owner_whatsapp", "+56911112222")
         customer = _seed_customer(session, state=CustomerState.FINALIZADO)
