@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { ApiError } from '../../api';
 import { AutomationRecipesPage } from './AutomationRecipesPage';
 import { ToastProvider } from '../primitives/Toast';
-import type { AutomationInstallation, AutomationRecipe, AuthorizedRecipientsResponse, AuthorizedTestRecipient, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationAttempt, NotificationOperationChannel, NotificationOperationsResponse, NotificationOperationStatus, NotificationRecipientsResponse } from '../../types';
+import type { AutomationInstallation, AutomationPreviewResponse, AutomationRecipe, AuthorizedRecipientsResponse, AuthorizedTestRecipient, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationAttempt, NotificationOperationChannel, NotificationOperationsResponse, NotificationOperationStatus, NotificationRecipientsResponse } from '../../types';
 
 const recipes: AutomationRecipe[] = [
   { recipe_id: 'appointment_confirmation', name: 'Confirmación de reserva', description: 'Envía un mensaje automático al confirmar una reserva.', category: 'reservas', trigger_kind: 'event', event_type: 'appointment.booked', channel_allowed: ['whatsapp'], recipient_target: 'customer', content: 'Tu visita quedó registrada.', cooldown_seconds: 0, parameters: [{ key: 'channel', label: 'Canal', type: 'channel', required: true, default: 'whatsapp' }] },
@@ -206,13 +206,43 @@ describe('AutomationRecipesPage', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Configurar' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations', expect.objectContaining({
       method: 'POST',
-      body: JSON.stringify({ recipe_id: adminRecipe.recipe_id, parameters: { channel: 'whatsapp', recipient_whatsapps: ['+56 9 8765 4321', '+56 9 1111 2222'] } }),
+      body: JSON.stringify({ recipe_id: adminRecipe.recipe_id, parameters: { channels: ['whatsapp'], send_modality: 'single', recipient_whatsapps: ['+56 9 8765 4321', '+56 9 1111 2222'] } }),
     })));
   });
 
-  it('swaps the recipients editor when the channel changes and omits the other channel list', async () => {
+  it('enables channels independently, keeps a recipient list per channel and omits disabled channel lists', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      if (String(input).endsWith('/automation-installations') && init?.method === 'POST') return json({ installation: { ...adminInstallation, id: 22, parameters: { channel: 'email', recipient_emails: ['ops@example.com', 'team@example.com'] } } }, 201);
+      if (String(input).endsWith('/automation-installations') && init?.method === 'POST') return json({ installation: { ...adminInstallation, id: 22, parameters: { channels: ['whatsapp', 'email'], send_modality: 'simultaneous', recipient_whatsapps: ['+56 9 1234 5678'], recipient_emails: ['ops@example.com', 'team@example.com'] } } }, 201);
+      const path = String(input);
+      return json(path.endsWith('/automation-recipes') ? { recipes: [recipes[0], adminRecipe] } : { installations: [] });
+    });
+    page(undefined, [recipes[0], adminRecipe]);
+    await screen.findByRole('heading', { name: adminRecipe.name });
+    fireEvent.click(within(rowFor(adminRecipe.name)).getByRole('button', { name: '+ Configurar' }));
+    const dialog = await screen.findByRole('dialog');
+    const whatsappToggle = within(dialog).getByRole('checkbox', { name: 'WhatsApp' });
+    const emailToggle = within(dialog).getByRole('checkbox', { name: 'Correo electrónico' });
+    expect(whatsappToggle).toBeChecked();
+    expect(emailToggle).not.toBeChecked();
+    expect(whatsappToggle).toBeDisabled();
+    fireEvent.change(within(dialog).getByLabelText('Teléfono 1'), { target: { value: '+56 9 1234 5678' } });
+    fireEvent.click(emailToggle);
+    expect(within(dialog).getByText('Teléfonos de WhatsApp')).toBeInTheDocument();
+    expect(within(dialog).getByText('Correos electrónicos')).toBeInTheDocument();
+    expect(within(dialog).getByLabelText('Modalidad de envío')).toHaveValue('simultaneous');
+    fireEvent.change(within(dialog).getByLabelText('Correo 1'), { target: { value: 'ops@example.com' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Agregar correo' }));
+    fireEvent.change(within(dialog).getByLabelText('Correo 2'), { target: { value: 'team@example.com' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Configurar' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations', expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ recipe_id: adminRecipe.recipe_id, parameters: { channels: ['whatsapp', 'email'], send_modality: 'simultaneous', recipient_whatsapps: ['+56 9 1234 5678'], recipient_emails: ['ops@example.com', 'team@example.com'] } }),
+    })));
+  });
+
+  it('disabling a channel omits its recipient list and keeps single modality', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/automation-installations') && init?.method === 'POST') return json({ installation: { ...adminInstallation, id: 24 } }, 201);
       const path = String(input);
       return json(path.endsWith('/automation-recipes') ? { recipes: [recipes[0], adminRecipe] } : { installations: [] });
     });
@@ -221,18 +251,17 @@ describe('AutomationRecipesPage', () => {
     fireEvent.click(within(rowFor(adminRecipe.name)).getByRole('button', { name: '+ Configurar' }));
     const dialog = await screen.findByRole('dialog');
     fireEvent.change(within(dialog).getByLabelText('Teléfono 1'), { target: { value: '+56 9 1234 5678' } });
-    fireEvent.change(within(dialog).getByLabelText('Canal'), { target: { value: 'email' } });
-    expect(within(dialog).queryByLabelText('Teléfono 1')).not.toBeInTheDocument();
-    expect(within(dialog).getByText('Correos electrónicos')).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Correo electrónico' }));
     fireEvent.change(within(dialog).getByLabelText('Correo 1'), { target: { value: 'ops@example.com' } });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Agregar correo' }));
-    fireEvent.change(within(dialog).getByLabelText('Correo 2'), { target: { value: 'team@example.com' } });
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: 'WhatsApp' }));
+    expect(within(dialog).queryByLabelText('Teléfono 1')).not.toBeInTheDocument();
+    expect(within(dialog).getByText('Modalidad: canal único (Email).')).toBeInTheDocument();
+    expect(within(dialog).getByRole('checkbox', { name: 'Correo electrónico' })).toBeDisabled();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Configurar' }));
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations', expect.objectContaining({ method: 'POST' })));
-    const postCall = fetchMock.mock.calls.find(([input, init]) => String(input).endsWith('/automation-installations') && init?.method === 'POST');
-    const body = JSON.parse(String(postCall?.[1]?.body)) as { parameters: Record<string, unknown> };
-    expect(body.parameters).toEqual({ channel: 'email', recipient_emails: ['ops@example.com', 'team@example.com'] });
-    expect(body.parameters).not.toHaveProperty('recipient_whatsapps');
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations', expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ recipe_id: adminRecipe.recipe_id, parameters: { channels: ['email'], send_modality: 'single', recipient_emails: ['ops@example.com'] } }),
+    })));
   });
 
   it('does not render a recipients editor for customer-targeted recipes', async () => {
@@ -310,7 +339,7 @@ describe('AutomationRecipesPage', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Guardar cambios' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations/11', expect.objectContaining({
       method: 'PATCH',
-      body: JSON.stringify({ parameters: { channel: 'whatsapp', recipient_whatsapps: ['+56912345678'] } }),
+      body: JSON.stringify({ parameters: { channels: ['whatsapp'], send_modality: 'single', recipient_whatsapps: ['+56912345678'] } }),
     })));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     await screen.findByRole('heading', { name: adminRecipe.name });
@@ -390,7 +419,31 @@ describe('AutomationRecipesPage', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Configurar' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations', expect.objectContaining({
       method: 'POST',
-      body: JSON.stringify({ recipe_id: adminRecipeWithInheritance.recipe_id, parameters: { channel: 'whatsapp', recipient_source: 'global', recipient_category: 'operational' } }),
+      body: JSON.stringify({ recipe_id: adminRecipeWithInheritance.recipe_id, parameters: { channels: ['whatsapp'], send_modality: 'single', recipient_source: 'global', recipient_category: 'operational' } }),
+    })));
+  });
+
+  it('offers only the channels the catalog reports as available for the recipe', async () => {
+    const emailOnlyAdmin: AutomationRecipe = { ...adminRecipe, channel_allowed: ['email'] };
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/automation-installations') && init?.method === 'POST') return json({ installation: { ...adminInstallation, id: 25 } }, 201);
+      const path = String(input);
+      return json(path.endsWith('/automation-recipes') ? { recipes: [recipes[0], emailOnlyAdmin] } : { installations: [] });
+    });
+    page(undefined, [recipes[0], emailOnlyAdmin]);
+    await screen.findByRole('heading', { name: emailOnlyAdmin.name });
+    expect(within(rowFor(emailOnlyAdmin.name)).queryByText('WhatsApp')).not.toBeInTheDocument();
+    fireEvent.click(within(rowFor(emailOnlyAdmin.name)).getByRole('button', { name: '+ Configurar' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).queryByRole('checkbox', { name: 'WhatsApp' })).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('checkbox', { name: 'Correo electrónico' })).toBeChecked();
+    expect(within(dialog).getByRole('checkbox', { name: 'Correo electrónico' })).toBeDisabled();
+    expect(within(dialog).getByText('Solo está disponible Email para esta automatización según sus requisitos.')).toBeInTheDocument();
+    fireEvent.change(within(dialog).getByLabelText('Correo 1'), { target: { value: 'ops@example.com' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Configurar' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations', expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ recipe_id: emailOnlyAdmin.recipe_id, parameters: { channels: ['email'], send_modality: 'single', recipient_emails: ['ops@example.com'] } }),
     })));
   });
 
@@ -423,6 +476,231 @@ describe('AutomationRecipesPage', () => {
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByLabelText('Origen de destinatarios')).toHaveValue('global:operational');
     expect(await within(dialog).findByText(/no tiene destinatarios para WhatsApp/)).toBeInTheDocument();
+  });
+
+  it('configures fallback modality with a primary channel, backup list and explicit per-person alternates', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/automation-installations') && init?.method === 'POST') {
+        return json({ installation: { ...adminInstallation, id: 44, send_modality: 'fallback', primary_channel: 'email' } }, 201);
+      }
+      const path = String(input);
+      return json(path.endsWith('/automation-recipes') ? { recipes: [recipes[0], adminRecipe] } : { installations: [] });
+    });
+    page(undefined, [recipes[0], adminRecipe]);
+    await screen.findByRole('heading', { name: adminRecipe.name });
+    fireEvent.click(within(rowFor(adminRecipe.name)).getByRole('button', { name: '+ Configurar' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Correo electrónico' }));
+    fireEvent.change(within(dialog).getByLabelText('Modalidad de envío'), { target: { value: 'fallback' } });
+    expect(within(dialog).getByLabelText('Canal principal')).toHaveValue('whatsapp');
+    fireEvent.change(within(dialog).getByLabelText('Canal principal'), { target: { value: 'email' } });
+    expect(within(dialog).getByText(/El canal WhatsApp se usará como respaldo si Email/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Lista de respaldo de WhatsApp/)).toBeInTheDocument();
+    fireEvent.change(within(dialog).getByLabelText('Correo 1'), { target: { value: 'primary@example.com' } });
+    fireEvent.change(within(dialog).getByLabelText('Teléfono 1'), { target: { value: '+56 9 8765 4321' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Agregar alternativa' }));
+    fireEvent.change(within(dialog).getByLabelText('Contacto principal 1'), { target: { value: 'primary@example.com' } });
+    fireEvent.change(within(dialog).getByLabelText('Contacto alternativo 1'), { target: { value: '+56 9 1111 2222' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Configurar' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations', expect.objectContaining({ method: 'POST' })));
+    const postCall = fetchMock.mock.calls.find(([input, init]) => String(input).endsWith('/automation-installations') && init?.method === 'POST');
+    const body = JSON.parse(String(postCall?.[1]?.body)) as { recipe_id: string; parameters: Record<string, unknown> };
+    expect(body).toEqual({
+      recipe_id: adminRecipe.recipe_id,
+      parameters: {
+        channels: ['whatsapp', 'email'],
+        send_modality: 'fallback',
+        primary_channel: 'email',
+        recipient_whatsapps: ['+56 9 8765 4321'],
+        recipient_emails: ['primary@example.com'],
+        recipient_alternates: [{ primary: 'primary@example.com', alternate: '+56 9 1111 2222' }],
+      },
+    });
+  });
+
+  it('offers customer email only as backup for the three allowed recipe kinds and never simultaneously', async () => {
+    const backupRecipe: AutomationRecipe = { ...recipes[0], parameters: [...recipes[0].parameters, { key: 'email_backup', label: 'Correo electrónico como respaldo', type: 'email_backup', required: false, default: false }] };
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/automation-installations') && init?.method === 'POST') return json({ installation: { ...installation, id: 45 } }, 201);
+      const path = String(input);
+      return json(path.endsWith('/automation-recipes') ? { recipes: [backupRecipe, recipes[1]] } : { installations: [] });
+    });
+    const first = page(undefined, [backupRecipe, recipes[1]]);
+    fireEvent.click((await screen.findAllByRole('button', { name: '+ Configurar' }))[0]);
+    const backupDialog = await screen.findByRole('dialog');
+    expect(within(backupDialog).queryByRole('checkbox', { name: 'WhatsApp' })).not.toBeInTheDocument();
+    expect(within(backupDialog).queryByRole('checkbox', { name: 'Correo electrónico' })).not.toBeInTheDocument();
+    const backupToggle = within(backupDialog).getByRole('checkbox', { name: 'Correo electrónico como respaldo' });
+    expect(backupToggle).not.toBeChecked();
+    fireEvent.click(backupToggle);
+    fireEvent.click(within(backupDialog).getByRole('button', { name: 'Configurar' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations', expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ recipe_id: backupRecipe.recipe_id, parameters: { channel: 'whatsapp', email_backup: true } }),
+    })));
+    first.unmount();
+
+    const evaluation = page(undefined, [backupRecipe, recipes[1]]);
+    await screen.findByRole('heading', { name: recipes[1].name });
+    fireEvent.click(within(rowFor(recipes[1].name)).getByRole('button', { name: '+ Configurar' }));
+    const evaluationDialog = await screen.findByRole('dialog');
+    expect(within(evaluationDialog).queryByRole('checkbox', { name: 'Correo electrónico como respaldo' })).not.toBeInTheDocument();
+    expect(within(evaluationDialog).queryByText(/Correo electrónico como respaldo/)).not.toBeInTheDocument();
+    fireEvent.change(within(evaluationDialog).getByLabelText('Días después de la visita'), { target: { value: '3' } });
+    fireEvent.click(within(evaluationDialog).getByRole('button', { name: 'Configurar' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/automation-installations', expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ recipe_id: recipes[1].recipe_id, parameters: { channel: 'whatsapp', days_after: 3 } }),
+    })));
+    evaluation.unmount();
+  });
+
+  it('shows multichannel modality, channels and per-channel destinations in the installed summary', async () => {
+    const fallbackInstallation: AutomationInstallation = {
+      id: 50,
+      recipe_id: adminRecipe.recipe_id,
+      parameters: {
+        channels: ['whatsapp', 'email'],
+        send_modality: 'fallback',
+        primary_channel: 'whatsapp',
+        recipient_whatsapps: ['+56911112222'],
+        recipient_emails: ['backup@example.com'],
+      },
+      send_modality: 'fallback',
+      primary_channel: 'whatsapp',
+      enabled: true,
+      created_by: 'ana',
+      created_at: null,
+      updated_at: null,
+    };
+    page(async () => ({ installations: [fallbackInstallation] }), [recipes[0], adminRecipe]);
+    fireEvent.click(screen.getByRole('button', { name: /Ver instaladas/ }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Instaladas (1)' })).toHaveAttribute('aria-selected', 'true'));
+    await screen.findByRole('heading', { name: adminRecipe.name });
+    const installedRow = within(rowFor(adminRecipe.name));
+    expect(installedRow.getByText('Modalidad: respaldo · Principal: WhatsApp · Respaldo: Email')).toBeInTheDocument();
+    expect(installedRow.getByText(/WhatsApp · Principal/)).toBeInTheDocument();
+    expect(installedRow.getByText(/Email · Respaldo/)).toBeInTheDocument();
+    expect(installedRow.getByText('+56911112222')).toBeInTheDocument();
+    expect(installedRow.getByText('backup@example.com')).toBeInTheDocument();
+  });
+
+  it('warns per channel when an inherited multichannel category is empty', async () => {
+    const inheritedInstallation: AutomationInstallation = {
+      id: 51,
+      recipe_id: adminRecipeWithInheritance.recipe_id,
+      parameters: {
+        channels: ['whatsapp', 'email'],
+        send_modality: 'simultaneous',
+        recipient_source: 'global',
+        recipient_category: 'operational',
+      },
+      send_modality: 'simultaneous',
+      enabled: false,
+      created_by: 'ana',
+      created_at: null,
+      updated_at: null,
+    };
+    const notificationRecipients: NotificationRecipientsResponse = {
+      categories: [{ category: 'operational', label: 'Alertas operativas', missing: true, recipients: [] }],
+    };
+    page(async () => ({ installations: [inheritedInstallation] }), [recipes[0], adminRecipeWithInheritance], emptyMetaTemplates, undefined, undefined, notificationRecipients);
+    fireEvent.click(screen.getByRole('button', { name: /Ver instaladas/ }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Instaladas (1)' })).toHaveAttribute('aria-selected', 'true'));
+    await screen.findByRole('heading', { name: adminRecipeWithInheritance.name });
+    const installedRow = within(rowFor(adminRecipeWithInheritance.name));
+    expect(installedRow.getByText('Categoría global: Alertas operativas')).toBeInTheDocument();
+    expect(installedRow.getByText('Modalidad: envío simultáneo por WhatsApp y Email')).toBeInTheDocument();
+    await waitFor(() => expect(installedRow.getAllByText('Sin destinatarios en esta categoría')).toHaveLength(2));
+    expect(installedRow.getByText('La categoría global heredada no tiene destinatarios para este canal. Agrega destinatarios en Configuración → Notificaciones.')).toBeInTheDocument();
+  });
+
+  it('renders the backend preview with per-channel destinations and empty warnings', async () => {
+    const previewInstallation: AutomationInstallation = {
+      id: 60,
+      recipe_id: adminRecipe.recipe_id,
+      parameters: {
+        channels: ['whatsapp', 'email'],
+        send_modality: 'fallback',
+        primary_channel: 'whatsapp',
+        recipient_whatsapps: ['+56911112222'],
+        recipient_emails: ['backup@example.com'],
+      },
+      send_modality: 'fallback',
+      primary_channel: 'whatsapp',
+      enabled: true,
+      created_by: 'ana',
+      created_at: null,
+      updated_at: null,
+    };
+    const previewResponse: AutomationPreviewResponse = {
+      installation_id: 60,
+      recipe_id: adminRecipe.recipe_id,
+      trigger_kind: 'event',
+      enabled: true,
+      send_modality: 'fallback',
+      primary_channel: 'whatsapp',
+      destinations: [
+        { channel: 'whatsapp', role: 'primary', recipients: ['+56911112222'], dynamic: false, empty_reason: null },
+        { channel: 'email', role: 'secondary', recipients: [], dynamic: false, empty_reason: 'inherited_category_empty' },
+      ],
+      generated_at: '2026-12-18T10:00:00Z',
+      eligibility_floor: '2026-12-18T10:00:00Z',
+      items: [
+        { event_type: 'case.created', entity_type: 'case', entity_id: '77', dedupe_key: 'case:77', recipient: '+56911112222', channel: 'whatsapp', customer_id: 1, appointment_id: null, due_at: '2026-12-18T11:00:00Z', outcome: 'enqueue', reason: null },
+        { event_type: 'case.created', entity_type: 'case', entity_id: '78', dedupe_key: 'case:78', recipient: null, channel: 'email', customer_id: 2, appointment_id: null, due_at: null, outcome: 'skip', reason: 'missing_recipient' },
+      ],
+      summary: { total: 2, enqueue: 1, skip: 1 },
+    };
+    const loadPreview = vi.fn(async () => previewResponse);
+    render(<ToastProvider><AutomationRecipesPage
+      loadRecipes={async () => ({ recipes: [recipes[0], adminRecipe] })}
+      loadInstallations={async () => ({ installations: [previewInstallation] })}
+      loadMetaTemplates={loadNoTemplates}
+      loadNotificationOperations={async () => ({ operations: [] })}
+      loadAutomationPreview={loadPreview}
+    /></ToastProvider>);
+    fireEvent.click(screen.getByRole('button', { name: /Ver instaladas/ }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Instaladas (1)' })).toHaveAttribute('aria-selected', 'true'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Vista previa' }));
+    const dialog = await screen.findByRole('dialog', { name: /Vista previa de Nueva solicitud al equipo/ });
+    await waitFor(() => expect(loadPreview).toHaveBeenCalledWith(60));
+    expect(await within(dialog).findByText(/Se realizarían 1 envío y se omitirían 1 envío/)).toBeInTheDocument();
+    expect(within(dialog).getByText('Canal principal')).toBeInTheDocument();
+    expect(within(dialog).getByText('Canal de respaldo')).toBeInTheDocument();
+    expect(within(dialog).getAllByText('+56911112222')).toHaveLength(2);
+    expect(within(dialog).getByText(/La categoría global heredada no tiene destinatarios para Email/)).toBeInTheDocument();
+    expect(within(dialog).getByText('Se enviaría')).toBeInTheDocument();
+    expect(within(dialog).getByText('Se omite')).toBeInTheDocument();
+    expect(within(dialog).getByText('Sin destinatario')).toBeInTheDocument();
+    expect(within(dialog).getByText('Sin destinatario configurado')).toBeInTheDocument();
+  });
+
+  it('shows the honest empty state in the preview when there are no pending sends', async () => {
+    const previewInstallation: AutomationInstallation = { ...installation, id: 61 };
+    render(<ToastProvider><AutomationRecipesPage
+      loadRecipes={async () => ({ recipes })}
+      loadInstallations={async () => ({ installations: [previewInstallation] })}
+      loadMetaTemplates={loadNoTemplates}
+      loadNotificationOperations={async () => ({ operations: [] })}
+      loadAutomationPreview={async () => ({
+        installation_id: 61,
+        recipe_id: recipes[0].recipe_id,
+        trigger_kind: 'event',
+        enabled: false,
+        destinations: [{ channel: 'whatsapp', role: 'channel', recipients: [], dynamic: true, empty_reason: null }],
+        generated_at: '2026-12-18T10:00:00Z',
+        eligibility_floor: '2026-12-18T10:00:00Z',
+        items: [],
+        summary: { total: 0, enqueue: 0, skip: 0 },
+      })}
+    /></ToastProvider>);
+    fireEvent.click(screen.getByRole('button', { name: /Ver instaladas/ }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Instaladas (1)' })).toHaveAttribute('aria-selected', 'true'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Vista previa' }));
+    const dialog = await screen.findByRole('dialog', { name: /Vista previa de Confirmación de reserva/ });
+    expect(await within(dialog).findByText('No hay envíos pendientes para este momento')).toBeInTheDocument();
+    expect(within(dialog).getByText(/Esta automatización responde a eventos/)).toBeInTheDocument();
   });
 });
 
@@ -1387,5 +1665,201 @@ describe('AutomationRecipesPage — Envíos', () => {
     expect(await within(sendDialog).findByText('No tienes permiso para enviar pruebas')).toBeInTheDocument();
     expect(within(sendDialog).queryByLabelText('Destinatario')).not.toBeInTheDocument();
     expect(within(sendDialog).getByRole('button', { name: 'Enviar prueba' })).toBeDisabled();
+  });
+
+  it('shows the grouped partial delivery state, per-channel errors and keeps retries and attempts detail', async () => {
+    const sent = notificationOperation({
+      id: 31,
+      recipient: '+56911112222',
+      channel: 'whatsapp',
+      status: 'sent',
+      source_entity: 'case',
+      source_id: '77',
+      error: null,
+      attempts: 1,
+      max_attempts: 3,
+      attempts_log: [notificationAttempt({ attempt_number: 1, status: 'sent', external_id: 'wamid.77', provider_status: 'delivered' })],
+    });
+    const failed = notificationOperation({
+      id: 32,
+      recipient: 'ops@example.com',
+      channel: 'email',
+      status: 'failed',
+      source_entity: 'case',
+      source_id: '77',
+      error: 'smtp rejected',
+      provider_status: 'failed',
+      provider_error: 'Mailbox unavailable',
+      action: 'retry',
+      attempts: 2,
+      max_attempts: 3,
+      attempts_log: [
+        notificationAttempt({ attempt_number: 1, status: 'failed', error: 'smtp rejected', external_id: null, provider_status: 'failed', provider_error: 'Mailbox unavailable' }),
+        notificationAttempt({ attempt_number: 2, status: 'failed', error: 'smtp rejected', external_id: null, provider_status: null, provider_error: null }),
+      ],
+    });
+    renderOperations(async () => ({
+      operations: [sent, failed],
+      groups: [{
+        event_id: 77,
+        operation_ids: [31, 32],
+        status: 'partial',
+        total: 2,
+        sent: 1,
+        failed: 1,
+        failures: [{ operation_id: 32, channel: 'email', recipient: 'ops@example.com', error: 'smtp rejected' }],
+      }],
+    }));
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+    const rows = Array.from(operationsTable().querySelectorAll('tbody tr'));
+    const sentRow = rows.find((row) => row.querySelector('.automation-recipes__operation-recipient')?.textContent === '+56911112222') as HTMLElement;
+    const failedRow = rows.find((row) => row.querySelector('.automation-recipes__operation-recipient')?.textContent === 'ops@example.com') as HTMLElement;
+    expect(within(sentRow).getByText('Evento #77')).toBeInTheDocument();
+    expect(within(sentRow).getByText('Entrega parcial (1/2 enviados)')).toBeInTheDocument();
+    expect(within(failedRow).getByText('Entrega parcial (1/2 enviados)')).toBeInTheDocument();
+    expect(within(failedRow).getByText('smtp rejected')).toBeInTheDocument();
+    expect(within(failedRow).getByText(/Email ops@example.com: smtp rejected/)).toBeInTheDocument();
+    expect(within(failedRow).getByText(/Email ops@example.com: smtp rejected \(sin recuperación\)/)).toBeInTheDocument();
+    expect(within(failedRow).getByText('Email')).toBeInTheDocument();
+    expect(within(failedRow).getByRole('button', { name: 'Reintentar' })).toBeEnabled();
+    fireEvent.click(within(failedRow).getByRole('button', { name: 'Ver intentos' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Intentos de envío' });
+    expect(within(dialog).getByText('Intento 1')).toBeInTheDocument();
+    expect(within(dialog).getByText('Intento 2')).toBeInTheDocument();
+    expect(within(dialog).getAllByText('smtp rejected')).toHaveLength(2);
+  });
+
+  it('reports complete only when every operation in the group was delivered', async () => {
+    const whatsapp = notificationOperation({
+      id: 41,
+      recipient: '+56911112222',
+      channel: 'whatsapp',
+      status: 'sent',
+      provider_status: 'delivered',
+      action: null,
+    });
+    const email = notificationOperation({
+      id: 42,
+      recipient: 'ops@example.com',
+      channel: 'email',
+      status: 'sent',
+      provider_status: 'read',
+      action: null,
+    });
+    renderOperations(async () => ({
+      operations: [whatsapp, email],
+      groups: [{
+        event_id: 91,
+        operation_ids: [41, 42],
+        status: 'complete',
+        total: 2,
+        sent: 2,
+        failed: 0,
+        recovered: 0,
+        failures: [],
+      }],
+    } as unknown as NotificationOperationsResponse));
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+    expect(within(operationsRow('+56911112222')).getByText('Entrega completa (2/2)')).toBeInTheDocument();
+    expect(within(operationsRow('ops@example.com')).getByText('Entrega completa (2/2)')).toBeInTheDocument();
+  });
+
+  it('shows a late provider failure recovered by fallback as partial, naming the primary failure and recovery', async () => {
+    const primary = notificationOperation({
+      id: 51,
+      recipient: '+56911112222',
+      channel: 'whatsapp',
+      status: 'sent',
+      provider_status: 'failed',
+      provider_error: '131053: Media upload error',
+      error: null,
+      action: null,
+    });
+    const fallback = notificationOperation({
+      id: 52,
+      recipient: 'backup@example.com',
+      channel: 'email',
+      status: 'sent',
+      provider_status: 'delivered',
+      error: null,
+      action: null,
+    });
+    renderOperations(async () => ({
+      operations: [primary, fallback],
+      groups: [{
+        event_id: 92,
+        operation_ids: [51, 52],
+        status: 'partial',
+        total: 2,
+        sent: 1,
+        failed: 1,
+        recovered: 1,
+        failures: [{
+          operation_id: 51,
+          channel: 'whatsapp',
+          recipient: '+56911112222',
+          error: '131053: Media upload error',
+          provider_status: 'failed',
+          recovered: true,
+          recovery: { operation_id: 52, channel: 'email', recipient: 'backup@example.com' },
+        }],
+      }],
+    } as unknown as NotificationOperationsResponse));
+    await waitFor(() => expect(operationsTable()).toBeInTheDocument());
+    const primaryRow = operationsRow('+56911112222');
+    const fallbackRow = operationsRow('backup@example.com');
+    expect(within(primaryRow).queryByText(/Entrega completa/)).not.toBeInTheDocument();
+    expect(within(primaryRow).getByText('Entrega parcial · recuperada por respaldo (1/2 enviados)')).toBeInTheDocument();
+    expect(within(fallbackRow).getByText('Entrega parcial · recuperada por respaldo (1/2 enviados)')).toBeInTheDocument();
+    expect(within(primaryRow).getByText(/WhatsApp \+56911112222: 131053: Media upload error \(recuperada por respaldo: Email backup@example.com\)/)).toBeInTheDocument();
+    expect(within(primaryRow).getByText('Fallido')).toBeInTheDocument();
+  });
+
+  it('sends per-channel controlled tests only to the separate authorized list, never installation recipients', async () => {
+    const installationWithOtherRecipients: AutomationInstallation = {
+      ...adminInstallation,
+      id: 70,
+      parameters: {
+        channels: ['whatsapp', 'email'],
+        send_modality: 'simultaneous',
+        recipient_whatsapps: ['+56999999999'],
+        recipient_emails: ['team-only@example.com'],
+      },
+      enabled: true,
+    };
+    const created = notificationOperation({ id: 71, recipient: 'ops@example.com', channel: 'email', source_entity: 'test', status: 'sent', provider_status: 'delivered' });
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input) === '/panel/api/notification-operations/test' && init?.method === 'POST') return json({ ok: true, operation: created });
+      throw new Error(`unexpected fetch ${String(input)}`);
+    });
+    const saveAuthorized = vi.fn(async (recipients: AuthorizedTestRecipient[]) => ({ recipients }));
+    render(<ToastProvider><AutomationRecipesPage
+      initialTab="operations"
+      loadRecipes={async () => ({ recipes: [recipes[0], adminRecipe] })}
+      loadInstallations={async () => ({ installations: [installationWithOtherRecipients] })}
+      loadMetaTemplates={loadNoTemplates}
+      loadNotificationOperations={async () => ({ operations: [] })}
+      loadAuthorizedRecipients={async () => ({ recipients: defaultAuthorizedRecipients })}
+      saveAuthorizedRecipients={saveAuthorized}
+    /></ToastProvider>);
+    expect(await screen.findByRole('button', { name: /Destinatarios autorizados/ })).toHaveTextContent('2');
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar prueba' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Envío de prueba' });
+    const channel = within(dialog).getByLabelText('Canal');
+    const whatsappRecipient = await within(dialog).findByLabelText('Destinatario');
+    expect(within(whatsappRecipient).getByRole('option', { name: 'Guardia — +56912345678' })).toBeInTheDocument();
+    expect(within(whatsappRecipient).queryByRole('option', { name: /\+56999999999/ })).not.toBeInTheDocument();
+    fireEvent.change(channel, { target: { value: 'email' } });
+    const emailRecipient = within(dialog).getByLabelText('Destinatario');
+    expect(within(emailRecipient).getByRole('option', { name: 'Operaciones — ops@example.com' })).toBeInTheDocument();
+    expect(within(emailRecipient).queryByRole('option', { name: /team-only@example.com/ })).not.toBeInTheDocument();
+    fireEvent.change(emailRecipient, { target: { value: 'ops@example.com' } });
+    fireEvent.change(within(dialog).getByLabelText('Mensaje'), { target: { value: 'Prueba por canal' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Enviar prueba' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/notification-operations/test', expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ channel: 'email', recipient: 'ops@example.com', message: 'Prueba por canal' }),
+    })));
+    expect(saveAuthorized).not.toHaveBeenCalled();
   });
 });

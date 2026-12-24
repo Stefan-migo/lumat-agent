@@ -466,7 +466,11 @@ def to_recipe_dict(recipe) -> dict:
             {"key": parameter.key, "label": parameter.label, "type": parameter.type,
              "required": parameter.required, "default": parameter.default}
             for parameter in recipe.parameters
-        ],
+        ] + (
+            [{"key": "email_backup", "label": "Correo electrónico como respaldo",
+              "type": "email_backup", "required": False, "default": False}]
+            if recipe.email_backup_allowed else []
+        ),
     }
 
 

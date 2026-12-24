@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.models import AutomationExecution, AutomationInstallation, AutomationRule, NotificationOperation, NotificationPreference, PanelNotification, PushSubscription, User
+from app.models import AuditLog, AutomationExecution, AutomationInstallation, AutomationRule, NotificationOperation, NotificationPreference, PanelNotification, PushSubscription, User
 from app.panel.api.deps import require_admin_json, require_user_json
 from app.panel.api.serializers import to_notification_dict, to_notification_preference_dict, to_panel_notification_dict
 from app.panel.deps import get_db
@@ -104,7 +104,136 @@ def list_notification_operations(
         .limit(limit)
         .offset(offset)
     ).all()
-    return {"operations": [to_notification_dict(row) for row in rows]}
+    return {
+        "operations": [to_notification_dict(row) for row in rows],
+        "groups": _operation_groups(session, rows),
+    }
+
+
+def _fallback_primary_links(session: Session, operation_ids: list[int]) -> dict[int, int]:
+    """Map fallback operation id -> primary operation id from its audit trail.
+
+    A fallback operation is created with an audit event naming the primary
+    operation that triggered it; that link is the only stored provenance and
+    the operation rows intentionally do not carry a fallback column.
+    """
+    if not operation_ids:
+        return {}
+    audits = session.scalars(
+        select(AuditLog).where(
+            AuditLog.action.in_(
+                ("notification.fallback_activated", "notification.fallback_attempt")
+            ),
+            AuditLog.entity == "notification_operation",
+            AuditLog.entity_id.in_([str(operation_id) for operation_id in operation_ids]),
+        )
+    ).all()
+    links: dict[int, int] = {}
+    for audit in audits:
+        payload = audit.after or {}
+        raw_primary = payload.get(
+            "primary_operation_id"
+            if audit.action == "notification.fallback_activated"
+            else "from_operation_id"
+        )
+        try:
+            fallback_id = int(audit.entity_id)
+            primary_id = int(raw_primary)
+        except (TypeError, ValueError):
+            continue
+        links[fallback_id] = primary_id
+    return links
+
+
+def _is_failed_operation(item: NotificationOperation) -> bool:
+    """A provider rejection is a failure even when the operation was accepted."""
+    return item.status in {"failed", "permanently_failed"} or item.provider_status == "failed"
+
+
+def _is_delivered_operation(item: NotificationOperation) -> bool:
+    return item.status == "sent" and not _is_failed_operation(item)
+
+
+def _operation_groups(session: Session, rows) -> list[dict]:
+    """Grouped per-event delivery state for operations sharing a domain event.
+
+    Kept beside the unchanged operation serializer so the operation contract is
+    not widened; the panel maps each operation to its group by operation id.
+    The grouping accounts for the provider delivery axis (a `sent` operation
+    whose `provider_status` later became `failed` is a failure, not a
+    delivery) and for fallback operations linked to their failed primary.
+    """
+    by_event: dict[int, list[NotificationOperation]] = {}
+    for row in rows:
+        if row.event_id is None:
+            continue
+        by_event.setdefault(row.event_id, []).append(row)
+    all_ids = [item.id for items in by_event.values() for item in items]
+    fallback_links = _fallback_primary_links(session, all_ids)
+    groups: list[dict] = []
+    for event_id, items in by_event.items():
+        if len(items) <= 1:
+            continue
+        items_by_id = {item.id: item for item in items}
+        delivered_items = [item for item in items if _is_delivered_operation(item)]
+        failed_items = [item for item in items if _is_failed_operation(item)]
+        recovered_by_primary: dict[int, NotificationOperation] = {}
+        for fallback_id, primary_id in fallback_links.items():
+            fallback = items_by_id.get(fallback_id)
+            primary = items_by_id.get(primary_id)
+            if (
+                fallback is not None
+                and primary is not None
+                and _is_delivered_operation(fallback)
+            ):
+                recovered_by_primary.setdefault(primary_id, fallback)
+        sent = len(delivered_items)
+        failed = len(failed_items)
+        recovered = sum(1 for item in failed_items if item.id in recovered_by_primary)
+        if sent > 0 and failed > 0:
+            status = "partial"
+        elif failed > 0:
+            status = "failed"
+        elif sent == len(items):
+            status = "complete"
+        else:
+            status = "in_progress"
+        failures = []
+        for item in failed_items:
+            recovery = recovered_by_primary.get(item.id)
+            failures.append(
+                {
+                    "operation_id": item.id,
+                    "channel": item.channel,
+                    "recipient": item.recipient,
+                    "status": item.status,
+                    "provider_status": item.provider_status,
+                    "error": item.error or item.provider_error,
+                    "recovered": recovery is not None,
+                    "recovery": (
+                        {
+                            "operation_id": recovery.id,
+                            "channel": recovery.channel,
+                            "recipient": recovery.recipient,
+                        }
+                        if recovery is not None
+                        else None
+                    ),
+                }
+            )
+        groups.append(
+            {
+                "event_id": event_id,
+                "operation_ids": [item.id for item in items],
+                "status": status,
+                "total": len(items),
+                "sent": sent,
+                "failed": failed,
+                "recovered": recovered,
+                "failures": failures,
+            }
+        )
+    return groups
 
 @router.get("/notifications")
 def list_notifications(unread: bool | None = None, status: str | None = None, source: str | None = None, session: Session = Depends(get_db), current: User = Depends(require_user_json)) -> dict:

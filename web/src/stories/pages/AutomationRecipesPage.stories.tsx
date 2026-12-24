@@ -1,9 +1,9 @@
 import type { Meta, StoryObj } from '@storybook/react';
-import { screen } from '@testing-library/react';
+import { screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ApiError } from '../../api';
 import { AutomationRecipesPage } from '../../components/pages/AutomationRecipesPage';
-import type { AutomationInstallation, AutomationRecipe, AuthorizedRecipientsResponse, AuthorizedTestRecipient, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationAttempt, NotificationOperationsResponse } from '../../types';
+import type { AutomationInstallation, AutomationPreviewResponse, AutomationRecipe, AuthorizedRecipientsResponse, AuthorizedTestRecipient, MetaTemplateEntry, MetaTemplatesResponse, NotificationOperation, NotificationOperationAttempt, NotificationOperationsResponse } from '../../types';
 
 const descriptions = [
   'Envía un mensaje automático al confirmar una reserva.',
@@ -36,6 +36,9 @@ const recipes: AutomationRecipe[] = definitions.map((definition, index) => ({
     ...(definition.recipient_target === 'admin' ? [
       { key: 'recipient_whatsapps', label: 'Teléfonos de WhatsApp', type: 'whatsapp_recipients', required: false, default: null },
       { key: 'recipient_emails', label: 'Correos electrónicos', type: 'email_recipients', required: false, default: null },
+    ] : []),
+    ...(definition.recipe_id === 'appointment_confirmation' ? [
+      { key: 'email_backup', label: 'Correo electrónico como respaldo', type: 'email_backup', required: false, default: false },
     ] : []),
   ],
 }));
@@ -189,6 +192,22 @@ const operations: NotificationOperation[] = [
   }),
 ];
 const loadOperations = async () => ({ operations });
+const partialOperations: NotificationOperation[] = [
+  notificationOperation({ id: 11, recipient: '+56911112222', channel: 'whatsapp', source_entity: 'case', source_id: '90', status: 'sent', provider_status: 'delivered', action: null, attempts: 1 }),
+  notificationOperation({ id: 12, recipient: 'ops@lumat.cl', channel: 'email', source_entity: 'case', source_id: '90', status: 'failed', provider_status: 'failed', provider_error: 'Mailbox unavailable', error: 'smtp timeout', action: 'retry', attempts: 2, attempts_log: [notificationAttempt({ status: 'failed', error: 'smtp timeout', external_id: null, provider_status: 'failed', provider_error: 'Mailbox unavailable' })] }),
+];
+const loadPartialOperations = async (): Promise<NotificationOperationsResponse> => ({
+  operations: partialOperations,
+  groups: [{
+    event_id: 90,
+    operation_ids: [11, 12],
+    status: 'partial',
+    total: 2,
+    sent: 1,
+    failed: 1,
+    failures: [{ operation_id: 12, channel: 'email', recipient: 'ops@lumat.cl', error: 'smtp timeout' }],
+  }],
+});
 const loadEmptyOperations = async (): Promise<NotificationOperationsResponse> => ({ operations: [] });
 const loadForbiddenOperations = async (): Promise<NotificationOperationsResponse> => { throw new ApiError(403, 'Forbidden'); };
 const authorizedRecipients: AuthorizedTestRecipient[] = [
@@ -202,6 +221,28 @@ const loadForbiddenAuthorizedRecipients = async (): Promise<AuthorizedRecipients
 const loadBrokenAuthorizedRecipients = async (): Promise<AuthorizedRecipientsResponse> => { throw new Error('network'); };
 const saveAuthorizedRecipients = async (recipients: AuthorizedTestRecipient[]) => ({ recipients });
 
+const previewInstallations: AutomationInstallation[] = [
+  { id: 4, recipe_id: 'case_new_request', parameters: { channels: ['whatsapp', 'email'], send_modality: 'fallback', primary_channel: 'whatsapp', recipient_whatsapps: ['+56911112222'], recipient_emails: ['backup@lumat.cl'] }, send_modality: 'fallback', primary_channel: 'whatsapp', enabled: true, created_by: 'ana', created_at: null, updated_at: null },
+];
+const loadPreviewInstallations = async () => ({ installations: previewInstallations });
+const loadPreview = async (): Promise<AutomationPreviewResponse> => ({
+  installation_id: 4,
+  recipe_id: 'case_new_request',
+  trigger_kind: 'event',
+  enabled: true,
+  send_modality: 'fallback',
+  primary_channel: 'whatsapp',
+  destinations: [
+    { channel: 'whatsapp', role: 'primary', recipients: ['+56911112222'], dynamic: false, empty_reason: null },
+    { channel: 'email', role: 'secondary', recipients: [], dynamic: false, empty_reason: 'inherited_category_empty' },
+  ],
+  generated_at: '2026-12-18T10:00:00Z',
+  eligibility_floor: '2026-12-18T10:00:00Z',
+  items: [
+    { event_type: 'case.created', entity_type: 'case', entity_id: '90', dedupe_key: 'case:90', recipient: '+56911112222', channel: 'whatsapp', customer_id: 1, appointment_id: null, due_at: '2026-12-18T11:00:00Z', outcome: 'enqueue', reason: null },
+  ],
+  summary: { total: 1, enqueue: 1, skip: 0 },
+});
 const emptyTemplates: MetaTemplatesResponse = { templates: [], last_synced_at: null };
 const staleTemplates: MetaTemplatesResponse = { ...syncedTemplates, last_synced_at: '2020-01-01T12:00:00Z' };
 const loadRecipes = async () => ({ recipes });
@@ -222,7 +263,7 @@ const meta = {
   title: 'pages/AutomationRecipesPage',
   component: AutomationRecipesPage,
   parameters: { layout: 'fullscreen' },
-  args: { loadNotificationOperations: loadEmptyOperations, loadAuthorizedRecipients, saveAuthorizedRecipients },
+  args: { loadNotificationOperations: loadEmptyOperations, loadAuthorizedRecipients, saveAuthorizedRecipients, loadAutomationPreview: loadPreview },
 } satisfies Meta<typeof AutomationRecipesPage>;
 export default meta;
 type Story = StoryObj<typeof meta>;
@@ -293,5 +334,25 @@ export const TestSendEmpty: Story = {
   args: { initialTab: 'operations', loadRecipes, loadInstallations, loadMetaTemplates: loadSyncedTemplates, loadNotificationOperations: loadOperations, loadAuthorizedRecipients: loadEmptyAuthorizedRecipients },
   play: async () => {
     await userEvent.setup().click(await screen.findByRole('button', { name: 'Enviar prueba' }));
+  },
+};
+export const OperationsPartial: Story = {
+  args: { initialTab: 'operations', loadRecipes, loadInstallations, loadMetaTemplates: loadSyncedTemplates, loadNotificationOperations: loadPartialOperations },
+};
+export const MultichannelConfiguration: Story = {
+  args: { loadRecipes, loadInstallations: async () => ({ installations: [] }), loadMetaTemplates: loadSyncedTemplates },
+  play: async () => {
+    const user = userEvent.setup();
+    const article = (await screen.findByRole('heading', { name: 'Nueva solicitud al equipo' })).closest('article') as HTMLElement;
+    await user.click(within(article).getByRole('button', { name: '+ Configurar' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('checkbox', { name: 'Correo electrónico' }));
+    await user.selectOptions(within(dialog).getByLabelText('Modalidad de envío'), 'fallback');
+  },
+};
+export const Preview: Story = {
+  args: { initialTab: 'installed', loadRecipes, loadInstallations: loadPreviewInstallations, loadMetaTemplates: loadSyncedTemplates, loadAutomationPreview: loadPreview },
+  play: async () => {
+    await userEvent.setup().click(await screen.findByRole('button', { name: 'Vista previa' }));
   },
 };
