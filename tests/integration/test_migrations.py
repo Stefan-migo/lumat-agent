@@ -87,6 +87,7 @@ EXPECTED_TABLES = {
     "mcp_clients",  # 080_mcp_clients.sql (lumat-mcp S23 DCR-registered OAuth clients)
     "ops_heartbeats",  # 082_ops_heartbeats.sql (Feature 0 T2 worker/sweep heartbeats)
     "meta_templates",  # 084_meta_templates.sql (S7 read-only Meta template snapshot)
+    "notification_recipients",  # 087_notification_recipients.sql (Initiative 1 T1 global recipients)
     "schema_migrations",
 }
 
@@ -849,7 +850,75 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("084_meta_templates",),
         ("085_notification_provider_status",),
         ("086_conversation_previous",),
+        ("087_notification_recipients",),
     ]
+
+
+def test_migration_087_creates_notification_recipients_table(migrated_db, admin_conn):
+    columns = admin_conn.execute(
+        "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+        "WHERE table_name = 'notification_recipients' ORDER BY ordinal_position"
+    ).fetchall()
+    assert columns == [
+        ("id", "bigint", "NO"),
+        ("category", "text", "NO"),
+        ("name", "text", "NO"),
+        ("channel", "text", "NO"),
+        ("value", "text", "NO"),
+        ("created_at", "timestamp with time zone", "NO"),
+        ("updated_at", "timestamp with time zone", "NO"),
+        ("created_by", "character varying", "NO"),
+        ("updated_by", "character varying", "NO"),
+    ]
+    admin_conn.execute(
+        "DELETE FROM notification_recipients WHERE value = 'migration-087@example.test'"
+    )
+    try:
+        row = admin_conn.execute(
+            "INSERT INTO notification_recipients "
+            "(category, name, channel, value, created_by, updated_by) "
+            "VALUES ('emergencies', 'Guardia', 'email', 'migration-087@example.test', "
+            "'migration-test', 'migration-test') "
+            "RETURNING created_at IS NOT NULL, updated_at IS NOT NULL"
+        ).fetchone()
+        assert row == (True, True)
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            admin_conn.execute(
+                "INSERT INTO notification_recipients "
+                "(category, name, channel, value, created_by, updated_by) "
+                "VALUES ('emergencies', 'Duplicado', 'email', 'migration-087@example.test', "
+                "'migration-test', 'migration-test')"
+            )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            admin_conn.execute(
+                "INSERT INTO notification_recipients "
+                "(category, name, channel, value, created_by, updated_by) "
+                "VALUES ('emergencies', 'Canal inválido', 'sms', 'migration-087-sms', "
+                "'migration-test', 'migration-test')"
+            )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            admin_conn.execute(
+                "INSERT INTO notification_recipients "
+                "(category, name, channel, value, created_by, updated_by) "
+                "VALUES ('unknown', 'Categoría inválida', 'email', 'migration-087-category', "
+                "'migration-test', 'migration-test')"
+            )
+        for category in (
+            "emergencies",
+            "emergency_reminders",
+            "costs",
+            "operational",
+        ):
+            admin_conn.execute(
+                "INSERT INTO notification_recipients "
+                "(category, name, channel, value, created_by, updated_by) "
+                "VALUES (%s, 'Categoría', 'email', %s, 'migration-test', 'migration-test')",
+                (category, f"migration-087-{category}@example.test"),
+            )
+    finally:
+        admin_conn.execute(
+            "DELETE FROM notification_recipients WHERE value LIKE 'migration-087%'"
+        )
 
 
 def test_migration_086_adds_previous_conversation_link(migrated_db, admin_conn):

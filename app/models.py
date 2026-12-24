@@ -1409,3 +1409,37 @@ class OpsHeartbeat(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class NotificationRecipient(Base):
+    """Global notification recipient by category/channel (087_notification_recipients.sql)."""
+
+    __tablename__ = "notification_recipients"
+    __table_args__ = (
+        UniqueConstraint(
+            "category",
+            "channel",
+            "value",
+            name="uq_notification_recipients_category_channel_value",
+        ),
+        CheckConstraint(
+            "category IN ('emergencies', 'emergency_reminders', 'costs', 'operational')",
+            name="ck_notification_recipients_category",
+        ),
+        CheckConstraint(
+            "channel IN ('whatsapp', 'email')",
+            name="ck_notification_recipients_channel",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    category: Mapped[str] = mapped_column(Text, nullable=False)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    channel: Mapped[str] = mapped_column(Text, nullable=False)
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+    created_by: Mapped[str] = mapped_column(String(100), nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(100), nullable=False)
