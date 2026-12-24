@@ -29,11 +29,9 @@ from datetime import datetime, timezone
 from app.chat.state import ConversationState, set_conversation_state
 from app.db import session_scope
 from app.models import (
-    Case,
     Conversation,
     ConversationEvent,
     ConversationState as ConversationStateEnum,
-    Customer,
 )
 from app.services.audit import record_audit
 from app.services.cases import get_or_create_case, lock_case, set_case_status
@@ -44,10 +42,7 @@ from app.services.customers import (
     lock_customer,
     recalculate_customer_state,
 )
-from app.services.notify import (
-    enqueue_emergency_notification,
-    send_emergency_notification,
-)
+from app.services.notify import send_emergency_notification
 from app.services.notifications import notify_admins
 from app.services.realtime import record_activity
 from app.services.settings import get_emergency_protocol
@@ -68,54 +63,6 @@ def _protocol_replies(session) -> list[str]:
         f"- {contact}" for contact in contacts
     )
     return [safety_reply, contacts_reply, notify]
-
-
-def _notify_emergency(*, case_id: int, conversation_id: int, customer_id: int, context: str) -> None:
-    """Deliver the EM-4 alert after the safety transaction has committed.
-
-    The pending operation was enqueued inside the safety transaction, so a
-    crash before this call leaves a durable row that the notification sweep
-    recovers. The customer/case locks are released before this network-capable
-    step, and `process_operation` releases its own claim before provider I/O,
-    so no database lock spans an external send. Any bookkeeping error in this
-    post-commit step (session open, lookup, claim commit, flush) is contained
-    here so it never escapes into the safety response.
-    """
-    try:
-        _deliver_emergency_alert(
-            case_id=case_id,
-            conversation_id=conversation_id,
-            customer_id=customer_id,
-            context=context,
-        )
-    except Exception:
-        logger.exception(
-            "emergency notification failed for conversation %s",
-            conversation_id,
-        )
-
-
-def _deliver_emergency_alert(*, case_id: int, conversation_id: int, customer_id: int, context: str) -> None:
-    """Post-commit durability handoff; errors are contained by `_notify_emergency`."""
-    with session_scope() as session:
-        case = session.get(Case, case_id)
-        conversation = session.get(Conversation, conversation_id)
-        customer = session.get(Customer, customer_id)
-        if (
-            case is None
-            or conversation is None
-            or customer is None
-            or case.notified_at is not None
-        ):
-            return
-        send_emergency_notification(
-            session,
-            case,
-            customer,
-            conversation,
-            context=context,
-            yield_transaction=True,
-        )
 
 
 def emergency(state: ConversationState) -> dict:
@@ -190,18 +137,20 @@ def emergency(state: ConversationState) -> dict:
             entity_id=str(state.conversation_id),
             after={"hit": "strong"},
         )
-        case_id = case.id
         if customer is not None and conversation is not None:
-            # S17 6.4 / L13(a): enqueue the owner alert in this same safety
-            # transaction so a crash after commit cannot silently lose it. The
-            # savepoint keeps the safety state even if the enqueue write fails.
+            # S17 6.4 / L13(a) / S13: enqueue one pending operation per
+            # (channel, recipient) in this same safety transaction so a crash
+            # after commit cannot silently lose the alert. No provider call
+            # runs here: the after-commit dispatch delivers promptly and the
+            # sweep is the restart-safe backstop. The savepoint keeps the
+            # safety state even if the enqueue write fails.
             try:
                 with session.begin_nested():
-                    enqueue_emergency_notification(
+                    send_emergency_notification(
                         session,
-                        case=case,
-                        customer=customer,
-                        conversation=conversation,
+                        case,
+                        customer,
+                        conversation,
                         context=context,
                     )
             except Exception as exc:
@@ -218,8 +167,7 @@ def emergency(state: ConversationState) -> dict:
                             entity="case",
                             entity_id=str(case.id),
                             after={
-                                "channel": "whatsapp",
-                                "idempotency_key": f"case:{case.id}:emergency",
+                                "channel": "emergency",
                                 "error": str(exc)[:1000],
                             },
                         )
@@ -262,22 +210,6 @@ def emergency(state: ConversationState) -> dict:
                 case.id,
             )
         replies = _protocol_replies(session)
-
-    # EM-4: notify the owner/technician (WhatsApp template, email fallback)
-    # after the safety state is durable. A notification failure, including a
-    # bookkeeping error in its own transaction, never blocks the safety reply.
-    try:
-        _notify_emergency(
-            case_id=case_id,
-            conversation_id=state.conversation_id,
-            customer_id=state.customer_id,
-            context=context,
-        )
-    except Exception:
-        logger.exception(
-            "emergency notification failed for conversation %s",
-            state.conversation_id,
-        )
 
     return {
         "emergency": True,

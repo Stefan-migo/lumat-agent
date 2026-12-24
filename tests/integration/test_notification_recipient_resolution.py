@@ -12,17 +12,22 @@ from sqlalchemy import select
 
 from _testdb import admin_database_url
 
+from app.chat.state import get_or_create_conversation
 from app.config import get_settings
 from app.db import SessionLocal
 from app.models import (
     AuditLog,
+    Case,
+    Conversation,
+    Customer,
     NotificationAttempt,
     NotificationOperation,
     NotificationRecipient,
     User,
     UserRole,
 )
-from app.services import costs, notification_recipients as nr, notifications
+from app.services import costs, notification_recipients as nr, notify, notifications
+from app.services.customers import get_or_create_customer
 from app.services.settings import DEFAULT_OWNER_EMAIL, set_setting
 from app.services.templates import TemplatePolicyError
 from app.webhook.ingest import apply_delivery_statuses
@@ -42,6 +47,18 @@ def clean_resolution_db(migrated_db):
     yield
     with psycopg.connect(ADMIN_DB_URL, autocommit=True) as conn:
         conn.execute("TRUNCATE notification_recipients RESTART IDENTITY CASCADE")
+
+
+@pytest.fixture(autouse=True)
+def immediate_emergency_dispatch(monkeypatch):
+    """Deliver committed emergency operations deterministically instead of a thread."""
+
+    def _dispatch(operation_ids=None, **kwargs):
+        with SessionLocal() as session:
+            notifications.process_emergency_operations(session, operation_ids=operation_ids)
+            session.commit()
+
+    monkeypatch.setattr(notifications, "dispatch_emergency_operations", _dispatch)
 
 
 def _add(category: str, name: str, channel: str, value: str) -> int:
@@ -64,6 +81,33 @@ def _audits(action: str | None = None):
         if action is not None:
             query = query.where(AuditLog.action == action)
         return list(session.scalars(query))
+
+
+def _seed_case() -> int:
+    with SessionLocal() as session:
+        customer = get_or_create_customer(session, "+56912345678")
+        conversation = get_or_create_conversation(session, customer, "+56912345678")
+        case = Case(
+            conversation_id=conversation.id,
+            customer_id=customer.id,
+            status="escalado",
+            emergency=True,
+        )
+        session.add(case)
+        session.commit()
+        return case.id
+
+
+def _call_emergency(case_id: int, context: str = "fuga de gas"):
+    with SessionLocal() as session:
+        case = session.get(Case, case_id)
+        customer = session.get(Customer, case.customer_id)
+        conversation = session.get(Conversation, case.conversation_id)
+        result = notify.send_emergency_notification(
+            session, case, customer, conversation, context=context
+        )
+        session.commit()
+        return result
 
 
 def _operations():
@@ -387,6 +431,178 @@ def test_list_effective_reflects_explicit_inheritance_deactivation():
     assert reminders["effective"]["email"]["missing"] is True
     assert reminders["effective"]["email"]["source"] == "none"
     assert reminders["inheritance"]["channels"] == {"whatsapp": True, "email": False}
+
+
+
+# ---------------------------------------------------------------------------
+# Emergency alert fan-out
+# ---------------------------------------------------------------------------
+
+
+def test_emergency_alert_fans_out_one_operation_per_channel_and_recipient(monkeypatch):
+    _add("emergencies", "Guardia WA", "whatsapp", "+56900000111")
+    _add("emergencies", "Guardia Email", "email", "ops@example.com")
+    _add("emergencies", "Guardia Email 2", "email", "ops2@example.com")
+    templates: list = []
+    emails: list = []
+    monkeypatch.setattr(
+        notify,
+        "send_template",
+        lambda phone, params, *, template_name="emergency_alert": templates.append(phone)
+        or "wamid-fanout",
+    )
+    monkeypatch.setattr(
+        notify,
+        "send_email",
+        lambda session, to, subject, body, **kwargs: emails.append(to),
+    )
+    case_id = _seed_case()
+
+    result = _call_emergency(case_id)
+
+    assert result["channel"] == "queued"
+    assert result["wamid"] is None
+    assert templates == ["+56900000111"]
+    assert emails == ["ops@example.com", "ops2@example.com"]
+
+    operations = _operations()
+    assert len(operations) == 3
+    assert sorted((op.channel, op.recipient) for op in operations) == [
+        ("email", "ops2@example.com"),
+        ("email", "ops@example.com"),
+        ("whatsapp", "+56900000111"),
+    ]
+    keys = [op.idempotency_key for op in operations]
+    assert len(set(keys)) == 3
+    for op in operations:
+        assert op.channel in op.idempotency_key
+        assert op.recipient in op.idempotency_key
+        assert op.status == "sent"
+    sent = _audits("notification.sent")
+    assert {(entry.after["channel"], entry.after["recipient"]) for entry in sent} == {
+        ("whatsapp", "+56900000111"),
+        ("email", "ops@example.com"),
+        ("email", "ops2@example.com"),
+    }
+
+
+def test_emergency_alert_email_only_when_only_email_configured(monkeypatch):
+    _add("emergencies", "Guardia Email", "email", "ops@example.com")
+    emails: list = []
+    monkeypatch.setattr(
+        notify,
+        "send_template",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("whatsapp must not send")),
+    )
+    monkeypatch.setattr(
+        notify,
+        "send_email",
+        lambda session, to, subject, body, **kwargs: emails.append(to),
+    )
+    case_id = _seed_case()
+
+    result = _call_emergency(case_id)
+
+    assert result["channel"] == "queued"
+    assert result["wamid"] is None
+    assert emails == ["ops@example.com"]
+    operations = _operations()
+    assert len(operations) == 1
+    assert (operations[0].channel, operations[0].recipient) == ("email", "ops@example.com")
+    assert operations[0].idempotency_key == f"case:{case_id}:emergency:email:ops@example.com"
+
+
+def test_emergency_alert_without_any_recipient_is_audited_and_never_raises(monkeypatch):
+    monkeypatch.setattr(
+        notify,
+        "send_template",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("whatsapp must not send")),
+    )
+    monkeypatch.setattr(
+        notify,
+        "send_email",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("email must not send")),
+    )
+    case_id = _seed_case()
+
+    result = _call_emergency(case_id)
+
+    assert result == {"channel": "none", "wamid": None}
+    assert _operations() == []
+    missing = _audits("notification_recipients.missing")
+    assert [entry.entity_id for entry in missing] == ["emergencies"]
+    failed = _audits("notification.failed")
+    assert len(failed) == 1
+    assert failed[0].after["channel"] == "none"
+    with SessionLocal() as session:
+        assert session.get(Case, case_id).notified_at is None
+
+
+# ---------------------------------------------------------------------------
+# Reminder inheritance wiring
+# ---------------------------------------------------------------------------
+
+
+def test_emergency_reminder_sweep_uses_inherited_emergency_email_recipient(monkeypatch):
+    _add("emergencies", "Guardia Email", "email", "guardia@example.com")
+    sent_emails: list = []
+
+    def factory(*args, **kwargs):
+        class _Fake:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def sendmail(self, from_addr, to_addrs, msg):
+                sent_emails.append(to_addrs)
+
+        return _Fake()
+
+    monkeypatch.setattr("app.services.notify.smtplib.SMTP", factory)
+    old = datetime.now(timezone.utc) - timedelta(minutes=20)
+    case_id = _seed_case()
+    with SessionLocal() as session:
+        session.get(Case, case_id).notified_at = old
+        session.commit()
+        assert notify.send_pending_emergency_reminders(session) == 1
+        session.commit()
+
+    assert sent_emails == [["guardia@example.com"]]
+    reminders = _audits("notification.reminder_sent")
+    assert len(reminders) == 1
+    assert reminders[0].after["recipient"] == "guardia@example.com"
+
+
+def test_emergency_reminder_sweep_sends_inherited_email_even_with_own_whatsapp(monkeypatch):
+    _add("emergencies", "Guardia Email", "email", "guardia@example.com")
+    _add("emergency_reminders", "Recordatorio WA", "whatsapp", "+56933334444")
+    sent_emails: list = []
+
+    def factory(*args, **kwargs):
+        class _Fake:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def sendmail(self, from_addr, to_addrs, msg):
+                sent_emails.append(to_addrs)
+
+        return _Fake()
+
+    monkeypatch.setattr("app.services.notify.smtplib.SMTP", factory)
+    old = datetime.now(timezone.utc) - timedelta(minutes=20)
+    case_id = _seed_case()
+    with SessionLocal() as session:
+        session.get(Case, case_id).notified_at = old
+        session.commit()
+        assert notify.send_pending_emergency_reminders(session) == 1
+        session.commit()
+
+    assert sent_emails == [["guardia@example.com"]]
 
 
 

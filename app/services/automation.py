@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
@@ -10,13 +9,15 @@ from sqlalchemy.orm import Session
 
 from app.models import AutomationExecution, AutomationInstallation, AutomationRule, DomainEvent, NotificationOperation
 from app.services.audit import record_audit
-from app.services.notifications import create_operation
+from app.services.notifications import (
+    MAX_IDEMPOTENCY_KEY_LENGTH,
+    bounded_idempotency_key as _bounded_idempotency_key,
+    create_operation,
+)
 
 ALLOWED_CHANNELS = {"whatsapp", "email"}
 ALLOWED_EVENTS = {"message.received", "case.created", "case.updated", "appointment.booked", "appointment.rescheduled", "appointment.cancelled", "appointment.completed", "appointment.no_show", "appointment.reminder_due", "appointment.review_due", "customer.maintenance_due", "admin.daily_summary_due", "admin.weekly_summary_due"}
 MAX_AUTHORING_COOLDOWN_SECONDS = 2_592_000
-MAX_IDEMPOTENCY_KEY_LENGTH = 255
-_IDEMPOTENCY_HASH_MARKER = ":sha256:"
 
 
 class RuleValidationError(ValueError):
@@ -221,21 +222,6 @@ def _resolve_channel_recipients(
         if pinned:
             return [pinned] if pinned in resolved else []
     return resolved
-
-
-def _bounded_idempotency_key(key: str) -> str:
-    """Fit an automation key inside the varchar(255) idempotency columns.
-
-    Keys that already fit are returned verbatim so every historical stored key
-    keeps matching. Longer keys keep a readable prefix plus a SHA-256 digest of
-    the full original key, so near-identical long recipients cannot collide.
-    """
-    if len(key) <= MAX_IDEMPOTENCY_KEY_LENGTH:
-        return key
-    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
-    suffix = f"{_IDEMPOTENCY_HASH_MARKER}{digest}"
-    prefix = key[: MAX_IDEMPOTENCY_KEY_LENGTH - len(suffix)]
-    return f"{prefix}{suffix}"
 
 
 def _pair_keys(

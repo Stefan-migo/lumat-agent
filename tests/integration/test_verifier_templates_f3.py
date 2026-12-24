@@ -257,8 +257,8 @@ def test_s5_case_new_request_independent(monkeypatch):
 
 def test_s6_emergency_flow_independent(monkeypatch):
     calls, emails = [], []
-    orig_template, orig_email = notify.send_template, notify.send_email
     monkeypatch.setattr(notify, "send_template", lambda phone, params, *, template_name="emergency_alert": calls.append((phone, params, template_name)) or "wamid")
+    monkeypatch.setattr(notify, "send_email", lambda session, to, subject, body, **kw: emails.append(to))
     with SessionLocal() as session:
         set_setting(session, "notify.owner_whatsapp", "+56900000999")
         set_setting(session, "notify.owner_email", "owner@example.com")
@@ -270,8 +270,16 @@ def test_s6_emergency_flow_independent(monkeypatch):
         case = Case(conversation_id=conv.id, customer_id=customer.id, service="calefont")
         session.add(case); session.flush()
         res = notify.send_emergency_notification(session, case, customer, conv, context="fuga")
-        assert res["channel"] == "whatsapp"
+        assert res["channel"] == "queued"
+        assert calls == [] and emails == []
+        assert [(op.channel, op.status) for op in session.scalars(select(NotificationOperation)).all()] == [
+            ("whatsapp", "pending"),
+            ("email", "pending"),
+        ]
+        assert notifications.process_emergency_operations(session) == 2
         assert calls[-1] == ("+56900000999", ["Dan", customer.phone_e164, "sin ubicación", "fuga"], "emergency_alert")
+        assert emails == ["owner@example.com"]
+        assert notifications.process_emergency_operations(session) == 0
 
         conv2 = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
         session.add(conv2); session.flush()
@@ -279,18 +287,22 @@ def test_s6_emergency_flow_independent(monkeypatch):
         case2 = Case(conversation_id=conv2.id, customer_id=customer.id, service="calefont")
         session.add(case2); session.flush()
         res = notify.send_emergency_notification(session, case2, customer, conv2, context="humo")
-        assert res["channel"] == "whatsapp"
+        assert res["channel"] == "queued"
+        assert len(calls) == 1 and len(emails) == 1
+        assert notifications.process_emergency_operations(session) == 2
         assert calls[-1][1] == ["Dan", customer.phone_e164, "Calle 1", "humo"]
+        assert emails == ["owner@example.com", "owner@example.com"]
 
         conv3 = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
         session.add(conv3); session.flush()
         case3 = Case(conversation_id=conv3.id, customer_id=customer.id, service="calefont")
         session.add(case3); session.flush()
         monkeypatch.setattr(notify, "send_template", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("meta down")))
-        monkeypatch.setattr(notify, "send_email", lambda session, to, subject, body, **kw: emails.append(to))
         res = notify.send_emergency_notification(session, case3, customer, conv3, context="gas")
-        assert res["channel"] == "email"
-        assert emails == ["owner@example.com"]
+        assert res["channel"] == "queued"
+        assert len(calls) == 2 and len(emails) == 2
+        assert notifications.process_emergency_operations(session) == 1
+        assert emails == ["owner@example.com", "owner@example.com", "owner@example.com"]
 
 
 def _login(client, username):

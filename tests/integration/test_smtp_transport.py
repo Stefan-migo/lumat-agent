@@ -25,7 +25,7 @@ def _recording_smtp(record: dict):
     """Return an smtplib.SMTP replacement recording the whole handshake."""
 
     class _Fake:
-        def __init__(self, host, port):
+        def __init__(self, host, port, timeout=None):
             record["host"] = host
             record["port"] = port
 

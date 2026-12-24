@@ -218,6 +218,22 @@ def owner_whatsapp(clean_db):
         session.commit()
 
 
+@pytest.fixture(autouse=True)
+def immediate_emergency_dispatch(monkeypatch):
+    """Deliver committed emergency operations deterministically instead of a thread."""
+
+    def _dispatch(operation_ids=None, **kwargs):
+        from app.services import notifications
+
+        with SessionLocal() as session:
+            notifications.process_emergency_operations(session, operation_ids=operation_ids)
+            session.commit()
+
+    monkeypatch.setattr(
+        "app.services.notifications.dispatch_emergency_operations", _dispatch
+    )
+
+
 def _start_conversation() -> int:
     """Create a customer + open conversation (no messages yet)."""
     with SessionLocal() as session:

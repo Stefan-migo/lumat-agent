@@ -27,32 +27,67 @@ from email.message import EmailMessage
 from email.utils import formataddr
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.models import (
-    Case,
-    Conversation,
-    Customer,
-    NotificationAttempt,
-    NotificationOperation,
-)
+from app.models import Case, Conversation, Customer
 from app.services.audit import record_audit
 from app.services.send import (
     META_API_VERSION,
     META_SEND_URL,
     SEND_TIMEOUT_SECONDS,
-    meta_message_cost,
 )
-from app.services.settings import (
-    DEFAULT_OWNER_EMAIL,
-    DEFAULT_OWNER_WHATSAPP,
-    get_setting,
+from app.services.notification_recipients import (
+    CATEGORY_EMERGENCIES,
+    CATEGORY_EMERGENCY_REMINDERS,
+    resolve_recipients,
 )
-from app.services.notifications import create_operation, process_operation
+from app.services.notifications import (
+    bounded_idempotency_key,
+    create_operation,
+    is_emergency_operation,
+)
 
 logger = logging.getLogger(__name__)
+
+EMERGENCY_DISPATCH_INFO_KEY = "emergency_notification_operation_ids"
+
+
+@event.listens_for(Session, "after_commit")
+def _dispatch_emergency_notifications_after_commit(session: Session) -> None:
+    # SQLAlchemy fires after_commit for nested savepoint commits too. Only the
+    # root commit makes the queued operations visible to the dispatcher, so a
+    # savepoint commit must keep the pending ids for the real commit.
+    if session.get_nested_transaction() is not None:
+        return
+    operation_ids = session.info.pop(EMERGENCY_DISPATCH_INFO_KEY, None)
+    if not operation_ids:
+        return
+    try:
+        from app.services import notifications
+
+        notifications.dispatch_emergency_operations(operation_ids)
+    except Exception:
+        logger.exception("emergency notification dispatch scheduling failed")
+
+
+@event.listens_for(Session, "after_rollback")
+def _clear_emergency_notifications_after_rollback(session: Session) -> None:
+    # A nested savepoint rollback leaves the outer transaction alive, so the
+    # queued operations may still be committed by the root transaction.
+    if session.get_nested_transaction() is not None:
+        return
+    session.info.pop(EMERGENCY_DISPATCH_INFO_KEY, None)
+
+
+def _schedule_emergency_dispatch(session: Session, operation_ids: list[int]) -> None:
+    if not operation_ids:
+        return
+    queued = session.info.setdefault(EMERGENCY_DISPATCH_INFO_KEY, [])
+    for operation_id in operation_ids:
+        if operation_id not in queued:
+            queued.append(operation_id)
 
 # EM-4 / design D9: utility template name + language for the owner notification.
 EMERGENCY_TEMPLATE_NAME = "emergency_alert"
@@ -142,7 +177,7 @@ def send_email(
     msg.set_content(body)
     server_cls = smtplib.SMTP_SSL if config.tls == "ssl" else smtplib.SMTP
     try:
-        connection = server_cls(config.host, config.port)
+        connection = server_cls(config.host, config.port, timeout=SEND_TIMEOUT_SECONDS)
     except Exception as error:
         # Connection/connect/greeting failed before the body was handed over.
         error.outcome_unknown = False
@@ -204,28 +239,6 @@ def _audit_notification(
         after={"channel": channel, "recipient": recipient, **result},
     )
     session.flush()
-
-
-def emergency_operation_key(case_id: int | str) -> str:
-    """Deterministic idempotency key for the owner alert of one emergency case.
-
-    The case row is the emergency identity: `emergency()` reuses the
-    conversation's case row, so retries and reprocessed events hit the same
-    key and never queue or deliver a second alert. A genuinely distinct
-    emergency lives on its own case row and therefore gets its own key.
-    """
-    return f"case:{case_id}:emergency"
-
-
-def is_emergency_operation(operation) -> bool:
-    """True only for the durable owner-alert operation of a case emergency."""
-    return (
-        getattr(operation, "channel", None) == "whatsapp"
-        and getattr(operation, "source_entity", None) == "case"
-        and getattr(operation, "source_id", None) is not None
-        and getattr(operation, "idempotency_key", None)
-        == emergency_operation_key(getattr(operation, "source_id"))
-    )
 
 
 def emergency_params(customer, conversation, context: str) -> list[str]:
@@ -307,169 +320,6 @@ def outcome_is_unknown(error: BaseException) -> bool:
     return "outcome is unknown" in message or "delivery outcome unknown" in message
 
 
-class EmergencyAlertDeliveryError(Exception):
-    """Neither channel confirmed delivery of an emergency alert."""
-
-    def __init__(self, message: str, *, outcome_unknown: bool = False) -> None:
-        super().__init__(message)
-        self.outcome_unknown = outcome_unknown
-
-
-def _configured_owner_whatsapp(session: Session) -> str:
-    raw_owner_whatsapp = get_setting(
-        session, "notify.owner_whatsapp", default=DEFAULT_OWNER_WHATSAPP
-    )
-    return raw_owner_whatsapp.strip() if isinstance(raw_owner_whatsapp, str) else ""
-
-
-def enqueue_emergency_notification(
-    session: Session,
-    *,
-    case: Case,
-    customer: Customer,
-    conversation: Conversation,
-    context: str,
-) -> NotificationOperation:
-    """Enqueue the pending emergency owner alert inside the caller's transaction.
-
-    DB-only (no provider call), so it is safe inside the safety transaction
-    that persists the emergency case/state: a crash after commit leaves this
-    row for `sweep_due_operations` to recover. Idempotent by
-    `case:{id}:emergency`: a retry reuses the existing operation instead of
-    creating a second one.
-    """
-    params = emergency_params(customer, conversation, context)
-    return create_operation(
-        session,
-        recipient=_configured_owner_whatsapp(session),
-        channel="whatsapp",
-        content=emergency_content(params),
-        source_entity="case",
-        source_id=str(case.id),
-        idempotency_key=emergency_operation_key(case.id),
-    )
-
-
-def deliver_emergency_operation(session: Session, operation) -> str:
-    """Deliver a claimed emergency operation (called by `process_operation`).
-
-    WhatsApp `emergency_alert` template first, then the email fallback; returns
-    the confirmed channel's external id. `case.notified_at` is set only after a
-    confirmed channel delivery. Raises `EmergencyAlertDeliveryError` when
-    neither channel confirmed, so `process_operation` keeps the operation
-    retryable/permanently failed (or unknown outcome) instead of recording a
-    delivery that did not happen.
-    """
-    case = session.get(Case, int(operation.source_id))
-    if case is None:
-        raise RuntimeError("emergency alert case no longer exists")
-    customer = session.get(Customer, case.customer_id)
-    conversation = (
-        session.get(Conversation, case.conversation_id)
-        if case.conversation_id is not None
-        else None
-    )
-    if customer is None or conversation is None:
-        raise RuntimeError("emergency alert customer or conversation no longer exists")
-    if case.notified_at is not None:
-        # Another confirmed delivery already marked this case; never duplicate.
-        return "already-notified"
-    params = emergency_params_from_content(operation.content)
-    context = params[3] if len(params) > 3 else ""
-    recipient = operation.recipient or ""
-    if not recipient:
-        error = "notify.owner_whatsapp is not configured"
-        logger.warning("emergency WhatsApp notification skipped: %s", error)
-        _audit_notification(
-            session,
-            case,
-            action="notification.failed",
-            channel="whatsapp",
-            recipient="",
-            result={"error": error, "skipped": True, "cost_meta": 0},
-        )
-        try:
-            _channel, external_id = _deliver_email_fallback(
-                session, case, customer, conversation, context
-            )
-        except Exception as email_error:
-            raise EmergencyAlertDeliveryError(
-                f"{error}; email fallback failed: {email_error}",
-                outcome_unknown=outcome_is_unknown(email_error),
-            ) from email_error
-        return external_id
-    unit_cost = meta_message_cost(session)
-    try:
-        wamid = send_template(recipient, params)
-    except Exception as whatsapp_error:
-        logger.warning(
-            "emergency WhatsApp notification failed (email fallback): %s", whatsapp_error
-        )
-        _audit_notification(
-            session,
-            case,
-            action="notification.failed",
-            channel="whatsapp",
-            recipient=recipient,
-            result={"error": str(whatsapp_error), "cost_meta": 0},
-        )
-        if outcome_is_unknown(whatsapp_error):
-            record_audit(
-                session,
-                actor="system",
-                action="notification.outcome_unknown",
-                entity="case",
-                entity_id=str(case.id),
-                after={
-                    "channel": "whatsapp",
-                    "recipient": recipient,
-                    "error": str(whatsapp_error)[:2000],
-                },
-            )
-        try:
-            _channel, external_id = _deliver_email_fallback(
-                session, case, customer, conversation, context
-            )
-        except Exception as email_error:
-            raise EmergencyAlertDeliveryError(
-                f"{whatsapp_error}; email fallback failed: {email_error}",
-                outcome_unknown=outcome_is_unknown(whatsapp_error)
-                or outcome_is_unknown(email_error),
-            ) from email_error
-        return external_id
-    case.notified_at = datetime.now(timezone.utc)
-    _audit_notification(
-        session,
-        case,
-        action="notification.sent",
-        channel="whatsapp",
-        recipient=recipient,
-        result={"template": EMERGENCY_TEMPLATE_NAME, "wamid": wamid, "cost_meta": unit_cost},
-    )
-    return wamid
-
-
-def _recorded_emergency_result(session: Session, operation: NotificationOperation) -> dict:
-    """Report the recorded confirmed outcome of an already-sent operation."""
-    session.flush()
-    attempt = session.scalar(
-        select(NotificationAttempt)
-        .where(
-            NotificationAttempt.operation_id == operation.id,
-            NotificationAttempt.status == "sent",
-        )
-        .order_by(NotificationAttempt.id.desc())
-        .limit(1)
-    )
-    if attempt is None or not attempt.external_id:
-        return {"channel": "none", "wamid": None}
-    if attempt.external_id.startswith("email:"):
-        return {"channel": "email", "wamid": None}
-    if attempt.external_id == "already-notified":
-        return {"channel": "none", "wamid": None}
-    return {"channel": "whatsapp", "wamid": attempt.external_id}
-
-
 def send_emergency_notification(
     session: Session,
     case: Case,
@@ -477,129 +327,115 @@ def send_emergency_notification(
     conversation: Conversation,
     *,
     context: str,
-    yield_transaction: bool = False,
 ) -> dict:
-    """EM-4: deliver the durable emergency owner alert; callers contain failures.
+    """EM-4 / S13 / R4-001: enqueue every emergency recipient; never blocks or raises.
 
-    The pending operation is enqueued inside the safety transaction by
-    `enqueue_emergency_notification`; this processes that row through
-    `process_operation` (immediate post-commit delivery or crash-recovery
-    sweep). A direct call with no enqueued row persists the operation first
-    (legacy entry point). `yield_transaction=True` commits the claim before the
-    provider call, so no database lock spans external I/O.
-
-    Primary channel: the `emergency_alert` WhatsApp template to
-    `notify.owner_whatsapp` (customer name + phone + location when known +
-    context); an unset/numberless owner skips WhatsApp and is audited (S16).
-    Fallback: email to `notify.owner_email` when Meta fails. `case.notified_at`
-    is set when a channel delivers (drives the reminder sweep); every attempt
-    is audited (SH-5). Returns {"channel": "whatsapp"|"email"|"none",
-    "wamid": str|None}.
+    Recipients come from the global `emergencies` category (or an explicitly
+    configured legacy destination, S19). Each (channel, recipient) pair is an
+    independent pending NotificationOperation with channel+recipient in its
+    idempotency key: WhatsApp template and email are enqueued together when
+    both are configured, but no provider call runs on this response path.
+    Operations are persisted in the caller's own session/transaction and
+    delivered promptly after commit by `notifications.dispatch_emergency_operations`,
+    with `sweep_due_operations` as the restart-safe backstop. A missing
+    destination is audited and returns `none`; the emergency flow is never
+    blocked (S6). Returns {"channel": "queued"|"none", "wamid": None, ...}.
     """
-    key = emergency_operation_key(case.id)
-    owner_whatsapp = _configured_owner_whatsapp(session)
-    existing = session.scalar(
-        select(NotificationOperation).where(NotificationOperation.idempotency_key == key)
-    )
-    if existing is None and not owner_whatsapp:
-        error = "notify.owner_whatsapp is not configured"
-        logger.warning("emergency WhatsApp notification skipped: %s", error)
+    recipients = resolve_recipients(session, CATEGORY_EMERGENCIES)
+    if not recipients:
+        error = "no notification recipients configured for emergencies"
+        logger.warning("emergency notification skipped: %s", error)
         _audit_notification(
             session,
             case,
             action="notification.failed",
-            channel="whatsapp",
+            channel="none",
             recipient="",
             result={"error": error, "skipped": True, "cost_meta": 0},
         )
-        return _send_email_fallback(session, case, customer, conversation, context)
-    try:
-        operation = existing
-        if operation is None:
-            operation = enqueue_emergency_notification(
-                session,
-                case=case,
-                customer=customer,
-                conversation=conversation,
-                context=context,
-            )
-    except Exception as exc:
-        logger.exception(
-            "emergency alert enqueue failed for case %s post-commit", case.id
-        )
-        try:
-            _audit_notification(
-                session,
-                case,
-                action="notification.enqueue_failed",
-                channel="whatsapp",
-                recipient=owner_whatsapp,
-                result={"error": str(exc)[:1000]},
-            )
-        except Exception:
-            logger.exception(
-                "emergency enqueue failure could not be audited for case %s", case.id
-            )
-        return _send_email_fallback(session, case, customer, conversation, context)
-    if operation.status == "sent":
-        return _recorded_emergency_result(session, operation)
-    delivered = process_operation(
-        session, operation.id, yield_transaction=yield_transaction
-    )
-    if not delivered:
         return {"channel": "none", "wamid": None}
-    return _recorded_emergency_result(session, operation)
 
+    location = _customer_location(conversation) or "sin ubicación"
+    _subject, body = _notification_body(customer, conversation, context)
+    params = [customer_display_name(customer), customer.phone_e164, location, context]
+    operation_ids: list[int] = []
+    pending_ids: list[int] = []
 
-def _deliver_email_fallback(
-    session: Session,
-    case: Case,
-    customer: Customer,
-    conversation: Conversation,
-    context: str,
-) -> tuple[str, str]:
-    """Email fallback after a WhatsApp failure; audits and may raise."""
-    owner_email = get_setting(session, "notify.owner_email", default=DEFAULT_OWNER_EMAIL)
-    subject, body = _notification_body(customer, conversation, context)
-    try:
-        send_email(session, owner_email, subject, body)
-    except Exception as exc:
-        logger.exception("emergency email notification failed for case %s: %s", case.id, exc)
-        _audit_notification(
-            session,
-            case,
-            action="notification.failed",
-            channel="email",
-            recipient=owner_email,
-            result={"error": str(exc)},
-        )
-        raise
+    for entry in recipients:
+        channel = entry["channel"]
+        recipient = entry["value"]
+        if channel == "whatsapp":
+            try:
+                with session.begin_nested():
+                    operation = create_operation(
+                        session,
+                        recipient=recipient,
+                        channel="whatsapp",
+                        content=emergency_content(params),
+                        source_entity="case",
+                        source_id=str(case.id),
+                        idempotency_key=bounded_idempotency_key(
+                            f"case:{case.id}:emergency:whatsapp:{recipient}"
+                        ),
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "emergency WhatsApp notification could not be queued for %s: %s",
+                    recipient,
+                    exc,
+                )
+                _audit_notification(
+                    session,
+                    case,
+                    action="notification.failed",
+                    channel="whatsapp",
+                    recipient=recipient,
+                    result={"error": str(exc), "cost_meta": 0},
+                )
+                continue
+        elif channel == "email":
+            try:
+                with session.begin_nested():
+                    operation = create_operation(
+                        session,
+                        recipient=recipient,
+                        channel="email",
+                        content=body,
+                        source_entity="case",
+                        source_id=str(case.id),
+                        idempotency_key=bounded_idempotency_key(
+                            f"case:{case.id}:emergency:email:{recipient}"
+                        ),
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "emergency email notification could not be queued for %s: %s",
+                    recipient,
+                    exc,
+                )
+                _audit_notification(
+                    session,
+                    case,
+                    action="notification.failed",
+                    channel="email",
+                    recipient=recipient,
+                    result={"error": str(exc)},
+                )
+                continue
+        else:
+            continue
+        operation_ids.append(operation.id)
+        if operation.status in {"pending", "retryable"}:
+            pending_ids.append(operation.id)
 
-    case.notified_at = datetime.now(timezone.utc)
-    _audit_notification(
-        session,
-        case,
-        action="notification.sent",
-        channel="email",
-        recipient=owner_email,
-        result={"subject": subject},
-    )
-    return "email", f"email:{owner_email}"
-
-
-def _send_email_fallback(
-    session: Session,
-    case: Case,
-    customer: Customer,
-    conversation: Conversation,
-    context: str,
-) -> dict:
-    """Email fallback after a WhatsApp failure; audits and never raises."""
-    try:
-        _deliver_email_fallback(session, case, customer, conversation, context)
-    except Exception:
-        return {"channel": "none", "wamid": None}
-    return {"channel": "email", "wamid": None}
+    if pending_ids:
+        _schedule_emergency_dispatch(session, pending_ids)
+        return {
+            "channel": "queued",
+            "wamid": None,
+            "operation_ids": operation_ids,
+        }
+    return {"channel": "none", "wamid": None, "operation_ids": operation_ids}
 
 
 # ---------------------------------------------------------------------------
@@ -713,7 +549,19 @@ def send_pending_emergency_reminders(session: Session) -> int:
             Case.reminder_count < MAX_REMINDERS,
         )
     ).all()
-    owner_email = get_setting(session, "notify.owner_email", default=DEFAULT_OWNER_EMAIL)
+    if not cases:
+        return 0
+    # S4/T10: resolve the reminder email channel on its own so an own WhatsApp
+    # row never blocks inheriting the emergency email recipients.
+    email_recipients = [
+        entry["value"]
+        for entry in resolve_recipients(
+            session, CATEGORY_EMERGENCY_REMINDERS, channel="email"
+        )
+    ]
+    if not email_recipients:
+        logger.warning("emergency reminders have no email recipients configured")
+        return 0
     sent = 0
     for case in cases:
         customer = session.get(Customer, case.customer_id)
@@ -731,27 +579,34 @@ def send_pending_emergency_reminders(session: Session) -> int:
             f"Caso: #{case.id}\n"
             "Confirma el caso para detener estos recordatorios."
         )
-        try:
-            send_email(session, owner_email, subject, body)
-        except Exception as exc:
-            logger.exception("emergency reminder email failed for case %s: %s", case.id, exc)
+        next_reminder = case.reminder_count + 1
+        delivered_any = False
+        for owner_email in email_recipients:
+            try:
+                send_email(session, owner_email, subject, body)
+            except Exception as exc:
+                logger.exception(
+                    "emergency reminder email failed for case %s: %s", case.id, exc
+                )
+                _audit_notification(
+                    session,
+                    case,
+                    action="notification.reminder_failed",
+                    channel="email",
+                    recipient=owner_email,
+                    result={"error": str(exc)},
+                )
+                continue
+            delivered_any = True
             _audit_notification(
                 session,
                 case,
-                action="notification.reminder_failed",
+                action="notification.reminder_sent",
                 channel="email",
                 recipient=owner_email,
-                result={"error": str(exc)},
+                result={"reminder": next_reminder, "subject": subject},
             )
-            continue
-        case.reminder_count += 1
-        _audit_notification(
-            session,
-            case,
-            action="notification.reminder_sent",
-            channel="email",
-            recipient=owner_email,
-            result={"reminder": case.reminder_count, "subject": subject},
-        )
-        sent += 1
+        if delivered_any:
+            case.reminder_count = next_reminder
+            sent += 1
     return sent
