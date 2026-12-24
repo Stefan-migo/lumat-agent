@@ -48,7 +48,9 @@ EXPECTED = {
 @pytest.fixture(autouse=True)
 def clean_meta_templates(migrated_db):
     with psycopg.connect(ADMIN_DB_URL, autocommit=True) as conn:
-        conn.execute("TRUNCATE meta_templates RESTART IDENTITY CASCADE")
+        conn.execute(
+            "TRUNCATE notification_recipients, meta_templates RESTART IDENTITY CASCADE"
+        )
     yield
 
 

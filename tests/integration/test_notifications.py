@@ -38,7 +38,7 @@ FOLLOWUP_DELAY = timedelta(hours=24)
 def clean_notifications_db(migrated_db):
     with psycopg.connect(ADMIN_DB_URL, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE notification_attempts, notification_operations, audit_log, "
+            "TRUNCATE notification_recipients, notification_attempts, notification_operations, audit_log, "
             "automation_executions, automation_rules, automation_installations, domain_events, "
             "cases, messages, conversations, customers RESTART IDENTITY CASCADE"
         )

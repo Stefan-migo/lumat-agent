@@ -17,10 +17,10 @@ T4.5 adds the SS-3 guardrails on top of those sums:
   blocked (percent computed in Decimal so the 80/100 boundaries are exact).
 - `maybe_alert_owner` — SS-3 owner alert, ONE per scope+threshold crossing,
   deduped through the audit_log (the row is both the SH-5 record and the
-  dedupe marker): an audit entry + an email to ``notify.owner_email`` via the
-  T4.3 notify service. Minimal H1 behavior (documented): no WhatsApp cost-
-  alert template exists (Meta approval pending, T2.1), so the alert is email
-  + audit only. Never raises.
+  dedupe marker): an audit entry + delivery to the resolved global ``costs``
+  recipients via the T4.3 notify service. WhatsApp is sent only when an
+  approved cost-alert template exists (none today, so email only); the panel
+  notice is unchanged. Never raises.
 - `spend_snapshot` — SS-4 read model (spend + limits + mode) for the panel
   (T5.5 consumes it; no UI here).
 """
@@ -34,9 +34,10 @@ from decimal import Decimal
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import AuditLog, InternalChatMessage, Message
+from app.models import AuditLog, InternalChatMessage, Message, NotificationTemplateVersion
 from app.services.audit import record_audit
-from app.services.notify import send_email
+from app.services.notification_recipients import CATEGORY_COSTS, resolve_recipients
+from app.services.notify import send_email, send_template
 from app.services.settings import get_setting
 
 logger = logging.getLogger(__name__)
@@ -262,10 +263,9 @@ def maybe_alert_owner(
     action+entity+entity_id already exists, so a conversation stuck at 85%
     alerts once and a daily alert is per-UTC-day (entity_id = the date).
 
-    Minimal H1 behavior (documented): the alert is an audit entry (SH-5) +
-    an email to ``notify.owner_email`` via the T4.3 notify service. A
-    WhatsApp cost-alert template would require Meta approval (T2.1) — the
-    email fallback channel already covers the owner in H1. Never raises.
+    Delivery goes to the resolved global ``costs`` category (S2/S13): email
+    always, WhatsApp only when an approved cost-alert template exists (there
+    is none today, so email only). The panel notice is unchanged. Never raises.
 
     Returns True when an alert was sent.
     """
@@ -318,6 +318,24 @@ def _alert_action(scope: str, percent: float) -> str:
     return f"cost.alert.{scope}.{threshold}"
 
 
+def _approved_cost_whatsapp_template(session: Session) -> bool:
+    """True only when the latest cost-alert WhatsApp template is approved (S23)."""
+    latest = session.scalar(
+        select(NotificationTemplateVersion)
+        .where(
+            NotificationTemplateVersion.event == "cost.threshold_alert",
+            NotificationTemplateVersion.channel == "whatsapp",
+            NotificationTemplateVersion.locale == "es",
+        )
+        .order_by(
+            NotificationTemplateVersion.version.desc(),
+            NotificationTemplateVersion.id.desc(),
+        )
+        .limit(1)
+    )
+    return bool(latest is not None and latest.approved)
+
+
 def _email_owner_alert(
     session: Session,
     scope: str,
@@ -326,17 +344,40 @@ def _email_owner_alert(
     spend: float,
     limit: float,
 ) -> None:
-    """The email half of the SS-3 alert (never raises; alert is best-effort)."""
+    """Deliver the SS-3 alert to the resolved global costs recipients.
+
+    Email is always usable; WhatsApp requires an approved template (none today).
+    Never raises: alert delivery is best-effort.
+    """
     subject = f"Lumat: alerta de costo {scope} al {percent:.0f}%"
     body = (
         f"El gasto {scope} {entity_id} alcanzó {percent:.0f}% del límite "
         f"(${spend:.2f} de ${limit:.2f}).\n"
         "Revisa los límites en la configuración o deriva a un asesor."
     )
-    try:
-        send_email(session, get_setting(session, "notify.owner_email"), subject, body)
-    except Exception:
-        logger.exception("cost alert email failed for %s %s", scope, entity_id)
+    whatsapp_allowed = _approved_cost_whatsapp_template(session)
+    for entry in resolve_recipients(session, CATEGORY_COSTS):
+        if entry["channel"] == "email":
+            try:
+                send_email(session, entry["value"], subject, body)
+            except Exception:
+                logger.exception("cost alert email failed for %s %s", scope, entity_id)
+        elif entry["channel"] == "whatsapp" and whatsapp_allowed:
+            template_name = get_setting(
+                session,
+                "notify.cost_alert_template_name",
+                default="cost_threshold_alert",
+            )
+            if not template_name:
+                continue
+            try:
+                send_template(
+                    entry["value"],
+                    [scope, entity_id, f"{percent:.0f}%"],
+                    template_name=template_name,
+                )
+            except Exception:
+                logger.exception("cost alert WhatsApp failed for %s %s", scope, entity_id)
 
 
 def spend_snapshot(session: Session, conversation_id: int | None = None) -> dict:

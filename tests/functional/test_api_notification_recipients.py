@@ -65,6 +65,12 @@ def test_notification_recipients_api_requires_an_admin_for_every_route(client, m
     assert client.put(f"{URL}/1", json={"name": "Changed"}).status_code == 401
     assert client.patch(f"{URL}/1", json={"name": "Changed"}).status_code == 401
     assert client.delete(f"{URL}/1").status_code == 401
+    inheritance_body = {
+        "category": "emergency_reminders",
+        "channel": "email",
+        "enabled": False,
+    }
+    assert client.put(f"{URL}/inheritance", json=inheritance_body).status_code == 401
 
     for role in ("operador", "tecnico"):
         username = f"recipients-{role}"
@@ -75,6 +81,7 @@ def test_notification_recipients_api_requires_an_admin_for_every_route(client, m
         assert client.put(f"{URL}/1", json={"name": "Changed"}).status_code == 403
         assert client.patch(f"{URL}/1", json={"name": "Changed"}).status_code == 403
         assert client.delete(f"{URL}/1").status_code == 403
+        assert client.put(f"{URL}/inheritance", json=inheritance_body).status_code == 403
         client.post("/panel/api/logout")
 
     assert _rows() == []
@@ -367,6 +374,104 @@ def test_update_put_patch_and_delete_persist_audit_and_404(client, make_user):
     by_category = {category["category"]: category for category in listed.json()["categories"]}
     assert by_category["operational"]["missing"] is True
     assert by_category["operational"]["recipients"] == []
+
+
+def test_effective_config_payload_reports_own_inherited_missing_and_inheritance_toggle(client, make_user):
+    _login(client, make_user)
+    created_email = client.post(
+        URL,
+        json={
+            "category": "emergencies",
+            "name": "Guardia Email",
+            "channel": "email",
+            "value": "guardia@example.com",
+        },
+    )
+    assert created_email.status_code == 201, created_email.text
+    created_wa = client.post(
+        URL,
+        json={
+            "category": "emergency_reminders",
+            "name": "Recordatorio WA",
+            "channel": "whatsapp",
+            "value": "+56 9 3333 4444",
+        },
+    )
+    assert created_wa.status_code == 201, created_wa.text
+
+    listed = client.get(URL)
+    assert listed.status_code == 200, listed.text
+    reminders = {
+        category["category"]: category for category in listed.json()["categories"]
+    }["emergency_reminders"]
+    assert reminders["missing"] is False
+    assert reminders["effective"]["whatsapp"]["configured"] is True
+    assert reminders["effective"]["whatsapp"]["source"] == "own"
+    assert reminders["effective"]["email"]["configured"] is True
+    assert reminders["effective"]["email"]["source"] == "inherited"
+    assert [
+        row["value"] for row in reminders["effective"]["email"]["recipients"]
+    ] == ["guardia@example.com"]
+    assert reminders["inheritance"] == {
+        "category": "emergencies",
+        "label": "Emergencias",
+        "channels": {"whatsapp": True, "email": True},
+    }
+
+    toggled = client.put(
+        f"{URL}/inheritance",
+        json={"category": "emergency_reminders", "channel": "email", "enabled": False},
+    )
+    assert toggled.status_code == 200, toggled.text
+    assert toggled.json() == {
+        "ok": True,
+        "category": "emergency_reminders",
+        "channels": {"whatsapp": True, "email": False},
+    }
+
+    listed = client.get(URL)
+    reminders = {
+        category["category"]: category for category in listed.json()["categories"]
+    }["emergency_reminders"]
+    assert reminders["effective"]["email"]["configured"] is False
+    assert reminders["effective"]["email"]["missing"] is True
+    assert reminders["effective"]["email"]["source"] == "none"
+    assert reminders["effective"]["email"]["recipients"] == []
+    assert reminders["inheritance"]["channels"] == {"whatsapp": True, "email": False}
+
+
+def test_inheritance_toggle_validates_category_channel_and_enabled(client, make_user):
+    _login(client, make_user)
+    cases = [
+        (
+            {"category": "emergencies", "channel": "email", "enabled": False},
+            {
+                "code": "invalid_category",
+                "field": "category",
+                "message": "category must be one of ['emergency_reminders']",
+            },
+        ),
+        (
+            {"category": "emergency_reminders", "channel": "sms", "enabled": False},
+            {
+                "code": "invalid_channel",
+                "field": "channel",
+                "message": "channel must be one of ['whatsapp', 'email']",
+            },
+        ),
+        (
+            {"category": "emergency_reminders", "channel": "email", "enabled": "no"},
+            {
+                "code": "invalid_payload",
+                "field": "enabled",
+                "message": "enabled must be a boolean",
+            },
+        ),
+    ]
+    for body, expected_detail in cases:
+        response = client.put(f"{URL}/inheritance", json=body)
+        assert response.status_code == 422, (body, response.text)
+        assert response.json() == {"detail": expected_detail}
 
 
 def test_legacy_default_is_never_auto_created_and_existing_settings_are_untouched(client, make_user):

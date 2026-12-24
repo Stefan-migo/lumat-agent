@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type CSSProperties, type FormEvent } 
 import { Bell, Info, Mail, MessageCircle, Plus, Users } from "lucide-react";
 import {
   ApiError,
+  apiFetch,
   createNotificationRecipient,
   deleteNotificationRecipient,
   listNotificationRecipients,
@@ -52,6 +53,62 @@ const CATEGORY_DESCRIPTIONS: Record<string, string> = {
 };
 const CRITICAL_CATEGORIES = new Set(["emergencies", "emergency_reminders"]);
 
+type EffectiveSource = "own" | "inherited" | "legacy" | "none";
+interface EffectiveRecipient {
+  category: string;
+  name: string;
+  channel: NotificationRecipientChannel;
+  value: string;
+}
+interface EffectiveChannelState {
+  channel: NotificationRecipientChannel;
+  configured: boolean;
+  missing: boolean;
+  source: EffectiveSource;
+  recipients: EffectiveRecipient[];
+}
+interface CategoryInheritanceState {
+  category: string;
+  label?: string;
+  channels: Record<NotificationRecipientChannel, boolean>;
+}
+type CategoryView = NotificationRecipientCategory & {
+  effective?: Partial<Record<NotificationRecipientChannel, EffectiveChannelState>>;
+  inheritance?: CategoryInheritanceState | null;
+};
+const CHANNEL_ORDER: NotificationRecipientChannel[] = ["whatsapp", "email"];
+
+function effectiveChannels(category: CategoryView): Record<NotificationRecipientChannel, EffectiveChannelState> {
+  const result = {} as Record<NotificationRecipientChannel, EffectiveChannelState>;
+  for (const channel of CHANNEL_ORDER) {
+    const provided = category.effective?.[channel];
+    if (provided) {
+      result[channel] = provided;
+      continue;
+    }
+    const recipients = category.recipients
+      .filter((row) => row.channel === channel)
+      .map((row) => ({ category: row.category, name: row.name, channel: row.channel, value: row.value }));
+    result[channel] = {
+      channel,
+      configured: recipients.length > 0,
+      missing: recipients.length === 0,
+      source: recipients.length > 0 ? "own" : "none",
+      recipients,
+    };
+  }
+  return result;
+}
+
+function sourceBadgeLabel(source: EffectiveSource, parentLabel: string): string {
+  switch (source) {
+    case "own": return "Propios";
+    case "inherited": return `Heredados de ${parentLabel}`;
+    case "legacy": return "Configuración anterior";
+    default: return "Sin configurar";
+  }
+}
+
 const sectionStyle: CSSProperties = { display: "grid", gap: "var(--space-3)", minWidth: 0 };
 const headerStyle: CSSProperties = { display: "grid", gap: "var(--space-1)" };
 const headingStyle: CSSProperties = { margin: 0, fontSize: "var(--text-lg)" };
@@ -75,6 +132,47 @@ const cardCopyStyle: CSSProperties = { display: "grid", gap: "var(--space-1)" };
 const metaStyle: CSSProperties = { color: "var(--corp-fg-muted)", fontSize: "var(--text-xs)" };
 const rowActionsStyle: CSSProperties = { display: "flex", flexWrap: "wrap", gap: "var(--space-2)" };
 const confirmStyle: CSSProperties = { margin: "0 0 var(--space-3)", lineHeight: "var(--leading-normal)" };
+const effectiveGridStyle: CSSProperties = {
+  display: "grid",
+  gap: "var(--space-2)",
+  padding: "var(--space-3)",
+  borderRadius: "var(--radius-md)",
+  background: "var(--info-tint)",
+};
+const effectiveChannelStyle: CSSProperties = { display: "grid", gap: "var(--space-1)" };
+const effectiveHeaderStyle: CSSProperties = {
+  display: "flex",
+  flexWrap: "wrap",
+  alignItems: "center",
+  justifyContent: "space-between",
+  gap: "var(--space-2)",
+};
+const channelLabelStyle: CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  gap: "var(--space-1)",
+  fontWeight: 600,
+};
+const effectiveListStyle: CSSProperties = {
+  margin: 0,
+  paddingLeft: "var(--space-4)",
+  display: "grid",
+  gap: "var(--space-1)",
+  fontSize: "var(--text-sm)",
+};
+const inheritanceStyle: CSSProperties = {
+  display: "grid",
+  gap: "var(--space-2)",
+  padding: "var(--space-3)",
+  borderRadius: "var(--radius-md)",
+  border: "1px solid var(--border)",
+};
+const inheritanceToggleStyle: CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  gap: "var(--space-2)",
+  fontSize: "var(--text-sm)",
+};
 
 function apiError(error: unknown, fallback: string): FormError {
   if (!(error instanceof ApiError)) return { field: null, message: fallback };
@@ -105,8 +203,10 @@ function RecipientChannelIcon({ channel }: { channel: NotificationRecipientChann
 
 export function NotificationRecipientsSection({ role = "admin" }: NotificationRecipientsSectionProps) {
   const isAdmin = role === "admin";
-  const [categories, setCategories] = useState<NotificationRecipientCategory[]>([]);
+  const [categories, setCategories] = useState<CategoryView[]>([]);
   const [loadState, setLoadState] = useState<LoadState>(isAdmin ? "loading" : "denied");
+  const [inheritanceBusy, setInheritanceBusy] = useState<string | null>(null);
+  const [inheritanceError, setInheritanceError] = useState<string | null>(null);
   const [form, setForm] = useState<RecipientForm | null>(null);
   const [draft, setDraft] = useState<{ name: string; channel: NotificationRecipientChannel; value: string }>({
     name: "",
@@ -125,7 +225,7 @@ export function NotificationRecipientsSection({ role = "admin" }: NotificationRe
     try {
       const payload = await listNotificationRecipients();
       if (!Array.isArray(payload?.categories)) throw new Error("invalid notification recipients payload");
-      setCategories(payload.categories);
+      setCategories(payload.categories as CategoryView[]);
       setLoadState("ready");
     } catch (error) {
       setLoadState(isPermissionError(error) ? "denied" : "error");
@@ -139,6 +239,27 @@ export function NotificationRecipientsSection({ role = "admin" }: NotificationRe
     }
     void load();
   }, [isAdmin, load]);
+
+  const changeInheritance = async (category: string, channel: NotificationRecipientChannel, enabled: boolean) => {
+    if (inheritanceBusy) return;
+    setInheritanceBusy(`${category}:${channel}`);
+    setInheritanceError(null);
+    try {
+      await apiFetch("/panel/api/notification-recipients/inheritance", {
+        method: "PUT",
+        body: JSON.stringify({ category, channel, enabled }),
+      });
+      await load({ silent: true });
+    } catch (error) {
+      if (isPermissionError(error)) {
+        setLoadState("denied");
+        return;
+      }
+      setInheritanceError(apiError(error, "No pudimos guardar la herencia de destinatarios.").message);
+    } finally {
+      setInheritanceBusy(null);
+    }
+  };
 
   const openCreate = (category: NotificationRecipientCategory) => {
     setForm({ mode: "create", category });
@@ -260,6 +381,7 @@ export function NotificationRecipientsSection({ role = "admin" }: NotificationRe
       <Icon icon={Info} size="sm" />
       <span>Estos destinatarios son independientes de las preferencias internas del panel y de los destinatarios de cada receta.</span>
     </p>
+    {inheritanceError ? <StateMessage tone="danger" role="alert" title="No pudimos guardar la herencia de destinatarios" detail={inheritanceError} /> : null}
     {loadState === "loading" ? <Card>
       <StateMessage tone="info" role="status" spinner title="Cargando destinatarios" />
     </Card> : null}
@@ -275,7 +397,13 @@ export function NotificationRecipientsSection({ role = "admin" }: NotificationRe
     {loadState === "ready" ? categories.map((category) => {
       const label = category.label || category.category;
       const critical = CRITICAL_CATEGORIES.has(category.category);
-      const count = category.recipients.length;
+      const ownCount = category.recipients.length;
+      const effective = effectiveChannels(category);
+      const isEmpty = !CHANNEL_ORDER.some((channel) => effective[channel].configured);
+      const parentLabel = category.inheritance?.label || "Emergencias";
+      const effectiveSources = CHANNEL_ORDER.map((channel) => effective[channel].source);
+      const usesInherited = effectiveSources.includes("inherited");
+      const usesLegacy = effectiveSources.includes("legacy");
       return <Card
         key={category.category}
         className="notification-recipients__category"
@@ -283,15 +411,51 @@ export function NotificationRecipientsSection({ role = "admin" }: NotificationRe
         description={CATEGORY_DESCRIPTIONS[category.category]}
         icon={category.category === "emergencies" ? Bell : Users}
         headerAction={<>
-          <Badge tone={category.missing ? "warning" : "neutral"}>{category.missing ? "Sin destinatarios" : `${count} ${count === 1 ? "destinatario" : "destinatarios"}`}</Badge>
+          <Badge tone={isEmpty ? "warning" : "neutral"}>{isEmpty ? "Sin destinatarios" : ownCount > 0 ? `${ownCount} ${ownCount === 1 ? "destinatario" : "destinatarios"}` : usesInherited ? "Heredados" : usesLegacy ? "Configuración anterior" : "Heredados"}</Badge>
           <Button variant="secondary" onClick={() => openCreate(category)}><Icon icon={Plus} size="sm" />Agregar destinatario</Button>
         </>}
       >
-        {category.recipients.length === 0
+        <div className="notification-recipients__effective" style={effectiveGridStyle}>
+          {CHANNEL_ORDER.map((channel) => {
+            const state = effective[channel];
+            const channelLabel = CHANNEL_LABELS[channel];
+            return <div key={channel} className="notification-recipients__effective-channel" style={effectiveChannelStyle}>
+              <div style={effectiveHeaderStyle}>
+                <span style={channelLabelStyle}><RecipientChannelIcon channel={channel} />Efectivo: {channelLabel}</span>
+                <Badge tone={state.configured ? (state.source === "own" ? "success" : "neutral") : "warning"}>{sourceBadgeLabel(state.source, parentLabel)}</Badge>
+              </div>
+              {state.configured
+                ? state.source === "own"
+                  ? null
+                  : <ul style={effectiveListStyle}>{state.recipients.map((row, index) => <li key={`${row.channel}-${row.value}-${index}`}><strong>{row.name}</strong> · <span>{row.value}</span></li>)}</ul>
+                : <p style={metaStyle}>{channelLabel} sin destinatarios configurados.</p>}
+            </div>;
+          })}
+        </div>
+        {category.inheritance ? <div className="notification-recipients__inheritance" style={inheritanceStyle} role="group" aria-label={`Herencia de ${label}`}>
+          <p style={metaStyle}>Los recordatorios pueden heredar los destinatarios de {parentLabel} por canal. Desactiva la herencia de un canal para usar solo destinatarios propios.</p>
+          {CHANNEL_ORDER.map((channel) => {
+            const parent = category.inheritance!;
+            const checked = parent.channels[channel] !== false;
+            const busy = inheritanceBusy === `${category.category}:${channel}`;
+            return <label key={channel} style={inheritanceToggleStyle}>
+              <input
+                type="checkbox"
+                checked={checked}
+                disabled={inheritanceBusy !== null}
+                onChange={(event) => void changeInheritance(category.category, channel, event.target.checked)}
+                aria-label={`Heredar ${CHANNEL_LABELS[channel]} de ${parentLabel}`}
+              />
+              <span>Heredar {CHANNEL_LABELS[channel]} de {parentLabel}</span>
+              {busy ? <span role="status" style={metaStyle}>Guardando…</span> : null}
+            </label>;
+          })}
+        </div> : null}
+        {isEmpty
           ? critical
             ? <StateMessage tone="warning" role="alert" title="Categoría crítica sin destinatarios" detail="No hay destinatarios configurados para esta categoría. La atención de emergencias no se bloquea, pero el equipo no recibirá este aviso." />
             : <StateMessage tone="warning" role="status" title="Sin destinatarios configurados" detail="Agrega al menos un destinatario para recibir este aviso." />
-          : <DataTable
+          : ownCount > 0 ? <DataTable
             columns={columns}
             rows={category.recipients}
             rowKey={(recipient) => String(recipient.id)}
@@ -299,7 +463,10 @@ export function NotificationRecipientsSection({ role = "admin" }: NotificationRe
               <Button variant="secondary" onClick={() => openEdit(category, recipient)}>Editar</Button>
               <Button variant="secondary" onClick={() => openDelete(category, recipient)}>Eliminar</Button>
             </div>}
-          />}
+          />
+          : usesInherited
+            ? <StateMessage tone="info" role="status" title="Usa destinatarios heredados" detail={`No hay destinatarios propios en esta categoría; se aplican los heredados de ${parentLabel}.`} />
+            : <StateMessage tone="info" role="status" title="Usa la configuración anterior" detail="No hay destinatarios propios en esta categoría; se aplican los destinatarios válidos de la configuración anterior." />}
       </Card>;
     }) : null}
 

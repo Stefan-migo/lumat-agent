@@ -533,6 +533,29 @@ After fixing, run `sudo -u deploy /opt/lumat/infra/monitor.sh` → exit 0
 clears the alert (next 5-min run re-alerts if still failing). Log every
 incident + resolution in §3.
 
+#### 2.7.1 Operational recipient snapshot (Iniciativa 1 T2 / S16)
+
+The external monitor reads the last valid operational-category recipients from
+a synchronized flat-text snapshot, so it never depends on the API or database
+being up. Configure the target path with the environment variable
+`OPS_RECIPIENTS_SNAPSHOT_PATH`; **empty (the default) disables writing** and no
+file is created. The app rewrites the snapshot atomically (temp file in the
+target directory + rename) whenever `notification_recipients` changes, and
+`app.services.notification_recipients.write_monitor_snapshot(session)` is exposed
+so a periodic tick can refresh it.
+
+Format (readable from bash without `jq`): comment lines start with `#` and carry
+`format_version: 1` plus the UTC `generated_at` timestamp, then one tab-separated
+`channel<TAB>value` line per `operational` recipient. **The monitor sends SMTP
+only, so only `email` entries are usable by it**; `whatsapp` entries are kept for
+completeness and must be ignored by the monitor. The monitor keeps `SMTP_TO` as
+its emergency fallback when the snapshot is unavailable or has no email lines.
+
+```bash
+# read usable email recipients without jq
+awk -F'\t' '!/^#/ && $1 == "email" { print $2 }' /opt/lumat/ops-recipients.tsv
+```
+
 ### 2.8 Daily summary cron
 
 Operational digest (open cases, unresolved questions, cost spend, backup
@@ -986,6 +1009,15 @@ pasos propios de Automatizaciones. El contrato de cada superficie está en
       `notify.case_new_request_template_name`, `notify.en_route_template_name`,
       `notify.arrived_template_name`), cuyos defaults coinciden con los nombres
       aprobados en Meta; solo se cambian si una plantilla se crea con otro nombre.
+      **Destinatarios globales (Iniciativa 1 T2):** la configuración operativa vive
+      en la tabla `notification_recipients` (categorías `emergencies`,
+      `emergency_reminders`, `costs`, `operational`), editable desde el panel.
+      `emergencias@lumat.cl` **nunca** es destino operativo (S19); solo se acepta
+      un valor legacy `notify.owner_email`/`notify.owner_whatsapp` explícito,
+      válido, no vacío y distinto del default, y únicamente como transición de las
+      categorías previas (emergencias, recordatorios y costos). Alertas operativas
+      (operaciones `permanently_failed`, rechazos permanentes de SMTP/Meta) se
+      agrupan por clase de falla y ventana fija de 15 minutos, no una por operación.
 - [ ] **`notify.smtp_*` + secreto `smtp_password`.** El correo de
       `notify.send_email` lee la configuración de la tabla `settings`
       (`notify.smtp_host`, `notify.smtp_port`, `notify.smtp_from`,

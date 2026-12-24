@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import smtplib
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -11,6 +13,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.db import session_scope
 from app.models import Appointment, AutomationExecution, AutomationInstallation, AutomationRule, Case, Customer, DomainEvent, NotificationAttempt, NotificationOperation, NotificationPreference, NotificationTemplateVersion, PanelNotification, PushSubscription, User, UserRole
 from app.services.audit import record_audit
+from app.services.notification_recipients import CATEGORY_OPERATIONAL, resolve_recipients
 from app.services.send import send_text
 from app.services.push import send_push
 from app.services.realtime import stage_event
@@ -19,6 +22,8 @@ SWEEP_LOCK_KEY = 832731
 DEFAULT_BATCH_SIZE = 50
 TEST_SEND_SOURCE_ENTITY = "test"
 TEST_SEND_EMAIL_SUBJECT = "Prueba de notificación — Lumat"
+OPERATIONAL_ALERT_WINDOW_MINUTES = 15
+OPERATIONAL_ALERT_SOURCE_ENTITY = "operational_alert"
 
 NOTIFICATION_EVENTS = {
     "visits.booked": ("visits", "Reservas"),
@@ -588,6 +593,77 @@ def _notify_admins_of_permanent_failure(session: Session, operation: Notificatio
         )
 
 
+def _operational_window_index(now: datetime) -> int:
+    window_seconds = OPERATIONAL_ALERT_WINDOW_MINUTES * 60
+    return int(now.timestamp()) // window_seconds
+
+
+def emit_operational_alert(
+    session: Session,
+    failure_class: str,
+    summary: str,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Queue one aggregated alert per (failure_class, 15-min window, channel, recipient).
+
+    S17: operational failures are grouped/deduplicated by failure class and a
+    fixed 15-minute window, never one alert per failed operation. Delivery uses
+    the resolved global ``operational`` category; an empty category records the
+    standard missing-category audit through `resolve_recipients` and returns 0.
+    """
+    now = now or datetime.now(timezone.utc)
+    window_index = _operational_window_index(now)
+    class_key = str(failure_class or "unknown")
+    created = 0
+    for entry in resolve_recipients(session, CATEGORY_OPERATIONAL):
+        channel = entry["channel"]
+        recipient = entry["value"]
+        raw_key = f"operational:{class_key}:{window_index}:{channel}:{recipient}"
+        if len(raw_key) > 255:
+            digest = hashlib.sha256(raw_key.encode()).hexdigest()
+            raw_key = f"operational:{class_key}:{window_index}:{channel}:{digest}"[:255]
+        existing = session.scalar(
+            select(NotificationOperation.id).where(
+                NotificationOperation.idempotency_key == raw_key
+            )
+        )
+        if existing is not None:
+            continue
+        create_operation(
+            session,
+            recipient=recipient,
+            channel=channel,
+            content=str(summary),
+            source_entity=OPERATIONAL_ALERT_SOURCE_ENTITY,
+            source_id=f"{class_key}:{window_index}",
+            idempotency_key=raw_key,
+        )
+        created += 1
+    return created
+
+
+def _permanent_rejection_class(exc: Exception) -> str | None:
+    """Classify a permanent provider/SMTP/template rejection, else None."""
+    from app.services.templates import TemplatePolicyError
+
+    if isinstance(exc, TemplatePolicyError):
+        return "template_policy_rejection"
+    if isinstance(exc, smtplib.SMTPResponseException):
+        if getattr(exc, "smtp_code", 0) >= 500:
+            return "smtp_rejection"
+        return None
+    if isinstance(exc, httpx.HTTPStatusError):
+        status_code = exc.response.status_code if exc.response is not None else None
+        if (
+            status_code is not None
+            and 400 <= status_code < 500
+            and status_code not in {408, 429}
+        ):
+            return "provider_rejection"
+    return None
+
+
 def process_operation(
     session: Session, operation_id: int, *, now: datetime | None = None, deliver=None,
     yield_transaction: bool = False,
@@ -701,6 +777,13 @@ def process_operation(
                          entity="notification_operation", entity_id=str(operation.id),
                          after={"attempt": operation.attempts, "error": error, "status": operation.status})
             _notify_admins_of_permanent_failure(session, operation)
+            if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
+                emit_operational_alert(
+                    session,
+                    "delivery_permanent_failure",
+                    f"La operación de notificación {operation.id} falló permanentemente: {error}",
+                    now=now,
+                )
             session.flush()
             return False
         if operation.channel == "push":
@@ -709,6 +792,28 @@ def process_operation(
         attempt.status = "failed"
         attempt.error = error
         operation.error = error
+        permanent_class = _permanent_rejection_class(exc)
+        if permanent_class is not None:
+            record_audit(
+                session,
+                actor="system",
+                action="notification.permanent_rejection",
+                entity="notification_operation",
+                entity_id=str(operation.id),
+                after={
+                    "channel": operation.channel,
+                    "recipient": operation.recipient,
+                    "class": permanent_class,
+                    "error": error,
+                },
+            )
+            if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
+                emit_operational_alert(
+                    session,
+                    permanent_class,
+                    f"Rechazo permanente ({permanent_class}) en operación {operation.id}: {error}",
+                    now=now,
+                )
         outcome_unknown = (
             (isinstance(exc, httpx.TransportError) and not isinstance(exc, httpx.HTTPStatusError))
             or "outcome is unknown" in error.lower()
@@ -720,6 +825,13 @@ def process_operation(
             operation.error = f"Unknown delivery outcome; manual review required: {error}"
             attempt.status = "unknown"
             record_audit(session, actor="system", action="notification.outcome_unknown", entity="notification_operation", entity_id=str(operation.id), after={"error": operation.error})
+            if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
+                emit_operational_alert(
+                    session,
+                    "delivery_outcome_unknown",
+                    f"Resultado de entrega desconocido en operación {operation.id}: {operation.error}",
+                    now=now,
+                )
         elif installation is not None:
             installation = session.scalar(select(AutomationInstallation).where(AutomationInstallation.id == installation.id).with_for_update().execution_options(populate_existing=True))
             if installation.removed_at is not None or not installation.enabled:
@@ -729,6 +841,13 @@ def process_operation(
                 operation.status = "permanently_failed"
                 record_audit(session, actor="system", action="notification.exhausted", entity="notification_operation", entity_id=str(operation.id), after={"attempts": operation.attempts, "error": error})
                 _notify_admins_of_permanent_failure(session, operation)
+                if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
+                    emit_operational_alert(
+                        session,
+                        "delivery_exhausted",
+                        f"La operación de notificación {operation.id} agotó sus reintentos: {error}",
+                        now=now,
+                    )
             else:
                 operation.status = "retryable"
                 operation.next_attempt_at = now + timedelta(minutes=2 ** (operation.attempts - 1))
@@ -736,6 +855,13 @@ def process_operation(
             operation.status = "permanently_failed"
             record_audit(session, actor="system", action="notification.exhausted", entity="notification_operation", entity_id=str(operation.id), after={"attempts": operation.attempts, "error": error})
             _notify_admins_of_permanent_failure(session, operation)
+            if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
+                emit_operational_alert(
+                    session,
+                    "delivery_exhausted",
+                    f"La operación de notificación {operation.id} agotó sus reintentos: {error}",
+                    now=now,
+                )
         else:
             operation.status = "retryable"
             operation.next_attempt_at = now + timedelta(minutes=2 ** (operation.attempts - 1))

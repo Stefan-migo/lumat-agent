@@ -56,7 +56,7 @@ def clean_db(migrated_db):
     """Reset chat + settings tables before every test (shared test DB)."""
     with psycopg.connect(ADMIN_DB_URL, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE notification_attempts, notification_operations, settings, panel_secrets, audit_log, "
+            "TRUNCATE notification_recipients, notification_attempts, notification_operations, settings, panel_secrets, audit_log, "
             "conversation_events, cases, messages, conversations, customer_notes, customers, "
             "internal_chat_messages, internal_chat_threads, users RESTART IDENTITY CASCADE"
         )
@@ -65,9 +65,10 @@ def clean_db(migrated_db):
 
 @pytest.fixture(autouse=True)
 def owner_whatsapp(clean_db):
-    """Emergency alerts need an explicitly configured owner number (S16: no placeholder default)."""
+    """Cost alerts use an explicit non-default legacy email destination (S19)."""
     with SessionLocal() as session:
         set_setting(session, "notify.owner_whatsapp", "+56912345678")
+        set_setting(session, "notify.owner_email", "owner@example.com")
         session.commit()
 
 

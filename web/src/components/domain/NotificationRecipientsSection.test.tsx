@@ -31,6 +31,32 @@ const category = (
   recipients,
 });
 
+type ChannelKey = "whatsapp" | "email";
+type EffectiveSource = "own" | "inherited" | "legacy" | "none";
+interface EffectiveChannel {
+  channel: ChannelKey;
+  configured: boolean;
+  missing: boolean;
+  source: EffectiveSource;
+  recipients: Array<{ category: string; name: string; channel: ChannelKey; value: string }>;
+}
+interface CategoryView extends NotificationRecipientCategory {
+  effective?: Record<ChannelKey, EffectiveChannel>;
+  inheritance?: { category: string; label?: string; channels: Record<ChannelKey, boolean> } | null;
+}
+const effectiveChannel = (
+  channel: ChannelKey,
+  recipients: Array<{ category: string; name: string; value: string }>,
+  source: EffectiveSource,
+): EffectiveChannel => ({
+  channel,
+  configured: recipients.length > 0,
+  missing: recipients.length === 0,
+  source,
+  recipients: recipients.map((row) => ({ ...row, channel })),
+});
+const categoryView = (value: CategoryView): NotificationRecipientCategory => value;
+
 const baseCategories = (): NotificationRecipientCategory[] => [
   category("emergencies", "Emergencias", [recipient()]),
   category("emergency_reminders", "Recordatorios y escalamiento de emergencias", [
@@ -74,6 +100,125 @@ describe("NotificationRecipientsSection", () => {
     expect(within(reminders).getByText("Supervisor")).toBeInTheDocument();
     expect(within(reminders).getByText("Email")).toBeInTheDocument();
     expect(within(reminders).getByText("supervisor@example.com")).toBeInTheDocument();
+  });
+
+  it("shows the effective per-channel configuration with own and inherited sources", async () => {
+    const emergencyEmail = recipient({ id: 1, category: "emergencies", name: "Guardia Email", channel: "email", value: "guardia@example.com" });
+    const reminderWa = recipient({ id: 2, category: "emergency_reminders", name: "Recordatorio WA", channel: "whatsapp", value: "+56933334444" });
+    mockFetch(() => jsonResponse({
+      categories: [
+        categoryView({
+          category: "emergencies",
+          label: "Emergencias",
+          missing: false,
+          recipients: [emergencyEmail],
+          effective: {
+            whatsapp: effectiveChannel("whatsapp", [], "none"),
+            email: effectiveChannel("email", [emergencyEmail], "own"),
+          },
+          inheritance: null,
+        }),
+        categoryView({
+          category: "emergency_reminders",
+          label: "Recordatorios y escalamiento de emergencias",
+          missing: false,
+          recipients: [reminderWa],
+          effective: {
+            whatsapp: effectiveChannel("whatsapp", [reminderWa], "own"),
+            email: effectiveChannel("email", [emergencyEmail], "inherited"),
+          },
+          inheritance: {
+            category: "emergencies",
+            label: "Emergencias",
+            channels: { whatsapp: true, email: true },
+          },
+        }),
+        categoryView({ category: "costs", label: "Alertas de costos", missing: true, recipients: [], effective: { whatsapp: effectiveChannel("whatsapp", [], "none"), email: effectiveChannel("email", [], "none") }, inheritance: null }),
+        categoryView({ category: "operational", label: "Alertas operativas", missing: true, recipients: [], effective: { whatsapp: effectiveChannel("whatsapp", [], "none"), email: effectiveChannel("email", [], "none") }, inheritance: null }),
+      ],
+    }));
+    render(<NotificationRecipientsSection />);
+    await screen.findByRole("heading", { name: "Destinatarios de notificaciones" });
+
+    const reminders = cardFor("Recordatorios y escalamiento de emergencias");
+    expect(within(reminders).getByText("Propios")).toBeInTheDocument();
+    expect(within(reminders).getByText("Heredados de Emergencias")).toBeInTheDocument();
+    expect(within(reminders).getByText("guardia@example.com")).toBeInTheDocument();
+    expect(within(reminders).getByLabelText("Heredar WhatsApp de Emergencias")).toBeChecked();
+    expect(within(reminders).getByLabelText("Heredar Email de Emergencias")).toBeChecked();
+    expect(within(reminders).queryByText(/Email sin destinatarios/)).not.toBeInTheDocument();
+  });
+
+  it("reports the missing channel when only the other channel is configured", async () => {
+    const emergencyWa = recipient({ id: 1, category: "emergencies", name: "Guardia WA", channel: "whatsapp", value: "+56911112222" });
+    const reminderWa = recipient({ id: 2, category: "emergency_reminders", name: "Recordatorio WA", channel: "whatsapp", value: "+56933334444" });
+    mockFetch(() => jsonResponse({
+      categories: [
+        categoryView({ category: "emergencies", label: "Emergencias", missing: false, recipients: [emergencyWa], effective: { whatsapp: effectiveChannel("whatsapp", [emergencyWa], "own"), email: effectiveChannel("email", [], "none") }, inheritance: null }),
+        categoryView({
+          category: "emergency_reminders",
+          label: "Recordatorios y escalamiento de emergencias",
+          missing: false,
+          recipients: [reminderWa],
+          effective: {
+            whatsapp: effectiveChannel("whatsapp", [reminderWa], "own"),
+            email: effectiveChannel("email", [], "none"),
+          },
+          inheritance: { category: "emergencies", label: "Emergencias", channels: { whatsapp: true, email: true } },
+        }),
+        categoryView({ category: "costs", label: "Alertas de costos", missing: true, recipients: [], effective: { whatsapp: effectiveChannel("whatsapp", [], "none"), email: effectiveChannel("email", [], "none") }, inheritance: null }),
+        categoryView({ category: "operational", label: "Alertas operativas", missing: true, recipients: [], effective: { whatsapp: effectiveChannel("whatsapp", [], "none"), email: effectiveChannel("email", [], "none") }, inheritance: null }),
+      ],
+    }));
+    render(<NotificationRecipientsSection />);
+    await screen.findByRole("heading", { name: "Destinatarios de notificaciones" });
+
+    const reminders = cardFor("Recordatorios y escalamiento de emergencias");
+    expect(within(reminders).getByText("Email sin destinatarios configurados.")).toBeInTheDocument();
+    expect(within(reminders).queryByText("Categoría crítica sin destinatarios")).not.toBeInTheDocument();
+  });
+
+  it("persists explicit inheritance deactivation per channel and refreshes the effective config", async () => {
+    const emergencyEmail = recipient({ id: 1, category: "emergencies", name: "Guardia Email", channel: "email", value: "guardia@example.com" });
+    const reminderWa = recipient({ id: 2, category: "emergency_reminders", name: "Recordatorio WA", channel: "whatsapp", value: "+56933334444" });
+    let categories: CategoryView[] = [
+      categoryView({ category: "emergencies", label: "Emergencias", missing: false, recipients: [emergencyEmail], effective: { whatsapp: effectiveChannel("whatsapp", [], "none"), email: effectiveChannel("email", [emergencyEmail], "own") }, inheritance: null }) as CategoryView,
+      categoryView({ category: "emergency_reminders", label: "Recordatorios y escalamiento de emergencias", missing: false, recipients: [reminderWa], effective: { whatsapp: effectiveChannel("whatsapp", [reminderWa], "own"), email: effectiveChannel("email", [emergencyEmail], "inherited") }, inheritance: { category: "emergencies", label: "Emergencias", channels: { whatsapp: true, email: true } } }) as CategoryView,
+      categoryView({ category: "costs", label: "Alertas de costos", missing: true, recipients: [], effective: { whatsapp: effectiveChannel("whatsapp", [], "none"), email: effectiveChannel("email", [], "none") }, inheritance: null }) as CategoryView,
+      categoryView({ category: "operational", label: "Alertas operativas", missing: true, recipients: [], effective: { whatsapp: effectiveChannel("whatsapp", [], "none"), email: effectiveChannel("email", [], "none") }, inheritance: null }) as CategoryView,
+    ];
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    mockFetch((url, init) => {
+      const method = init?.method ?? "GET";
+      calls.push({ url, method, body: typeof init?.body === "string" ? init.body : undefined });
+      if (url === "/panel/api/notification-recipients" && method === "GET") return jsonResponse({ categories });
+      if (url === "/panel/api/notification-recipients/inheritance" && method === "PUT") {
+        const body = JSON.parse(String(init?.body)) as { category: string; channel: ChannelKey; enabled: boolean };
+        categories = categories.map((item) => item.category === body.category ? {
+          ...item,
+          inheritance: { ...item.inheritance!, channels: { ...item.inheritance!.channels, [body.channel]: body.enabled } },
+          effective: { ...item.effective!, [body.channel]: effectiveChannel(body.channel, [], "none") },
+        } : item);
+        return jsonResponse({ ok: true, category: body.category, channels: categories.find((item) => item.category === body.category)?.inheritance?.channels });
+      }
+      return jsonResponse({ detail: "unexpected" }, 500);
+    });
+    const user = userEvent.setup();
+    render(<NotificationRecipientsSection />);
+    await screen.findByRole("heading", { name: "Destinatarios de notificaciones" });
+
+    const reminders = cardFor("Recordatorios y escalamiento de emergencias");
+    const toggle = within(reminders).getByLabelText("Heredar Email de Emergencias");
+    expect(toggle).toBeChecked();
+    await user.click(toggle);
+
+    await waitFor(() => expect(calls).toContainEqual({
+      url: "/panel/api/notification-recipients/inheritance",
+      method: "PUT",
+      body: JSON.stringify({ category: "emergency_reminders", channel: "email", enabled: false }),
+    }));
+    await waitFor(() => expect(within(cardFor("Recordatorios y escalamiento de emergencias")).getByLabelText("Heredar Email de Emergencias")).not.toBeChecked());
+    expect(await within(cardFor("Recordatorios y escalamiento de emergencias")).findByText("Email sin destinatarios configurados.")).toBeInTheDocument();
   });
 
   it("marks empty categories visibly and flags critical categories as unsafe", async () => {
@@ -315,5 +460,45 @@ describe("NotificationRecipientsSection", () => {
 
     expect(await screen.findByText("No tienes permiso para configurar los destinatarios")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Agregar destinatario" })).not.toBeInTheDocument();
+  });
+});
+
+
+describe("NotificationRecipientsSection effective source labels", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("labels legacy effective recipients as the previous configuration, not inherited", async () => {
+    mockFetch(() => jsonResponse({
+      categories: [
+        categoryView({
+          category: "emergencies",
+          label: "Emergencias",
+          missing: true,
+          recipients: [],
+          effective: { whatsapp: effectiveChannel("whatsapp", [], "none"), email: effectiveChannel("email", [], "none") },
+          inheritance: null,
+        }),
+        categoryView({
+          category: "emergency_reminders",
+          label: "Recordatorios y escalamiento de emergencias",
+          missing: true,
+          recipients: [],
+          effective: {
+            whatsapp: effectiveChannel("whatsapp", [], "none"),
+            email: effectiveChannel("email", [{ category: "emergency_reminders", name: "Owner legacy", value: "owner@example.com" }], "legacy"),
+          },
+          inheritance: { category: "emergencies", label: "Emergencias", channels: { whatsapp: true, email: true } },
+        }),
+        categoryView({ category: "costs", label: "Alertas de costos", missing: true, recipients: [], effective: { whatsapp: effectiveChannel("whatsapp", [], "none"), email: effectiveChannel("email", [], "none") }, inheritance: null }),
+        categoryView({ category: "operational", label: "Alertas operativas", missing: true, recipients: [], effective: { whatsapp: effectiveChannel("whatsapp", [], "none"), email: effectiveChannel("email", [], "none") }, inheritance: null }),
+      ],
+    }));
+    render(<NotificationRecipientsSection />);
+    await screen.findByRole("heading", { name: "Destinatarios de notificaciones" });
+
+    const reminders = cardFor("Recordatorios y escalamiento de emergencias");
+    expect(within(reminders).getAllByText("Configuración anterior").length).toBeGreaterThan(0);
+    expect(within(reminders).getByText("Usa la configuración anterior")).toBeInTheDocument();
+    expect(within(reminders).queryByText("Usa destinatarios heredados")).not.toBeInTheDocument();
   });
 });
