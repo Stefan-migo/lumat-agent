@@ -6,14 +6,16 @@ import hashlib
 import logging
 import smtplib
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import httpx
 from sqlalchemy import or_, select, text, update
 from sqlalchemy.orm import Session, selectinload
 
-from app.db import session_scope
+from app.db import SessionLocal, session_scope
 from app.models import Appointment, AuditLog, AutomationExecution, AutomationInstallation, AutomationRule, Case, Conversation, Customer, DomainEvent, NotificationAttempt, NotificationOperation, NotificationPreference, NotificationTemplateVersion, PanelNotification, PushSubscription, User, UserRole
 from app.services.audit import record_audit
 from app.services.notification_recipients import CATEGORY_OPERATIONAL, resolve_recipients
@@ -25,6 +27,20 @@ logger = logging.getLogger(__name__)
 
 SWEEP_LOCK_KEY = 832731
 DEFAULT_BATCH_SIZE = 50
+_RAW_THREADING = threading
+SENDING_HEARTBEAT_INTERVAL = timedelta(seconds=30)
+# R4-002: bounded in-memory pending ids and bounded provider concurrency for
+# emergency delivery. The database remains the durable source of pending work.
+EMERGENCY_DISPATCH_MAX_PENDING = 64
+EMERGENCY_DISPATCH_MAX_CONCURRENCY = 4
+_EMERGENCY_DISPATCH_LOCK = threading.RLock()
+_EMERGENCY_DISPATCH_CONDITION = threading.Condition(_EMERGENCY_DISPATCH_LOCK)
+_EMERGENCY_DISPATCH_PENDING: list[int] = []
+_EMERGENCY_DISPATCH_LIMIT: int | None = None
+_EMERGENCY_DISPATCH_TRIGGERED = False
+_EMERGENCY_DISPATCH_SCAN_MORE = False
+_EMERGENCY_DISPATCH_RUNNING = False
+_EMERGENCY_DISPATCH_THREAD: threading.Thread | None = None
 TEST_SEND_SOURCE_ENTITY = "test"
 TEST_SEND_EMAIL_SUBJECT = "Prueba de notificación — Lumat"
 OPERATIONAL_ALERT_WINDOW_MINUTES = 15
@@ -101,7 +117,9 @@ def _require_customer_email_for_backup(customer: Customer) -> str:
     return email
 
 
-def _send_appointment_reminder(session: Session, operation: NotificationOperation) -> str:
+def _prepare_appointment_reminder(
+    session: Session, operation: NotificationOperation
+) -> Callable[[], str]:
     from app.services import notify
     from app.services.settings import get_setting
     from app.services.templates import TemplatePolicyError, validate_channel_policy
@@ -120,14 +138,19 @@ def _send_appointment_reminder(session: Session, operation: NotificationOperatio
         raise TemplatePolicyError("appointment reminder WhatsApp template is not published")
     validate_channel_policy(channel="whatsapp", approved=template.approved, business_initiated=True)
     params = [appointment.local_start.strftime("%d/%m/%Y"), appointment.local_start.strftime("%H:%M")]
+    recipient = operation.recipient
     # S20/S22: delivery failures flow through the shared retry/fallback policy
     # instead of sending the customer email inline on any WhatsApp exception.
-    return notify.send_template(operation.recipient, params, template_name=template_name)
+    return lambda: notify.send_template(recipient, params, template_name=template_name)
 
 
-def _send_appointment_followup(
+def _send_appointment_reminder(session: Session, operation: NotificationOperation) -> str:
+    return _prepare_appointment_reminder(session, operation)()
+
+
+def _prepare_appointment_followup(
     session: Session, operation: NotificationOperation, outcome: str
-) -> str:
+) -> Callable[[], str]:
     from app.services import notify
     from app.services.settings import get_setting
     from app.services.templates import TemplatePolicyError, validate_channel_policy
@@ -157,11 +180,18 @@ def _send_appointment_followup(
         appointment.local_start.strftime("%d/%m/%Y"),
         appointment.local_start.strftime("%H:%M"),
     ]
+    recipient = operation.recipient
     # S17: a failed team follow-up must not be redirected to any global
     # address. The exception propagates to process_operation, which keeps the
     # operation retryable with backoff and, when attempts are exhausted, ends
     # permanently_failed with the standard audit + admin panel notice.
-    return notify.send_template(operation.recipient, params, template_name=template_name)
+    return lambda: notify.send_template(recipient, params, template_name=template_name)
+
+
+def _send_appointment_followup(
+    session: Session, operation: NotificationOperation, outcome: str
+) -> str:
+    return _prepare_appointment_followup(session, operation, outcome)()
 
 
 def _require_approved_whatsapp_template(
@@ -222,7 +252,9 @@ def _resolve_customer(
     return customer
 
 
-def _send_appointment_confirmation(session: Session, operation: NotificationOperation) -> str:
+def _prepare_appointment_confirmation(
+    session: Session, operation: NotificationOperation
+) -> Callable[[], str]:
     from app.services import notify
     from app.services.settings import get_setting
 
@@ -236,10 +268,17 @@ def _send_appointment_confirmation(session: Session, operation: NotificationOper
         appointment.local_start.strftime("%d/%m/%Y"),
         appointment.local_start.strftime("%H:%M"),
     ]
-    return notify.send_template(operation.recipient, params, template_name=template_name)
+    recipient = operation.recipient
+    return lambda: notify.send_template(recipient, params, template_name=template_name)
 
 
-def _send_appointment_cancellation(session: Session, operation: NotificationOperation) -> str:
+def _send_appointment_confirmation(session: Session, operation: NotificationOperation) -> str:
+    return _prepare_appointment_confirmation(session, operation)()
+
+
+def _prepare_appointment_cancellation(
+    session: Session, operation: NotificationOperation
+) -> Callable[[], str]:
     from app.services import notify
     from app.services.settings import get_setting
 
@@ -253,10 +292,17 @@ def _send_appointment_cancellation(session: Session, operation: NotificationOper
         appointment.local_start.strftime("%d/%m/%Y"),
         appointment.local_start.strftime("%H:%M"),
     ]
-    return notify.send_template(operation.recipient, params, template_name=template_name)
+    recipient = operation.recipient
+    return lambda: notify.send_template(recipient, params, template_name=template_name)
 
 
-def _send_appointment_no_show(session: Session, operation: NotificationOperation) -> str:
+def _send_appointment_cancellation(session: Session, operation: NotificationOperation) -> str:
+    return _prepare_appointment_cancellation(session, operation)()
+
+
+def _prepare_appointment_no_show(
+    session: Session, operation: NotificationOperation
+) -> Callable[[], str]:
     from app.services import notify
     from app.services.settings import get_setting
 
@@ -271,10 +317,17 @@ def _send_appointment_no_show(session: Session, operation: NotificationOperation
         appointment.local_start.strftime("%d/%m/%Y"),
         appointment.local_start.strftime("%H:%M"),
     ]
-    return notify.send_template(operation.recipient, params, template_name=template_name)
+    recipient = operation.recipient
+    return lambda: notify.send_template(recipient, params, template_name=template_name)
 
 
-def _send_appointment_review_request(session: Session, operation: NotificationOperation) -> str:
+def _send_appointment_no_show(session: Session, operation: NotificationOperation) -> str:
+    return _prepare_appointment_no_show(session, operation)()
+
+
+def _prepare_appointment_review_request(
+    session: Session, operation: NotificationOperation
+) -> Callable[[], str]:
     from app.services import notify
     from app.services.settings import get_setting
 
@@ -285,10 +338,17 @@ def _send_appointment_review_request(session: Session, operation: NotificationOp
         session, "notify.review_request_template_name", default="appointment_review_request"
     )
     params = [notify.customer_display_name(customer), appointment.local_start.strftime("%d/%m/%Y")]
-    return notify.send_template(operation.recipient, params, template_name=template_name)
+    recipient = operation.recipient
+    return lambda: notify.send_template(recipient, params, template_name=template_name)
 
 
-def _send_customer_maintenance(session: Session, operation: NotificationOperation) -> str:
+def _send_appointment_review_request(session: Session, operation: NotificationOperation) -> str:
+    return _prepare_appointment_review_request(session, operation)()
+
+
+def _prepare_customer_maintenance(
+    session: Session, operation: NotificationOperation
+) -> Callable[[], str]:
     from app.services import notify
     from app.services.settings import get_setting
 
@@ -298,12 +358,17 @@ def _send_customer_maintenance(session: Session, operation: NotificationOperatio
         session, "notify.maintenance_template_name", default="customer_maintenance"
     )
     params = [notify.customer_display_name(customer)]
-    return notify.send_template(operation.recipient, params, template_name=template_name)
+    recipient = operation.recipient
+    return lambda: notify.send_template(recipient, params, template_name=template_name)
 
 
-def _send_appointment_reminder_email(
+def _send_customer_maintenance(session: Session, operation: NotificationOperation) -> str:
+    return _prepare_customer_maintenance(session, operation)()
+
+
+def _prepare_appointment_reminder_email(
     session: Session, operation: NotificationOperation
-) -> str | None:
+) -> Callable[[], None]:
     """Deliver a reminder email backup after re-validating consent and address."""
     from app.services import notify
 
@@ -317,13 +382,21 @@ def _send_appointment_reminder_email(
         appointment.local_start.strftime("%d/%m/%Y"),
         appointment.local_start.strftime("%H:%M"),
     ]
-    notify.send_email(
-        session,
-        email,
-        "Recordatorio de visita Lumat",
-        f"Te recordamos tu visita el {params[0]} a las {params[1]}.",
-    )
-    return None
+    subject = "Recordatorio de visita Lumat"
+    body = f"Te recordamos tu visita el {params[0]} a las {params[1]}."
+    notify.preload_smtp_config(session)
+
+    def send() -> None:
+        notify.send_email(session, email, subject, body)
+        return None
+
+    return send
+
+
+def _send_appointment_reminder_email(
+    session: Session, operation: NotificationOperation
+) -> str | None:
+    return _prepare_appointment_reminder_email(session, operation)()
 
 
 def _resolve_case_customer(
@@ -344,7 +417,9 @@ def _resolve_case_customer(
     return customer
 
 
-def _send_case_new_request(session: Session, operation: NotificationOperation) -> str:
+def _prepare_case_new_request(
+    session: Session, operation: NotificationOperation
+) -> Callable[[], str]:
     from app.services import notify
     from app.services.settings import get_setting
 
@@ -354,7 +429,12 @@ def _send_case_new_request(session: Session, operation: NotificationOperation) -
         session, "notify.case_new_request_template_name", default="case_new_request"
     )
     params = [notify.customer_display_name(customer), customer.phone_e164]
-    return notify.send_template(operation.recipient, params, template_name=template_name)
+    recipient = operation.recipient
+    return lambda: notify.send_template(recipient, params, template_name=template_name)
+
+
+def _send_case_new_request(session: Session, operation: NotificationOperation) -> str:
+    return _prepare_case_new_request(session, operation)()
 
 
 def is_emergency_operation(operation: NotificationOperation) -> bool:
@@ -400,23 +480,43 @@ def _emergency_whatsapp_params(
     return params
 
 
-def _send_emergency_whatsapp(session: Session, operation: NotificationOperation) -> str:
+def _prepare_emergency_whatsapp(
+    session: Session, operation: NotificationOperation
+) -> Callable[[], str]:
     from app.services import notify
 
     params = _emergency_whatsapp_params(session, operation)
-    return notify.send_template(
-        operation.recipient, params, template_name=notify.EMERGENCY_TEMPLATE_NAME
+    recipient = operation.recipient
+    return lambda: notify.send_template(
+        recipient, params, template_name=notify.EMERGENCY_TEMPLATE_NAME
     )
+
+
+def _send_emergency_whatsapp(session: Session, operation: NotificationOperation) -> str:
+    return _prepare_emergency_whatsapp(session, operation)()
+
+
+def _prepare_emergency_email(
+    session: Session, operation: NotificationOperation
+) -> Callable[[], None]:
+    from app.services import notify
+
+    subject = _emergency_email_subject(session, operation)
+    recipient = operation.recipient
+    content = operation.content
+    notify.preload_smtp_config(session)
+
+    def send() -> None:
+        notify.send_email(session, recipient, subject, content)
+        return None
+
+    return send
 
 
 def _send_emergency_email(
     session: Session, operation: NotificationOperation
 ) -> str | None:
-    from app.services import notify
-
-    subject = _emergency_email_subject(session, operation)
-    notify.send_email(session, operation.recipient, subject, operation.content)
-    return None
+    return _prepare_emergency_email(session, operation)()
 
 
 def _record_emergency_audit(
@@ -482,6 +582,18 @@ _TEMPLATE_RENDERERS = {
     "customer.maintenance": _send_customer_maintenance,
     "case.new_request": _send_case_new_request,
 }
+_BUILTIN_TEMPLATE_RENDERERS = dict(_TEMPLATE_RENDERERS)
+_TEMPLATE_PREPARERS = {
+    "appointment.reminder.24h": _prepare_appointment_reminder,
+    "appointment.followup.completed": lambda session, operation: _prepare_appointment_followup(session, operation, "completed"),
+    "appointment.followup.no_show": lambda session, operation: _prepare_appointment_followup(session, operation, "no_show"),
+    "appointment.confirmation": _prepare_appointment_confirmation,
+    "appointment.cancellation": _prepare_appointment_cancellation,
+    "appointment.no_show": _prepare_appointment_no_show,
+    "appointment.review_request": _prepare_appointment_review_request,
+    "customer.maintenance": _prepare_customer_maintenance,
+    "case.new_request": _prepare_case_new_request,
+}
 
 
 def _operation_template_event(session: Session, operation: NotificationOperation) -> str | None:
@@ -530,6 +642,30 @@ def _send_operation_email(session: Session, operation: NotificationOperation) ->
             from_name=None,
         )
     return send_email(session, operation.recipient, operation.content)
+
+
+def _prepare_operation_email(
+    session: Session, operation: NotificationOperation
+) -> Callable[[], str | None]:
+    from app.services import notify
+
+    recipient = operation.recipient
+    content = operation.content
+    notify.preload_smtp_config(session)
+    if operation.source_entity == TEST_SEND_SOURCE_ENTITY:
+        subject = TEST_SEND_EMAIL_SUBJECT
+
+        def send_test_email() -> str | None:
+            return notify.send_email(
+                session, recipient, subject, content, from_name=None
+            )
+
+        return send_test_email
+
+    def send_generic_email() -> str | None:
+        return send_email(session, recipient, content)
+
+    return send_generic_email
 
 
 def create_operation(session: Session, **values) -> NotificationOperation:
@@ -988,13 +1124,23 @@ def _fallback_channel(session: Session, operation: NotificationOperation) -> str
     )
 
 
-def _process_push_fallback(session: Session, operation: NotificationOperation) -> None:
-    """Inert by design: push operations have no event_id, so `_fallback_channel`
-    always returns None and no cross-channel fallback can be created today.
-    Kept as a guarded hook rather than expanded into a new fallback policy."""
+def _process_push_fallback(
+    session: Session,
+    operation: NotificationOperation,
+    *,
+    deliver_now: bool = True,
+) -> int | None:
+    """Create the push fallback operation; optionally deliver it immediately.
+
+    The consistency-preserving default delivers inline for callers that own
+    the surrounding transaction. The yield-transaction sweep/dispatcher path
+    passes `deliver_now=False` so the fallback is delivered by a fresh
+    claim/commit cycle outside this transaction instead of running provider
+    I/O while holding locks (R4-001).
+    """
     channel = _fallback_channel(session, operation)
     if channel is None:
-        return
+        return None
     fallback = create_operation(
         session,
         recipient=operation.recipient,
@@ -1016,7 +1162,10 @@ def _process_push_fallback(session: Session, operation: NotificationOperation) -
         entity_id=str(fallback.id),
         after={"from_operation_id": operation.id, "channel": channel},
     )
-    process_operation(session, fallback.id)
+    if deliver_now:
+        process_operation(session, fallback.id)
+        return None
+    return fallback.id
 
 
 def _notify_admins_of_permanent_failure(session: Session, operation: NotificationOperation) -> None:
@@ -1120,18 +1269,19 @@ def _permanent_rejection_class(exc: Exception) -> str | None:
     return None
 
 
-def process_operation(
-    session: Session, operation_id: int, *, now: datetime | None = None, deliver=None,
-    yield_transaction: bool = False,
-) -> bool:
-    """Claim one operation and deliver it.
+@dataclass
+class _ClaimResult:
+    claimed: bool
+    operation: NotificationOperation | None = None
+    attempt: NotificationAttempt | None = None
+    installation_id: int | None = None
+    cancelled: bool = False
 
-    `yield_transaction` keeps the production guarantee that no database lock survives the
-    provider call: the claiming transaction is committed before delivery. Callers that own an
-    outer transaction (tests, request handlers) leave it False, so their rollback still undoes
-    everything this call touched.
-    """
-    now = now or datetime.now(timezone.utc)
+
+def _claim_operation(
+    session: Session, operation_id: int, now: datetime
+) -> _ClaimResult:
+    """Lock, validate and atomically claim one operation for an attempt."""
     installation_id = session.scalar(
         select(AutomationInstallation.id)
         .join(AutomationRule, AutomationRule.installation_id == AutomationInstallation.id)
@@ -1148,9 +1298,9 @@ def process_operation(
         select(NotificationOperation).where(NotificationOperation.id == operation_id).with_for_update()
     )
     if operation is None or operation.status not in {"pending", "retryable"}:
-        return False
+        return _ClaimResult(False)
     if operation.next_attempt_at and operation.next_attempt_at > now:
-        return False
+        return _ClaimResult(False)
     if operation.source_entity == TEST_SEND_SOURCE_ENTITY:
         from app.services.settings import test_send_block_reason
 
@@ -1171,175 +1321,253 @@ def process_operation(
                 },
             )
             session.flush()
-            return False
+            return _ClaimResult(False, operation=operation, cancelled=True)
     if installation is not None and (installation.removed_at is not None or not installation.enabled):
         operation.status = "cancelled"
         operation.error = "Automation is no longer active"
         session.flush()
-        return False
+        return _ClaimResult(False, operation=operation, cancelled=True)
     claimed = session.execute(update(NotificationOperation).where(
         NotificationOperation.id == operation_id,
         NotificationOperation.status.in_(("pending", "retryable")),
     ).values(status="sending", attempts=NotificationOperation.attempts + 1, last_attempt_at=now))
     if claimed.rowcount != 1:
-        return False
+        return _ClaimResult(False)
     session.flush()
     session.refresh(operation)
     attempt = NotificationAttempt(operation_id=operation.id, attempt_number=operation.attempts, status="sending")
     session.add(attempt)
     session.flush()
-    if yield_transaction:
-        # Release the installation and operation locks before provider I/O.
-        session.commit()
-    try:
-        template_event = _operation_template_event(session, operation)
-        if is_emergency_operation(operation):
-            if operation.channel == "whatsapp":
-                external_id = _send_emergency_whatsapp(session, operation)
-            else:
-                external_id = _send_emergency_email(session, operation)
-        elif template_event is not None and operation.channel == "whatsapp":
-            renderer = _TEMPLATE_RENDERERS.get(template_event)
-            if renderer is None:
-                from app.services.templates import TemplatePolicyError
-                raise TemplatePolicyError(f"no renderer registered for template event {template_event}")
-            external_id = renderer(session, operation)
-        elif operation.channel == "email" and template_event == "appointment.reminder.24h":
-            external_id = _send_appointment_reminder_email(session, operation)
-        elif operation.channel == "push":
-            external_id = (deliver or send_push)(operation.recipient, operation.content)
-        elif deliver is not None:
-            external_id = deliver(operation.recipient, operation.content)
-        elif operation.channel == "whatsapp":
-            external_id = send_whatsapp(operation.recipient, operation.content)
-        else:
-            external_id = _send_operation_email(session, operation)
-    except Exception as exc:
-        error = str(exc)[:2000]
-        if is_emergency_operation(operation):
-            _record_emergency_failure(session, operation, error)
-        if isinstance(exc, MissingReminderEmail):
-            attempt.status = "failed"
-            attempt.error = error
-            operation.error = error
-            operation.status = "permanently_failed"
-            record_audit(session, actor="system", action="notification.reminder_no_email",
-                         entity="notification_operation", entity_id=str(operation.id),
-                         after={"appointment_id": operation.source_id, "error": error})
-            record_audit(session, actor="system", action="notification.attempt_failed",
-                         entity="notification_operation", entity_id=str(operation.id),
-                         after={"attempt": operation.attempts, "error": error, "status": operation.status})
-            _notify_admins_of_permanent_failure(session, operation)
-            if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
-                emit_operational_alert(
-                    session,
-                    "delivery_permanent_failure",
-                    f"La operación de notificación {operation.id} falló permanentemente: {error}",
-                    now=now,
-                )
-            session.flush()
-            return False
-        if operation.channel == "push":
-            record_audit(session, actor="system", action="notification.push_failed", entity="notification_operation", entity_id=str(operation.id), after={"error": error, "fallback": "whatsapp_or_email"})
-            _process_push_fallback(session, operation)
+    return _ClaimResult(
+        True,
+        operation=operation,
+        attempt=attempt,
+        installation_id=installation_id,
+    )
+
+
+def _execute_operation_delivery(
+    session: Session,
+    operation: NotificationOperation,
+    template_event: str | None,
+    deliver,
+) -> str | None:
+    """Run one delivery on the caller's open transaction (default path)."""
+    if is_emergency_operation(operation):
+        if operation.channel == "whatsapp":
+            return _send_emergency_whatsapp(session, operation)
+        return _send_emergency_email(session, operation)
+    if template_event is not None and operation.channel == "whatsapp":
+        renderer = _TEMPLATE_RENDERERS.get(template_event)
+        if renderer is None:
+            from app.services.templates import TemplatePolicyError
+            raise TemplatePolicyError(f"no renderer registered for template event {template_event}")
+        return renderer(session, operation)
+    if operation.channel == "email" and template_event == "appointment.reminder.24h":
+        return _send_appointment_reminder_email(session, operation)
+    if operation.channel == "push":
+        return (deliver or send_push)(operation.recipient, operation.content)
+    if deliver is not None:
+        return deliver(operation.recipient, operation.content)
+    if operation.channel == "whatsapp":
+        return send_whatsapp(operation.recipient, operation.content)
+    return _send_operation_email(session, operation)
+
+
+def _prepare_operation_delivery(
+    session: Session,
+    operation: NotificationOperation,
+    template_event: str | None,
+    deliver,
+) -> Callable[[], str | None]:
+    """Do all DB reads/validation and return a provider-only callable.
+
+    The returned callable must not touch the database: the yield-transaction
+    path commits this transaction before invoking it, so no lock or DB
+    transaction spans external provider I/O (R4-001).
+    """
+    if is_emergency_operation(operation):
+        if operation.channel == "whatsapp":
+            return _prepare_emergency_whatsapp(session, operation)
+        return _prepare_emergency_email(session, operation)
+    if template_event is not None and operation.channel == "whatsapp":
+        renderer = _TEMPLATE_RENDERERS.get(template_event)
+        if renderer is None:
+            from app.services.templates import TemplatePolicyError
+            raise TemplatePolicyError(f"no renderer registered for template event {template_event}")
+        preparer = _TEMPLATE_PREPARERS.get(template_event)
+        if (
+            preparer is not None
+            and renderer is _BUILTIN_TEMPLATE_RENDERERS.get(template_event)
+        ):
+            return preparer(session, operation)
+        # Test/custom renderer override: keep the pluggable seam intact.
+        return lambda: renderer(session, operation)
+    if operation.channel == "email" and template_event == "appointment.reminder.24h":
+        return _prepare_appointment_reminder_email(session, operation)
+    if operation.channel == "push":
+        runner = deliver or send_push
+        recipient = operation.recipient
+        content = operation.content
+        return lambda: runner(recipient, content)
+    if deliver is not None:
+        recipient = operation.recipient
+        content = operation.content
+        return lambda: deliver(recipient, content)
+    if operation.channel == "whatsapp":
+        recipient = operation.recipient
+        content = operation.content
+        return lambda: send_whatsapp(recipient, content)
+    return _prepare_operation_email(session, operation)
+
+
+def _finalize_operation_failure(
+    session: Session,
+    operation: NotificationOperation,
+    attempt: NotificationAttempt,
+    exc: Exception,
+    now: datetime,
+    installation_id: int | None,
+    *,
+    deliver_push_fallback_now: bool = True,
+) -> int | None:
+    deferred_fallback_id: int | None = None
+    error = str(exc)[:2000]
+    if is_emergency_operation(operation):
+        _record_emergency_failure(session, operation, error)
+    if isinstance(exc, MissingReminderEmail):
         attempt.status = "failed"
         attempt.error = error
         operation.error = error
-        permanent_class = _permanent_rejection_class(exc)
-        if permanent_class is not None:
-            record_audit(
+        operation.status = "permanently_failed"
+        record_audit(session, actor="system", action="notification.reminder_no_email",
+                     entity="notification_operation", entity_id=str(operation.id),
+                     after={"appointment_id": operation.source_id, "error": error})
+        record_audit(session, actor="system", action="notification.attempt_failed",
+                     entity="notification_operation", entity_id=str(operation.id),
+                     after={"attempt": operation.attempts, "error": error, "status": operation.status})
+        _notify_admins_of_permanent_failure(session, operation)
+        if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
+            emit_operational_alert(
                 session,
-                actor="system",
-                action="notification.permanent_rejection",
-                entity="notification_operation",
-                entity_id=str(operation.id),
-                after={
-                    "channel": operation.channel,
-                    "recipient": operation.recipient,
-                    "class": permanent_class,
-                    "error": error,
-                },
+                "delivery_permanent_failure",
+                f"La operación de notificación {operation.id} falló permanentemente: {error}",
+                now=now,
             )
-        from app.services.notify import outcome_is_unknown
-
-        outcome_unknown = (
-            (isinstance(exc, httpx.TransportError) and not isinstance(exc, httpx.HTTPStatusError))
-            or "outcome is unknown" in error.lower()
-            or "delivery outcome unknown" in error.lower()
-            or bool(getattr(exc, "outcome_unknown", False))
-            or outcome_is_unknown(exc)
+        session.flush()
+        return None
+    if operation.channel == "push":
+        record_audit(session, actor="system", action="notification.push_failed", entity="notification_operation", entity_id=str(operation.id), after={"error": error, "fallback": "whatsapp_or_email"})
+        deferred_fallback_id = _process_push_fallback(
+            session, operation, deliver_now=deliver_push_fallback_now
         )
-        if outcome_unknown:
+    attempt.status = "failed"
+    attempt.error = error
+    operation.error = error
+    permanent_class = _permanent_rejection_class(exc)
+    if permanent_class is not None:
+        record_audit(
+            session,
+            actor="system",
+            action="notification.permanent_rejection",
+            entity="notification_operation",
+            entity_id=str(operation.id),
+            after={
+                "channel": operation.channel,
+                "recipient": operation.recipient,
+                "class": permanent_class,
+                "error": error,
+            },
+        )
+    from app.services.notify import outcome_is_unknown
+
+    outcome_unknown = (
+        (isinstance(exc, httpx.TransportError) and not isinstance(exc, httpx.HTTPStatusError))
+        or "outcome is unknown" in error.lower()
+        or "delivery outcome unknown" in error.lower()
+        or bool(getattr(exc, "outcome_unknown", False))
+        or outcome_is_unknown(exc)
+    )
+    if outcome_unknown:
+        operation.status = "permanently_failed"
+        operation.error = f"Unknown delivery outcome; manual review required: {error}"
+        attempt.status = "unknown"
+        record_audit(session, actor="system", action="notification.outcome_unknown", entity="notification_operation", entity_id=str(operation.id), after={"error": operation.error})
+        if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
+            emit_operational_alert(
+                session,
+                "delivery_outcome_unknown",
+                f"Resultado de entrega desconocido en operación {operation.id}: {operation.error}",
+                now=now,
+            )
+    else:
+        deactivated = False
+        if installation_id is not None:
+            installation = session.scalar(select(AutomationInstallation).where(AutomationInstallation.id == installation_id).with_for_update().execution_options(populate_existing=True))
+            deactivated = installation.removed_at is not None or not installation.enabled
+        terminal_reason = None
+        if deactivated:
+            operation.status = "cancelled"
+            operation.error = "Automation deactivated before retry scheduling"
+        elif permanent_class is not None:
             operation.status = "permanently_failed"
-            operation.error = f"Unknown delivery outcome; manual review required: {error}"
-            attempt.status = "unknown"
-            record_audit(session, actor="system", action="notification.outcome_unknown", entity="notification_operation", entity_id=str(operation.id), after={"error": operation.error})
-            if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
-                emit_operational_alert(
-                    session,
-                    "delivery_outcome_unknown",
-                    f"Resultado de entrega desconocido en operación {operation.id}: {operation.error}",
-                    now=now,
-                )
+            terminal_reason = FALLBACK_REASON_PERMANENT_REJECTION
+        elif operation.attempts >= operation.max_attempts:
+            operation.status = "permanently_failed"
+            record_audit(session, actor="system", action="notification.exhausted", entity="notification_operation", entity_id=str(operation.id), after={"attempts": operation.attempts, "error": error})
+            terminal_reason = FALLBACK_REASON_EXHAUSTED
         else:
-            deactivated = False
-            if installation is not None:
-                installation = session.scalar(select(AutomationInstallation).where(AutomationInstallation.id == installation.id).with_for_update().execution_options(populate_existing=True))
-                deactivated = installation.removed_at is not None or not installation.enabled
-            terminal_reason = None
-            if deactivated:
-                operation.status = "cancelled"
-                operation.error = "Automation deactivated before retry scheduling"
-            elif permanent_class is not None:
-                operation.status = "permanently_failed"
-                terminal_reason = FALLBACK_REASON_PERMANENT_REJECTION
-            elif operation.attempts >= operation.max_attempts:
-                operation.status = "permanently_failed"
-                record_audit(session, actor="system", action="notification.exhausted", entity="notification_operation", entity_id=str(operation.id), after={"attempts": operation.attempts, "error": error})
-                terminal_reason = FALLBACK_REASON_EXHAUSTED
-            else:
-                operation.status = "retryable"
-                operation.next_attempt_at = now + timedelta(minutes=2 ** (operation.attempts - 1))
-            if terminal_reason is not None:
-                activation = None
+            operation.status = "retryable"
+            operation.next_attempt_at = now + timedelta(minutes=2 ** (operation.attempts - 1))
+        if terminal_reason is not None:
+            activation = None
+            if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
+                activation = activate_fallback_for_operation(
+                    session, operation, reason=terminal_reason, now=now
+                )
+            if activation is not None and activation["status"] == "activated":
+                pass
+            elif activation is not None:
+                _notify_admins_of_permanent_failure(session, operation)
                 if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
-                    activation = activate_fallback_for_operation(
-                        session, operation, reason=terminal_reason, now=now
+                    emit_operational_alert(
+                        session,
+                        "fallback_unavailable",
+                        f"La operación de notificación {operation.id} falló sin un respaldo válido "
+                        f"({activation['detail']}): {error}",
+                        now=now,
                     )
-                if activation is not None and activation["status"] == "activated":
-                    pass
-                elif activation is not None:
-                    _notify_admins_of_permanent_failure(session, operation)
-                    if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
-                        emit_operational_alert(
-                            session,
-                            "fallback_unavailable",
-                            f"La operación de notificación {operation.id} falló sin un respaldo válido "
-                            f"({activation['detail']}): {error}",
-                            now=now,
-                        )
-                elif permanent_class is not None:
-                    _notify_admins_of_permanent_failure(session, operation)
-                    if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
-                        emit_operational_alert(
-                            session,
-                            permanent_class,
-                            f"Rechazo permanente ({permanent_class}) en operación {operation.id}: {error}",
-                            now=now,
-                        )
-                else:
-                    _notify_admins_of_permanent_failure(session, operation)
-                    if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
-                        emit_operational_alert(
-                            session,
-                            "delivery_exhausted",
-                            f"La operación de notificación {operation.id} agotó sus reintentos: {error}",
-                            now=now,
-                        )
-        record_audit(session, actor="system", action="notification.attempt_failed", entity="notification_operation", entity_id=str(operation.id), after={"attempt": operation.attempts, "error": error, "status": operation.status})
-        for panel_row in session.scalars(select(PanelNotification).where(PanelNotification.operation_id == operation.id)):
-            panel_row.status = operation.status
-        return False
+            elif permanent_class is not None:
+                _notify_admins_of_permanent_failure(session, operation)
+                if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
+                    emit_operational_alert(
+                        session,
+                        permanent_class,
+                        f"Rechazo permanente ({permanent_class}) en operación {operation.id}: {error}",
+                        now=now,
+                    )
+            else:
+                _notify_admins_of_permanent_failure(session, operation)
+                if operation.source_entity != OPERATIONAL_ALERT_SOURCE_ENTITY:
+                    emit_operational_alert(
+                        session,
+                        "delivery_exhausted",
+                        f"La operación de notificación {operation.id} agotó sus reintentos: {error}",
+                        now=now,
+                    )
+    record_audit(session, actor="system", action="notification.attempt_failed", entity="notification_operation", entity_id=str(operation.id), after={"attempt": operation.attempts, "error": error, "status": operation.status})
+    for panel_row in session.scalars(select(PanelNotification).where(PanelNotification.operation_id == operation.id)):
+        panel_row.status = operation.status
+    return deferred_fallback_id
+
+
+def _finalize_operation_success(
+    session: Session,
+    operation: NotificationOperation,
+    attempt: NotificationAttempt,
+    external_id: str | None,
+    now: datetime,
+) -> None:
     attempt.status = "sent"
     attempt.external_id = external_id
     operation.status = "sent"
@@ -1350,6 +1578,177 @@ def process_operation(
     record_audit(session, actor="system", action="notification.operation_sent", entity="notification_operation", entity_id=str(operation.id), after={"channel": operation.channel, "recipient": operation.recipient, "attempt": operation.attempts})
     if is_emergency_operation(operation):
         _record_emergency_success(session, operation, external_id, now)
+
+
+def _start_sending_heartbeat(
+    operation_id: int, attempts: int
+) -> tuple[threading.Event, threading.Thread]:
+    """Keep a live claim fresh so concurrent sweeps never recover it mid-I/O."""
+    stop = _RAW_THREADING.Event()
+
+    def beat() -> None:
+        interval = max(0.01, SENDING_HEARTBEAT_INTERVAL.total_seconds())
+        while not stop.wait(interval):
+            try:
+                with session_scope() as session:
+                    result = session.execute(update(NotificationOperation).where(
+                        NotificationOperation.id == operation_id,
+                        NotificationOperation.status == "sending",
+                        NotificationOperation.attempts == attempts,
+                    ).values(last_attempt_at=datetime.now(timezone.utc)))
+                    if result.rowcount != 1:
+                        return
+            except Exception:
+                logger.exception(
+                    "notification heartbeat failed for operation %s", operation_id
+                )
+
+    thread = _RAW_THREADING.Thread(target=beat, name="notification-heartbeat", daemon=True)
+    thread.start()
+    return stop, thread
+
+
+def _lock_current_attempt(
+    session: Session, operation_id: int, attempts: int
+) -> NotificationOperation | None:
+    """Fence finalization: only the current sending attempt may commit state."""
+    current = session.scalar(
+        select(NotificationOperation)
+        .where(NotificationOperation.id == operation_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        current is None
+        or current.status != "sending"
+        or current.attempts != attempts
+    ):
+        return None
+    return current
+
+
+def process_operation(
+    session: Session, operation_id: int, *, now: datetime | None = None, deliver=None,
+    yield_transaction: bool = False,
+) -> bool:
+    """Claim one operation and deliver it.
+
+    `yield_transaction` keeps the production guarantee that no database lock or
+    transaction survives into the provider call: claim and delivery preparation
+    commit first, the provider runs without a transaction, and the result is
+    persisted in a fresh short transaction. Callers that own an outer
+    transaction (tests, request handlers) leave it False, so their rollback
+    still undoes everything this call touched.
+    """
+    now = now or datetime.now(timezone.utc)
+    claim = _claim_operation(session, operation_id, now)
+    if not claim.claimed:
+        if yield_transaction:
+            if claim.cancelled:
+                session.commit()
+            else:
+                session.rollback()
+        return False
+    operation = claim.operation
+    attempt = claim.attempt
+    assert operation is not None and attempt is not None
+    claimed_attempts = operation.attempts
+    if not yield_transaction:
+        try:
+            template_event = _operation_template_event(session, operation)
+            external_id = _execute_operation_delivery(
+                session, operation, template_event, deliver
+            )
+        except Exception as exc:
+            _finalize_operation_failure(
+                session, operation, attempt, exc, now, claim.installation_id
+            )
+            return False
+        finally:
+            from app.services import notify
+
+            notify.clear_preloaded_smtp_config(session)
+        _finalize_operation_success(session, operation, attempt, external_id, now)
+        return True
+
+    from app.services import notify
+
+    def _deliver_deferred_fallback(fallback_id: int | None) -> None:
+        if fallback_id is None:
+            return
+        try:
+            process_operation(
+                session, fallback_id, now=now, yield_transaction=True
+            )
+        except Exception:
+            logger.exception(
+                "deferred push fallback delivery failed for operation %s",
+                fallback_id,
+            )
+
+    try:
+        template_event = _operation_template_event(session, operation)
+        execute = _prepare_operation_delivery(
+            session, operation, template_event, deliver
+        )
+    except Exception as exc:
+        deferred_fallback_id = _finalize_operation_failure(
+            session,
+            operation,
+            attempt,
+            exc,
+            now,
+            claim.installation_id,
+            deliver_push_fallback_now=False,
+        )
+        session.commit()
+        _deliver_deferred_fallback(deferred_fallback_id)
+        return False
+    # Commit the claim, attempt row and any prefetched preparation before the
+    # provider call; no DB transaction or lock spans external I/O.
+    session.commit()
+    heartbeat_stop, heartbeat_thread = _start_sending_heartbeat(
+        operation.id, operation.attempts
+    )
+    try:
+        external_id = execute()
+    except Exception as exc:
+        heartbeat_stop.set()
+        heartbeat_thread.join(timeout=5)
+        notify.clear_preloaded_smtp_config(session)
+        current = _lock_current_attempt(session, operation.id, claimed_attempts)
+        if current is None:
+            attempt.status = "failed"
+            attempt.error = "attempt superseded after claim recovery"
+            session.commit()
+            return False
+        deferred_fallback_id = _finalize_operation_failure(
+            session,
+            current,
+            attempt,
+            exc,
+            now,
+            claim.installation_id,
+            deliver_push_fallback_now=False,
+        )
+        session.commit()
+        _deliver_deferred_fallback(deferred_fallback_id)
+        return False
+    except BaseException:
+        heartbeat_stop.set()
+        heartbeat_thread.join(timeout=5)
+        raise
+    heartbeat_stop.set()
+    heartbeat_thread.join(timeout=5)
+    notify.clear_preloaded_smtp_config(session)
+    current = _lock_current_attempt(session, operation.id, claimed_attempts)
+    if current is None:
+        attempt.status = "failed"
+        attempt.error = "attempt superseded after claim recovery"
+        session.commit()
+        return False
+    _finalize_operation_success(session, current, attempt, external_id, now)
+    session.commit()
     return True
 
 
@@ -1404,61 +1803,248 @@ def process_emergency_operations(
     return delivered
 
 
-def _run_emergency_dispatch(operation_ids: list[int], limit: int) -> None:
+def _discover_due_emergency_ids(now: datetime, limit: int) -> list[int] | None:
+    """Scan due emergency operations under a short advisory lock.
+
+    Returns None when the lock is busy or the scan fails, so the dispatcher can
+    preserve its pending scan-more flag and retry instead of treating it as an
+    empty queue. The lock session commits and closes before any provider call
+    so a slow provider never keeps SWEEP_LOCK_KEY (R4-001).
+    """
+    lock_session = SessionLocal()
+    try:
+        if not lock_session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(:key)"),
+            {"key": SWEEP_LOCK_KEY},
+        ):
+            lock_session.rollback()
+            return None
+        discovered = lock_session.scalars(
+            select(NotificationOperation.id)
+            .where(
+                NotificationOperation.source_entity == EMERGENCY_SOURCE_ENTITY,
+                NotificationOperation.idempotency_key.like(EMERGENCY_KEY_PATTERN),
+                NotificationOperation.status.in_(("pending", "retryable")),
+                NotificationOperation.next_attempt_at <= now,
+            )
+            .order_by(NotificationOperation.id)
+            .limit(limit)
+        ).all()
+        lock_session.commit()
+        return list(discovered)
+    except Exception:
+        lock_session.rollback()
+        logger.exception("emergency notification dispatch discovery failed")
+        return None
+    finally:
+        lock_session.close()
+
+
+def _deliver_emergency_operation(operation_id: int, started: datetime) -> bool:
+    """Deliver one emergency operation; returns True when this pass claimed it."""
+    try:
+        with session_scope() as session:
+            operation = session.get(NotificationOperation, operation_id)
+            if operation is None or not is_emergency_operation(operation):
+                return False
+            previous_attempts = operation.attempts
+            process_operation(
+                session,
+                operation_id,
+                now=started,
+                yield_transaction=True,
+            )
+            return operation.attempts > previous_attempts
+    except Exception:
+        logger.exception(
+            "emergency notification delivery failed for operation %s",
+            operation_id,
+        )
+        return False
+
+
+def _run_emergency_dispatch(operation_ids: list[int], limit: int) -> bool:
+    """Deliver the explicit emergency operations plus one bounded scan batch.
+
+    Only the queue scan needs the sweep advisory lock, and that lock is
+    released before any provider call. Deliveries run with bounded concurrency
+    so one slow recipient/provider never blocks every subsequent emergency.
+    Returns True when a full scan batch was found and at least one operation
+    was claimed, inviting the dispatcher loop to drain the next bounded batch.
+    """
     started = datetime.now(timezone.utc)
     ids: list[int] = []
     for operation_id in operation_ids:
         if operation_id not in ids:
             ids.append(operation_id)
-    try:
-        with session_scope() as session:
-            discovered = session.scalars(
-                select(NotificationOperation.id)
-                .where(
-                    NotificationOperation.source_entity == EMERGENCY_SOURCE_ENTITY,
-                    NotificationOperation.idempotency_key.like(EMERGENCY_KEY_PATTERN),
-                    NotificationOperation.status.in_(("pending", "retryable")),
-                    NotificationOperation.next_attempt_at <= started,
-                )
-                .order_by(NotificationOperation.id)
-                .limit(limit)
-            ).all()
-        for operation_id in discovered:
-            if operation_id not in ids:
-                ids.append(operation_id)
-    except Exception:
-        logger.exception("emergency notification dispatch discovery failed")
+    discovered = _discover_due_emergency_ids(started, limit) or []
+    for operation_id in discovered:
+        if operation_id not in ids:
+            ids.append(operation_id)
+    if not ids:
+        return False
+    max_workers = max(1, min(EMERGENCY_DISPATCH_MAX_CONCURRENCY, len(ids)))
+    claimed_any = False
+    with ThreadPoolExecutor(
+        max_workers=max_workers, thread_name_prefix="emergency-delivery"
+    ) as executor:
+        futures = [
+            executor.submit(_deliver_emergency_operation, operation_id, started)
+            for operation_id in ids
+        ]
+        for future in futures:
+            try:
+                if future.result():
+                    claimed_any = True
+            except Exception:
+                logger.exception("emergency notification delivery worker failed")
+    return limit > 0 and len(discovered) >= limit and claimed_any
+
+
+def _queue_emergency_ids_locked(ids: Iterable[int]) -> bool:
+    """Append ids to the bounded pending queue; True when any id was dropped."""
+    dropped = False
+    pending_cap = max(0, int(EMERGENCY_DISPATCH_MAX_PENDING))
     for operation_id in ids:
-        try:
-            with session_scope() as session:
-                operation = session.get(NotificationOperation, operation_id)
-                if operation is None or not is_emergency_operation(operation):
+        if operation_id in _EMERGENCY_DISPATCH_PENDING:
+            continue
+        if len(_EMERGENCY_DISPATCH_PENDING) >= pending_cap:
+            dropped = True
+            continue
+        _EMERGENCY_DISPATCH_PENDING.append(operation_id)
+    return dropped
+
+
+def _emergency_dispatcher_loop() -> None:
+    global _EMERGENCY_DISPATCH_LIMIT, _EMERGENCY_DISPATCH_RUNNING
+    global _EMERGENCY_DISPATCH_THREAD, _EMERGENCY_DISPATCH_TRIGGERED
+    global _EMERGENCY_DISPATCH_SCAN_MORE
+    executor = ThreadPoolExecutor(
+        max_workers=EMERGENCY_DISPATCH_MAX_CONCURRENCY,
+        thread_name_prefix="emergency-delivery",
+    )
+    in_flight: dict = {}
+    in_flight_ids: set[int] = set()
+
+    def _wake(_future=None) -> None:
+        with _EMERGENCY_DISPATCH_CONDITION:
+            _EMERGENCY_DISPATCH_CONDITION.notify_all()
+
+    try:
+        while True:
+            scan_limit: int | None = None
+            with _EMERGENCY_DISPATCH_CONDITION:
+                while True:
+                    for future, operation_id in list(in_flight.items()):
+                        if future.done():
+                            in_flight.pop(future, None)
+                            in_flight_ids.discard(operation_id)
+                            try:
+                                future.result()
+                            except Exception:
+                                logger.exception(
+                                    "emergency notification delivery worker failed"
+                                )
+                    submitted = False
+                    while (
+                        _EMERGENCY_DISPATCH_PENDING
+                        and len(in_flight) < EMERGENCY_DISPATCH_MAX_CONCURRENCY
+                    ):
+                        operation_id = _EMERGENCY_DISPATCH_PENDING.pop(0)
+                        if operation_id in in_flight_ids:
+                            continue
+                        in_flight_ids.add(operation_id)
+                        future = executor.submit(
+                            _deliver_emergency_operation,
+                            operation_id,
+                            datetime.now(timezone.utc),
+                        )
+                        future.add_done_callback(_wake)
+                        in_flight[future] = operation_id
+                        submitted = True
+                    # A callback can fire inline when the future is already
+                    # done; pump again so no completed task blocks the queue.
+                    if submitted and any(f.done() for f in in_flight):
+                        continue
+                    break
+                if _EMERGENCY_DISPATCH_TRIGGERED or (
+                    _EMERGENCY_DISPATCH_SCAN_MORE and not _EMERGENCY_DISPATCH_PENDING
+                ):
+                    scan_limit = (
+                        _EMERGENCY_DISPATCH_LIMIT
+                        if _EMERGENCY_DISPATCH_LIMIT is not None
+                        else DEFAULT_BATCH_SIZE
+                    )
+                    _EMERGENCY_DISPATCH_TRIGGERED = False
+                    _EMERGENCY_DISPATCH_LIMIT = None
+                elif not _EMERGENCY_DISPATCH_PENDING and not in_flight:
+                    _EMERGENCY_DISPATCH_RUNNING = False
+                    _EMERGENCY_DISPATCH_THREAD = None
+                    return
+                if scan_limit is None:
+                    _EMERGENCY_DISPATCH_CONDITION.wait()
                     continue
-                process_operation(
-                    session,
-                    operation_id,
-                    now=started,
-                    yield_transaction=True,
-                )
-        except Exception:
-            logger.exception(
-                "emergency notification delivery failed for operation %s",
-                operation_id,
+            discovered = _discover_due_emergency_ids(
+                datetime.now(timezone.utc), scan_limit
             )
+            if discovered is None:
+                with _EMERGENCY_DISPATCH_CONDITION:
+                    _EMERGENCY_DISPATCH_SCAN_MORE = True
+                    _EMERGENCY_DISPATCH_CONDITION.wait(timeout=0.25)
+                continue
+            with _EMERGENCY_DISPATCH_CONDITION:
+                dropped = _queue_emergency_ids_locked(discovered)
+                if dropped or (scan_limit > 0 and len(discovered) >= scan_limit):
+                    _EMERGENCY_DISPATCH_SCAN_MORE = True
+                elif len(discovered) < scan_limit:
+                    _EMERGENCY_DISPATCH_SCAN_MORE = False
+                _EMERGENCY_DISPATCH_CONDITION.notify_all()
+    finally:
+        executor.shutdown(wait=True)
 
 
 def dispatch_emergency_operations(
     operation_ids: list[int] | None = None, *, limit: int = DEFAULT_BATCH_SIZE
 ) -> None:
-    """Schedule prompt, off-path delivery for freshly committed emergency operations."""
+    """Schedule prompt, off-path delivery for freshly committed emergency operations.
+
+    At most one dispatcher thread runs per process, with bounded provider
+    concurrency (EMERGENCY_DISPATCH_MAX_CONCURRENCY). The in-memory pending
+    queue is bounded (EMERGENCY_DISPATCH_MAX_PENDING): overflowed ids stay
+    pending in the database and are recovered by the dispatcher's bounded scan
+    batches and by the sweep backstop.
+    """
+    global _EMERGENCY_DISPATCH_LIMIT, _EMERGENCY_DISPATCH_RUNNING
+    global _EMERGENCY_DISPATCH_THREAD, _EMERGENCY_DISPATCH_TRIGGERED
+    global _EMERGENCY_DISPATCH_SCAN_MORE
     ids = [int(operation_id) for operation_id in (operation_ids or [])]
-    thread = threading.Thread(
-        target=_run_emergency_dispatch,
-        args=(ids, limit),
-        name="emergency-notifications",
-        daemon=True,
-    )
-    thread.start()
+    thread: threading.Thread | None = None
+    with _EMERGENCY_DISPATCH_CONDITION:
+        if _queue_emergency_ids_locked(ids):
+            _EMERGENCY_DISPATCH_SCAN_MORE = True
+        if _EMERGENCY_DISPATCH_LIMIT is None:
+            _EMERGENCY_DISPATCH_LIMIT = limit
+        else:
+            _EMERGENCY_DISPATCH_LIMIT = max(_EMERGENCY_DISPATCH_LIMIT, limit)
+        _EMERGENCY_DISPATCH_TRIGGERED = True
+        if not _EMERGENCY_DISPATCH_RUNNING:
+            _EMERGENCY_DISPATCH_RUNNING = True
+            thread = threading.Thread(
+                target=_emergency_dispatcher_loop,
+                name="emergency-notifications",
+                daemon=True,
+            )
+            _EMERGENCY_DISPATCH_THREAD = thread
+        _EMERGENCY_DISPATCH_CONDITION.notify_all()
+    if thread is None:
+        return
+    try:
+        thread.start()
+    except Exception:
+        with _EMERGENCY_DISPATCH_CONDITION:
+            _EMERGENCY_DISPATCH_RUNNING = False
+            _EMERGENCY_DISPATCH_THREAD = None
+        raise
 
 
 def _recover_stale_sending(session: Session, now: datetime) -> int:
@@ -1501,15 +2087,23 @@ def _recover_stale_sending(session: Session, now: datetime) -> int:
 
 def sweep_due_operations(limit: int = DEFAULT_BATCH_SIZE, *, now: datetime | None = None) -> int:
     now = now or datetime.now(timezone.utc)
-    with session_scope() as session:
-        if not session.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": SWEEP_LOCK_KEY}):
+    ids: list[int] = []
+    # The advisory lock protects only short DB work: stale recovery and the
+    # bounded due scan. It is committed/released before any provider call so a
+    # slow provider never blocks another sweep or recovery pass (R4-001).
+    lock_session = SessionLocal()
+    try:
+        if not lock_session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": SWEEP_LOCK_KEY}
+        ):
+            lock_session.rollback()
             return 0
-        _recover_stale_sending(session, now)
+        _recover_stale_sending(lock_session, now)
         due = (
             NotificationOperation.status.in_(("pending", "retryable")),
             NotificationOperation.next_attempt_at <= now,
         )
-        emergency_ids = session.scalars(
+        emergency_ids = lock_session.scalars(
             select(NotificationOperation.id)
             .where(
                 *due,
@@ -1522,7 +2116,7 @@ def sweep_due_operations(limit: int = DEFAULT_BATCH_SIZE, *, now: datetime | Non
         remaining = limit - len(emergency_ids)
         other_ids: list[int] = []
         if remaining > 0:
-            other_ids = session.scalars(
+            other_ids = lock_session.scalars(
                 select(NotificationOperation.id)
                 .where(
                     *due,
@@ -1535,4 +2129,15 @@ def sweep_due_operations(limit: int = DEFAULT_BATCH_SIZE, *, now: datetime | Non
                 .limit(remaining)
             ).all()
         ids = [*emergency_ids, *other_ids]
-        return sum(process_operation(session, operation_id, now=now, yield_transaction=True) for operation_id in ids)
+        lock_session.commit()
+    finally:
+        lock_session.close()
+
+    delivered = 0
+    for operation_id in ids:
+        with session_scope() as session:
+            if process_operation(
+                session, operation_id, now=now, yield_transaction=True
+            ):
+                delivered += 1
+    return delivered

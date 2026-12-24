@@ -147,6 +147,28 @@ def send_template(phone_e164: str, body_params: list[str], *, template_name: str
     return response.json()["messages"][0]["id"]
 
 
+_PRELOADED_SMTP_CONFIG_KEY = "_notify_preloaded_smtp_config"
+
+
+def preload_smtp_config(session: Session) -> None:
+    """Load SMTP settings before a transaction is yielded to provider I/O.
+
+    The sweep and emergency dispatcher release their database transaction
+    before calling a provider. `send_email` consumes this preloaded snapshot
+    (from the session info map, and only from the same session) so it does not
+    open a read transaction while talking to SMTP.
+    """
+    from app.services import smtp
+
+    session.info[_PRELOADED_SMTP_CONFIG_KEY] = smtp.load_smtp_config(session)
+
+
+def clear_preloaded_smtp_config(session: Session) -> None:
+    """Drop a preloaded SMTP snapshot (for mocked or failed deliveries)."""
+    if session is not None:
+        session.info.pop(_PRELOADED_SMTP_CONFIG_KEY, None)
+
+
 def send_email(
     session: Session,
     to: str,
@@ -169,7 +191,11 @@ def send_email(
     """
     from app.services import smtp
 
-    config = smtp.load_smtp_config(session)
+    config = None
+    if session is not None:
+        config = session.info.pop(_PRELOADED_SMTP_CONFIG_KEY, None)
+    if config is None:
+        config = smtp.load_smtp_config(session)
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = formataddr((from_name, config.from_address)) if from_name else config.from_address

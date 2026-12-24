@@ -9,11 +9,13 @@ prove the fix does not depend on a second connection seeing uncommitted data.
 from __future__ import annotations
 
 import json
+import threading
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import psycopg
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from _testdb import admin_database_url
 
@@ -34,6 +36,7 @@ from app.services.customers import get_or_create_customer
 
 ADMIN_DB_URL = admin_database_url()
 CUSTOMER_PHONE = "+56912345678"
+_REAL_DISPATCH = notifications.dispatch_emergency_operations
 
 
 @pytest.fixture(autouse=True)
@@ -728,3 +731,1068 @@ def test_recovered_stale_sending_delivers_once_and_audits(monkeypatch, dispatche
             "recipient": "edge@example.com",
             "attempts": 3,
         }
+
+
+def _spy_dispatch_threads(monkeypatch) -> list:
+    """Capture dispatcher threads while still running them for real."""
+    real_threading = threading
+    spawned: list = []
+
+    class _Thread:
+        def __init__(self, *, target, args=(), name=None, daemon=None):
+            self._thread = real_threading.Thread(
+                target=target, args=args, name=name, daemon=daemon
+            )
+            spawned.append(self)
+
+        def start(self):
+            self._thread.start()
+
+        def join(self, timeout=None):
+            return self._thread.join(timeout)
+
+        def is_alive(self):
+            return self._thread.is_alive()
+
+    monkeypatch.setattr(
+        notifications, "threading", SimpleNamespace(Thread=_Thread)
+    )
+    return spawned
+
+
+def _enqueue_emergency_operation(monkeypatch, context: str = "gas") -> int:
+    _add("emergencies", "Guardia Email", "email", "resilience@example.com")
+    case_id, _conversation_id = _seed_case()
+    with SessionLocal() as session:
+        case, customer, conversation = _load(session, case_id)
+        notify.send_emergency_notification(
+            session, case, customer, conversation, context=context
+        )
+        session.commit()
+        return session.scalar(select(NotificationOperation.id))
+
+
+def test_dispatch_burst_spawns_one_dispatcher_and_coalesces_operation_ids(
+    monkeypatch, dispatched
+):
+    """R4-001/R4-002: a burst never spawns N dispatcher threads and dedupes ids."""
+    monkeypatch.setattr(
+        notifications, "dispatch_emergency_operations", _REAL_DISPATCH
+    )
+    spawned = _spy_dispatch_threads(monkeypatch)
+    release = threading.Event()
+    first_entered = threading.Event()
+    scan_entered = threading.Event()
+    release_scan = threading.Event()
+    calls: list[int] = []
+    calls_lock = threading.Lock()
+
+    def fake_deliver(operation_id, started):
+        with calls_lock:
+            calls.append(operation_id)
+        if operation_id == 1:
+            first_entered.set()
+            assert release.wait(timeout=10)
+        return True
+
+    def fake_discover(now, limit):
+        scan_entered.set()
+        assert release_scan.wait(timeout=10)
+        return []
+
+    monkeypatch.setattr(
+        notifications, "_deliver_emergency_operation", fake_deliver
+    )
+    monkeypatch.setattr(
+        notifications, "_discover_due_emergency_ids", fake_discover
+    )
+    notifications.dispatch_emergency_operations([1])
+    assert scan_entered.wait(timeout=10)
+    assert first_entered.wait(timeout=10)
+    assert len(spawned) == 1
+
+    burst_calls = [[2], [3], [2], [4], [5]]
+    burst_threads = [
+        threading.Thread(
+            target=notifications.dispatch_emergency_operations, args=(ids,)
+        )
+        for ids in burst_calls
+    ]
+    for thread in burst_threads:
+        thread.start()
+    for thread in burst_threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+    release_scan.set()
+    release.set()
+    for handle in list(spawned):
+        handle.join(timeout=10)
+        assert not handle.is_alive()
+
+    assert len(spawned) == 1
+    with calls_lock:
+        assert sorted(calls) == [1, 2, 3, 4, 5]
+
+
+def test_dispatch_skips_the_scan_while_the_sweep_lock_is_held(monkeypatch, dispatched):
+    """R4-002 + final review: only the scan needs the lock; explicit ids deliver."""
+    sent: list[str] = []
+    monkeypatch.setattr(
+        notify,
+        "send_email",
+        lambda session, to, subject, body, **kwargs: sent.append(to) or None,
+    )
+    _add("emergencies", "Guardia Email", "email", "resilience@example.com")
+    _add("emergencies", "Otro Email", "email", "otro@example.com")
+    case_id, _conversation_id = _seed_case()
+    with SessionLocal() as session:
+        case, customer, conversation = _load(session, case_id)
+        notify.send_emergency_notification(
+            session, case, customer, conversation, context="gas"
+        )
+        session.commit()
+        explicit_id, other_id = [
+            operation.id
+            for operation in session.scalars(
+                select(NotificationOperation)
+                .where(NotificationOperation.source_entity == "case")
+                .order_by(NotificationOperation.id)
+            )
+        ]
+    monkeypatch.setattr(
+        notifications, "dispatch_emergency_operations", _REAL_DISPATCH
+    )
+    spawned = _spy_dispatch_threads(monkeypatch)
+
+    with SessionLocal() as lock_session:
+        assert lock_session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(:key)"),
+            {"key": notifications.SWEEP_LOCK_KEY},
+        ) is True
+        notifications.dispatch_emergency_operations([explicit_id])
+        assert len(spawned) == 1
+        deadline = datetime.now(timezone.utc) + timedelta(seconds=5)
+        import time as _time
+        while _time.time() < deadline.timestamp():
+            with SessionLocal() as session:
+                if session.get(NotificationOperation, explicit_id).status == "sent":
+                    break
+            _time.sleep(0.02)
+
+        # The explicit id is delivered even while the sweep holds the lock; the
+        # undiscovered one stays pending until the lock is released.
+        assert sent == ["resilience@example.com"]
+        with SessionLocal() as session:
+            assert session.get(NotificationOperation, explicit_id).status == "sent"
+            other = session.get(NotificationOperation, other_id)
+            assert (other.status, other.attempts) == ("pending", 0)
+
+    spawned[0].join(timeout=10)
+    assert not spawned[0].is_alive()
+    assert sent == ["resilience@example.com", "otro@example.com"]
+    assert notifications.sweep_due_operations(limit=10) == 0
+    assert len(sent) == 2
+
+
+def test_dispatch_respects_future_retry_backoff_without_touching_attempts(
+    monkeypatch, dispatched
+):
+    """R4-003: a retryable operation due later is not delivered early."""
+    sent: list[str] = []
+    monkeypatch.setattr(
+        notify,
+        "send_email",
+        lambda session, to, subject, body, **kwargs: sent.append(to) or None,
+    )
+    future = datetime.now(timezone.utc) + timedelta(minutes=10)
+    operation_id = _enqueue_emergency_operation(monkeypatch)
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        operation.status = "retryable"
+        operation.attempts = 2
+        operation.next_attempt_at = future
+        operation.error = "temporary provider failure"
+        session.commit()
+
+    monkeypatch.setattr(
+        notifications, "dispatch_emergency_operations", _REAL_DISPATCH
+    )
+    spawned = _spy_dispatch_threads(monkeypatch)
+    notifications.dispatch_emergency_operations([operation_id])
+    assert len(spawned) == 1
+    spawned[0].join(timeout=10)
+    assert not spawned[0].is_alive()
+
+    assert sent == []
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        assert (operation.status, operation.attempts) == ("retryable", 2)
+        assert operation.next_attempt_at == future
+        assert operation.delivered_at is None
+
+
+def test_concurrent_dispatch_and_sweep_deliver_emergency_exactly_once(
+    monkeypatch, dispatched
+):
+    """R4-002: dispatch during an in-flight sweep still delivers once."""
+    started = threading.Event()
+    release = threading.Event()
+    sent: list[str] = []
+
+    def blocking_send(session, to, subject, body, **kwargs):
+        sent.append(to)
+        started.set()
+        assert release.wait(timeout=10)
+        return None
+
+    monkeypatch.setattr(notify, "send_email", blocking_send)
+    operation_id = _enqueue_emergency_operation(monkeypatch)
+    monkeypatch.setattr(
+        notifications, "dispatch_emergency_operations", _REAL_DISPATCH
+    )
+    spawned = _spy_dispatch_threads(monkeypatch)
+
+    sweep_results: list[int] = []
+    errors: list[BaseException] = []
+
+    def run_sweep():
+        try:
+            sweep_results.append(notifications.sweep_due_operations(limit=10))
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+            started.set()
+
+    sweep_thread = threading.Thread(target=run_sweep)
+    sweep_thread.start()
+    assert started.wait(timeout=10)
+
+    notifications.dispatch_emergency_operations([operation_id])
+    for handle in list(spawned):
+        handle.join(timeout=10)
+        assert not handle.is_alive()
+
+    release.set()
+    sweep_thread.join(timeout=10)
+    assert not sweep_thread.is_alive()
+    assert errors == []
+    assert sweep_results == [1]
+    assert sent == ["resilience@example.com"]
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        assert (operation.status, operation.attempts) == ("sent", 1)
+    assert notifications.sweep_due_operations(limit=10) == 0
+    assert sent == ["resilience@example.com"]
+
+
+def test_sweep_releases_the_lock_before_provider_io_and_another_sweep_recovers_pending(
+    monkeypatch, dispatched
+):
+    """R4-001: a slow provider inside one sweep never blocks another sweep.
+
+    The advisory lock covers only short recovery/scan work; while the first
+    sweep waits inside a provider call, a second sweep acquires the lock,
+    recovers a stale `sending` operation and delivers the remaining due work
+    exactly once.
+    """
+    _add("emergencies", "E1", "email", "one@example.com")
+    _add("emergencies", "E2", "email", "two@example.com")
+    case_id, _conversation_id = _seed_case()
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        case, customer, conversation = _load(session, case_id)
+        notify.send_emergency_notification(
+            session, case, customer, conversation, context="gas"
+        )
+        session.commit()
+        operation_ids = [
+            operation.id
+            for operation in session.scalars(
+                select(NotificationOperation)
+                .where(NotificationOperation.source_entity == "case")
+                .order_by(NotificationOperation.id)
+            )
+        ]
+
+    first_entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def blocking_send(session, to, subject, body, **kwargs):
+        calls.append(to)
+        if to == "one@example.com":
+            first_entered.set()
+            assert release.wait(10)
+        return None
+
+    monkeypatch.setattr(notify, "send_email", blocking_send)
+    first_result: list[int] = []
+    first_thread = threading.Thread(
+        target=lambda: first_result.append(
+            notifications.sweep_due_operations(limit=10)
+        )
+    )
+    first_thread.start()
+    assert first_entered.wait(10)
+
+    # Seed a stale `sending` operation after the first sweep has already
+    # scanned/released the lock and is blocked in provider I/O.
+    with SessionLocal() as session:
+        stale = notifications.create_operation(
+            session,
+            recipient="stale@example.com",
+            channel="email",
+            content="stale emergency body",
+            source_entity="case",
+            source_id=str(case_id),
+            idempotency_key=f"case:{case_id}:emergency:email:stale@example.com",
+            status="sending",
+            attempts=1,
+            last_attempt_at=now - timedelta(minutes=20),
+            next_attempt_at=now - timedelta(minutes=1),
+        )
+        session.commit()
+        stale_id = stale.id
+
+    # The second sweep acquires the advisory lock, recovers the stale row and
+    # delivers both the stale row and the pending operation the first sweep has
+    # not claimed yet.
+    assert notifications.sweep_due_operations(limit=10) == 2
+    assert "two@example.com" in calls
+    assert "stale@example.com" in calls
+    with SessionLocal() as session:
+        assert session.get(NotificationOperation, operation_ids[1]).status == "sent"
+        assert session.get(NotificationOperation, stale_id).status == "sent"
+
+    release.set()
+    first_thread.join(10)
+    assert not first_thread.is_alive()
+    assert first_result == [1]
+    assert sorted(calls) == [
+        "one@example.com",
+        "stale@example.com",
+        "two@example.com",
+    ]
+    with SessionLocal() as session:
+        for operation_id in operation_ids:
+            operation = session.get(NotificationOperation, operation_id)
+            assert (operation.status, operation.attempts) == ("sent", 1)
+        stale = session.get(NotificationOperation, stale_id)
+        # The stale attempt was interrupted after claim; recovery delivers it
+        # as the next attempt without duplicating the original.
+        assert (stale.status, stale.attempts) == ("sent", 2)
+    assert notifications.sweep_due_operations(limit=10) == 0
+    assert len(calls) == 3
+
+
+def test_sweep_does_not_hold_advisory_lock_or_transaction_during_provider_io(
+    monkeypatch, dispatched
+):
+    """R4-001: no advisory lock or DB transaction spans the provider call."""
+    _add("emergencies", "E1", "email", "locks@example.com")
+    case_id, _conversation_id = _seed_case()
+    with SessionLocal() as session:
+        case, customer, conversation = _load(session, case_id)
+        notify.send_emergency_notification(
+            session, case, customer, conversation, context="humo"
+        )
+        session.commit()
+        operation_id = session.scalar(select(NotificationOperation.id))
+
+    checks: list[bool] = []
+
+    def inspect_provider_io(session, to, subject, body, **kwargs):
+        with SessionLocal() as probe:
+            # The sweep advisory lock is free while the provider call runs.
+            checks.append(
+                bool(
+                    probe.scalar(
+                        text("SELECT pg_try_advisory_xact_lock(:key)"),
+                        {"key": notifications.SWEEP_LOCK_KEY},
+                    )
+                )
+            )
+            # The claim was committed before provider I/O, so another
+            # connection sees `sending` and can lock the row without waiting.
+            operation = probe.get(NotificationOperation, operation_id)
+            checks.append(operation is not None and operation.status == "sending")
+            probe.execute(
+                text(
+                    "SELECT id FROM notification_operations "
+                    "WHERE id = :id FOR UPDATE NOWAIT"
+                ),
+                {"id": operation_id},
+            )
+            checks.append(True)
+            probe.rollback()
+        return None
+
+    monkeypatch.setattr(notify, "send_email", inspect_provider_io)
+    assert notifications.sweep_due_operations(limit=10) == 1
+    assert checks == [True, True, True]
+
+
+def test_dispatch_delivers_explicit_ids_while_the_sweep_holds_the_lock(
+    monkeypatch, dispatched
+):
+    """Final review R4-001: a deferred scan must never drop a fresh alert."""
+    import threading
+    import time as _time
+
+    _add("emergencies", "E1", "email", "one@example.com")
+    _add("emergencies", "E2", "email", "two@example.com")
+    case_id, _conversation_id = _seed_case()
+    with SessionLocal() as session:
+        case, customer, conversation = _load(session, case_id)
+        notify.send_emergency_notification(
+            session, case, customer, conversation, context="gas"
+        )
+        session.commit()
+        operation_ids = [
+            operation.id
+            for operation in session.scalars(
+                select(NotificationOperation)
+                .where(NotificationOperation.source_entity == "case")
+                .order_by(NotificationOperation.id)
+            )
+        ]
+
+    first_entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def blocking_send(session, to, subject, body, **kwargs):
+        calls.append(to)
+        if to == "one@example.com":
+            first_entered.set()
+            assert release.wait(10)
+        return None
+
+    monkeypatch.setattr(notify, "send_email", blocking_send)
+    sweep_thread = threading.Thread(
+        target=lambda: notifications.sweep_due_operations(limit=1)
+    )
+    sweep_thread.start()
+    assert first_entered.wait(10)
+
+    # The sweep owns the lock and is blocked inside a provider call; the fresh
+    # operation committed meanwhile must still be delivered promptly.
+    notifications._run_emergency_dispatch([operation_ids[1]], 10)
+    assert calls == ["one@example.com", "two@example.com"]
+
+    release.set()
+    sweep_thread.join(10)
+    deadline = _time.time() + 10
+    while _time.time() < deadline and len(calls) < 2:
+        _time.sleep(0.05)
+    assert sorted(calls) == ["one@example.com", "two@example.com"]
+    with SessionLocal() as session:
+        statuses = {
+            operation.id: operation.status
+            for operation in session.scalars(select(NotificationOperation))
+        }
+    assert statuses == {operation_ids[0]: "sent", operation_ids[1]: "sent"}
+
+
+def test_concurrent_dispatch_delivers_other_emergencies_while_one_provider_is_slow(
+    monkeypatch, dispatched
+):
+    """R4-002: a slow recipient/provider does not block subsequent emergencies."""
+    monkeypatch.setattr(
+        notifications, "dispatch_emergency_operations", _REAL_DISPATCH
+    )
+    spawned = _spy_dispatch_threads(monkeypatch)
+    now = datetime.now(timezone.utc)
+    case_id, _conversation_id = _seed_case()
+    with SessionLocal() as session:
+        slow = notifications.create_operation(
+            session,
+            recipient="slow@example.com",
+            channel="email",
+            content="slow emergency",
+            source_entity="case",
+            source_id=str(case_id),
+            idempotency_key=f"case:{case_id}:emergency:email:slow@example.com",
+            next_attempt_at=now - timedelta(minutes=1),
+        )
+        session.commit()
+        slow_id = slow.id
+
+    slow_started = threading.Event()
+    later_delivered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+    calls_lock = threading.Lock()
+
+    def fake_send(session, to, subject, body, **kwargs):
+        with calls_lock:
+            calls.append(to)
+        if to == "slow@example.com":
+            slow_started.set()
+            assert release.wait(10)
+        else:
+            later_delivered.set()
+        return None
+
+    monkeypatch.setattr(notify, "send_email", fake_send)
+    try:
+        notifications.dispatch_emergency_operations([slow_id])
+        assert slow_started.wait(5)
+        # The later emergency arrives while the first provider call is still
+        # blocked; it must be delivered without waiting for that slow call.
+        with SessionLocal() as session:
+            later = notifications.create_operation(
+                session,
+                recipient="later@example.com",
+                channel="email",
+                content="later emergency",
+                source_entity="case",
+                source_id=str(case_id),
+                idempotency_key=f"case:{case_id}:emergency:email:later@example.com",
+                next_attempt_at=now - timedelta(minutes=1),
+            )
+            session.commit()
+            later_id = later.id
+        notifications.dispatch_emergency_operations([later_id])
+        assert later_delivered.wait(5), "later emergency must not wait for the slow one"
+        import time as _time
+        deadline = _time.time() + 5
+        while _time.time() < deadline:
+            with SessionLocal() as session:
+                if session.get(NotificationOperation, later_id).status == "sent":
+                    break
+            _time.sleep(0.02)
+        with SessionLocal() as session:
+            assert session.get(NotificationOperation, later_id).status == "sent"
+            assert session.get(NotificationOperation, slow_id).status == "sending"
+    finally:
+        release.set()
+        for handle in list(spawned):
+            handle.join(10)
+            assert not handle.is_alive()
+    assert sorted(calls) == ["later@example.com", "slow@example.com"]
+    with SessionLocal() as session:
+        for operation_id in (slow_id, later_id):
+            operation = session.get(NotificationOperation, operation_id)
+            assert (operation.status, operation.attempts) == ("sent", 1)
+
+
+def test_emergency_dispatch_bounds_provider_concurrency(monkeypatch, dispatched):
+    """R4-002: dispatcher concurrency is bounded and actually concurrent."""
+    import time as _time
+
+    now = datetime.now(timezone.utc)
+    case_id, _conversation_id = _seed_case()
+    with SessionLocal() as session:
+        operations = [
+            notifications.create_operation(
+                session,
+                recipient=f"limit{i}@example.com",
+                channel="email",
+                content=f"emergency {i}",
+                source_entity="case",
+                source_id=str(case_id),
+                idempotency_key=f"case:{case_id}:emergency:email:limit{i}@example.com",
+                next_attempt_at=now - timedelta(minutes=1),
+            )
+            for i in range(8)
+        ]
+        session.commit()
+        operation_ids = [operation.id for operation in operations]
+
+    active = 0
+    peak = 0
+    state_lock = threading.Lock()
+
+    def fake_send(session, to, subject, body, **kwargs):
+        nonlocal active, peak
+        with state_lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            _time.sleep(0.1)
+        finally:
+            with state_lock:
+                active -= 1
+        return None
+
+    monkeypatch.setattr(notify, "send_email", fake_send)
+    notifications._run_emergency_dispatch(operation_ids, 10)
+    assert peak <= notifications.EMERGENCY_DISPATCH_MAX_CONCURRENCY
+    assert peak >= 2
+    with SessionLocal() as session:
+        for operation_id in operation_ids:
+            operation = session.get(NotificationOperation, operation_id)
+            assert (operation.status, operation.attempts) == ("sent", 1)
+
+
+def test_dispatch_bounded_pending_burst_recovers_all_durable_operations_once(
+    monkeypatch, dispatched
+):
+    """R4-002: burst above the pending cap stays bounded and DB recovers all."""
+    monkeypatch.setattr(notifications, "EMERGENCY_DISPATCH_MAX_PENDING", 3)
+    monkeypatch.setattr(
+        notifications, "dispatch_emergency_operations", _REAL_DISPATCH
+    )
+    now = datetime.now(timezone.utc)
+    case_id, _conversation_id = _seed_case()
+    with SessionLocal() as session:
+        operations = [
+            notifications.create_operation(
+                session,
+                recipient=f"burst{i}@example.com",
+                channel="email",
+                content=f"burst emergency {i}",
+                source_entity="case",
+                source_id=str(case_id),
+                idempotency_key=f"case:{case_id}:emergency:email:burst{i}@example.com",
+                next_attempt_at=now - timedelta(minutes=1),
+            )
+            for i in range(8)
+        ]
+        session.commit()
+        operation_ids = [operation.id for operation in operations]
+
+    sent: list[str] = []
+    sent_lock = threading.Lock()
+
+    def fake_send(session, to, subject, body, **kwargs):
+        with sent_lock:
+            sent.append(to)
+        return None
+
+    monkeypatch.setattr(notify, "send_email", fake_send)
+    spawned = _spy_dispatch_threads(monkeypatch)
+    real_discover = notifications._discover_due_emergency_ids
+    entered = threading.Event()
+    release = threading.Event()
+    gate = {"first": True}
+
+    def gated_discover(now, limit):
+        if gate["first"]:
+            gate["first"] = False
+            entered.set()
+            assert release.wait(10)
+        return real_discover(now, limit)
+
+    monkeypatch.setattr(
+        notifications, "_discover_due_emergency_ids", gated_discover
+    )
+    notifications.dispatch_emergency_operations([operation_ids[0]], limit=2)
+    assert entered.wait(10)
+    assert len(spawned) == 1
+
+    # Burst far above the configured in-memory cap while the dispatcher is busy.
+    notifications.dispatch_emergency_operations(operation_ids, limit=2)
+    assert len(notifications._EMERGENCY_DISPATCH_PENDING) <= 3
+    with SessionLocal() as session:
+        for operation_id in operation_ids[1:]:
+            assert session.get(NotificationOperation, operation_id).status == "pending"
+
+    release.set()
+    for handle in list(spawned):
+        handle.join(15)
+        assert not handle.is_alive()
+
+    expected = sorted(f"burst{i}@example.com" for i in range(8))
+    assert sorted(sent) == expected
+    assert len(sent) == 8
+    assert notifications._EMERGENCY_DISPATCH_PENDING == []
+    with SessionLocal() as session:
+        for operation_id in operation_ids:
+            operation = session.get(NotificationOperation, operation_id)
+            assert (operation.status, operation.attempts) == ("sent", 1)
+
+
+def test_emergency_partial_failure_respects_backoff_and_never_duplicates(
+    monkeypatch, dispatched
+):
+    """R4-002: partial failure, retry backoff and exactly-once still hold."""
+    now = datetime.now(timezone.utc)
+    case_id, _conversation_id = _seed_case()
+    with SessionLocal() as session:
+        operations = [
+            notifications.create_operation(
+                session,
+                recipient=recipient,
+                channel="email",
+                content=f"partial {recipient}",
+                source_entity="case",
+                source_id=str(case_id),
+                idempotency_key=f"case:{case_id}:emergency:email:{recipient}",
+                next_attempt_at=now - timedelta(minutes=1),
+            )
+            for recipient in ("ok1@example.com", "fail@example.com", "ok2@example.com")
+        ]
+        session.commit()
+        by_recipient = {op.recipient: op.id for op in operations}
+
+    calls: list[str] = []
+    calls_lock = threading.Lock()
+    failing = {"fail@example.com"}
+
+    def fake_send(session, to, subject, body, **kwargs):
+        with calls_lock:
+            calls.append(to)
+        if to in failing:
+            raise OSError("temporary SMTP failure")
+        return None
+
+    monkeypatch.setattr(notify, "send_email", fake_send)
+    notifications._run_emergency_dispatch(list(by_recipient.values()), 10)
+    assert sorted(calls) == [
+        "fail@example.com",
+        "ok1@example.com",
+        "ok2@example.com",
+    ]
+    with SessionLocal() as session:
+        failed = session.get(
+            NotificationOperation, by_recipient["fail@example.com"]
+        )
+        assert (failed.status, failed.attempts) == ("retryable", 1)
+        assert failed.next_attempt_at > now
+        assert failed.next_attempt_at <= now + timedelta(minutes=2)
+        for recipient in ("ok1@example.com", "ok2@example.com"):
+            operation = session.get(NotificationOperation, by_recipient[recipient])
+            assert (operation.status, operation.attempts) == ("sent", 1)
+        failed_id = failed.id
+        failed_due = failed.next_attempt_at
+
+    # Before the backoff expires neither dispatch nor sweep retries it.
+    before_due = list(calls)
+    notifications._run_emergency_dispatch([failed_id], 10)
+    assert calls == before_due
+    assert notifications.sweep_due_operations(
+        limit=10, now=failed_due - timedelta(seconds=1)
+    ) == 0
+    assert calls == before_due
+
+    # Once due, only the failed operation is retried; successes stay untouched.
+    failing.clear()
+    assert notifications.sweep_due_operations(
+        limit=10, now=failed_due + timedelta(seconds=1)
+    ) == 1
+    assert calls.count("fail@example.com") == 2
+    assert calls.count("ok1@example.com") == 1
+    assert calls.count("ok2@example.com") == 1
+    with SessionLocal() as session:
+        failed = session.get(NotificationOperation, failed_id)
+        assert (failed.status, failed.attempts) == ("sent", 2)
+        for recipient in ("ok1@example.com", "ok2@example.com"):
+            operation = session.get(NotificationOperation, by_recipient[recipient])
+            assert (operation.status, operation.attempts) == ("sent", 1)
+    assert notifications.sweep_due_operations(
+        limit=10, now=failed_due + timedelta(minutes=5)
+    ) == 0
+
+
+def test_slow_provider_heartbeat_prevents_stale_recovery_and_fences_late_success(
+    monkeypatch, dispatched
+):
+    """R3-001: a live slow attempt stays fresh; superseded attempts never overwrite."""
+    import time as _time
+
+    monkeypatch.setattr(notifications, "STALE_SENDING_AFTER", timedelta(seconds=0.25))
+    monkeypatch.setattr(
+        notifications, "SENDING_HEARTBEAT_INTERVAL", timedelta(seconds=0.03)
+    )
+    operation_id = _enqueue_emergency_operation(monkeypatch)
+    first_started = threading.Event()
+    release_first = threading.Event()
+    calls: list[str] = []
+    calls_lock = threading.Lock()
+
+    def fake_send(session, to, subject, body, **kwargs):
+        with calls_lock:
+            calls.append(to)
+            first = len(calls) == 1
+        if first:
+            first_started.set()
+            assert release_first.wait(10)
+        return None
+
+    monkeypatch.setattr(notify, "send_email", fake_send)
+    first_result: list[int] = []
+    first_sweep = threading.Thread(
+        target=lambda: first_result.append(notifications.sweep_due_operations(limit=10))
+    )
+    first_sweep.start()
+    try:
+        assert first_started.wait(5)
+        _time.sleep(0.6)  # well past the stale window while the provider is blocked
+        # The live heartbeat keeps the attempt fresh: a concurrent sweep does
+        # not recover it and does not duplicate the external send.
+        assert notifications.sweep_due_operations(limit=10) == 0
+        assert calls == ["resilience@example.com"]
+        with SessionLocal() as session:
+            operation = session.get(NotificationOperation, operation_id)
+            assert (operation.status, operation.attempts) == ("sending", 1)
+        # Force a recovery edge (e.g. process pause beyond the lease): a newer
+        # attempt succeeds, then the older attempt returns late and must not
+        # overwrite the newer state.
+        with SessionLocal() as session:
+            operation = session.get(NotificationOperation, operation_id)
+            operation.status = "retryable"
+            operation.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            session.commit()
+        assert notifications.sweep_due_operations(limit=10) == 1
+        release_first.set()
+        first_sweep.join(10)
+        assert not first_sweep.is_alive()
+    finally:
+        release_first.set()
+        first_sweep.join(10)
+    assert first_result == [0]
+    assert len(calls) == 2
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        assert (operation.status, operation.attempts) == ("sent", 2)
+        attempts = session.scalars(
+            select(NotificationAttempt)
+            .where(NotificationAttempt.operation_id == operation_id)
+            .order_by(NotificationAttempt.attempt_number)
+        ).all()
+        assert [(row.attempt_number, row.status) for row in attempts] == [
+            (1, "failed"),
+            (2, "sent"),
+        ]
+    assert notifications.sweep_due_operations(limit=10) == 0
+
+
+@pytest.mark.parametrize("old_raises", [False, True])
+def test_forced_supersession_fences_late_old_attempt_while_newer_is_sending(
+    monkeypatch, dispatched, old_raises
+):
+    """R3-001: a superseded attempt returning while the newer attempt is still
+    sending must not overwrite the newer operation/attempt state."""
+    case_id, _ = _seed_case()
+    with SessionLocal() as session:
+        op = notifications.create_operation(
+            session,
+            recipient="fence@example.com",
+            channel="email",
+            content="fence body",
+            source_entity="case",
+            source_id=str(case_id),
+            idempotency_key=f"case:{case_id}:emergency:email:fence@example.com",
+            next_attempt_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+        )
+        session.commit()
+        operation_id = op.id
+    first_started = threading.Event()
+    second_started = threading.Event()
+    release_first = threading.Event()
+    release_second = threading.Event()
+    calls: list[str] = []
+    calls_lock = threading.Lock()
+
+    def fake_send(session, to, subject, body, **kwargs):
+        with calls_lock:
+            index = len(calls)
+            calls.append(to)
+        if index == 0:
+            first_started.set()
+            assert release_first.wait(10)
+            if old_raises:
+                raise OSError("old provider failure")
+            return None
+        second_started.set()
+        assert release_second.wait(10)
+        return None
+
+    monkeypatch.setattr(notify, "send_email", fake_send)
+    results: list[bool] = []
+
+    def run_delivery():
+        with SessionLocal() as session:
+            results.append(
+                notifications.process_operation(
+                    session, operation_id, yield_transaction=True
+                )
+            )
+
+    first = threading.Thread(target=run_delivery)
+    first.start()
+    second = None
+    try:
+        assert first_started.wait(5)
+        with SessionLocal() as session:
+            row = session.get(NotificationOperation, operation_id)
+            row.status = "retryable"
+            row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            session.commit()
+        second = threading.Thread(target=run_delivery)
+        second.start()
+        assert second_started.wait(5)
+        release_first.set()
+        first.join(10)
+        assert not first.is_alive()
+        with SessionLocal() as session:
+            row = session.get(NotificationOperation, operation_id)
+            assert (row.status, row.attempts) == ("sending", 2)
+            assert row.error is None and row.delivered_at is None
+            attempts = session.scalars(
+                select(NotificationAttempt)
+                .where(NotificationAttempt.operation_id == operation_id)
+                .order_by(NotificationAttempt.attempt_number)
+            ).all()
+            assert [(a.attempt_number, a.status) for a in attempts] == [
+                (1, "failed"),
+                (2, "sending"),
+            ]
+        release_second.set()
+        second.join(10)
+        assert not second.is_alive()
+    finally:
+        release_first.set()
+        release_second.set()
+        first.join(10)
+        if second is not None:
+            second.join(10)
+    assert results == [False, True], results
+    with SessionLocal() as session:
+        row = session.get(NotificationOperation, operation_id)
+        assert (row.status, row.attempts) == ("sent", 2)
+        attempts = session.scalars(
+            select(NotificationAttempt)
+            .where(NotificationAttempt.operation_id == operation_id)
+            .order_by(NotificationAttempt.attempt_number)
+        ).all()
+        assert [(a.attempt_number, a.status) for a in attempts] == [
+            (1, "failed"),
+            (2, "sent"),
+        ]
+
+
+def test_heartbeat_retries_transient_db_error_and_stops_after_delivery(
+    monkeypatch, dispatched
+):
+    """R3-001/T21: a transient heartbeat DB error must not let a live attempt go stale."""
+    import time as _time
+
+    monkeypatch.setattr(notifications, "STALE_SENDING_AFTER", timedelta(seconds=0.3))
+    monkeypatch.setattr(
+        notifications, "SENDING_HEARTBEAT_INTERVAL", timedelta(seconds=0.04)
+    )
+    operation_id = _enqueue_emergency_operation(monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    entered_at: dict = {}
+
+    def fake_send(session, to, subject, body, **kwargs):
+        assert not session.in_transaction()
+        entered_at["at"] = datetime.now(timezone.utc)
+        entered.set()
+        assert release.wait(10)
+        return None
+
+    monkeypatch.setattr(notify, "send_email", fake_send)
+    real_scope = notifications.session_scope
+    transient = {"failures": 0}
+
+    def flaky_scope():
+        if (
+            transient["failures"] == 0
+            and threading.current_thread().name == "notification-heartbeat"
+        ):
+            transient["failures"] = 1
+            raise RuntimeError("transient heartbeat db error")
+        return real_scope()
+
+    monkeypatch.setattr(notifications, "session_scope", flaky_scope)
+    result: list[int] = []
+    thread = threading.Thread(
+        target=lambda: result.append(notifications.sweep_due_operations(limit=10))
+    )
+    thread.start()
+    try:
+        assert entered.wait(5)
+        _time.sleep(0.55)
+        assert transient["failures"] == 1
+        with SessionLocal() as session:
+            row = session.get(NotificationOperation, operation_id)
+            assert row.status == "sending"
+            assert row.last_attempt_at > entered_at["at"] + timedelta(seconds=0.25)
+        assert notifications.sweep_due_operations(limit=10) == 0
+        beats = [
+            t for t in threading.enumerate() if t.name == "notification-heartbeat"
+        ]
+        assert len(beats) == 1
+        release.set()
+        thread.join(10)
+        assert not thread.is_alive()
+    finally:
+        release.set()
+        thread.join(10)
+    assert result == [1]
+    with SessionLocal() as session:
+        row = session.get(NotificationOperation, operation_id)
+        assert (row.status, row.attempts) == ("sent", 1)
+    assert [
+        t for t in threading.enumerate() if t.name == "notification-heartbeat"
+    ] == []
+
+
+def test_dispatcher_overflow_retries_scan_when_sweep_lock_is_busy(
+    monkeypatch, dispatched
+):
+    """R4-001: lock contention on scan must not drop overflow emergency ids."""
+    import time as _time
+
+    monkeypatch.setattr(notifications, "EMERGENCY_DISPATCH_MAX_PENDING", 1)
+    monkeypatch.setattr(
+        notifications, "dispatch_emergency_operations", _REAL_DISPATCH
+    )
+    now = datetime.now(timezone.utc)
+    case_id, _ = _seed_case()
+    with SessionLocal() as session:
+        operations = [
+            notifications.create_operation(
+                session,
+                recipient=f"overflow{i}@example.com",
+                channel="email",
+                content=f"overflow emergency {i}",
+                source_entity="case",
+                source_id=str(case_id),
+                idempotency_key=(
+                    f"case:{case_id}:emergency:email:overflow{i}@example.com"
+                ),
+                next_attempt_at=now - timedelta(minutes=1),
+            )
+            for i in range(4)
+        ]
+        session.commit()
+        operation_ids = [operation.id for operation in operations]
+    sent: list[str] = []
+    sent_lock = threading.Lock()
+
+    def fake_send(session, to, subject, body, **kwargs):
+        with sent_lock:
+            sent.append(to)
+        return None
+
+    monkeypatch.setattr(notify, "send_email", fake_send)
+    spawned = _spy_dispatch_threads(monkeypatch)
+    with SessionLocal() as lock_session:
+        assert lock_session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(:key)"),
+            {"key": notifications.SWEEP_LOCK_KEY},
+        ) is True
+        notifications.dispatch_emergency_operations(operation_ids, limit=2)
+        assert len(spawned) == 1
+        _time.sleep(0.35)  # let the dispatcher hit the busy lock scan
+        with SessionLocal() as session:
+            pending = [
+                op_id
+                for op_id in operation_ids
+                if session.get(NotificationOperation, op_id).status == "pending"
+            ]
+        assert len(pending) >= 2
+    spawned[0].join(timeout=10)
+    assert not spawned[0].is_alive()
+    expected = sorted(f"overflow{i}@example.com" for i in range(4))
+    assert sorted(sent) == expected
+    assert notifications._EMERGENCY_DISPATCH_PENDING == []
+    with SessionLocal() as session:
+        for op_id in operation_ids:
+            operation = session.get(NotificationOperation, op_id)
+            assert (operation.status, operation.attempts) == ("sent", 1)
