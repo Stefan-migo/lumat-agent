@@ -69,14 +69,32 @@ def installation_snapshot(installation: AutomationInstallation) -> dict:
     }
 
 
-def _recipient_configuration_error(installation: AutomationInstallation) -> str | None:
+def _recipient_configuration_error(
+    session: Session, installation: AutomationInstallation
+) -> str | None:
     recipe = get_recipe(installation.recipe_id)
     if recipe is None or recipe.recipient_target != "admin":
         return None
     try:
-        recipe.validate_parameters(installation.parameters or {})
+        validated = recipe.validate_parameters(installation.parameters or {})
     except ValueError as error:
         return str(error)
+    from app.services.automation import resolve_recipients
+    from app.services.recipes import RECIPIENT_SOURCE_GLOBAL, recipient_source_and_category
+
+    source, category = recipient_source_and_category(validated)
+    if source == RECIPIENT_SOURCE_GLOBAL:
+        channel = validated.get("channel")
+        if not resolve_recipients(
+            session,
+            recipient_target="admin",
+            channel=channel,
+            payload=None,
+            parameters=validated,
+        ):
+            return (
+                f"inherited recipient category {category} has no recipients for channel {channel}"
+            )
     return None
 
 
@@ -179,7 +197,7 @@ def cancel_pending(session: Session, installation: AutomationInstallation) -> di
 
 def set_enabled(session: Session, installation: AutomationInstallation, enabled: bool, *, actor: str) -> AutomationInstallation:
     installation = _lock_installation(session, installation.id)
-    recipient_error = _recipient_configuration_error(installation)
+    recipient_error = _recipient_configuration_error(session, installation)
     if enabled and recipient_error is not None:
         raise IncompleteRecipientConfiguration(
             f"recipient configuration is incomplete: {recipient_error}"

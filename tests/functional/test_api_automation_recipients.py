@@ -3,7 +3,7 @@
 import pytest
 
 from app.db import SessionLocal
-from app.models import AuditLog, AutomationInstallation
+from app.models import AuditLog, AutomationInstallation, NotificationRecipient
 
 
 def _login(client, make_user, username, password, role):
@@ -230,3 +230,86 @@ def test_pre_f2_team_installation_is_readable_blocked_and_repairable_over_api(
     enabled = client.post(f"{url}/{installation_id}/enable")
     assert enabled.status_code == 200, enabled.text
     assert enabled.json()["installation"]["enabled"] is True
+
+
+def test_api_global_inheritance_configuration_activation_and_customer_rejection(client, make_user):
+    def clean_recipients():
+        with SessionLocal() as session:
+            session.query(NotificationRecipient).delete()
+            session.commit()
+
+    clean_recipients()
+    try:
+        _login(client, make_user, "global-recipient-admin", "admin-pass", "admin")
+        recipes_payload = client.get("/panel/api/automation-recipes").json()["recipes"]
+        admin_recipe = next(
+            item for item in recipes_payload if item["recipe_id"] == "case_new_request"
+        )
+        category_param = next(
+            parameter for parameter in admin_recipe["parameters"]
+            if parameter["type"] == "recipient_category"
+        )
+        assert category_param["choices"] == [
+            {"value": "operational", "label": "Alertas operativas"}
+        ]
+        customer_recipe = next(
+            item for item in recipes_payload if item["recipe_id"] == "appointment_confirmation"
+        )
+        assert all(
+            parameter["type"] not in {"recipient_source", "recipient_category"}
+            for parameter in customer_recipe["parameters"]
+        )
+
+        url = "/panel/api/automation-installations"
+        created = client.post(
+            url,
+            json={
+                "recipe_id": "case_new_request",
+                "parameters": {
+                    "channel": "whatsapp",
+                    "recipient_source": "global",
+                    "recipient_category": "operational",
+                },
+            },
+        )
+        assert created.status_code == 201, created.text
+        installation = created.json()["installation"]
+        assert installation["parameters"] == {
+            "channel": "whatsapp",
+            "recipient_source": "global",
+            "recipient_category": "operational",
+        }
+
+        blocked = client.post(f"{url}/{installation['id']}/enable")
+        assert blocked.status_code == 409, blocked.text
+        assert "recipient" in blocked.json()["detail"].lower()
+
+        recipient = client.post(
+            "/panel/api/notification-recipients",
+            json={
+                "category": "operational",
+                "name": "Operaciones",
+                "channel": "whatsapp",
+                "value": "+56 9 1234 5678",
+            },
+        )
+        assert recipient.status_code == 201, recipient.text
+        enabled = client.post(f"{url}/{installation['id']}/enable")
+        assert enabled.status_code == 200, enabled.text
+        assert enabled.json()["installation"]["enabled"] is True
+
+        rejected = client.post(
+            url,
+            json={
+                "recipe_id": "appointment_confirmation",
+                "parameters": {
+                    "channel": "whatsapp",
+                    "recipient_source": "global",
+                    "recipient_category": "operational",
+                },
+            },
+        )
+        assert rejected.status_code == 422, rejected.text
+        assert "recipient" in rejected.json()["detail"].lower()
+    finally:
+        clean_recipients()
