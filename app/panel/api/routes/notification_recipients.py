@@ -41,6 +41,14 @@ class RecipientUpdateBody(RecipientFieldsBody):
     pass
 
 
+class RecipientInheritanceBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    category: Any = None
+    channel: Any = None
+    enabled: Any = None
+
+
 def _validation(error: service.NotificationRecipientValidationError) -> HTTPException:
     return HTTPException(
         status_code=422,
@@ -130,6 +138,27 @@ def create_notification_recipients(
         session.rollback()
         raise _duplicate_from_integrity(error) from error
     return {"recipient": service.recipient_snapshot(created)}
+
+
+@router.put("/notification-recipients/inheritance")
+def update_notification_recipient_inheritance(
+    body: RecipientInheritanceBody,
+    session: Session = Depends(get_db),
+    current: User = Depends(require_admin_json),
+) -> dict:
+    try:
+        channels = service.set_inheritance_enabled(
+            session,
+            category=body.category,
+            channel=body.channel,
+            enabled=body.enabled,
+            actor=current.username,
+        )
+        session.commit()
+    except service.NotificationRecipientValidationError as error:
+        session.rollback()
+        raise _validation(error) from error
+    return {"ok": True, "category": body.category, "channels": channels}
 
 
 def _update(
