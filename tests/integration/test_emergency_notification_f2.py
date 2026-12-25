@@ -122,8 +122,8 @@ def dispatch(monkeypatch):
             return
         if state["mode"] == "raise":
             raise RuntimeError("dispatch bookkeeping failed")
-        # Mirrors production `_run_emergency_dispatch`: each operation is claimed
-        # with `yield_transaction=True`, so no row lock spans provider I/O.
+        # Mirrors the production emergency dispatcher: each operation is
+        # claimed with `yield_transaction=True`, so no row lock spans provider I/O.
         with SessionLocal() as session:
             for operation_id in operation_ids or []:
                 notifications.process_operation(
