@@ -1442,3 +1442,185 @@ def test_reminder_fallback_revalidates_consent_and_email_before_each_send(
             )
         ) is not None
         session.commit()
+
+
+def test_non_yield_template_delivery_keeps_caller_session_and_missing_renderer_exception(
+    migrated_db, monkeypatch
+):
+    """R2-001: the shared delivery decision preserves the non-yield contract."""
+    observed = {}
+
+    def custom_renderer(session, operation):
+        observed["session"] = session
+        observed["operation_id"] = operation.id
+        return "custom-wamid"
+
+    monkeypatch.setitem(
+        notifications._TEMPLATE_RENDERERS, "case.new_request", custom_renderer
+    )
+    with SessionLocal() as session:
+        _approved_template(session, "case.new_request")
+        _, rule = _enable(
+            session,
+            "case_new_request",
+            {"channel": "whatsapp", "recipient_whatsapps": ["+56911111111"]},
+        )
+        _, _, event = _case_event(session, "r2-001:non-yield-ok")
+        assert evaluate_event(session, event) == [rule.id]
+        session.flush()
+        operation = session.scalar(
+            select(NotificationOperation).where(
+                NotificationOperation.event_id == event.id
+            )
+        )
+        operation_id = operation.id
+        assert notifications.process_operation(
+            session, operation_id, now=datetime.now(timezone.utc)
+        ) is True
+        assert observed["session"] is session
+        assert observed["operation_id"] == operation_id
+        assert operation.status == "sent"
+
+        monkeypatch.delitem(notifications._TEMPLATE_RENDERERS, "case.new_request")
+        _, _, second_event = _case_event(session, "r2-001:non-yield-missing")
+        assert evaluate_event(session, second_event) == [rule.id]
+        session.flush()
+        second = session.scalar(
+            select(NotificationOperation).where(
+                NotificationOperation.event_id == second_event.id
+            )
+        )
+        assert notifications.process_operation(
+            session, second.id, now=datetime.now(timezone.utc)
+        ) is False
+        assert second.error == (
+            "no renderer registered for template event case.new_request"
+        )
+
+
+def test_yield_transaction_custom_template_renderer_uses_fresh_session(
+    migrated_db, monkeypatch
+):
+    """R2-002: a custom renderer runs after commit without the stale session."""
+    observed = {}
+    outer = {}
+
+    def custom_renderer(render_session, operation):
+        observed["session"] = render_session
+        observed["in_transaction"] = render_session.in_transaction()
+        observed["operation_id"] = operation.id
+        observed["outer_in_transaction"] = outer["session"].in_transaction()
+        return "custom-wamid"
+
+    monkeypatch.setitem(
+        notifications._TEMPLATE_RENDERERS, "case.new_request", custom_renderer
+    )
+    with SessionLocal() as session:
+        _approved_template(session, "case.new_request")
+        _, rule = _enable(
+            session,
+            "case_new_request",
+            {"channel": "whatsapp", "recipient_whatsapps": ["+56911111111"]},
+        )
+        _, _, event = _case_event(session, "r2-002:yield-custom")
+        assert evaluate_event(session, event) == [rule.id]
+        session.flush()
+        operation = session.scalar(
+            select(NotificationOperation).where(
+                NotificationOperation.event_id == event.id
+            )
+        )
+        operation_id = operation.id
+        session.commit()
+
+    outer_session = SessionLocal()
+    outer["session"] = outer_session
+    try:
+        assert notifications.process_operation(
+            outer_session,
+            operation_id,
+            now=datetime.now(timezone.utc),
+            yield_transaction=True,
+        ) is True
+        assert observed["session"] is not outer_session
+        assert observed["in_transaction"] is False
+        assert observed["outer_in_transaction"] is False
+        assert observed["operation_id"] == operation_id
+        stored = outer_session.get(NotificationOperation, operation_id)
+        assert (stored.status, stored.attempts) == ("sent", 1)
+    finally:
+        outer_session.close()
+
+
+def test_yield_transaction_deferred_push_fallback_claims_with_current_time(
+    migrated_db, monkeypatch
+):
+    """R3-001/R4-002: deferred fallback eligibility uses the current time."""
+    delivered = []
+    monkeypatch.setattr(
+        notifications,
+        "send_push",
+        lambda *_: (_ for _ in ()).throw(RuntimeError("push unsupported")),
+    )
+    monkeypatch.setattr(
+        notifications,
+        "send_whatsapp",
+        lambda recipient, content: delivered.append((recipient, content))
+        or "fallback-wamid",
+    )
+    outer_now = datetime.now(timezone.utc) - timedelta(minutes=5)
+    with SessionLocal() as session:
+        event = publish_event(
+            session,
+            event_type="case.created",
+            entity_type="case",
+            entity_id="r3-001-push-fallback",
+            payload={"recipient": "+56944444444", "content": "Fallback case"},
+            dedupe_key="r3-001:push-fallback",
+        )
+        rule = AutomationRule(
+            name="R3-001 Fallback WhatsApp",
+            event_type="case.created",
+            conditions={},
+            channel="whatsapp",
+            created_by="admin",
+        )
+        session.add(rule)
+        session.flush()
+        operation = notifications.create_operation(
+            session,
+            recipient="+56944444444",
+            channel="push",
+            content="Fallback case",
+            source_entity="case",
+            source_id="r3-001-push-fallback",
+            idempotency_key="r3-001:push",
+            event_id=event.id,
+            next_attempt_at=outer_now - timedelta(seconds=1),
+        )
+        session.add(
+            AutomationExecution(
+                rule_id=rule.id,
+                event_id=event.id,
+                execution_key="r3-001:execution",
+                outcome="enqueued",
+                reason="matched",
+                operation_id=operation.id,
+            )
+        )
+        operation_id = operation.id
+        session.commit()
+
+    with SessionLocal() as session:
+        assert notifications.process_operation(
+            session, operation_id, now=outer_now, yield_transaction=True
+        ) is False
+        fallback = session.scalar(
+            select(NotificationOperation).where(
+                NotificationOperation.idempotency_key
+                == "r3-001:push:fallback:whatsapp"
+            )
+        )
+        assert fallback is not None
+        assert (fallback.status, fallback.attempts) == ("sent", 1)
+    assert delivered == [("+56944444444", "Fallback case")]

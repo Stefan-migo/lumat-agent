@@ -1353,25 +1353,28 @@ def _execute_operation_delivery(
     deliver,
 ) -> str | None:
     """Run one delivery on the caller's open transaction (default path)."""
-    if is_emergency_operation(operation):
-        if operation.channel == "whatsapp":
-            return _send_emergency_whatsapp(session, operation)
-        return _send_emergency_email(session, operation)
-    if template_event is not None and operation.channel == "whatsapp":
-        renderer = _TEMPLATE_RENDERERS.get(template_event)
-        if renderer is None:
-            from app.services.templates import TemplatePolicyError
-            raise TemplatePolicyError(f"no renderer registered for template event {template_event}")
-        return renderer(session, operation)
-    if operation.channel == "email" and template_event == "appointment.reminder.24h":
-        return _send_appointment_reminder_email(session, operation)
-    if operation.channel == "push":
-        return (deliver or send_push)(operation.recipient, operation.content)
-    if deliver is not None:
-        return deliver(operation.recipient, operation.content)
-    if operation.channel == "whatsapp":
-        return send_whatsapp(operation.recipient, operation.content)
-    return _send_operation_email(session, operation)
+    execute = _prepare_operation_delivery(
+        session, operation, template_event, deliver, defer_session=False
+    )
+    return execute()
+
+
+def _deferred_custom_renderer(
+    renderer: Callable[[Session, NotificationOperation], str | None],
+    operation_id: int,
+) -> Callable[[], str | None]:
+    """Run a custom template renderer after the claim commit on a fresh session."""
+    def send() -> str | None:
+        with session_scope() as render_session:
+            render_operation = render_session.get(NotificationOperation, operation_id)
+            if render_operation is None:
+                raise RuntimeError("notification operation no longer exists")
+            # Release the read transaction before the renderer runs provider I/O;
+            # expire_on_commit=False keeps the loaded operation fields available.
+            render_session.commit()
+            return renderer(render_session, render_operation)
+
+    return send
 
 
 def _prepare_operation_delivery(
@@ -1379,12 +1382,18 @@ def _prepare_operation_delivery(
     operation: NotificationOperation,
     template_event: str | None,
     deliver,
+    *,
+    defer_session: bool = True,
 ) -> Callable[[], str | None]:
-    """Do all DB reads/validation and return a provider-only callable.
+    """Decide one delivery and return its provider-only callable.
 
-    The returned callable must not touch the database: the yield-transaction
-    path commits this transaction before invoking it, so no lock or DB
-    transaction spans external provider I/O (R4-001).
+    The default (`defer_session=True`) is the yield-transaction path: the
+    returned callable must not reuse the committed caller session, so no lock
+    or DB transaction spans external provider I/O (R4-001). Built-in paths
+    carry resolved values only; a custom template renderer gets its own fresh
+    short-lived session instead of the stale committed one (R2-002). The
+    non-yield path calls this with `defer_session=False` to keep executing on
+    the caller's open transaction.
     """
     if is_emergency_operation(operation):
         if operation.channel == "whatsapp":
@@ -1401,8 +1410,10 @@ def _prepare_operation_delivery(
             and renderer is _BUILTIN_TEMPLATE_RENDERERS.get(template_event)
         ):
             return preparer(session, operation)
-        # Test/custom renderer override: keep the pluggable seam intact.
-        return lambda: renderer(session, operation)
+        if not defer_session:
+            # Non-yield path keeps the pluggable seam on the caller's session.
+            return lambda: renderer(session, operation)
+        return _deferred_custom_renderer(renderer, operation.id)
     if operation.channel == "email" and template_event == "appointment.reminder.24h":
         return _prepare_appointment_reminder_email(session, operation)
     if operation.channel == "push":
@@ -1418,6 +1429,8 @@ def _prepare_operation_delivery(
         recipient = operation.recipient
         content = operation.content
         return lambda: send_whatsapp(recipient, content)
+    if not defer_session:
+        return lambda: _send_operation_email(session, operation)
     return _prepare_operation_email(session, operation)
 
 
@@ -1678,7 +1691,10 @@ def process_operation(
             return
         try:
             process_operation(
-                session, fallback_id, now=now, yield_transaction=True
+                session,
+                fallback_id,
+                now=datetime.now(timezone.utc),
+                yield_transaction=True,
             )
         except Exception:
             logger.exception(
@@ -1861,44 +1877,6 @@ def _deliver_emergency_operation(operation_id: int, started: datetime) -> bool:
             operation_id,
         )
         return False
-
-
-def _run_emergency_dispatch(operation_ids: list[int], limit: int) -> bool:
-    """Deliver the explicit emergency operations plus one bounded scan batch.
-
-    Only the queue scan needs the sweep advisory lock, and that lock is
-    released before any provider call. Deliveries run with bounded concurrency
-    so one slow recipient/provider never blocks every subsequent emergency.
-    Returns True when a full scan batch was found and at least one operation
-    was claimed, inviting the dispatcher loop to drain the next bounded batch.
-    """
-    started = datetime.now(timezone.utc)
-    ids: list[int] = []
-    for operation_id in operation_ids:
-        if operation_id not in ids:
-            ids.append(operation_id)
-    discovered = _discover_due_emergency_ids(started, limit) or []
-    for operation_id in discovered:
-        if operation_id not in ids:
-            ids.append(operation_id)
-    if not ids:
-        return False
-    max_workers = max(1, min(EMERGENCY_DISPATCH_MAX_CONCURRENCY, len(ids)))
-    claimed_any = False
-    with ThreadPoolExecutor(
-        max_workers=max_workers, thread_name_prefix="emergency-delivery"
-    ) as executor:
-        futures = [
-            executor.submit(_deliver_emergency_operation, operation_id, started)
-            for operation_id in ids
-        ]
-        for future in futures:
-            try:
-                if future.result():
-                    claimed_any = True
-            except Exception:
-                logger.exception("emergency notification delivery worker failed")
-    return limit > 0 and len(discovered) >= limit and claimed_any
 
 
 def _queue_emergency_ids_locked(ids: Iterable[int]) -> bool:

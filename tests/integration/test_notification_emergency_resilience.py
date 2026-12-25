@@ -1169,22 +1169,29 @@ def test_dispatch_delivers_explicit_ids_while_the_sweep_holds_the_lock(
         return None
 
     monkeypatch.setattr(notify, "send_email", blocking_send)
+    monkeypatch.setattr(
+        notifications, "dispatch_emergency_operations", _REAL_DISPATCH
+    )
+    spawned = _spy_dispatch_threads(monkeypatch)
     sweep_thread = threading.Thread(
         target=lambda: notifications.sweep_due_operations(limit=1)
     )
     sweep_thread.start()
     assert first_entered.wait(10)
 
-    # The sweep owns the lock and is blocked inside a provider call; the fresh
-    # operation committed meanwhile must still be delivered promptly.
-    notifications._run_emergency_dispatch([operation_ids[1]], 10)
+    # The sweep is blocked inside a provider call; the fresh operation
+    # committed meanwhile must still be delivered promptly.
+    notifications.dispatch_emergency_operations([operation_ids[1]], limit=10)
+    deadline = _time.time() + 10
+    while _time.time() < deadline and len(calls) < 2:
+        _time.sleep(0.05)
     assert calls == ["one@example.com", "two@example.com"]
 
     release.set()
     sweep_thread.join(10)
-    deadline = _time.time() + 10
-    while _time.time() < deadline and len(calls) < 2:
-        _time.sleep(0.05)
+    for handle in list(spawned):
+        handle.join(10)
+        assert not handle.is_alive()
     assert sorted(calls) == ["one@example.com", "two@example.com"]
     with SessionLocal() as session:
         statuses = {
@@ -1317,7 +1324,14 @@ def test_emergency_dispatch_bounds_provider_concurrency(monkeypatch, dispatched)
         return None
 
     monkeypatch.setattr(notify, "send_email", fake_send)
-    notifications._run_emergency_dispatch(operation_ids, 10)
+    monkeypatch.setattr(
+        notifications, "dispatch_emergency_operations", _REAL_DISPATCH
+    )
+    spawned = _spy_dispatch_threads(monkeypatch)
+    notifications.dispatch_emergency_operations(operation_ids, limit=10)
+    for handle in list(spawned):
+        handle.join(timeout=15)
+        assert not handle.is_alive()
     assert peak <= notifications.EMERGENCY_DISPATCH_MAX_CONCURRENCY
     assert peak >= 2
     with SessionLocal() as session:
@@ -1439,7 +1453,24 @@ def test_emergency_partial_failure_respects_backoff_and_never_duplicates(
         return None
 
     monkeypatch.setattr(notify, "send_email", fake_send)
-    notifications._run_emergency_dispatch(list(by_recipient.values()), 10)
+    monkeypatch.setattr(
+        notifications, "dispatch_emergency_operations", _REAL_DISPATCH
+    )
+    spawned = _spy_dispatch_threads(monkeypatch)
+
+    def run_dispatch(operation_ids):
+        import time as _time
+
+        before = len(spawned)
+        notifications.dispatch_emergency_operations(operation_ids, limit=10)
+        deadline = _time.time() + 10
+        while len(spawned) == before and _time.time() < deadline:
+            _time.sleep(0.01)
+        assert len(spawned) > before
+        spawned[-1].join(15)
+        assert not spawned[-1].is_alive()
+
+    run_dispatch(list(by_recipient.values()))
     assert sorted(calls) == [
         "fail@example.com",
         "ok1@example.com",
@@ -1460,7 +1491,7 @@ def test_emergency_partial_failure_respects_backoff_and_never_duplicates(
 
     # Before the backoff expires neither dispatch nor sweep retries it.
     before_due = list(calls)
-    notifications._run_emergency_dispatch([failed_id], 10)
+    run_dispatch([failed_id])
     assert calls == before_due
     assert notifications.sweep_due_operations(
         limit=10, now=failed_due - timedelta(seconds=1)
