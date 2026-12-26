@@ -12,6 +12,8 @@ opt-in per path: `create_app()` installs the handlers with an empty allow-list.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
@@ -19,6 +21,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from app.errors import (
+    ERROR_SPECS,
     DomainError,
     ErrorCategory,
     ErrorCode,
@@ -95,7 +98,8 @@ def test_structured_detail_dict_is_preserved_and_coded():
     assert body["detail"] == original_detail
     assert body["error"]["code"] == "CUSTOMER_ARCHIVED"
     assert body["error"]["category"] == "state"
-    assert body["error"]["message"] == "cliente archivado"
+    # the channel carries the catalog default, never the route text (which stays in detail)
+    assert body["error"]["message"] == "customer is archived"
 
 
 # 4. Conservación del status HTTP
@@ -371,56 +375,81 @@ def test_error_from_exception_returns_none_for_unrecognised_types():
 
 
 # Regresiones exigidas por la verificación independiente de U0
-def test_sanitizer_blocks_internal_exception_text():
-    for raw in (
-        "KeyError: 'customer_id'",
-        "psycopg2.OperationalError: connection refused at 10.0.0.5:6006",
-        "IntegrityError: duplicate key value violates unique constraint",
-        "SELECT*FROM users",
-        "Authorization: Basic dXNlcjpwYXNz",
-        "/app/services/customers.py line 42",
-    ):
-        assert error_payload(ErrorCode.INTERNAL_ERROR, raw)["message"] == "internal error", raw
+_DYNAMIC_TEXT = (
+    # credentials in any phrasing: a word blacklist cannot cover these, which is why
+    # the channel carries no dynamic text at all
+    "password is hunter2",
+    "password is 'hunter2'",
+    "password hunter2",
+    "new password hunter2",
+    "set password to hunter2",
+    "your password was set to hunter2",
+    "Password hint: use hunter2",
+    "credentials: user=admin password is hunter2",
+    "credentials: user=admin hunter2",
+    "password was 'hunter2'",
+    "password=hunter2",
+    "password: hunter2",
+    "password 'hunter2'",
+    "password = hunter2",
+    "password:\thunter2",
+    "password:correct horse battery staple",
+    "passcode is hunter2",
+    "PIN is 1234",
+    "Authorization: hunter2",
+    "Authorization: Basic dXNlcjpwYXNz",
+    "token expired for sk-live-1234",
+    "api key is sk-live-1234",
+    "api_key=sk-live-1234",
+    # internals
+    "KeyError: 'customer_id'",
+    "psycopg2.OperationalError: connection refused at 10.0.0.5:6006",
+    "IntegrityError: duplicate key value violates unique constraint",
+    "SELECT*FROM users",
+    "SELECT * FROM users WHERE password='x'",
+    "/app/services/customers.py line 42",
+)
 
 
-def test_sanitizer_is_fail_closed_on_credential_words():
-    """Any credential word sends error.message to the code default.
-
-    A paraphrase such as "password is hunter2" has no punctuation to key on, so the
-    sanitizer errs on the safe side: the descriptive text stays in `detail`.
-    """
-    for raw in (
-        "password must be at least 8 characters",
-        "password change failed",
-        "password must not be empty",
-        "password=hunter2",
-        "password: hunter2",
-        "password 'hunter2'",
-        "password is hunter2",
-        "set password to hunter2",
-        "Password hint: use hunter2",
-        "new password hunter2",
-        "token expired for sk-live-1234",
-        "api key is sk-live-1234",
-        "api_key=sk-live-1234",
-    ):
-        assert error_payload(ErrorCode.INTERNAL_ERROR, raw)["message"] == "internal error", raw
+def test_error_message_is_always_the_catalog_default():
+    for code in ErrorCode:
+        assert error_payload(code)["message"] == ERROR_SPECS[code].default_message
 
 
-def test_sanitizer_keeps_non_credential_route_details():
+def test_no_dynamic_text_reaches_the_error_channel_over_http():
+    for raw in _DYNAMIC_TEXT:
+
+        def probe(detail=raw):
+            raise HTTPException(status_code=500, detail=detail)
+
+        response = _probe_client(probe).get("/probe")
+
+        body = response.json()
+        assert body["detail"] == raw  # D-5: detail is never rewritten
+        assert body["error"]["message"] == "internal error"
+        assert raw not in json.dumps(body["error"])
+
+
+def test_legitimate_route_detail_survives_while_message_stays_catalog_default():
     for raw in (
         "username must not be blank",
         "panel role required",
         "conversation not found",
         "timezone must be a valid IANA timezone",
         "toggle key is not allowed from the panel",
+        "invalid credentials",
+        "account locked",
         "technician is inactive",
         "recipient already exists",
         "profile fields cannot be empty",
-        "invalid credentials",
-        "account locked",
     ):
-        assert error_payload(ErrorCode.INVALID_PAYLOAD, raw)["message"] == raw, raw
+
+        def probe(detail=raw):
+            raise HTTPException(status_code=409, detail=detail)
+
+        body = _probe_client(probe).get("/probe").json()
+        assert body["detail"] == raw
+        assert body["error"]["message"] == "conflict"
 
 
 def test_domain_error_never_envelopes_protocol_paths():

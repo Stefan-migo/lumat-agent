@@ -32,15 +32,16 @@ Scope decisions taken here (design §G.2, §J U0):
   units add their paths as they migrate, and U12 reconciles the pinned bodies.
   `DomainError` is a new type no existing route raises, so it always carries the
   channel.
-* `error.message` is sanitized; `detail` is not rewritten. Anything that looks
-  like internals (multi-line text, a stack, SQL, a credential word) falls back to
-  the code's safe default message.
+* `error.message` is **always** the code's vetted default message: no route text,
+  no exception text and no free-form paraphrase ever enters the channel. A word
+  blacklist is not a boundary ("passcode is hunter2" or "PIN is 1234" carry no
+  punctuation to key on), so the channel carries no dynamic text at all. The
+  descriptive message stays in `detail`, which is not rewritten (D-5).
 """
 
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass
 from enum import Enum
 
@@ -277,58 +278,26 @@ _CODE_BY_STATUS: dict[int, ErrorCode] = {
 _PROTOCOL_PREFIXES = ("/oauth/", "/.well-known/oauth-")
 _PROTOCOL_PATHS = ("/mcp",)
 
-_MAX_MESSAGE_CHARS = 240
-_LEAK_PATTERN = re.compile(
-    # stack / driver / SQL text, including SQL without whitespace (SELECT*FROM)
-    r"traceback|\bselect\b.*\bfrom\b|\binsert\s+into\b|\bupdate\s+\w+\s+set\b"
-    r"|\bdelete\s+from\b|\bdrop\s+table\b|\btruncate\b|\bline\s+\d+\b"
-    r"|connection (?:refused|reset|to server)"
-    # internal exception class names (KeyError, OperationalError, IntegrityError)
-    r"|\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b"
-    # credentials and connection strings
-    # fail-closed on credential words: a paraphrase such as "password is hunter2" has
-    # no punctuation to key on, so any credential word sends the sanitized message to
-    # the code default (detail keeps the original text untouched)
-    r"|password|passwd|\bpwd\b|secret|token|api[\s_-]?key"
-    r"|\b(?:basic|bearer|digest|negotiate)\s+\S"
-    r"|api[_-]?key|postgresql://|psycopg|sqlalchemy|sqlite"
-    # filesystem paths and addresses
-    r"|/(?:app|srv|opt|home|usr|var|etc|root)/|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b",
-    re.IGNORECASE,
-)
-
-
 def _is_protocol_path(path: str) -> bool:
     if path in _PROTOCOL_PATHS or path.startswith("/mcp/"):
         return True
     return path.startswith(_PROTOCOL_PREFIXES)
 
 
-def sanitize_message(raw: object, spec: ErrorSpec) -> str:
-    """Return `raw` when it is a short single-line safe message, else the code's default.
+def error_payload(code: ErrorCode) -> dict:
+    """Build the `error` object for one code.
 
-    The new channel never carries internals: a multi-line text, a stack, SQL or
-    a credential word falls back to the code's safe default message. `detail` is
-    not affected by this function.
+    `message` is **always** the code's vetted default message: no route text, no
+    exception text and no free-form paraphrase ever enters this channel. A word
+    blacklist is not a boundary (natural-language disclosures like
+    "passcode is hunter2" or "PIN is 1234" have no punctuation to key on), so the
+    channel simply carries no dynamic text. The descriptive message stays in
+    `detail`, which is untouched (D-5).
     """
-    if not isinstance(raw, str):
-        return spec.default_message
-    text = raw.strip()
-    if not text or len(text) > _MAX_MESSAGE_CHARS:
-        return spec.default_message
-    if any(ord(char) < 32 for char in text):
-        return spec.default_message
-    if _LEAK_PATTERN.search(text):
-        return spec.default_message
-    return text
-
-
-def error_payload(code: ErrorCode, message: object = None) -> dict:
-    """Build the `error` object for one code (sanitized message included)."""
     spec = ERROR_SPECS[code]
     return {
         "code": code.value,
-        "message": sanitize_message(message, spec),
+        "message": spec.default_message,
         "category": spec.category.value,
         "retryable": spec.retryable,
         "retry_class": spec.retry_class.value,
@@ -349,7 +318,9 @@ class DomainError(Exception):
         if not isinstance(self.code, ErrorCode):
             raise TypeError("DomainError subclasses must declare an ErrorCode as `code`")
         spec = ERROR_SPECS[self.code]
-        self.message = sanitize_message(message, spec)
+        # `detail` carries the descriptive text (authored in code, like every legacy
+        # `HTTPException.detail`); the `error` channel carries only the vetted default.
+        self.message = message or spec.default_message
         super().__init__(self.message)
 
     @property
@@ -376,21 +347,13 @@ def _detail_code(detail: object) -> ErrorCode | None:
     return None
 
 
-def _detail_message(detail: object) -> object:
-    if isinstance(detail, str):
-        return detail
-    if isinstance(detail, dict):
-        return detail.get("message")
-    return None
-
-
 def error_from_exception(exc: BaseException) -> dict | None:
     """Translate a recognised exception into the `error` object, else `None`."""
     if isinstance(exc, DomainError):
-        return error_payload(exc.code, exc.message)
+        return error_payload(exc.code)
     if isinstance(exc, StarletteHTTPException):
         code = _detail_code(exc.detail) or _code_for_status(exc.status_code)
-        return error_payload(code, _detail_message(exc.detail))
+        return error_payload(code)
     if isinstance(exc, RequestValidationError):
         return error_payload(ErrorCode.VALIDATION_ERROR)
     return None
