@@ -413,7 +413,7 @@ dependencias propias y dos huecos de provisión del worktree:
 | shape | `bash scripts/test.sh shape` y `shape c98985cac` | rc 0 / rc 0 (sin shape surface) |
 | T2 dirigido | `pytest` sobre 4 archivos antes fallidos + MCP (unit/integration) + `test_panel_contracts_f2` + `test_api_*` (auth, cases, clients, users, conversations, scheduling, technician) | rc 0 — 576 passed |
 | T3 full (1er intento) | `pytest tests/ -q` | rc 1 — abortado por `pytest-timeout` (120 s, thread) en `tests/functional/test_seed_dev.py:42` (subproceso `seed_dev.py --yes`); 720 tests (10 %) en 9m51s |
-| T3 full (reintento) | `pytest tests/ -q` (única suite en ejecución) | **rc 0 — 7 056 passed, 0 failed, 0 skipped**, 21m26s |
+| T3 full (reintento) | `pytest tests/ -q` (única suite en ejecución) | **rc 0, 0 FAILED/ERROR**, 21m26s; colección 7 093 tests (`gate`); el log `-qq` no imprime resumen y sus 7 056 marcas de progreso subestiman por líneas de warning intercaladas |
 
 - El timeout de `test_seed_dev` **no se reproduce en aislamiento**: el test solo pasa (rc 0) y el par
   `test_scheduling_notifications.py + test_seed_dev.py` pasa en 18 s; el reintento de la suite
@@ -427,6 +427,8 @@ dependencias propias y dos huecos de provisión del worktree:
   comparación byte a byte de respuestas HTTP de la verificación de U0.
 
 **Regresiones detectadas por U0**: ninguna.
+
+**Verificación independiente del cierre (gentle-ai-verify)**: **PASS** — `6a011f591..HEAD` solo toca la ficha; `app/errors.py` y `app/main.py` byte-idénticos a `6a011f591` (blobs 88a8f05f… y c82c00e2…); árbol limpio; grafo con `app/errors.py` (32 nodos), `ErrorCode`, `DomainError`, `error_payload`, `error_from_exception`, `install_error_handlers` y `graphify path create_app → install_error_handlers` (1 salto); contenedor aislado en 6266 con las otras bases intactas; U0 focal 42, `gate`, `shape`, `quick` (3 391 unit) en rc 0; los 4 archivos con dependencia de DB confirmados por su código. Dos notas: (a) la cifra de T3 del registro era un conteo de puntos del log y no el total real (corregida arriba); (b) el probe *before* contra la base no lo pudo ejecutar el hijo (su guard bloqueó un `rm -rf` en el scratch): ejecutado por el padre — `GET /panel/api/me` = **401 `{detail: unauthorized}`** en `c98985cac` y en el candidato, idéntico.
 
 **Acción manual del owner** (si se quiere el wrapper `scripts/test.sh db|full` sin exportar variables):
 colocar el archivo de entorno local del worktree (`infra/.env`) con los valores de test — la política
