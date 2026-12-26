@@ -346,6 +346,13 @@ Detalle completo de objetivo, aceptación, riesgos y pruebas por unidad: `odd/an
   test_no_dynamic_text_reaches_the_error_channel_over_http (29 cadenas) y
   test_error_message_is_always_the_catalog_default. gate rc 0, shape rc 0, comparación DIFFS: none,
   unit 37 fallos idénticos al baseline.
+- **Tercera verificación independiente (rediseño fail-closed)**: **PASS** en los 6 puntos
+  (garantías estructurales, 14 paráfrasis propias × 7 status + DomainError, catálogo de 57 mensajes
+  estáticos y seguros, tests/tiers, comparación byte a byte, alcance). Agregados los 3 tests de
+  regresión que propuso: paráfrasis propias (contraseña/PIN/email+DNI), catálogo estático seguro y
+  rechazo de mensaje dinámico. `tests/unit/test_error_contract_u0.py` → **42 passed**; `gate` rc 0;
+  `shape` rc 0; comparación `DIFFS: none`. Único límite: tiers con DB (T2/T3) no ejecutables en este
+  entorno (sin archivo de entorno de infraestructura).
 
 ---
 
