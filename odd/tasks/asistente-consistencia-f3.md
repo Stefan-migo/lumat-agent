@@ -324,8 +324,19 @@ Detalle completo de objetivo, aceptación, riesgos y pruebas por unidad: `odd/an
   idénticos; DIFFS: none** (ninguna respuesta existente cambió).
 - **Tiers**: `bash scripts/test.sh gate` → rc 0. `bash scripts/test.sh shape` → rc 0 (sin shape
   surface). `bash scripts/test.sh unit` → 37 FAILED/ERROR **idénticos al baseline** de `origin/main`
-  (`diff` vacío): todos por base de datos de test ausente (`connection refused` puerto 6266), no
-  introducidos por U0. **T2 `db` y T3 `full` no ejecutables en este worktree** (ver L4).
+  (`diff` vacío): todos por base de datos de test ausente (`connection refused`), no introducidos por
+  U0. **T2 `db` y T3 `full` no ejecutables en este worktree** (ver L4).
+- **Verificación independiente (`gentle-ai-verify`)**: 5 hallazgos — (1) alto: el sanitizador dejaba
+  pasar texto de excepciones internas (`KeyError:`, `psycopg2.OperationalError:`, `IntegrityError:`),
+  SQL sin espacios (`SELECT*FROM`), credenciales `Authorization: Basic …`, rutas `/app/… line N` e
+  IP:puerto; (2) `DomainError` no excluía rutas de protocolo; (3) catálogo incompleto (faltaban 20
+  códigos que las rutas ya emiten: `invalid_recipient/_category/_name/_channel/_value` y los 15 de
+  `conversations.RETRY_REASON_DETAILS`); (4) `http_status` de 9 códigos no coincidía con el status que
+  envía la ruta; (5) test vacío `assert mcp_routes or True` y docstring con 104 en vez de 103.
+  **Corregidos en `9afd2719d`**: patrón de fuga ampliado, exclusión de protocolo en `DomainError`,
+  catálogo a **57 códigos** con `http_status` alineado a las rutas, 3 tests de regresión nuevos y
+  reemplazo del test vacío. `tests/unit/test_error_contract_u0.py` → **32 passed**; comparación
+  antes/después → **DIFFS: none**; `gate` rc 0; `shape` rc 0; `unit` 37 fallos idénticos al baseline.
 
 ---
 
