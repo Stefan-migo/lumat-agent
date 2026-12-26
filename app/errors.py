@@ -118,6 +118,30 @@ class ErrorCode(str, Enum):
     EMPTY_PROFILE_FIELD = "EMPTY_PROFILE_FIELD"
     DUPLICATE_RECIPIENT = "DUPLICATE_RECIPIENT"
 
+    # Recipient validation codes (services/notification_recipients.py, HTTP 422)
+    INVALID_RECIPIENT = "INVALID_RECIPIENT"
+    INVALID_CATEGORY = "INVALID_CATEGORY"
+    INVALID_NAME = "INVALID_NAME"
+    INVALID_CHANNEL = "INVALID_CHANNEL"
+    INVALID_VALUE = "INVALID_VALUE"
+
+    # Retry rejection reasons (services/conversations.py RETRY_REASON_DETAILS)
+    MESSAGE_OUTCOME_UNKNOWN = "MESSAGE_OUTCOME_UNKNOWN"
+    MESSAGE_IN_PROGRESS = "MESSAGE_IN_PROGRESS"
+    MESSAGE_NOT_FAILED = "MESSAGE_NOT_FAILED"
+    TEMPLATE_REQUIRES_TEMPLATE_FLOW = "TEMPLATE_REQUIRES_TEMPLATE_FLOW"
+    CUSTOMER_MERGED = "CUSTOMER_MERGED"
+    CONVERSATION_CLOSED = "CONVERSATION_CLOSED"
+    CONVERSATION_NOT_HUMAN = "CONVERSATION_NOT_HUMAN"
+    REPLY_WINDOW_EXPIRED = "REPLY_WINDOW_EXPIRED"
+    ORIGINAL_RECIPIENT_UNKNOWN = "ORIGINAL_RECIPIENT_UNKNOWN"
+    RECIPIENT_CHANGED = "RECIPIENT_CHANGED"
+    MEDIA_NOT_SUPPORTED = "MEDIA_NOT_SUPPORTED"
+    MEDIA_UNAVAILABLE = "MEDIA_UNAVAILABLE"
+    EXPECTED_STATUS_MISMATCH = "EXPECTED_STATUS_MISMATCH"
+    RETRY_OUTCOME_UNAVAILABLE = "RETRY_OUTCOME_UNAVAILABLE"
+    DELIVERY_FAILED = "DELIVERY_FAILED"
+
 
 @dataclass(frozen=True)
 class ErrorSpec:
@@ -170,38 +194,60 @@ ERROR_SPECS: dict[ErrorCode, ErrorSpec] = {
     ErrorCode.NEW_CYCLE_CONFIRMATION_REQUIRED: _spec(
         _C.CONFLICT, _R.AFTER_INPUT, "new cycle confirmation required", 409
     ),
-    ErrorCode.INVALID_TIMEZONE: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid timezone", 422),
+    ErrorCode.INVALID_TIMEZONE: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid timezone", 400),
     ErrorCode.CUSTOMER_ARCHIVED: _spec(_C.STATE, _R.AFTER_INPUT, "customer is archived", 409),
     ErrorCode.TECHNICIAN_UNAVAILABLE: _spec(_C.CONFLICT, _R.AFTER_INPUT, "technician unavailable", 409),
     ErrorCode.NOTIFICATION_NOT_RETRYABLE: _spec(
         _C.STATE, _R.AFTER_INPUT, "notification is not retryable", 409
     ),
-    ErrorCode.INVALID_LOCAL_TIME: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid local time", 422),
+    ErrorCode.INVALID_LOCAL_TIME: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid local time", 400),
     ErrorCode.APPOINTMENT_CONFLICT: _spec(_C.CONFLICT, _R.AFTER_INPUT, "appointment conflict", 409),
     ErrorCode.VISIT_STATE_UNAVAILABLE: _spec(
         _C.STATE, _R.AFTER_INPUT, "visit state unavailable", 409
     ),
-    ErrorCode.UNLINKED_APPOINTMENT: _spec(_C.STATE, _R.AFTER_INPUT, "unlinked appointment", 409),
+    ErrorCode.UNLINKED_APPOINTMENT: _spec(_C.STATE, _R.AFTER_INPUT, "unlinked appointment", 400),
     ErrorCode.TEMPLATE_POLICY_REJECTED: _spec(
-        _C.VALIDATION, _R.AFTER_INPUT, "template policy rejected", 422
+        _C.CONFLICT, _R.AFTER_INPUT, "template policy rejected", 409
     ),
     ErrorCode.RESEND_COOLDOWN: _spec(_C.LIMIT, _R.SAFE, "resend cooldown", 429),
     ErrorCode.PUSH_SUBSCRIPTION_OWNED_BY_ANOTHER_USER: _spec(
-        _C.PERMISSION, _R.AFTER_INPUT, "push subscription belongs to another user", 403
+        _C.CONFLICT, _R.AFTER_INPUT, "push subscription belongs to another user", 409
     ),
     ErrorCode.PHONE_EXISTS: _spec(_C.CONFLICT, _R.AFTER_INPUT, "phone already exists", 409),
     ErrorCode.NOTIFICATION_FAILED: _spec(_C.INTERNAL, _R.SAFE, "notification failed", 502),
     ErrorCode.MISSING_TEMPLATE_VARIABLE: _spec(
         _C.VALIDATION, _R.AFTER_INPUT, "missing template variable", 422
     ),
-    ErrorCode.INVALID_SCHEDULE: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid schedule", 422),
+    ErrorCode.INVALID_SCHEDULE: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid schedule", 400),
     ErrorCode.INVALID_RECIPIENTS: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid recipients", 422),
-    ErrorCode.INVALID_RANGE: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid range", 422),
+    ErrorCode.INVALID_RANGE: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid range", 400),
     ErrorCode.INVALID_PHONE: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid phone", 422),
     ErrorCode.INVALID_PAYLOAD: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid payload", 422),
     ErrorCode.INVALID_CASE: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid case", 400),
-    ErrorCode.EMPTY_PROFILE_FIELD: _spec(_C.VALIDATION, _R.AFTER_INPUT, "empty profile field", 422),
-    ErrorCode.DUPLICATE_RECIPIENT: _spec(_C.CONFLICT, _R.AFTER_INPUT, "duplicate recipient", 409),
+    ErrorCode.EMPTY_PROFILE_FIELD: _spec(_C.VALIDATION, _R.AFTER_INPUT, "empty profile field", 400),
+    ErrorCode.DUPLICATE_RECIPIENT: _spec(_C.CONFLICT, _R.AFTER_INPUT, "duplicate recipient", 422),
+    # Recipient validation (all mapped to HTTP 422 by the panel route)
+    ErrorCode.INVALID_RECIPIENT: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid recipient", 422),
+    ErrorCode.INVALID_CATEGORY: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid category", 422),
+    ErrorCode.INVALID_NAME: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid name", 422),
+    ErrorCode.INVALID_CHANNEL: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid channel", 422),
+    ErrorCode.INVALID_VALUE: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid value", 422),
+    # Retry rejection reasons (status mirrors conversations.RETRY_REASON_HTTP_STATUS)
+    ErrorCode.MESSAGE_OUTCOME_UNKNOWN: _spec(_C.STATE, _R.UNKNOWN_OUTCOME, "message outcome unknown", 409),
+    ErrorCode.MESSAGE_IN_PROGRESS: _spec(_C.CONFLICT, _R.SAFE, "message in progress", 409),
+    ErrorCode.MESSAGE_NOT_FAILED: _spec(_C.STATE, _R.AFTER_INPUT, "message not failed", 409),
+    ErrorCode.TEMPLATE_REQUIRES_TEMPLATE_FLOW: _spec(_C.STATE, _R.AFTER_INPUT, "template requires template flow", 422),
+    ErrorCode.CUSTOMER_MERGED: _spec(_C.STATE, _R.AFTER_INPUT, "customer merged", 409),
+    ErrorCode.CONVERSATION_CLOSED: _spec(_C.STATE, _R.AFTER_INPUT, "conversation closed", 422),
+    ErrorCode.CONVERSATION_NOT_HUMAN: _spec(_C.STATE, _R.AFTER_INPUT, "conversation not human", 422),
+    ErrorCode.REPLY_WINDOW_EXPIRED: _spec(_C.LIMIT, _R.AFTER_INPUT, "reply window expired", 422),
+    ErrorCode.ORIGINAL_RECIPIENT_UNKNOWN: _spec(_C.STATE, _R.AFTER_INPUT, "original recipient unknown", 422),
+    ErrorCode.RECIPIENT_CHANGED: _spec(_C.CONFLICT, _R.AFTER_INPUT, "recipient changed", 409),
+    ErrorCode.MEDIA_NOT_SUPPORTED: _spec(_C.VALIDATION, _R.AFTER_INPUT, "media not supported", 422),
+    ErrorCode.MEDIA_UNAVAILABLE: _spec(_C.STATE, _R.AFTER_INPUT, "media unavailable", 422),
+    ErrorCode.EXPECTED_STATUS_MISMATCH: _spec(_C.CONFLICT, _R.AFTER_INPUT, "expected status mismatch", 409),
+    ErrorCode.RETRY_OUTCOME_UNAVAILABLE: _spec(_C.STATE, _R.UNKNOWN_OUTCOME, "retry outcome unavailable", 409),
+    ErrorCode.DELIVERY_FAILED: _spec(_C.INTERNAL, _R.SAFE, "delivery failed", 502),
 }
 
 # The lower-snake strings the routes already use in `detail["code"]` (and the
@@ -233,8 +279,17 @@ _PROTOCOL_PATHS = ("/mcp",)
 
 _MAX_MESSAGE_CHARS = 240
 _LEAK_PATTERN = re.compile(
-    r"traceback|select\s|\binsert\s+into\b|\bupdate\s+\w+\s+set\b|\bdelete\s+from\b"
-    r"|password|secret|token|bearer\s|api[_-]?key|postgresql://|sqlalchemy",
+    # stack / driver / SQL text, including SQL without whitespace (SELECT*FROM)
+    r"traceback|\bselect\b.*\bfrom\b|\binsert\s+into\b|\bupdate\s+\w+\s+set\b"
+    r"|\bdelete\s+from\b|\bdrop\s+table\b|\btruncate\b|\bline\s+\d+\b"
+    r"|connection (?:refused|reset|to server)"
+    # internal exception class names (KeyError, OperationalError, IntegrityError)
+    r"|\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b"
+    # credentials and connection strings
+    r"|password|secret|token|\b(?:basic|bearer|digest|negotiate)\s+\S"
+    r"|api[_-]?key|postgresql://|psycopg|sqlalchemy|sqlite"
+    # filesystem paths and addresses
+    r"|/(?:app|srv|opt|home|usr|var|etc|root)/|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b",
     re.IGNORECASE,
 )
 
@@ -360,10 +415,10 @@ def _merge_error_channel(response, payload: dict):
 
 
 async def _domain_error_handler(request: Request, exc: DomainError):
-    return JSONResponse(
-        {"detail": exc.message, "error": error_from_exception(exc)},
-        status_code=exc.status_code,
-    )
+    body = {"detail": exc.message}
+    if not _is_protocol_path(request.url.path):
+        body["error"] = error_from_exception(exc)
+    return JSONResponse(body, status_code=exc.status_code)
 
 
 async def _http_exception_handler(request: Request, exc: StarletteHTTPException):

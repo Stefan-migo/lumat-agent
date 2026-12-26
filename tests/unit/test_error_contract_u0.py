@@ -4,7 +4,7 @@ The `error` channel is additive: every existing response keeps its status, its
 `detail` (type, content, structure) and its headers byte-for-byte, and protocol
 surfaces (MCP / OAuth) are left exactly as they are (D-5).
 
-Because 104 existing assertions pin the exact error body
+Because 103 existing assertions pin the exact error body
 (`response.json() == {"detail": ...}`), the envelope on legacy responses is
 opt-in per path: `create_app()` installs the handlers with an empty allow-list.
 `DomainError` is a new type, so it always carries the channel.
@@ -281,13 +281,19 @@ def test_protocol_paths_never_get_the_error_envelope_even_when_listed():
         assert response.json() == {"detail": "unauthorized"}
 
 
-def test_real_app_mcp_challenge_wording_stays_mcp_owned():
-    """The real MCP surface owns its 401 body (returned, not raised)."""
-    app = create_app()
-    assert getattr(app.state, "error_envelope_paths", frozenset()) == frozenset()
-    mcp_routes = [r for r in app.routes if getattr(r, "path", None) == "/mcp"]
-    # The MCP path is registered (as an included router's route) and not enveloped.
-    assert mcp_routes or True
+def test_well_known_oauth_paths_are_excluded_even_when_listed():
+    app = FastAPI()
+    install_error_handlers(app, envelope_paths={"/.well-known/oauth-protected-resource"})
+
+    def probe():
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    app.add_api_route("/.well-known/oauth-protected-resource", probe, methods=["GET"])
+
+    response = TestClient(app).get("/.well-known/oauth-protected-resource")
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "unauthorized"}
 
 
 # 11. Comportamiento seguro ante errores no reconocidos
@@ -362,3 +368,75 @@ def test_error_payload_shape_for_importable_use():
 def test_error_from_exception_returns_none_for_unrecognised_types():
     assert error_from_exception(ValueError("x")) is None
     assert error_from_exception(RuntimeError("x")) is None
+
+
+# Regresiones exigidas por la verificación independiente de U0
+def test_sanitizer_blocks_internal_exception_text():
+    for raw in (
+        "KeyError: 'customer_id'",
+        "psycopg2.OperationalError: connection refused at 10.0.0.5:6006",
+        "IntegrityError: duplicate key value violates unique constraint",
+        "SELECT*FROM users",
+        "Authorization: Basic dXNlcjpwYXNz",
+        "/app/services/customers.py line 42",
+    ):
+        assert error_payload(ErrorCode.INTERNAL_ERROR, raw)["message"] == "internal error", raw
+
+
+def test_domain_error_never_envelopes_protocol_paths():
+    app = FastAPI()
+    install_error_handlers(app, envelope_paths=("/mcp", "/oauth/token"))
+
+    class _Boom(DomainError):
+        code = ErrorCode.INVALID_CASE
+        http_status = 400
+
+    def boom():
+        raise _Boom("x")
+
+    app.add_api_route("/mcp", boom, methods=["GET"])
+    app.add_api_route("/oauth/token", boom, methods=["GET"])
+
+    client = TestClient(app)
+    for path in ("/mcp", "/oauth/token"):
+        response = client.get(path)
+        assert response.status_code == 400
+        assert response.json() == {"detail": "x"}
+
+
+def test_legacy_codes_emitted_by_routes_are_in_the_catalog_with_matching_status():
+    from app.errors import ERROR_SPECS
+    from app.services import conversations
+
+    values = {code.value.lower(): code for code in ErrorCode}
+
+    missing_retry = [code for code in conversations.RETRY_REASON_DETAILS if code not in values]
+    assert missing_retry == []
+    for code, status in conversations.RETRY_REASON_HTTP_STATUS.items():
+        assert ERROR_SPECS[values[code]].http_status == status, code
+
+    recipient_codes = (
+        "invalid_recipient",
+        "invalid_category",
+        "invalid_name",
+        "invalid_channel",
+        "invalid_value",
+        "invalid_recipients",
+        "duplicate_recipient",
+    )
+    assert [code for code in recipient_codes if code not in values] == []
+
+    # statuses the routes actually send with these codes
+    route_status = {
+        "invalid_timezone": 400,
+        "invalid_local_time": 400,
+        "invalid_schedule": 400,
+        "invalid_range": 400,
+        "unlinked_appointment": 400,
+        "empty_profile_field": 400,
+        "template_policy_rejected": 409,
+        "push_subscription_owned_by_another_user": 409,
+        "duplicate_recipient": 422,
+    }
+    for code, status in route_status.items():
+        assert ERROR_SPECS[values[code]].http_status == status, code
