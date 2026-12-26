@@ -337,6 +337,15 @@ Detalle completo de objetivo, aceptación, riesgos y pruebas por unidad: `odd/an
   catálogo a **57 códigos** con `http_status` alineado a las rutas, 3 tests de regresión nuevos y
   reemplazo del test vacío. `tests/unit/test_error_contract_u0.py` → **32 passed**; comparación
   antes/después → **DIFFS: none**; `gate` rc 0; `shape` rc 0; `unit` 37 fallos idénticos al baseline.
+- **Segunda re-verificación (acotada al sanitizador)**: **FAIL** — con la regla de palabras, paráfrasis
+  naturales seguían filtrando credenciales (passcode is hunter2, PIN is 1234, Authorization: hunter2,
+  credentials: user=admin hunter2). **Rediseño fail-closed por construcción (commit b83c8fcc2):**
+  error.message es **siempre** el mensaje por defecto del catálogo (ErrorSpec.default_message), texto
+  estático y auditado; se eliminaron _LEAK_PATTERN y sanitize_message; ningún texto de ruta, excepción
+  ni paráfrasis entra al canal. detail conserva el texto original (D-5). Tests: 34 passed; nuevos
+  test_no_dynamic_text_reaches_the_error_channel_over_http (29 cadenas) y
+  test_error_message_is_always_the_catalog_default. gate rc 0, shape rc 0, comparación DIFFS: none,
+  unit 37 fallos idénticos al baseline.
 
 ---
 

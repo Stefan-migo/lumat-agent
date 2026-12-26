@@ -180,7 +180,7 @@ Consumidores: `web/src/api.ts` (`ApiError` lee string u objeto, **no** lista: `a
 (`HTTPException`/`RequestValidationError`) quedó **opt-in por ruta**
 (`install_error_handlers(app, envelope_paths=())`, vacío en `create_app`): **103 tests** del suite
 afirman la igualdad exacta del cuerpo de error y añadirlo globalmente rompería ese contrato fijado.
-`DomainError` (tipo nuevo, sin rutas todavía) lleva el canal siempre. Cada unidad migrada agrega sus
+`DomainError` (tipo nuevo, sin rutas todavía) lleva el canal siempre. error.message es **siempre** el mensaje por defecto del catálogo (texto estático auditado; nunca texto de ruta, excepción o paráfrasis: una lista negra de palabras no es una frontera, ver b83c8fcc2). Cada unidad migrada agrega sus
 rutas y U12 reconcilia los cuerpos fijados. Verificado con comparación antes/después: 6 respuestas
 reales idénticas en status, headers y detail. "message": "<sanitizado>", "category": "validation|permission|conflict|limit|state|not_found|internal", "retryable": true|false, "retry_class": "safe|after_input|unknown_outcome"}`. Ausente cuando no hay conflicto que reportar (éxito y errores 401/403 de sesión existentes pueden llevarlo también de forma aditiva).
 3. **Catálogo único** en `app/errors.py`: reutiliza los ~40 códigos existentes (no se renombra ninguno) y añade los nuevos necesarios (`invalid_case_status`, `invalid_case_priority`, `invalid_amount`, `ineligible_responsible`, `ineligible_technician`, `technician_not_configured`, `invalid_visit_datetime`, `conversation_closed`, `customer_archived`, `archived_operation_restricted`, `user_delete_blocked`, `request_id_reused`, …).
