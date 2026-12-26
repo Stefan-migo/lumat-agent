@@ -369,6 +369,45 @@ def test_error_payload_shape_for_importable_use():
     assert payload["message"] == "customer is archived"
 
 
+_OWN_PARAPHRASES = (
+    "la contraseña es hunter2",
+    "el PIN es 4321",
+    "credentiales usuario admin contraseña cazador9",
+    "passcode is swordfish",
+    "password is correct horse battery staple",
+    "sesión caducada para usuario juan@example.com DNI 12345678A",
+)
+
+
+@pytest.mark.parametrize("raw", _OWN_PARAPHRASES)
+def test_own_paraphrases_never_enter_the_error_channel(raw):
+    def probe():
+        raise HTTPException(status_code=500, detail=raw)
+
+    body = _probe_client(probe).get("/probe").json()
+
+    assert body["detail"] == raw
+    assert body["error"]["message"] == "internal error"
+    assert raw not in json.dumps(body["error"], ensure_ascii=False)
+
+
+def test_catalog_default_messages_are_static_safe_strings():
+    import re
+
+    assert len(list(ErrorCode)) == len(ERROR_SPECS) == 57
+    for code, spec in ERROR_SPECS.items():
+        assert re.fullmatch(r"[a-z]+(?: [a-z]+)*", spec.default_message), (code, spec.default_message)
+
+
+def test_error_payload_rejects_dynamic_message_and_sanitizer_symbols():
+    import app.errors as errors
+
+    assert not hasattr(errors, "sanitize_message")
+    assert "_LEAK_PATTERN" not in vars(errors)
+    with pytest.raises(TypeError):
+        error_payload(ErrorCode.NOT_FOUND, "password is hunter2")
+
+
 def test_error_from_exception_returns_none_for_unrecognised_types():
     assert error_from_exception(ValueError("x")) is None
     assert error_from_exception(RuntimeError("x")) is None
