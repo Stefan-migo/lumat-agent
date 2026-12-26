@@ -174,7 +174,15 @@ Consumidores: `web/src/api.ts` (`ApiError` lee string u objeto, **no** lista: `a
 
 **Decisión de diseño (reemplaza la recomendación original de cambiar `detail`)**: evolución **aditiva con canal paralelo**:
 1. Se mantiene `detail` **exactamente como hoy** en las respuestas existentes (string u objeto, según ruta). Ningún consumidor actual se rompe.
-2. Se agrega un campo nuevo de nivel superior `error`: `{"code": "<estable>", "message": "<sanitizado>", "category": "validation|permission|conflict|limit|state|not_found|internal", "retryable": true|false, "retry_class": "safe|after_input|unknown_outcome"}`. Ausente cuando no hay conflicto que reportar (éxito y errores 401/403 de sesión existentes pueden llevarlo también de forma aditiva).
+2. Se agrega un campo nuevo de nivel superior `error`: `{"code": "<estable>",
+
+**Nota de implementación (U0, commit 12a8b0ca5)**: el canal en respuestas **legacy**
+(`HTTPException`/`RequestValidationError`) quedó **opt-in por ruta**
+(`install_error_handlers(app, envelope_paths=())`, vacío en `create_app`): **104 tests** del suite
+afirman la igualdad exacta del cuerpo de error y añadirlo globalmente rompería ese contrato fijado.
+`DomainError` (tipo nuevo, sin rutas todavía) lleva el canal siempre. Cada unidad migrada agrega sus
+rutas y U12 reconcilia los cuerpos fijados. Verificado con comparación antes/después: 6 respuestas
+reales idénticas en status, headers y detail. "message": "<sanitizado>", "category": "validation|permission|conflict|limit|state|not_found|internal", "retryable": true|false, "retry_class": "safe|after_input|unknown_outcome"}`. Ausente cuando no hay conflicto que reportar (éxito y errores 401/403 de sesión existentes pueden llevarlo también de forma aditiva).
 3. **Catálogo único** en `app/errors.py`: reutiliza los ~40 códigos existentes (no se renombra ninguno) y añade los nuevos necesarios (`invalid_case_status`, `invalid_case_priority`, `invalid_amount`, `ineligible_responsible`, `ineligible_technician`, `technician_not_configured`, `invalid_visit_datetime`, `conversation_closed`, `customer_archived`, `archived_operation_restricted`, `user_delete_blocked`, `request_id_reused`, …).
 4. **Handler global** en `app/main.py`: mapea excepciones de dominio → status + `detail` compatible + `error`. Reglas: validación de valor → 422; regla/estado/transición → 409; no encontrado/FK conocida → 404 (o 422 si es referencia de entrada); permiso → 403; interno → 500 sin stack. Donde hoy existe `detail` dict con `code`, el handler **reutiliza el mismo** para no duplicar.
 5. **Sanitización**: un `RequestValidationError` propio elimina `input` del 422 (cambio de payload en un campo que la UI no muestra; los tests de 422 deben ajustarse si lo afirmaban); se prohíbe `str(exc)` en respuestas (se enumera y reemplaza por mensaje del catálogo; los `detail=...` con `str(exc)` pasan al mensaje genérico de su código).
