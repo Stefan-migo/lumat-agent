@@ -383,16 +383,44 @@ def test_sanitizer_blocks_internal_exception_text():
         assert error_payload(ErrorCode.INTERNAL_ERROR, raw)["message"] == "internal error", raw
 
 
-def test_sanitizer_keeps_policy_hints_but_blocks_password_values():
+def test_sanitizer_is_fail_closed_on_credential_words():
+    """Any credential word sends error.message to the code default.
+
+    A paraphrase such as "password is hunter2" has no punctuation to key on, so the
+    sanitizer errs on the safe side: the descriptive text stays in `detail`.
+    """
     for raw in (
         "password must be at least 8 characters",
         "password change failed",
-        "admins cannot reset their own password",
         "password must not be empty",
+        "password=hunter2",
+        "password: hunter2",
+        "password 'hunter2'",
+        "password is hunter2",
+        "set password to hunter2",
+        "Password hint: use hunter2",
+        "new password hunter2",
+        "token expired for sk-live-1234",
+        "api key is sk-live-1234",
+        "api_key=sk-live-1234",
+    ):
+        assert error_payload(ErrorCode.INTERNAL_ERROR, raw)["message"] == "internal error", raw
+
+
+def test_sanitizer_keeps_non_credential_route_details():
+    for raw in (
+        "username must not be blank",
+        "panel role required",
+        "conversation not found",
+        "timezone must be a valid IANA timezone",
+        "toggle key is not allowed from the panel",
+        "technician is inactive",
+        "recipient already exists",
+        "profile fields cannot be empty",
+        "invalid credentials",
+        "account locked",
     ):
         assert error_payload(ErrorCode.INVALID_PAYLOAD, raw)["message"] == raw, raw
-    for raw in ("password=hunter2", "password: hunter2", "password 'hunter2'"):
-        assert error_payload(ErrorCode.INTERNAL_ERROR, raw)["message"] == "internal error", raw
 
 
 def test_domain_error_never_envelopes_protocol_paths():

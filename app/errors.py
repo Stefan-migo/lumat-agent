@@ -286,9 +286,11 @@ _LEAK_PATTERN = re.compile(
     # internal exception class names (KeyError, OperationalError, IntegrityError)
     r"|\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b"
     # credentials and connection strings
-    # a bare word like "password must be at least 8 characters" is a policy hint, not a
-    # secret; only a password/secret WITH a value counts as a leak
-    r"|password\s*[=:]|password\s+['\"]|secret|token|\b(?:basic|bearer|digest|negotiate)\s+\S"
+    # fail-closed on credential words: a paraphrase such as "password is hunter2" has
+    # no punctuation to key on, so any credential word sends the sanitized message to
+    # the code default (detail keeps the original text untouched)
+    r"|password|passwd|\bpwd\b|secret|token|api[\s_-]?key"
+    r"|\b(?:basic|bearer|digest|negotiate)\s+\S"
     r"|api[_-]?key|postgresql://|psycopg|sqlalchemy|sqlite"
     # filesystem paths and addresses
     r"|/(?:app|srv|opt|home|usr|var|etc|root)/|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b",
