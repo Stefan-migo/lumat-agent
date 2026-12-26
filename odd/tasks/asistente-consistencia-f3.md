@@ -283,7 +283,7 @@ deploy, SSH, acceso a producción, cambios en main, actualización de dependenci
 
 | ID | Unidad | Specs | Route | Estado | Commit |
 | --- | --- | --- | --- | --- | --- |
-| U0 | Base del contrato programático de errores | S11, S18, S20, S22, S23 | inline (parent) | **autorizada / en curso** | — |
+| U0 | Base del contrato programático de errores | S11, S18, S20, S22, S23 | inline (parent) | **completada** | `12a8b0ca5` |
 | U1 | Vocabulario oficial y contrato de monto | S13, S7 | por asignar al autorizarse | planificada, no autorizada | — |
 | U2 | Clasificación IA campo a campo | S8 | por asignar | planificada, no autorizada | — |
 | U3 | Modelo de impacto compartido | S5 | por asignar | planificada, no autorizada | — |
@@ -303,7 +303,29 @@ Detalle completo de objetivo, aceptación, riesgos y pruebas por unidad: `odd/an
 
 ### Evidencia de verificación
 
-Se registra al cerrar cada unidad (comandos y resultados reales, RED/GREEN, commits).
+**U0** — commit `12a8b0ca5` (código + tests) y este documento.
+
+- **Archivos**: `app/errors.py` (nuevo: catálogo `ErrorCode` de 37 códigos — 12 genéricos de status,
+  25 códigos legacy ya emitidos por las rutas; `ErrorSpec`/`ERROR_SPECS`; `DomainError`;
+  `error_payload`, `error_from_exception`, `sanitize_message`, `install_error_handlers`),
+  `app/main.py` (+5 líneas: `from app.errors import install_error_handlers` y
+  `install_error_handlers(app)` en `create_app`), `tests/unit/test_error_contract_u0.py` (29 tests).
+- **Integración acotada (decisión técnica de U0)**: el canal `error` en respuestas legacy
+  (`HTTPException`/`RequestValidationError`) es **opt-in por ruta** (`install_error_handlers(app,
+  envelope_paths=())`, vacío en `create_app`), porque **104 tests** del suite fijan la igualdad exacta
+  del cuerpo de error (`response.json() == {"detail": ...}`): añadirlo globalmente rompería ese
+  contrato. `DomainError` (tipo nuevo, ninguna ruta lo lanza todavía) sí lleva siempre el canal.
+  Las rutas lo adoptan al migrar (U1–U11); U12 reconcilia los cuerpos fijados.
+- **RED**: `ModuleNotFoundError: No module named 'app.errors'` (collect) → implementación → **GREEN**:
+  `29 passed` en `tests/unit/test_error_contract_u0.py`.
+- **Comparación antes/después** (script local, /tmp, no versionado) sobre app real en 6 respuestas
+  representativas (`/health` 200, `/panel/api/me` 401, ruta inexistente 404, método no permitido 405,
+  `POST /panel/api/login` sin body 422, login con body parcial 422): **status, headers y detail
+  idénticos; DIFFS: none** (ninguna respuesta existente cambió).
+- **Tiers**: `bash scripts/test.sh gate` → rc 0. `bash scripts/test.sh shape` → rc 0 (sin shape
+  surface). `bash scripts/test.sh unit` → 37 FAILED/ERROR **idénticos al baseline** de `origin/main`
+  (`diff` vacío): todos por base de datos de test ausente (`connection refused` puerto 6266), no
+  introducidos por U0. **T2 `db` y T3 `full` no ejecutables en este worktree** (ver L4).
 
 ---
 
@@ -339,4 +361,6 @@ entorno local de infraestructura en el worktree; la política de seguridad del e
 copiarlo/leerlo. Se ejecutan los tiers sin base de datos (gate, unit, focalizadas sin DB) y se
 documenta la brecha. (Se amplía al reportar U0.)
 
-**L5** — U0: ver §Evidencia de verificación (se completa al cerrar la unidad).
+**L5** — U0 completada: commit `12a8b0ca5`. Evidencia en §Evidencia de verificación. Decisión
+técnica registrada: canal `error` opt-in por ruta en respuestas legacy (104 pines de igualdad exacta
+del cuerpo); `DomainError` siempre con canal. Sin U1.
