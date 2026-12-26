@@ -383,6 +383,18 @@ def test_sanitizer_blocks_internal_exception_text():
         assert error_payload(ErrorCode.INTERNAL_ERROR, raw)["message"] == "internal error", raw
 
 
+def test_sanitizer_keeps_policy_hints_but_blocks_password_values():
+    for raw in (
+        "password must be at least 8 characters",
+        "password change failed",
+        "admins cannot reset their own password",
+        "password must not be empty",
+    ):
+        assert error_payload(ErrorCode.INVALID_PAYLOAD, raw)["message"] == raw, raw
+    for raw in ("password=hunter2", "password: hunter2", "password 'hunter2'"):
+        assert error_payload(ErrorCode.INTERNAL_ERROR, raw)["message"] == "internal error", raw
+
+
 def test_domain_error_never_envelopes_protocol_paths():
     app = FastAPI()
     install_error_handlers(app, envelope_paths=("/mcp", "/oauth/token"))
