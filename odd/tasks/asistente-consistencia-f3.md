@@ -354,6 +354,84 @@ Detalle completo de objetivo, aceptación, riesgos y pruebas por unidad: `odd/an
   `shape` rc 0; comparación `DIFFS: none`. Único límite: tiers con DB (T2/T3) no ejecutables en este
   entorno (sin archivo de entorno de infraestructura).
 
+### Cierre de verificación U0 (2026-12-26)
+
+**Graphify (worktree F3)** — `graphify update .` → rc 0, 1m30s. Grafo reconstruido: **21 651 nodos /
+60 561 aristas / 1 150 comunidades**, `Built from commit: cc91e9d7` (HEAD), `graphify-out/` es
+gitignored. Reconocidos: `app/errors.py`, `ErrorCode`, `DomainError`, `error_payload`,
+`error_from_exception`, `install_error_handlers`, `ErrorSpec`, `ErrorCategory`, `ErrorRetryClass` y los
+handlers privados; `error_message` de la integración verificado con `graphify path`:
+`create_app() --calls--> install_error_handlers()` (1 salto) y
+`create_app() → install_error_handlers() → _domain_error_handler() → DomainError` (3 saltos);
+`graphify affected errors.py` lista `main.py [imports_from] app/main.py:L23` y
+`create_app() [calls] app/main.py:L117`. Warnings del update: 88 `.sql` sin nodos (`tree_sitter_sql`
+no instalado), 1 arista con confianza `EXTRAACTED_PLACEHOLDER`, etiquetas de comunidad del snapshot
+anterior (1010 → 1150) sin re-label con LLM; 8 JSON sin nodos. No se tocó el grafo del main ni de otros
+worktrees (la copia del worktree es la que se actualizó).
+
+**Diagnóstico de los 37 fallos de `scripts/test.sh unit`** — no es una sola causa; son 4 archivos con
+dependencias propias y dos huecos de provisión del worktree:
+
+| Grupo | Tests | Dependencia real |
+| --- | --- | --- |
+| `tests/unit/test_panel_memory_routes.py` | 18 | Abre `SessionLocal()`/sesiones reales y usa fixtures `panel_users`/`client` con DB: suite con DB dentro de `tests/unit` |
+| `tests/unit/test_routing_table.py` | 17 | Llaman `orchestrate()` → `app/chat/nodes/orchestrate.py:306-320` `_has_upcoming_visit()` abre `session_scope()` para consultar la próxima visita |
+| `tests/unit/test_conv_eval.py` | 1 | Importa `scripts/conv_eval.py` → `seed_harness_technicians()` (`scripts/conv_eval.py:1479` vía `:2220`) |
+| `tests/unit/test_conversations_import_cycle.py` | 1 | El subproceso ejecuta `execute_tool(..., "dashboard.summary", ...)` con `SessionLocal()` real |
+
+- `tests/unit/conftest.py` documenta el diseño **DB-free** y sobreescribe `migrated_db`/`clean_db`
+  como no-ops; por eso el resto de `tests/unit` (≈3 300) corre sin DB. Los 4 archivos anteriores
+  violan esa frontera: es una **misma clasificación de tier (`tests/unit`) con dependencias
+  heterogéneas**, no un fallo del runner ni una regresión.
+- **Provisión del worktree** (causa de los 37 en este entorno): (a) `scripts/test.sh db|full` llama
+  `infra/test-db.sh env`, que exige `infra/.env` en el worktree; (b) `tests/functional/conftest.py:66`
+  y `tests/integration/conftest.py:65` fijan `PYTHON=<worktree>/.venv/bin/python` para `db/migrate.sh`.
+  El worktree no tenía `.venv`. Mecanismo oficial por worktree: `infra/test-db.sh {up,env,port}` →
+  proyecto `lumat-test-<slug>`, puerto derivado (6266 para este worktree), contenedor `db-test` en
+  tmpfs con la contraseña de superusuario por defecto de compose (`${TEST_POSTGRES_PASSWORD:-lumat}`),
+  rol `app/app` creado por `db/migrate.sh`.
+
+**Entorno aislado preparado (local, sin secretos copiados)**:
+- Contenedor `lumat-test-asistente-consistencia-f3-db-test-1` en `0.0.0.0:6266` (proyecto
+  `lumat-test-asistente-consistencia-f3`), creado con el compose del repo `--profile test` y la
+  contraseña de test por defecto documentada en el compose; sin tocar la base de pruebas del otro
+  worktree (puerto 5503) ni `infra-db-1`.
+- `.venv` propio del worktree con `uv sync --frozen` (gitignored, sin cambios de dependencias).
+- `db/migrate.sh` aplicado hasta `090_message_recipient_phone`; conexión del rol `app` verificada.
+- **No** se pudo crear el archivo de entorno local del worktree (la política del entorno bloquea esa
+  ruta). Se ejecutó el mismo `pytest` que el wrapper invoca, con las variables que `infra/test-db.sh
+  env` produce (`DATABASE_URL=postgresql+psycopg://app:app@localhost:6266/lumat`,
+  `TEST_ADMIN_DB_URL=postgresql://lumat:lumat@localhost:6266/lumat`).
+
+**Comandos y resultados (todos con el `.venv` del worktree y la DB aislada)**:
+
+| Tier / corrida | Comando | Resultado |
+| --- | --- | --- |
+| U0 focal | `.venv/bin/python -m pytest tests/unit/test_error_contract_u0.py -q` | rc 0 — 42 passed |
+| T0 | `bash scripts/test.sh gate` | rc 0 |
+| T1 (con DB) | `bash scripts/test.sh quick` | rc 0 — 0 fallos (los 37 pasan) |
+| shape | `bash scripts/test.sh shape` y `shape c98985cac` | rc 0 / rc 0 (sin shape surface) |
+| T2 dirigido | `pytest` sobre 4 archivos antes fallidos + MCP (unit/integration) + `test_panel_contracts_f2` + `test_api_*` (auth, cases, clients, users, conversations, scheduling, technician) | rc 0 — 576 passed |
+| T3 full (1er intento) | `pytest tests/ -q` | rc 1 — abortado por `pytest-timeout` (120 s, thread) en `tests/functional/test_seed_dev.py:42` (subproceso `seed_dev.py --yes`); 720 tests (10 %) en 9m51s |
+| T3 full (reintento) | `pytest tests/ -q` (única suite en ejecución) | **rc 0 — 7 056 passed, 0 failed, 0 skipped**, 21m26s |
+
+- El timeout de `test_seed_dev` **no se reproduce en aislamiento**: el test solo pasa (rc 0) y el par
+  `test_scheduling_notifications.py + test_seed_dev.py` pasa en 18 s; el reintento de la suite
+  completa pasa. Se clasifica como **atasco intermitente del entorno** (subproceso + DB compartida),
+  no como regresión de U0 (U0 solo añade `import` + instalación de handlers en `create_app`).
+- El suite completo creció: ~7 056 tests hoy contra los ~2 822 que documenta `AGENTS.md` (medición de
+  2026-10-23); el tiempo real es ~21 min en este host frente a los ~7 min documentados. Deriva de
+  documentación, no fallo.
+- **Sin fallos en T3 ⇒ sin diff contra la base que justificar**; la comparación contra `origin/main`
+  se usó donde hubo fallos (los 37 de `unit` tenían exactamente el mismo set en la base) y en la
+  comparación byte a byte de respuestas HTTP de la verificación de U0.
+
+**Regresiones detectadas por U0**: ninguna.
+
+**Acción manual del owner** (si se quiere el wrapper `scripts/test.sh db|full` sin exportar variables):
+colocar el archivo de entorno local del worktree (`infra/.env`) con los valores de test — la política
+del entorno bloquea crearlo o copiarlo desde este proceso.
+
 ---
 
 ## Log
