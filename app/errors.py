@@ -25,7 +25,7 @@ Scope decisions taken here (design §G.2, §J U0):
   `Internal Server Error`, so an internal failure is never disguised as a
   domain answer and no stack, SQL or credential leaks through the new channel.
 * The envelope on **legacy** responses (routes that raise `HTTPException` or a
-  validation error) is opt-in per path: 104 existing assertions pin the exact
+  validation error) is opt-in per path: 103 existing assertions (across 26 test files) pin the exact
   error body (`response.json() == {"detail": ...}`), so adding a key to every
   route would break the contract those consumers encode. `create_app()` installs
   the handlers with an empty allow-list (no existing response changes); routed

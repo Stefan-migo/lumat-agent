@@ -178,7 +178,7 @@ Consumidores: `web/src/api.ts` (`ApiError` lee string u objeto, **no** lista: `a
 
 **Nota de implementación (U0, commit 12a8b0ca5)**: el canal en respuestas **legacy**
 (`HTTPException`/`RequestValidationError`) quedó **opt-in por ruta**
-(`install_error_handlers(app, envelope_paths=())`, vacío en `create_app`): **104 tests** del suite
+(`install_error_handlers(app, envelope_paths=())`, vacío en `create_app`): **103 tests** del suite
 afirman la igualdad exacta del cuerpo de error y añadirlo globalmente rompería ese contrato fijado.
 `DomainError` (tipo nuevo, sin rutas todavía) lleva el canal siempre. Cada unidad migrada agrega sus
 rutas y U12 reconcilia los cuerpos fijados. Verificado con comparación antes/después: 6 respuestas

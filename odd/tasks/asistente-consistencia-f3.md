@@ -312,7 +312,7 @@ Detalle completo de objetivo, aceptación, riesgos y pruebas por unidad: `odd/an
   `install_error_handlers(app)` en `create_app`), `tests/unit/test_error_contract_u0.py` (29 tests).
 - **Integración acotada (decisión técnica de U0)**: el canal `error` en respuestas legacy
   (`HTTPException`/`RequestValidationError`) es **opt-in por ruta** (`install_error_handlers(app,
-  envelope_paths=())`, vacío en `create_app`), porque **104 tests** del suite fijan la igualdad exacta
+  envelope_paths=())`, vacío en `create_app`), porque **103 tests** del suite fijan la igualdad exacta
   del cuerpo de error (`response.json() == {"detail": ...}`): añadirlo globalmente rompería ese
   contrato. `DomainError` (tipo nuevo, ninguna ruta lo lanza todavía) sí lleva siempre el canal.
   Las rutas lo adoptan al migrar (U1–U11); U12 reconcilia los cuerpos fijados.
@@ -362,5 +362,5 @@ copiarlo/leerlo. Se ejecutan los tiers sin base de datos (gate, unit, focalizada
 documenta la brecha. (Se amplía al reportar U0.)
 
 **L5** — U0 completada: commit `12a8b0ca5`. Evidencia en §Evidencia de verificación. Decisión
-técnica registrada: canal `error` opt-in por ruta en respuestas legacy (104 pines de igualdad exacta
+técnica registrada: canal `error` opt-in por ruta en respuestas legacy (103 pines de igualdad exacta
 del cuerpo); `DomainError` siempre con canal. Sin U1.
