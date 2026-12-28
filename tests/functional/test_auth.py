@@ -91,7 +91,7 @@ def test_json_session_role_and_tampered_cookie_are_enforced(client, make_user):
     )
     assert resp.status_code == 200
     assert client.get("/panel/api/me").json() == {
-        "id": user_id, "username": "oper", "role": "operador",
+        "id": user_id, "username": "oper", "role": "operador", "backup_owner": False,
         "email": None, "name": None, "phone": None, "position": None,
     }
 
@@ -163,3 +163,61 @@ def test_seed_admin_requires_password(client):
             select(func.count()).select_from(User).where(User.username == "root-admin")
         )
     assert count == 0
+
+
+def test_non_remembered_login_clears_previous_remember_cookie(client, make_user):
+    make_user("alice-rem", "alice-pass")
+    make_user("bob-rem", "bob-pass")
+    first = client.post(
+        "/panel/api/login",
+        json={"username": "alice-rem", "password": "alice-pass"},
+        follow_redirects=False,
+    )
+    assert first.status_code == 200
+    assert client.cookies.get("lumat_remember")
+    second = client.post(
+        "/panel/api/login",
+        json={"username": "bob-rem", "password": "bob-pass", "remember": False},
+        follow_redirects=False,
+    )
+    assert second.status_code == 200
+    assert not client.cookies.get("lumat_remember")
+    assert client.get("/panel/api/me").json()["username"] == "bob-rem"
+
+
+def test_foreign_remember_cookie_cannot_take_over_invalidated_session(
+    client, make_user
+):
+    from app.services import panel_sessions
+
+    make_user("alice-stale", "alice-pass")
+    bob_id = make_user("bob-stale", "bob-pass")
+    first = client.post(
+        "/panel/api/login",
+        json={"username": "alice-stale", "password": "alice-pass"},
+        follow_redirects=False,
+    )
+    assert first.status_code == 200
+    alice_remember = first.cookies["lumat_remember"]
+    second = client.post(
+        "/panel/api/login",
+        json={
+            "username": "bob-stale",
+            "password": "bob-pass",
+            "remember": False,
+        },
+        follow_redirects=False,
+    )
+    assert second.status_code == 200
+    # Simulate the stale cookie surviving a non-remembered login.
+    client.cookies.set(
+        "lumat_remember", alice_remember, domain="testserver.local", path="/"
+    )
+    with SessionLocal() as session:
+        panel_sessions.revoke_all(session, bob_id)
+        session.commit()
+
+    response = client.get("/panel/api/me", follow_redirects=False)
+    assert response.status_code == 401
+    assert response.json() == {"detail": "unauthorized"}
+    assert not client.cookies.get("lumat_remember")

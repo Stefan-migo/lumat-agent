@@ -79,23 +79,57 @@ def restore_panel_user(request, session: Session, response: Response | None = No
     user_id = request.session.get("user_id")
     raw_token = request.cookies.get(REMEMBER_COOKIE)
     if user_id is not None:
-        user = session.get(User, user_id)
-        if user is None or not user.active:
-            return None
+        browser_row = panel_sessions.resolve_browser_session(
+            session, request.session.get("panel_browser_session")
+        )
+        remember_hash = request.session.get("panel_remember_hash")
+        session_valid = browser_row is not None and browser_row.user_id == user_id
+        if session_valid and remember_hash is not None:
+            remember_row = panel_sessions.resolve_hash(session, remember_hash)
+            session_valid = (
+                remember_row is not None and remember_row.user_id == user_id
+            )
+        if session_valid:
+            user = session.get(User, user_id)
+            if user is None or not user.active:
+                return None
+            if raw_token:
+                record = panel_sessions.resolve(session, raw_token)
+                if record is not None and record.user_id == user.id:
+                    if (
+                        remember_hash is None
+                        or record.token_hash == remember_hash
+                    ):
+                        request.state.panel_session_record = record
+                    return user
+                if (
+                    (revoked := panel_sessions.find_revoked(session, raw_token)) is not None
+                    and revoked.user_id == user.id
+                    and revoked.revoked_at is not None
+                ):
+                    request.session.clear()
+                    if response is not None:
+                        clear_panel_cookies(response)
+                    return None
+                # Unrecognized or unrelated remember cookie: keep the already
+                # validated signed browser session instead of switching identity.
+                return user
+            return user
+        # A missing/expired/revoked browser-session row may only fall back to a
+        # remember token of the same account; a cookie left by another signed-in
+        # user must never switch this browser to that identity.
         if raw_token:
-            record = panel_sessions.resolve(session, raw_token)
-            if record is not None and record.user_id == user.id:
-                request.state.panel_session_record = record
-            elif (
-                (revoked := panel_sessions.find_revoked(session, raw_token)) is not None
-                and revoked.user_id == user.id
-                and revoked.revoked_at is not None
-            ):
+            fallback = panel_sessions.resolve(session, raw_token)
+            if fallback is not None and fallback.user_id != user_id:
                 request.session.clear()
                 if response is not None:
-                    clear_panel_cookies(response)
+                    response.delete_cookie(REMEMBER_COOKIE, path="/")
                 return None
-        return user
+        elif not session_valid:
+            request.session.clear()
+            if response is not None:
+                clear_panel_cookies(response)
+            return None
 
     if not raw_token:
         return None
@@ -130,10 +164,17 @@ def restore_panel_user(request, session: Session, response: Response | None = No
         request.state.panel_session_record = record
         return user
 
+    request.session.clear()
     request.session["user_id"] = user.id
     request.session["username"] = user.username
     request.session["role"] = user.role.value
+    headers = getattr(request, "headers", None)
+    user_agent = headers.get("user-agent") if headers is not None else None
+    request.session["panel_browser_session"] = panel_sessions.issue_browser_session(
+        session, user.id, user_agent
+    )
     token = panel_sessions.rotate(session, record)
+    request.session["panel_remember_hash"] = panel_sessions.hash_token(token)
     request.state.panel_session_record = panel_sessions.resolve(session, token)
     record_audit(
         session,

@@ -22,6 +22,7 @@ from app.config import get_settings
 from app.db import SessionLocal
 from app.mcp.oauth import router as mcp_oauth_router
 from app.mcp.server import router as mcp_server_router
+from app.panel.api.routes.internal_audit import router as internal_audit_router
 from app.panel.routes import panel_router
 from app.services.agent_chat import reap_orphaned_runs
 from app.webhook.ingest import reset_stale_processing, sweep_received
@@ -113,6 +114,7 @@ def create_app() -> FastAPI:
 
     app.include_router(webhook_router)
     app.include_router(panel_router)
+    app.include_router(internal_audit_router)
     # MCP surface (lumat-mcp S7): one protected path and one OAuth plumbing router.
     #
     # `mcp_server_router` owns `MCP_PATH` (the Streamable HTTP transport) and
