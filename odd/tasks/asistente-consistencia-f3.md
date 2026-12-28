@@ -578,7 +578,8 @@ exportaciones solo leen.
 | T3 full (1er intento) | `.venv/bin/python -m pytest tests/` | rc 1 — abortado por `pytest-timeout` (120 s, thread) en `tests/functional/test_seed_dev.py:42` (subproceso `seed_dev.py --yes`) al ~9 % de la suite (~9m49s) |
 | `test_seed_dev` en aislamiento | `pytest tests/functional/test_seed_dev.py` | **1 passed en 68,65 s** (bajo el techo de 120 s, pero cerca); mismo atasco intermitente que documentó U0, no reproducido por U1 |
 | T3 full (reintento, cachés calientes) | `.venv/bin/python -m pytest tests/` (única suite en ejecución) | **rc 0 — 7217 passed, 3 warnings, 19m37s** |
-| T3 full final (tras las correcciones de la verificación independiente) | `.venv/bin/python -m pytest tests/` | **rc 0 — 7219 passed, 3 warnings, 19m24s** (los 2 tests de regresión del verificador) |
+| T3 full (tras las correcciones de la verificación independiente) | `.venv/bin/python -m pytest tests/` | **rc 0 — 7219 passed, 3 warnings, 19m24s** (los 2 tests de regresión del verificador) |
+| T3 full final (tras la corrección R3-001 de la revisión nativa) | `.venv/bin/python -m pytest tests/` | **rc 0 — 7220 passed, 3 warnings, 19m09s** |
 
 - El timeout de `test_seed_dev` en el primer intento se clasifica como **atasco intermitente del
   entorno** (subproceso + DB compartida), igual que en U0: en aislamiento pasa (68,65 s) y el
@@ -587,6 +588,10 @@ exportaciones solo leen.
 - T3 no dejó ningún `FAILED`/`ERROR`: no hay diff que justificar contra la base.
 
 **Regresiones detectadas por U1**: ninguna.
+
+**Graphify**: `graphify update .` sobre el HEAD con U1 → rc 0; grafo reconstruido: **21 745 nodos /
+60 864 aristas / 1 153 comunidades** (`graphify-out/` gitignored, copia del worktree);
+`graphify path update_case CaseValidationError` → 1 salto (`calls`).
 
 #### Verificación independiente (`gentle-ai-verify`)
 
@@ -610,8 +615,32 @@ Tests de regresión añadidos a `tests/functional/test_api_cases.py`:
 `test_panel_and_assistant_trim_service_before_length_check`. Focalizados tras las correcciones:
 360 passed, rc 0 (incluye `test_panel_retry_f1.py`).
 
+**Revisión nativa (RDD, `gentle_review_run`) — APROBADA**: candidato `base-ref d0b5ee355…`,
+`committed-only`, lentes `risk`, `reliability`, `readability` (escalado item 3), linaje
+`review-d024ea4b614bca44`, tier high. Primer pase: `correction_required` con 1 hallazgo CRITICAL
+**R3-001** (reliability): el cambio de `amount` en `CaseUpdateBody` de `float` a sin tipo cambiaba el
+payload de idempotencia de un monto entero de `1500.0` a `1500`, así que un registro de idempotencia
+creado antes del despliegue no haría replay sino 409 `request_id_reused`.
+- **Corrección acotada** (plan 120 líneas de diff, `386326cd3`): `update_case` acepta también el
+digest previo con `amount` como `float` en `_digest_variants` para el replay y para la compatibilidad
+con retos de confirmación pendientes (`_find_replay_audit`, `_assert_challenge_args_compatible`); un
+`amount` distinto con el mismo `request_id` sigue dando 409. Test durable:
+`test_panel_update_replays_a_pre_u1_float_amount_idempotency_record`.
+- Validador dirigido del proveedor: **approved**; `acknowledge-approved` ejecutado → autoridad quemada
+(`gentle-ai.review-acknowledged/v1`).
+- **Hallazgos no bloqueantes (advisory, informativos, no requieren corrección)**:
+  - R2-001 (readability, `tests/functional/test_api_cases.py:789`): el borde HTTP usa el literal
+    `9007199254740992` en vez de derivarlo de `MAX_CLP_AMOUNT` — duplica un límite de P-07.
+  - R2-002 (readability, `app/panel/api/routes/cases.py:99`): `_case_validation_http` parece un helper
+    de respuesta pero devuelve una excepción anotada como `Exception`; el nombre/annotación ocultan el
+    contrato.
+  - R2-003 (readability, `app/chat/nodes/classify_intent.py:270-293`): las tres escrituras por campo
+    repiten `try/except CaseValidationError: pass`; un helper haría más segura la extensión que U2 hará.
+  (Quedan como trabajo posterior; tocar el candidato tras la aprobación invalidaría el recibo.)
+
 **Commits de U1**: `fa13c40d6` (tests), `b110727fc` (código: dominio, errores, panel,
-asistente, clasificador) y el commit de esta documentación. Límite de slice: la rama
+asistente, clasificador), `386326cd3` (corrección post-revisión), `8ac702dc2` y el cierre de
+documentación (ficha, diseño). Límite de slice: la rama
 `odd/asistente-consistencia-f3` acumula U0 + U1 (~5 265 líneas autoradas sobre `origin/main`, fuera
 del objetivo de ~400 por commit individual); U1 se entrega en 3 commits atómicos y revisables por
 separado. El PR sigue siendo decisión del owner.
