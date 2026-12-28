@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import json
 import logging
 import math
 import os
@@ -373,6 +375,17 @@ def create_app(
     )
     app.state.gateway = gateway
 
+    def _serialized_state_reader(handler: Any) -> Any:
+        """Serialize state readers with key changes so no request observes an
+        uncommitted key registration during its mandatory result audit."""
+
+        @functools.wraps(handler)
+        async def wrapped(*args: Any, **kwargs: Any) -> Any:
+            async with gateway.key_change_lock:
+                return await handler(*args, **kwargs)
+
+        return wrapped
+
     @app.exception_handler(RequestValidationError)
     async def _validation_handler(
         request: Request, exc: RequestValidationError
@@ -426,6 +439,7 @@ def create_app(
         return response
 
     @app.get(f"{PREFIX}/status")
+    @_serialized_state_reader
     async def status(request: Request, response: Response) -> dict[str, Any]:
         state = _load_state(gateway)
         await _require_session(
@@ -536,10 +550,12 @@ def create_app(
                 after={"result": "state_update_failed"},
             )
             raise HTTPException(503, "gateway state unavailable") from exc
-        try:
-            written_bytes = state_path.read_bytes()
-        except OSError:
-            written_bytes = None
+        written_bytes = (
+            json.dumps(saved, ensure_ascii=False, separators=(",", ":")).encode(
+                "utf-8"
+            )
+            + b"\n"
+        )
         try:
             await _emit_required(
                 gateway,
@@ -590,6 +606,7 @@ def create_app(
         }
 
     @app.post(f"{PREFIX}/{{backup_id}}/authorize")
+    @_serialized_state_reader
     async def authorize(
         backup_id: str, request: Request, payload: AuthorizeBody
     ) -> Response:
@@ -702,6 +719,7 @@ def create_app(
         return response
 
     @app.get(f"{PREFIX}/{{backup_id}}/download")
+    @_serialized_state_reader
     async def download(backup_id: str, request: Request) -> Response:
         state = _load_state(gateway)
         safe_entity_id = backup_id if is_valid_backup_filename(backup_id) else None
