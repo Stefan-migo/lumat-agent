@@ -19,6 +19,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import select
 
 from app.db import SessionLocal  # noqa: E402
@@ -401,7 +402,7 @@ def test_case_update_changes_status_and_responsible_audited(client, make_user):
 
     resp = client.post(
         f"/panel/api/cases/{case_id}/update",
-        json={"status": "en_atencion", "responsible_id": responsible_id},
+        json={"status": "abierto", "responsible_id": responsible_id},
         follow_redirects=False,
     )
 
@@ -410,10 +411,10 @@ def test_case_update_changes_status_and_responsible_audited(client, make_user):
     assert set(body.keys()) == {"ok", "case"}
     assert body["ok"] is True
     assert body["case"]["id"] == case_id
-    assert body["case"]["status"] == "en_atencion"
+    assert body["case"]["status"] == "abierto"
     assert body["case"]["responsible_id"] == responsible_id
     # persisted + audited (AP-5, SH-5)
-    assert _case_row(case_id).status == "en_atencion"
+    assert _case_row(case_id).status == "abierto"
     assert _case_row(case_id).responsible_id == responsible_id
     with SessionLocal() as session:
         audit = session.scalar(
@@ -422,7 +423,7 @@ def test_case_update_changes_status_and_responsible_audited(client, make_user):
     assert audit is not None
     assert audit.actor == "oper"
     assert audit.before == {"status": "escalado", "responsible_id": None, "amount": None}
-    assert audit.after == {"status": "en_atencion", "responsible_id": responsible_id, "amount": None}
+    assert audit.after == {"status": "abierto", "responsible_id": responsible_id, "amount": None}
 
 
 def test_case_update_clears_responsible_with_null(client, make_user):
@@ -713,10 +714,14 @@ def test_start_evaluation_is_operator_only_idempotent_audited_and_recalculates_c
         assert session.query(Case).filter_by(id=case_id).one().closed_at is None
 
 
-def test_panel_update_still_accepts_a_legacy_status_outside_the_canonical_vocabulary(
+def test_panel_update_rejects_a_status_outside_the_canonical_vocabulary(
     client, make_user
 ):
-    """D1: the assistant vocabulary does not tighten the panel's existing HTTP contract."""
+    """F3 U1 (P-13): the panel writes the same canonical vocabulary as the domain.
+
+    This replaces the pre-U1 pin that accepted `en_atencion` over HTTP: the
+    legacy vocabulary is readable on historical rows but no longer writable.
+    """
     case_id = _seed_case(status="escalado")
     make_user("oper", "oper-pass", role="operador")
     _login(client)
@@ -727,15 +732,264 @@ def test_panel_update_still_accepts_a_legacy_status_outside_the_canonical_vocabu
         follow_redirects=False,
     )
 
-    assert resp.status_code == 200
-    assert resp.json()["case"]["status"] == "en_atencion"
-    assert _case_row(case_id).status == "en_atencion"
+    assert resp.status_code == 422
+    body = resp.json()
+    assert body["detail"] == (
+        "status must be one of: abierto, cancelado, cerrado, closed, "
+        "en_evaluacion, escalado, finalizado, pendiente"
+    )
+    assert body["error"] == {
+        "code": "INVALID_CASE_STATUS",
+        "message": "invalid case status",
+        "category": "validation",
+        "retryable": False,
+        "retry_class": "after_input",
+    }
+    assert _case_row(case_id).status == "escalado"
     with SessionLocal() as session:
-        audit = session.scalar(select(AuditLog).where(AuditLog.action == "case.updated"))
-    assert audit is not None
-    assert audit.actor == "oper"
-    assert audit.before["status"] == "escalado"
-    assert audit.after["status"] == "en_atencion"
+        assert session.scalar(select(AuditLog).where(AuditLog.action == "case.updated")) is None
+
+
+@pytest.mark.parametrize("value", ["en_atencion", " EN_ATENCION ", "estado_falso"])
+def test_panel_update_rejects_every_non_canonical_status(client, make_user, value):
+    case_id = _seed_case(status="escalado")
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    resp = client.post(
+        f"/panel/api/cases/{case_id}/update", json={"status": value}, follow_redirects=False
+    )
+
+    assert resp.status_code == 422
+    assert resp.json()["error"]["code"] == "INVALID_CASE_STATUS"
+    assert _case_row(case_id).status == "escalado"
+
+
+@pytest.mark.parametrize("value", ["normal", "Normal", "NORMAL", "critica", ""])
+def test_panel_update_rejects_normal_and_other_non_canonical_priorities(
+    client, make_user, value
+):
+    case_id = _seed_case(status="escalado")
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    resp = client.post(
+        f"/panel/api/cases/{case_id}/update", json={"priority": value}, follow_redirects=False
+    )
+
+    assert resp.status_code == 422
+    body = resp.json()
+    assert body["detail"] == "priority must be one of: alta, baja, media, urgente"
+    assert body["error"]["code"] == "INVALID_CASE_PRIORITY"
+    assert _case_row(case_id).priority is None
+
+
+@pytest.mark.parametrize("value", [-1, 1500.5, 1.0, True, "1500", 9007199254740992])
+def test_panel_update_rejects_invalid_amounts_with_422(client, make_user, value):
+    case_id = _seed_case(status="escalado")
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    resp = client.post(
+        f"/panel/api/cases/{case_id}/update", json={"amount": value}, follow_redirects=False
+    )
+
+    assert resp.status_code == 422
+    assert resp.json()["error"]["code"] == "INVALID_AMOUNT"
+    assert _case_row(case_id).amount is None
+
+
+def test_panel_update_accepts_null_and_zero_amount(client, make_user):
+    case_id = _seed_case(status="escalado")
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    zero = client.post(
+        f"/panel/api/cases/{case_id}/update", json={"amount": 0}, follow_redirects=False
+    )
+    assert zero.status_code == 200
+    assert zero.json()["case"]["amount"] == 0
+    assert float(_case_row(case_id).amount) == 0.0
+
+    cleared = client.post(
+        f"/panel/api/cases/{case_id}/update", json={"amount": None}, follow_redirects=False
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["case"]["amount"] is None
+    assert _case_row(case_id).amount is None
+
+
+def test_panel_update_normalizes_status_and_priority_syntactically(client, make_user):
+    case_id = _seed_case(status="escalado")
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    resp = client.post(
+        f"/panel/api/cases/{case_id}/update",
+        json={"status": " ABIERTO ", "priority": " MEDIA "},
+        follow_redirects=False,
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["case"]["status"] == "abierto"
+    assert resp.json()["case"]["priority"] == "media"
+    row = _case_row(case_id)
+    assert row.status == "abierto"
+    assert row.priority == "media"
+    with SessionLocal() as session:
+        audits = session.scalars(select(AuditLog).where(AuditLog.action == "case.updated")).all()
+    assert [entry.after.get("status") for entry in audits if "status" in entry.after] == ["abierto"]
+    assert [entry.after.get("priority") for entry in audits if "priority" in entry.after] == ["media"]
+
+
+def test_panel_update_persists_nothing_when_one_field_is_invalid(client, make_user):
+    """A mixed update is one transaction: no partial write, no audit, no event."""
+    case_id = _seed_case(status="escalado")
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    resp = client.post(
+        f"/panel/api/cases/{case_id}/update",
+        json={"status": "abierto", "amount": -1},
+        follow_redirects=False,
+    )
+
+    assert resp.status_code == 422
+    assert resp.json()["error"]["code"] == "INVALID_AMOUNT"
+    row = _case_row(case_id)
+    assert row.status == "escalado"
+    assert row.amount is None
+    with SessionLocal() as session:
+        assert session.scalar(select(AuditLog).where(AuditLog.action == "case.updated")) is None
+        assert session.scalar(
+            select(DomainEvent).where(DomainEvent.event_type == "case.updated")
+        ) is None
+
+
+def test_panel_update_keeps_a_historical_status_outside_the_vocabulary_when_untouched(
+    client, make_user
+):
+    case_id = _seed_case(status="escalado")
+    with SessionLocal() as session:
+        row = session.get(Case, case_id)
+        row.status = "en_atencion"
+        row.priority = "critica"
+        session.commit()
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    resp = client.post(
+        f"/panel/api/cases/{case_id}/update", json={"amount": 1500}, follow_redirects=False
+    )
+
+    assert resp.status_code == 200
+    row = _case_row(case_id)
+    assert row.status == "en_atencion"
+    assert row.priority == "critica"
+    assert float(row.amount) == 1500.0
+
+
+@pytest.mark.parametrize("service", ["", "   ", "a" * 101])
+def test_panel_create_rejects_a_blank_or_overlong_service_with_422(
+    client, make_user, service
+):
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56988887766", name="Walk-in")
+        session.add(customer)
+        session.commit()
+        customer_id = customer.id
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    resp = client.post(
+        "/panel/api/cases",
+        json={"customer_id": customer_id, "service": service, "summary": "No enciende"},
+    )
+
+    assert resp.status_code == 422
+    body = resp.json()
+    assert body["error"]["code"] == "INVALID_SERVICE"
+    # detail carries the static domain message: no user input is interpolated.
+    assert body["detail"] == (
+        "service must not exceed 100 characters"
+        if len(service) > 100
+        else "service must not be empty"
+    )
+    with SessionLocal() as session:
+        assert session.query(Case).filter_by(customer_id=customer_id).count() == 0
+
+
+def test_panel_priority_idempotent_replay_matches_normalized_value(client, make_user):
+    """U1 + F1: `" MEDIA "` and `"media"` are the same request for idempotency."""
+    case_id = _seed_case(status="abierto")
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    first = client.post(
+        f"/panel/api/cases/{case_id}/update",
+        json={"priority": " MEDIA ", "request_id": "u1-prio-norm"},
+        follow_redirects=False,
+    )
+    assert first.status_code == 200
+    assert _case_row(case_id).priority == "media"
+
+    replay = client.post(
+        f"/panel/api/cases/{case_id}/update",
+        json={"priority": "media", "request_id": "u1-prio-norm"},
+        follow_redirects=False,
+    )
+    assert replay.status_code == 200
+    assert replay.json()["case"]["priority"] == "media"
+    with SessionLocal() as session:
+        audits = session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "case.updated", AuditLog.entity_id == str(case_id)
+            )
+        ).all()
+    assert [entry.after.get("priority") for entry in audits if "priority" in (entry.after or {})] == [
+        "media"
+    ]
+
+
+def test_panel_and_assistant_trim_service_before_length_check(client, make_user):
+    """Both channels apply the same service contract: trim first, then 100 chars."""
+    from app.chat.assistant.tools.registry import CaseCreateArgs
+
+    raw = "  " + "a" * 99
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56988887744", name="Svc")
+        session.add(customer)
+        session.commit()
+        customer_id = customer.id
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    resp = client.post(
+        "/panel/api/cases",
+        json={"customer_id": customer_id, "service": raw},
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["case"]["service"] == "a" * 99
+    assert CaseCreateArgs(customer_id=customer_id, service=raw).service == "a" * 99
+
+
+def test_panel_create_trims_the_service_text(client, make_user):
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56988887755", name="Walk-in")
+        session.add(customer)
+        session.commit()
+        customer_id = customer.id
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    resp = client.post(
+        "/panel/api/cases",
+        json={"customer_id": customer_id, "service": "  calefont  ", "summary": "No enciende"},
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["case"]["service"] == "calefont"
 
 
 def test_panel_priority_update_writes_one_audit_and_clears_with_null(client, make_user):

@@ -394,7 +394,9 @@ def test_own_paraphrases_never_enter_the_error_channel(raw):
 def test_catalog_default_messages_are_static_safe_strings():
     import re
 
-    assert len(list(ErrorCode)) == len(ERROR_SPECS) == 57
+    # 57 from U0 + the 4 case-write codes U1 added (P-13 vocabulary, P-07 amount,
+    # service text).
+    assert len(list(ErrorCode)) == len(ERROR_SPECS) == 61
     for code, spec in ERROR_SPECS.items():
         assert re.fullmatch(r"[a-z]+(?: [a-z]+)*", spec.default_message), (code, spec.default_message)
 

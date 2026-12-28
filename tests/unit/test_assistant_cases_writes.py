@@ -46,10 +46,17 @@ def test_validate_case_status_accepts_canonical_values(value):
     assert cases.validate_case_status(value) == value
 
 
-@pytest.mark.parametrize("value", [None, 1, [], "", "   ", "en_atencion", "ESCALADO"])
+@pytest.mark.parametrize("value", [None, 1, [], "", "   ", "en_atencion", " EN_ATENCION "])
 def test_validate_case_status_rejects_invalid_values_naming_the_field(value):
     with pytest.raises(cases.CaseValidationError, match="status"):
         cases.validate_case_status(value)
+
+
+def test_validate_case_status_normalizes_case_and_whitespace_syntactically():
+    # U1 (L6): normalization runs before the vocabulary check, so the uppercase
+    # spelling of a canonical status resolves to the canonical value.
+    assert cases.validate_case_status("ESCALADO") == "escalado"
+    assert cases.validate_case_status(" ABIERTO ") == "abierto"
 
 
 @pytest.mark.parametrize("value", sorted(cases.CASE_PRIORITY_VALUES))
@@ -57,10 +64,17 @@ def test_validate_case_priority_accepts_canonical_values(value):
     assert cases.validate_case_priority(value) == value
 
 
-@pytest.mark.parametrize("value", [None, 1, [], "", "  ", "critica", "ALTA"])
+@pytest.mark.parametrize("value", [None, 1, [], "", "  ", "critica", "normal", "Normal"])
 def test_validate_case_priority_rejects_invalid_values_naming_the_field(value):
     with pytest.raises(cases.CaseValidationError, match="priority"):
         cases.validate_case_priority(value)
+
+
+def test_validate_case_priority_normalizes_case_and_whitespace_syntactically():
+    assert cases.validate_case_priority("ALTA") == "alta"
+    assert cases.validate_case_priority(" MEDIA ") == "media"
+    with pytest.raises(cases.CaseValidationError, match="priority"):
+        cases.validate_case_priority("Normal")
 
 
 @pytest.mark.parametrize("value", [0, 1, 125000, cases.MAX_CLP_AMOUNT])
