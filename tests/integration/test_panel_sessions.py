@@ -29,7 +29,16 @@ def _login(client, username: str):
 
 def _session_rows(user_id: int) -> list[PanelSession]:
     with SessionLocal() as session:
-        return list(session.scalars(select(PanelSession).where(PanelSession.user_id == user_id).order_by(PanelSession.id)))
+        return list(
+            session.scalars(
+                select(PanelSession)
+                .where(
+                    PanelSession.user_id == user_id,
+                    PanelSession.token_hash.notlike("panel-session:%"),
+                )
+                .order_by(PanelSession.id)
+            )
+        )
 
 
 def _clear_signed_cookie(client):
@@ -264,3 +273,60 @@ def test_a_websocket_handshake_never_consumes_the_remember_token(migrated_db):
         assert restore_panel_user(request, session, None) is not None
         session.commit()
         assert panel_sessions.resolve(session, token) is None
+
+
+def test_expired_browser_session_falls_back_to_valid_remember_cookie(client, migrated_db):
+    from datetime import timedelta
+
+    user_id = _user("remember-fallback")
+    login = _login(client, "remember-fallback")
+    original = login.cookies.get("lumat_remember")
+    with SessionLocal() as session:
+        row = session.scalar(
+            select(PanelSession).where(
+                PanelSession.user_id == user_id,
+                PanelSession.token_hash.like("panel-session:%"),
+            )
+        )
+        row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.commit()
+
+    response = client.get("/panel/api/me")
+    assert response.status_code == 200
+    assert response.json()["id"] == user_id
+    rotated = response.cookies.get("lumat_remember")
+    assert rotated and rotated != original
+
+
+def test_revoke_all_keeps_current_when_raw_remember_cookie_is_absent(client, migrated_db):
+    user_id = _user("remember-no-cookie-revoke")
+    _login(client, "remember-no-cookie-revoke")
+    client.cookies.delete("lumat_remember", path="/")
+    assert client.post("/panel/api/sessions/revoke-all").status_code == 200
+    assert client.get("/panel/api/me").status_code == 200
+
+
+def test_valid_browser_session_ignores_unrecognized_or_other_user_remember_cookie(client, migrated_db):
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+
+    first_id = _user("keep-signed-a")
+    second_id = _user("keep-signed-b")
+    _login(client, "keep-signed-a")
+
+    client.cookies.set("lumat_remember", "unknown-cookie-value", path="/")
+    unknown = client.get("/panel/api/me")
+    assert unknown.status_code == 200
+    assert unknown.json()["id"] == first_id
+
+    other = TestClient(create_app())
+    try:
+        _login(other, "keep-signed-b")
+        other_token = other.cookies.get("lumat_remember")
+    finally:
+        other.close()
+    client.cookies.set("lumat_remember", other_token, path="/")
+    switched = client.get("/panel/api/me")
+    assert switched.status_code == 200
+    assert switched.json()["id"] == first_id
+    assert switched.json()["id"] != second_id

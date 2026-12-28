@@ -124,9 +124,17 @@ def login(
     request.session["user_id"] = user.id
     request.session["username"] = user.username
     request.session["role"] = user.role.value
+    request.session["panel_browser_session"] = panel_sessions.issue_browser_session(
+        session, user.id, request.headers.get("user-agent")
+    )
     if body.remember:
         token = panel_sessions.issue(session, user.id, request.headers.get("user-agent"))
+        request.session["panel_remember_hash"] = panel_sessions.hash_token(token)
         set_remember_cookie(response, token)
+    else:
+        request.session.pop("panel_remember_hash", None)
+        response.delete_cookie(REMEMBER_COOKIE, path="/")
+    session.flush()
     return {"ok": True, "id": user.id, "role": user.role.value}
 
 
@@ -137,6 +145,7 @@ def me(current: User = Depends(require_user_json)) -> dict:
         "id": current.id,
         "username": current.username,
         "role": current.role.value,
+        "backup_owner": bool(current.backup_owner),
         "email": current.email,
         "name": current.name,
         "phone": current.phone,
@@ -158,6 +167,10 @@ def logout(
         username=current.username,
         user_id=current.id,
     )
+    panel_sessions.revoke_browser_session(
+        session, request.session.get("panel_browser_session")
+    )
+    panel_sessions.revoke_hash(session, request.session.get("panel_remember_hash"))
     raw_token = request.cookies.get(REMEMBER_COOKIE)
     if raw_token:
         record = panel_sessions.resolve(session, raw_token)
@@ -215,10 +228,19 @@ def revoke_all_sessions(
     session: Session = Depends(get_db),
     current: User = Depends(require_user_json),
 ) -> dict:
+    keep_ids: set[int] = set()
     current_record = getattr(request.state, "panel_session_record", None)
-    panel_sessions.revoke_all(
-        session,
-        current.id,
-        keep_id=current_record.id if current_record is not None else None,
+    if current_record is not None:
+        keep_ids.add(current_record.id)
+    remember_row = panel_sessions.resolve_hash(
+        session, request.session.get("panel_remember_hash")
     )
+    if remember_row is not None:
+        keep_ids.add(remember_row.id)
+    browser_row = panel_sessions.resolve_browser_session(
+        session, request.session.get("panel_browser_session")
+    )
+    if browser_row is not None:
+        keep_ids.add(browser_row.id)
+    panel_sessions.revoke_all(session, current.id, keep_ids=keep_ids)
     return {"ok": True}

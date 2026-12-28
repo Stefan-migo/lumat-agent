@@ -80,3 +80,15 @@ def require_agent_surface_json(current: User = Depends(get_current_user_json)) -
     if current.role.value not in AGENT_SURFACE_ROLES:
         raise HTTPException(status_code=403, detail="agent surface role required")
     return current
+
+
+def require_backup_owner_json(current: User = Depends(get_current_user_json)) -> User:
+    """Backup owner capability (F2 S5): authenticated + explicit flag, deny by default.
+
+    The `admin` role never implies this capability; an authenticated user without
+    `backup_owner` gets 403 and an unauthenticated caller gets 401 JSON through
+    `get_current_user_json`.
+    """
+    if not getattr(current, "backup_owner", False):
+        raise HTTPException(status_code=403, detail="backup owner required")
+    return current
