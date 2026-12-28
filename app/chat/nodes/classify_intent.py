@@ -31,7 +31,13 @@ from app.db import session_scope
 from app.models import ConversationEvent, Customer
 from app.services import prompts
 from app.services.audit import record_audit
-from app.services.cases import set_case_status, get_or_create_case
+from app.services.cases import (
+    CaseValidationError,
+    get_or_create_case,
+    set_case_status,
+    validate_case_priority,
+    validate_case_service,
+)
 from app.services.customers import (
     CLOSED_CUSTOMER_STATES,
     NewCycleAuthorization,
@@ -256,9 +262,35 @@ def _store_classification(
     case = get_or_create_case(
         session, state.conversation_id, state.customer_id, force_new=was_closed
     )
-    case.service = result.get("service")
-    case.priority = result.get("priority")
-    set_case_status(case, result.get("status"))
+    # U1 (P-13): a classified value is a case write like any other, so it goes
+    # through the canonical validators instead of being persisted raw. The
+    # per-field fallback policy (audited discard, prompt alignment, no NULL
+    # overwrite) is U2's scope; here an invalid value is simply not written and
+    # the case keeps what it already held.
+    raw_service = result.get("service")
+    if raw_service is None:
+        case.service = None
+    else:
+        try:
+            case.service = validate_case_service(raw_service)
+        except CaseValidationError:
+            pass
+    raw_priority = result.get("priority")
+    if raw_priority is None:
+        case.priority = None
+    else:
+        try:
+            case.priority = validate_case_priority(raw_priority)
+        except CaseValidationError:
+            pass
+    raw_status = result.get("status")
+    if raw_status is None:
+        set_case_status(case, None)
+    else:
+        try:
+            set_case_status(case, raw_status)
+        except CaseValidationError:
+            pass
     if customer is not None:
         if new_cycle is not None and was_closed:
             new_cycle = authorization_with_relation(new_cycle, case_id=case.id)

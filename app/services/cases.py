@@ -28,6 +28,7 @@ from sqlalchemy import inspect as sa_inspect, or_, select
 from sqlalchemy.orm import Session
 
 from app.chat.state import ConversationState
+from app.errors import ErrorCode
 from app.models import Case, Conversation, Customer, Message, User
 from app.services.audit import record_audit
 from app.services.events import publish_event
@@ -40,6 +41,8 @@ CASE_STATUS_VALUES = frozenset({
     "cerrado", "closed", "finalizado", "cancelado",
 })
 CASE_PRIORITY_VALUES = frozenset({"baja", "media", "alta", "urgente"})
+# Case.service is VARCHAR(100) free text with no approved catalog (design G.4).
+CASE_SERVICE_MAX_LENGTH = 100
 # Case.amount is Numeric and the panel serializes it through float; the exact
 # integer range preserved by an IEEE-754 double is the real technical bound (D3).
 MAX_CLP_AMOUNT = 2**53 - 1
@@ -47,33 +50,91 @@ ACTOR_IDENTIFIER_MAX_LENGTH = 100
 
 
 class CaseValidationError(ValueError):
-    """A case write value is outside the canonical domain contract."""
+    """A case write value is outside the canonical domain contract.
+
+    `code` lets the HTTP adapter map the refusal onto the U0 error catalog while
+    every existing consumer keeps catching the exception by type.
+    """
+
+    def __init__(self, message: str, *, code: ErrorCode = ErrorCode.INVALID_PAYLOAD) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def validate_case_status(value) -> str:
-    if not isinstance(value, str) or value not in CASE_STATUS_VALUES:
+    """Accept a canonical status after trim + lowercase; reject anything else.
+
+    `en_atencion` is readable on historical rows but is never writable, and no
+    semantic alias is accepted.
+    """
+    if not isinstance(value, str):
         raise CaseValidationError(
-            "status must be one of: " + ", ".join(sorted(CASE_STATUS_VALUES))
+            "status must be one of: " + ", ".join(sorted(CASE_STATUS_VALUES)),
+            code=ErrorCode.INVALID_CASE_STATUS,
         )
-    return value
+    normalized = value.strip().lower()
+    if normalized not in CASE_STATUS_VALUES:
+        raise CaseValidationError(
+            "status must be one of: " + ", ".join(sorted(CASE_STATUS_VALUES)),
+            code=ErrorCode.INVALID_CASE_STATUS,
+        )
+    return normalized
 
 
 def validate_case_priority(value) -> str:
-    if not isinstance(value, str) or value not in CASE_PRIORITY_VALUES:
+    """Accept a canonical priority after trim + lowercase; reject anything else.
+
+    `normal` is not an official priority: `"Normal"` normalizes to `"normal"`
+    and is rejected. It is never converted to `media` (owner decision L6).
+    NULL (no priority) is a caller-level value, not a priority string.
+    """
+    if not isinstance(value, str):
         raise CaseValidationError(
-            "priority must be one of: " + ", ".join(sorted(CASE_PRIORITY_VALUES))
+            "priority must be one of: " + ", ".join(sorted(CASE_PRIORITY_VALUES)),
+            code=ErrorCode.INVALID_CASE_PRIORITY,
         )
-    return value
+    normalized = value.strip().lower()
+    if normalized not in CASE_PRIORITY_VALUES:
+        raise CaseValidationError(
+            "priority must be one of: " + ", ".join(sorted(CASE_PRIORITY_VALUES)),
+            code=ErrorCode.INVALID_CASE_PRIORITY,
+        )
+    return normalized
 
 
 def validate_clp_amount(value) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise CaseValidationError("amount must be an integer number of CLP")
+        raise CaseValidationError(
+            "amount must be an integer number of CLP", code=ErrorCode.INVALID_AMOUNT
+        )
     if value < 0:
-        raise CaseValidationError("amount must be zero or greater")
+        raise CaseValidationError(
+            "amount must be zero or greater", code=ErrorCode.INVALID_AMOUNT
+        )
     if value > MAX_CLP_AMOUNT:
-        raise CaseValidationError(f"amount must not exceed {MAX_CLP_AMOUNT} CLP")
+        raise CaseValidationError(
+            f"amount must not exceed {MAX_CLP_AMOUNT} CLP", code=ErrorCode.INVALID_AMOUNT
+        )
     return value
+
+
+def validate_case_service(value) -> str:
+    """Trim and bound the free-text service; never truncate, never invent a catalog."""
+    if not isinstance(value, str):
+        raise CaseValidationError(
+            "service must be a non-empty string", code=ErrorCode.INVALID_SERVICE
+        )
+    normalized = value.strip()
+    if not normalized:
+        raise CaseValidationError(
+            "service must not be empty", code=ErrorCode.INVALID_SERVICE
+        )
+    if len(normalized) > CASE_SERVICE_MAX_LENGTH:
+        raise CaseValidationError(
+            f"service must not exceed {CASE_SERVICE_MAX_LENGTH} characters",
+            code=ErrorCode.INVALID_SERVICE,
+        )
+    return normalized
 
 
 def validate_case_amount(value) -> int | None:
@@ -285,7 +346,13 @@ def case_is_open(case: Case) -> bool:
 
 
 def set_case_status(case: Case, status: str | None) -> None:
-    """Set status and synchronize the closure timestamp; NULL status is open."""
+    """Set status and synchronize the closure timestamp; NULL status is open.
+
+    A non-NULL status is validated against the canonical vocabulary first, so no
+    write path can bypass the rule by calling this setter directly.
+    """
+    if status is not None:
+        status = validate_case_status(status)
     was_closing = case.status in CLOSING_CASE_STATUSES
     is_closing = status in CLOSING_CASE_STATUSES
     case.status = status
@@ -386,11 +453,12 @@ def create_manual_case(
     """
     from app.services import customers, idempotency
 
+    service = validate_case_service(service)
     amount = validate_case_amount(amount)
     if priority is not None:
-        validate_case_priority(priority)
+        priority = validate_case_priority(priority)
     if status is not None:
-        validate_case_status(status)
+        status = validate_case_status(status)
     if request_meta:
         request_id = request_id or request_meta.get("request_id")
         if actor_id is None:
@@ -757,6 +825,8 @@ def set_case_priority(session: Session, case: Case, priority: str | None, *, act
     `update_case` owns status/responsible/amount only, and its snapshot would not name a
     priority change, so the field gets its own `case.updated` entry instead of a silent write.
     """
+    if priority is not None:
+        priority = validate_case_priority(priority)
     if case.priority == priority:
         return case
     before = case.priority
@@ -780,7 +850,7 @@ def update_case(
     *,
     status: str | None = None,
     responsible_id: int | None | object = _UNSET,
-    amount: float | None | object = _UNSET,
+    amount: int | None | object = _UNSET,
     actor: str = "system",
     new_cycle=None,
     operation: str | None = None,
@@ -807,6 +877,14 @@ def update_case(
     """
     from app.services import customers, idempotency
 
+    # Validate every provided field before any lock, digest or write: one mixed
+    # update is one transaction and must never persist its valid half.
+    if status is not None:
+        status = validate_case_status(status)
+    if amount is not _UNSET:
+        amount = validate_case_amount(amount)
+    if priority is not _UNSET and priority is not None:
+        priority = validate_case_priority(priority)
     if request_meta:
         request_id = request_id or request_meta.get("request_id")
         if actor_id is None:
@@ -824,7 +902,11 @@ def update_case(
         new_cycle.actor if new_cycle is not None else "system"
     )
     actor_key = actor_id if actor_id is not None else effective_actor
+    # `request_args` comes first so a caller-supplied echo of a field can never
+    # override the canonical (already normalized/validated) value in the digest:
+    # `" MEDIA "` and `"media"` must replay as the same request.
     base_args = {
+        **(request_args or {}),
         "customer_id": case.customer_id,
         "case_id": case.id,
         "status": status,
@@ -833,7 +915,6 @@ def update_case(
         ),
         "amount": "unchanged" if amount is _UNSET else amount,
         "priority": "unchanged" if priority is _UNSET else priority,
-        **(request_args or {}),
     }
     success_digest = idempotency.success_args_digest({
         **base_args, "confirm_new_cycle": confirm_new_cycle,
