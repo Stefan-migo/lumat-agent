@@ -32,11 +32,14 @@ from app.models import ConversationEvent, Customer
 from app.services import prompts
 from app.services.audit import record_audit
 from app.services.cases import (
+    CASE_SERVICE_MAX_LENGTH,
+    CLOSING_CASE_STATUSES,
     CaseValidationError,
     get_or_create_case,
     set_case_status,
     validate_case_priority,
     validate_case_service,
+    validate_case_status,
 )
 from app.services.customers import (
     CLOSED_CUSTOMER_STATES,
@@ -210,17 +213,52 @@ def _parse_classification(parsed: dict) -> dict:
         intents.extend(
             label for label in raw_intents if label != intent and label not in intents
         )
-    return {
+    result = {
         "intent": intent,
         "intents": intents,
-        "service": parsed.get("service"),
-        "priority": parsed.get("priority"),
-        "status": parsed.get("status"),
         "injection": bool(parsed.get("injection")),
         # CI-3b: same call also extracts any capture fields present in the text.
         "fields": parsed.get("fields") or {},
         "template_id": parsed.get("template_id"),
     }
+    # P-08 (U2): a field the model omitted stays absent, so the classification
+    # policy can tell "absent" from an explicit null instead of inventing one.
+    for field in ("service", "priority", "status"):
+        if field in parsed:
+            result[field] = parsed[field]
+    return result
+
+
+def _classify_field(raw, *, validate, not_allowed=frozenset(), max_length=None):
+    """Decide one classified value against the U1 domain contract.
+
+    Returns `(value, reason)`: a valid value is normalized by the domain
+    validator with `reason=None`; anything else yields `(None, reason)` with a
+    static reason code. `None` is left to the caller so an explicit NULL and an
+    absent key stay distinguishable.
+    """
+    if raw is None:
+        return None, None
+    if not isinstance(raw, str):
+        return None, "invalid_type"
+    stripped = raw.strip()
+    if not stripped:
+        return None, "empty"
+    if max_length is not None and len(stripped) > max_length:
+        return None, "too_long"
+    if not_allowed and stripped.lower() in not_allowed:
+        return None, "not_allowed"
+    try:
+        return validate(raw), None
+    except CaseValidationError:
+        return None, "not_canonical"
+
+
+_CLASSIFICATION_RULES = (
+    ("status", validate_case_status, CLOSING_CASE_STATUSES, None),
+    ("priority", validate_case_priority, frozenset(), None),
+    ("service", validate_case_service, frozenset(), CASE_SERVICE_MAX_LENGTH),
+)
 
 
 def _extracted(result: dict) -> dict:
@@ -262,35 +300,46 @@ def _store_classification(
     case = get_or_create_case(
         session, state.conversation_id, state.customer_id, force_new=was_closed
     )
-    # U1 (P-13): a classified value is a case write like any other, so it goes
-    # through the canonical validators instead of being persisted raw. The
-    # per-field fallback policy (audited discard, prompt alignment, no NULL
-    # overwrite) is U2's scope; here an invalid value is simply not written and
-    # the case keeps what it already held.
-    raw_service = result.get("service")
-    if raw_service is None:
-        case.service = None
-    else:
-        try:
-            case.service = validate_case_service(raw_service)
-        except CaseValidationError:
-            pass
-    raw_priority = result.get("priority")
-    if raw_priority is None:
-        case.priority = None
-    else:
-        try:
-            case.priority = validate_case_priority(raw_priority)
-        except CaseValidationError:
-            pass
-    raw_status = result.get("status")
-    if raw_status is None:
-        set_case_status(case, None)
-    else:
-        try:
-            set_case_status(case, raw_status)
-        except CaseValidationError:
-            pass
+    # P-08 (U2): each field is validated and decided on its own. Absent gives no
+    # information; NULL never clears a stored value; empty/invalid/not-allowed
+    # values are discarded with a static reason; a valid value is normalized by
+    # the domain validator and written. One bad field never spoils the others,
+    # and every discard is audited with field, reason and length only.
+    discarded: list[dict] = []
+    for field, validate, not_allowed, max_length in _CLASSIFICATION_RULES:
+        if field not in result:
+            continue
+        raw = result[field]
+        if raw is None:
+            if getattr(case, field) is not None:
+                discarded.append({"field": field, "reason": "null", "length": None})
+            continue
+        value, reason = _classify_field(
+            raw, validate=validate, not_allowed=not_allowed, max_length=max_length
+        )
+        if reason is not None:
+            discarded.append({
+                "field": field,
+                "reason": reason,
+                "length": len(raw) if isinstance(raw, str) else None,
+            })
+            continue
+        if field == "status":
+            set_case_status(case, value)
+        else:
+            setattr(case, field, value)
+    if case.status is None:
+        # Legitimate default: a case with no status is open work.
+        set_case_status(case, "abierto")
+    for entry in discarded:
+        record_audit(
+            session,
+            actor="system",
+            action="case.classification_discarded",
+            entity="case",
+            entity_id=str(case.id),
+            after=entry,
+        )
     if customer is not None:
         if new_cycle is not None and was_closed:
             new_cycle = authorization_with_relation(new_cycle, case_id=case.id)
