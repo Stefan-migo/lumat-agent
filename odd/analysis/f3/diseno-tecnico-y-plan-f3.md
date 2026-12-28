@@ -381,6 +381,24 @@ Ola 5  U12 (errores) ──> U13 (panel)
 - **RED/GREEN**: RED: caso con `priority="alta"` + clasificación `{priority: None}` hoy queda NULL → tras el cambio conserva `alta` y audita `case.classification_discarded`; `status="en_atencion"` del LLM se descarta y el caso nuevo queda `abierto`; `service` de 150 chars se descarta y conserva el previo.
 - **Regresión**: `tests/integration/test_assistant_cases_writes_db.py`, `tests/integration/test_chat_booking.py` cut si aplica, `tests/unit/test_*classif*` (existentes), `quick`.
 - **Aceptación**: ningún valor inválido del LLM llega a la base; un campo inválido no borra los otros; el descarte queda auditado; `priority NULL` se conserva como ausencia.
+- **Decisiones de U2 (2026-12-28, L7)**:
+  - **`closed` vs `cerrado`**: ambos siguen canónicos y equivalentes para el conjunto de cierre
+    (`CLOSING_CASE_STATUSES`, `recalculate_customer_state`, `update_case`, guardas del asistente);
+    ningún escritor emite `closed` salvo un test; `cerrado` es el valor dominante en datos y UI.
+    U2 **no los unifica ni elimina ninguno**: queda como decisión de producto pendiente.
+  - **Capacidad del clasificador**: sólo puede escribir estados **no-cierre**
+    (`NON_CLOSING_CASE_STATUSES = {abierto, pendiente, en_evaluacion, escalado}`). Un estado de cierre
+    canónico se descarta con motivo `not_allowed` (cerrar un caso es transición de negocio, no
+    clasificación). Esto esquiva la ambigüedad `closed`/`cerrado` en escritura sin tocar el catálogo.
+  - **Política por campo**: `ausente` = no escribe, no audita; `NULL` = preserva el valor previo y
+    audita `null` sólo si había valor (NULL sobre NULL no audita); `vacío` = descarta `empty`;
+    `inválido` = `not_canonical` / `too_long` / `not_allowed` / `invalid_type`; `válido` = escribe el
+    valor normalizado por el validador de U1. Fallback legítimo: si el caso queda sin estado
+    (`status is None`), se fija `abierto`; `priority`/`service` quedan `NULL`.
+  - **Auditoría**: `case.classification_discarded` (`entity="case"`, `actor="system"`) con
+    `after={"field", "reason", "length"}`; nunca el valor crudo ni texto del LLM.
+  - **Prompts**: `agent/personas/classify.md` + `FALLBACKS` declaran `priority (baja|media|alta|urgente)`
+    y `status (abierto|pendiente|en_evaluacion|escalado)` (byte-idénticos, pin de contrato).
 - **Reversión**: commit único; sin datos migrados.
 - **Complejidad**: media-baja (~200 líneas + tests).
 - **Independiente**: sí, tras U1. **Aprobación adicional**: no (el comportamiento de `service` está definido en §G.4).
