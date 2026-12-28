@@ -757,8 +757,20 @@ auditoría).
 
 **Regresiones detectadas por U2**: ninguna.
 
-**Commits de U2**: `876c88722` (tests), `6b3d00a67` (código + prompts) y el commit de esta
-documentación.
+**Verificación independiente (`gentle-ai-verify`) — PASS** (10 cláusulas S8/L7): cinco categorías
+distinguidas extremo a extremo; NULL nunca limpia; descarte por campo con un audit por descarte y sin
+texto crudo ni del LLM (`secret`, `CLIENT-RAW-MARKER`, `en_atencion`, `Normal` ausentes de todas las
+columnas serializadas); defaults legítimos en caso nuevo (sin inventar `amount`/`responsible`);
+capacidad: los 4 estados de cierre descartados `not_allowed`, `closed_at` intacto y el cliente nunca
+deriva a cerrado; `closed`/`cerrado` siguen ambos canónicos y equivalentes; prompts byte-idénticos y
+sin promesa de 3 valores; parser compatible y sin indexado de claves opcionales; sin regresiones en
+U0/U1/F1/F2/MCP/panel (647 + 322 tests dirigidos y paridad baseline 275/275). **Advisory**: helper
+`is_classifier_writable_status` sin uso en producción → **corregido en `abfc9332d`**: el clasificador
+valida primero y comprueba `NON_CLOSING_CASE_STATUSES` como allow-list; se eliminó el helper muerto y
+se añadió el camino del nodo end-to-end con claves omitidas.
+
+**Commits de U2**: `876c88722` (tests), `6b3d00a67` (código + prompts), `adaf68a66` (docs),
+`abfc9332d` (corrección del advisory) y el commit de esta documentación.
 
 ---
 
