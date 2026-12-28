@@ -63,7 +63,7 @@ def test_parser_keeps_the_legacy_payload_shape_when_all_keys_are_present():
 # field decisions
 # ---------------------------------------------------------------------------
 
-STATUS_KW = {"validate": cases.validate_case_status, "not_allowed": cases.CLOSING_CASE_STATUSES}
+STATUS_KW = {"validate": cases.validate_case_status, "allowed": cases.NON_CLOSING_CASE_STATUSES}
 PRIORITY_KW = {"validate": cases.validate_case_priority}
 SERVICE_KW = {"validate": cases.validate_case_service, "max_length": cases.CASE_SERVICE_MAX_LENGTH}
 

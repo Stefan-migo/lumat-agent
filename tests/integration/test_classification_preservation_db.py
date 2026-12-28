@@ -67,12 +67,12 @@ def _seed_case(
     return case
 
 
-def _state(customer_id: int, conversation_id: int) -> ChatConversationState:
+def _state(customer_id: int, conversation_id: int, text: str = "hola") -> ChatConversationState:
     return ChatConversationState(
         customer_id=customer_id,
         conversation_id=conversation_id,
         phone="+56900000000",
-        window=[{"id": 1, "direction": "inbound", "msg_type": "text", "text": "hola"}],
+        window=[{"id": 1, "direction": "inbound", "msg_type": "text", "text": text}],
     )
 
 
@@ -331,6 +331,33 @@ def test_new_case_with_only_invalid_values_gets_the_legitimate_defaults(migrated
         assert row.service is None
         audits = _discards(reader, row.id)
         assert sorted(a.after["field"] for a in audits) == ["priority", "service", "status"]
+
+
+def test_classify_node_with_a_result_omitting_the_case_keys_creates_the_defaults(
+    migrated_db, monkeypatch
+):
+    """End-to-end node path: an optional key is never indexed and defaults stay legitimate."""
+    with SessionLocal() as session:
+        customer = _customer(session)
+        conversation = _conversation(session, customer=customer)
+        session.commit()
+        customer_id, conversation_id = customer.id, conversation.id
+
+    result = {
+        "intent": "consulta", "intents": ["consulta"], "injection": False,
+        "fields": {}, "template_id": None,
+    }
+    monkeypatch.setattr(classify_intent, "_llm_classify", lambda *args, **kwargs: result)
+
+    update = classify_intent.classify_intent(
+        _state(customer_id, conversation_id, "hola, una consulta")
+    )
+
+    assert update["intent"] == "consulta"
+    with SessionLocal() as reader:
+        row = reader.scalars(select(Case).where(Case.customer_id == customer_id)).one()
+        assert (row.status, row.priority, row.service) == ("abierto", None, None)
+        assert _discards(reader, row.id) == []
 
 
 def test_new_case_applies_the_valid_classification_without_inventing_the_rest(migrated_db):

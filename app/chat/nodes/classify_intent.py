@@ -33,7 +33,7 @@ from app.services import prompts
 from app.services.audit import record_audit
 from app.services.cases import (
     CASE_SERVICE_MAX_LENGTH,
-    CLOSING_CASE_STATUSES,
+    NON_CLOSING_CASE_STATUSES,
     CaseValidationError,
     get_or_create_case,
     set_case_status,
@@ -229,13 +229,14 @@ def _parse_classification(parsed: dict) -> dict:
     return result
 
 
-def _classify_field(raw, *, validate, not_allowed=frozenset(), max_length=None):
+def _classify_field(raw, *, validate, allowed=None, max_length=None):
     """Decide one classified value against the U1 domain contract.
 
     Returns `(value, reason)`: a valid value is normalized by the domain
     validator with `reason=None`; anything else yields `(None, reason)` with a
     static reason code. `None` is left to the caller so an explicit NULL and an
-    absent key stay distinguishable.
+    absent key stay distinguishable. `allowed` narrows a canonical value to what
+    the classifier may write (`not_allowed` when it is canonical but not listed).
     """
     if raw is None:
         return None, None
@@ -246,18 +247,19 @@ def _classify_field(raw, *, validate, not_allowed=frozenset(), max_length=None):
         return None, "empty"
     if max_length is not None and len(stripped) > max_length:
         return None, "too_long"
-    if not_allowed and stripped.lower() in not_allowed:
-        return None, "not_allowed"
     try:
-        return validate(raw), None
+        normalized = validate(raw)
     except CaseValidationError:
         return None, "not_canonical"
+    if allowed is not None and normalized not in allowed:
+        return None, "not_allowed"
+    return normalized, None
 
 
 _CLASSIFICATION_RULES = (
-    ("status", validate_case_status, CLOSING_CASE_STATUSES, None),
-    ("priority", validate_case_priority, frozenset(), None),
-    ("service", validate_case_service, frozenset(), CASE_SERVICE_MAX_LENGTH),
+    ("status", validate_case_status, NON_CLOSING_CASE_STATUSES, None),
+    ("priority", validate_case_priority, None, None),
+    ("service", validate_case_service, None, CASE_SERVICE_MAX_LENGTH),
 )
 
 
@@ -306,7 +308,7 @@ def _store_classification(
     # the domain validator and written. One bad field never spoils the others,
     # and every discard is audited with field, reason and length only.
     discarded: list[dict] = []
-    for field, validate, not_allowed, max_length in _CLASSIFICATION_RULES:
+    for field, validate, allowed, max_length in _CLASSIFICATION_RULES:
         if field not in result:
             continue
         raw = result[field]
@@ -315,7 +317,7 @@ def _store_classification(
                 discarded.append({"field": field, "reason": "null", "length": None})
             continue
         value, reason = _classify_field(
-            raw, validate=validate, not_allowed=not_allowed, max_length=max_length
+            raw, validate=validate, allowed=allowed, max_length=max_length
         )
         if reason is not None:
             discarded.append({

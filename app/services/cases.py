@@ -124,11 +124,6 @@ def validate_clp_amount(value) -> int:
     return value
 
 
-def is_classifier_writable_status(value) -> bool:
-    """True for a canonical status the classifier may write (non-closing only)."""
-    return isinstance(value, str) and value.strip().lower() in NON_CLOSING_CASE_STATUSES
-
-
 def validate_case_service(value) -> str:
     """Trim and bound the free-text service; never truncate, never invent a catalog."""
     if not isinstance(value, str):
