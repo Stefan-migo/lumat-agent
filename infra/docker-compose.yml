@@ -85,7 +85,8 @@ services:
       # own venv and NEVER clobbers the host's .venv (bind mount is read-write).
       - venv:/app/.venv
       - media:/app/media
-      - backups:/app/backups
+      # F2 S6: the main API no longer mounts the backups volume; only the
+      # dedicated backup-gateway sidecar reads it (read-only).
     environment:
       APP_SECRET: ${APP_SECRET:?set APP_SECRET in infra/.env}
       VERIFY_TOKEN: ${VERIFY_TOKEN:?set VERIFY_TOKEN in infra/.env}
@@ -114,6 +115,10 @@ services:
       VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
       VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
       VAPID_SUBJECT: ${VAPID_SUBJECT:-mailto:contacto@lumat.cl}
+      # Backup gateway internal audit sink token (F2 S10): the gateway posts
+      # append-only audit events to /panel/api/internal/audit using this shared
+      # token; unset makes the endpoint refuse all requests (fail closed).
+      BACKUP_GATEWAY_AUDIT_TOKEN: ${BACKUP_GATEWAY_AUDIT_TOKEN:-}
       # Admin bootstrap (T7.2): consumed by db/seed.sh at deploy time inside
       # the container (`docker compose exec api db/seed.sh`) — never needed by
       # the running app, defaults are fine for dev (seed fails loudly if the
@@ -177,8 +182,41 @@ services:
              exec uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
                   --timeout-graceful-shutdown 5"
 
+  backup-gateway:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.backup-gateway
+    image: lumat-backup-gateway-dev:local
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # No published ports: nginx reaches the gateway on the compose network.
+    volumes:
+      - backups:/backups:ro
+      - backup-gateway-state:/state
+    environment:
+      BACKUP_GATEWAY_STATE_DIR: /state
+      BACKUP_GATEWAY_BACKUPS_DIR: /backups
+      BACKUP_GATEWAY_AUDIT_URL: http://api:8000/panel/api/internal/audit
+      BACKUP_GATEWAY_PANEL_ACCESS_URL: http://api:8000/panel/api/internal/backup-access
+      BACKUP_GATEWAY_AUDIT_TOKEN: ${BACKUP_GATEWAY_AUDIT_TOKEN:-}
+      BACKUP_GATEWAY_COOKIE_SECURE: "false"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
 volumes:
   db:
   venv:
   media:
   backups:
+    name: lumat_backups
+  backup-gateway-state:

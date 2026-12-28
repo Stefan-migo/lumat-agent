@@ -1,0 +1,7 @@
+# Minimal runtime requirements for the backup gateway sidecar.
+# pyrage is the maintained Rust age implementation (streaming encrypt_io).
+fastapi==0.141.1
+uvicorn[standard]==0.52.1
+bcrypt==5.0.0
+httpx==0.28.1
+pyrage==1.4.0
