@@ -737,10 +737,10 @@ auditoría).
 
 #### Archivos y RED/GREEN
 
-- `app/chat/nodes/classify_intent.py`, `app/services/cases.py` (constante + `is_classifier_writable_status`),
+- `app/chat/nodes/classify_intent.py`, `app/services/cases.py` (constante `NON_CLOSING_CASE_STATUSES`),
   `agent/personas/classify.md`, `app/services/prompts.py`.
-- Tests nuevos: `tests/unit/test_classification_validation.py` (20 tests) y
-  `tests/integration/test_classification_preservation_db.py` (12 tests).
+- Tests nuevos: `tests/unit/test_classification_validation.py` (13 funciones → 34 casos
+  parametrizados) y `tests/integration/test_classification_preservation_db.py` (12 tests).
 - **RED**: `ImportError: cannot import name '_classify_field'` (collect) y fallos de comportamiento
   (NULL limpiaba, sin auditoría) → implementación → **GREEN**: 248 passed en clasificación + F2 +
   prompts + vocabulario; 416 passed en T2 dirigido.
