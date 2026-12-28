@@ -89,16 +89,24 @@ def _require_token(request: Request) -> None:
         raise HTTPException(401, "unauthorized")
 
 
-@router.post("/audit", include_in_schema=False)
-async def internal_audit(
-    request: Request,
-    session: Session = Depends(get_db),
-) -> dict[str, bool]:
+async def _require_token_and_json(request: Request) -> Any:
+    """Token gate first, then parse the JSON body.
+
+    Keeping only body parsing on the event loop lets the synchronous handler
+    below run in FastAPI's thread pool with its synchronous SQLAlchemy session.
+    """
     _require_token(request)
     try:
-        payload = await request.json()
+        return await request.json()
     except Exception as exc:
         raise HTTPException(400, "invalid request") from exc
+
+
+@router.post("/audit", include_in_schema=False)
+def internal_audit(
+    payload: Any = Depends(_require_token_and_json),
+    session: Session = Depends(get_db),
+) -> dict[str, bool]:
     if not isinstance(payload, dict):
         raise HTTPException(400, "invalid request")
 
@@ -144,7 +152,7 @@ async def internal_audit(
 
 
 @router.api_route("/backup-access", methods=["GET", "POST"], include_in_schema=False)
-async def internal_backup_access(
+def internal_backup_access(
     request: Request,
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
