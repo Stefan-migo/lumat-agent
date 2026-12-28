@@ -47,6 +47,7 @@ dependencies = [
     # avoid. 18.1.0 stays resolvable for a lockfile that already has it, so the
     # constraint is what keeps a fresh resolve away from it.
     "av>=18.1.1,<19",
+    "pyrage==1.4.0",
 ]
 
 [dependency-groups]
