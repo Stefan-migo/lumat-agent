@@ -290,7 +290,7 @@ deploy, SSH, acceso a producción, cambios en main, actualización de dependenci
 | --- | --- | --- | --- | --- | --- |
 | U0 | Base del contrato programático de errores | S11, S18, S20, S22, S23 | inline (parent) | **completada** | `12a8b0ca5` |
 | U1 | Vocabulario oficial y contrato de monto | S13, S7 | inline (parent) | **completada** (L6) | `fa13c40d6` (tests), `b110727fc` (código) |
-| U2 | Clasificación IA campo a campo | S8 | por asignar | planificada, no autorizada | — |
+| U2 | Clasificación IA campo a campo | S8 | inline (parent) | **completada** (L7) | `876c88722` (tests), `6b3d00a67` (código) |
 | U3 | Modelo de impacto compartido | S5 | por asignar | planificada, no autorizada | — |
 | U4 | Elegibilidad casos y conversaciones | S4 | por asignar | planificada, no autorizada | — |
 | U5 | Elegibilidad de técnicos, horarios y configuración | S4, S16 | por asignar | planificada, no autorizada | — |
@@ -685,6 +685,95 @@ y `CaseUpdateArgs`. Suite focalizada del verificador: 282 passed, rc 0; probes p
 
 ---
 
+---
+
+### Evidencia de verificación U2 (2026-12-28)
+
+**U2 — Clasificación IA campo a campo (S8, L7)**
+
+#### Decisión `closed` vs `cerrado` (investigada, no resuelta por U2)
+
+Evidencia: ambos son canónicos (`CASE_STATUS_VALUES`), ambos entran en `CLOSING_CASE_STATUSES` y por
+tanto en `case_is_open`, `set_case_status`, `update_case` (lock/reapertura/recálculo),
+`customers.recalculate_customer_state` y las guardas del asistente; no hay alias ni normalización
+entre ellos. `closed` no tiene ningún escritor en `app/` (el único productor es un test de
+`emergency_handoff`); `cerrado` es el valor dominante en fixtures, panel y datos. **U2 no los unifica
+ni elimina ninguno**: unificarlos es decisión de producto (fuera de L7).
+
+#### Capacidad del clasificador
+
+`NON_CLOSING_CASE_STATUSES = CASE_STATUS_VALUES - CLOSING_CASE_STATUSES` = `{abierto, pendiente,
+en_evaluacion, escalado}` (nueva constante de dominio en `cases.py`). El clasificador solo puede
+escribir estados no-cierre: un estado de cierre canónico (`cerrado`/`closed`/`finalizado`/`cancelado`,
+normalizado con trim+lowercase) se descarta con motivo `not_allowed`. Cerrar un caso es una transición
+de negocio (handoff, operador, asistente) y hoy el clasificador la ejecutaba sin lock ni autorización
+de reapertura de `update_case`. Además esquiva la ambigüedad `closed`/`cerrado` en escritura sin
+tocar el catálogo.
+
+#### Política por campo (implementada en `classify_intent.py`)
+
+| Categoría | Detección | Efecto | Auditoría `case.classification_discarded` |
+| --- | --- | --- | --- |
+| ausente | la clave no está en el payload (`_parse_classification` ya no inventa `None`) | no escribe | ninguna |
+| NULL | clave presente con `null` | preserva el valor previo | `reason="null"` solo si había valor previo |
+| vacío | texto que queda vacío tras `trim` | preserva | `reason="empty"` |
+| inválido | fuera de vocabulario / >100 / tipo no-str / estado de cierre | preserva | `not_canonical` / `too_long` / `invalid_type` / `not_allowed` |
+| válido | validador de U1 | escribe el valor **normalizado** | ninguna |
+
+- Fallback legítimo: si el caso queda sin estado (`status is None`), se fija `abierto`; `priority` y
+  `service` quedan `NULL`. No se inventan valores.
+- `after={"field", "reason", "length"}`; jamás el valor crudo ni texto del LLM (test que verifica que
+  el texto de un `service` de 150 chars y el valor inválido de status/priority no aparecen en la
+auditoría).
+- Un campo inválido no impide aplicar los demás (clasificación parcial).
+- **R2-003 incorporada**: `_classify_field` + tabla `_CLASSIFICATION_RULES` reemplazan los tres
+  `try/except CaseValidationError` duplicados de U1 por un único camino por campo.
+- **Prompts**: `agent/personas/classify.md` y `FALLBACKS["personas/classify.md"]` (byte-idénticos,
+  pin de contrato) declaran ahora `priority (baja|media|alta|urgente)` y
+  `status (abierto|pendiente|en_evaluacion|escalado)`.
+- **`_parse_classification`**: conserva la forma histórica cuando el payload trae todas las claves
+  (pin `test_legacy_single_intent_payload_keeps_existing_fields` intacto) y omite las claves que el
+  modelo no envió, para distinguir ausente de NULL.
+
+#### Archivos y RED/GREEN
+
+- `app/chat/nodes/classify_intent.py`, `app/services/cases.py` (constante `NON_CLOSING_CASE_STATUSES`),
+  `agent/personas/classify.md`, `app/services/prompts.py`.
+- Tests nuevos: `tests/unit/test_classification_validation.py` (13 funciones → 34 casos
+  parametrizados) y `tests/integration/test_classification_preservation_db.py` (12 tests).
+- **RED**: `ImportError: cannot import name '_classify_field'` (collect) y fallos de comportamiento
+  (NULL limpiaba, sin auditoría) → implementación → **GREEN**: 248 passed en clasificación + F2 +
+  prompts + vocabulario; 416 passed en T2 dirigido.
+
+#### Tiers (contenedor aislado `:6266`, `.venv` re-sincronizado con `uv sync --frozen` tras rebase)
+
+| Tier | Comando | Resultado |
+| --- | --- | --- |
+| T0 gate | `bash scripts/test.sh gate` | rc 0 |
+| shape | `bash scripts/test.sh shape` | rc 3 — `agent/personas/classify.md` es shape surface → `full` obligatorio |
+| T1 quick | `bash scripts/test.sh quick` | rc 0 — 0 FAILED/ERROR |
+| T2 dirigido | 18 archivos (clasificación, prompts, F2, conversación, panel F2) | rc 0 — 416 passed |
+| T3 full | `.venv/bin/python -m pytest tests/` | **rc 0 — 7387 passed, 3 warnings, 26m13s** |
+
+**Regresiones detectadas por U2**: ninguna.
+
+**Verificación independiente (`gentle-ai-verify`) — PASS** (10 cláusulas S8/L7): cinco categorías
+distinguidas extremo a extremo; NULL nunca limpia; descarte por campo con un audit por descarte y sin
+texto crudo ni del LLM (`secret`, `CLIENT-RAW-MARKER`, `en_atencion`, `Normal` ausentes de todas las
+columnas serializadas); defaults legítimos en caso nuevo (sin inventar `amount`/`responsible`);
+capacidad: los 4 estados de cierre descartados `not_allowed`, `closed_at` intacto y el cliente nunca
+deriva a cerrado; `closed`/`cerrado` siguen ambos canónicos y equivalentes; prompts byte-idénticos y
+sin promesa de 3 valores; parser compatible y sin indexado de claves opcionales; sin regresiones en
+U0/U1/F1/F2/MCP/panel (647 + 322 tests dirigidos y paridad baseline 275/275). **Advisory**: helper
+`is_classifier_writable_status` sin uso en producción → **corregido en `abfc9332d`**: el clasificador
+valida primero y comprueba `NON_CLOSING_CASE_STATUSES` como allow-list; se eliminó el helper muerto y
+se añadió el camino del nodo end-to-end con claves omitidas.
+
+**Commits de U2**: `876c88722` (tests), `6b3d00a67` (código + prompts), `adaf68a66` (docs),
+`abfc9332d` (corrección del advisory) y el commit de esta documentación.
+
+---
+
 ## Log
 
 **L1** — owner (mensaje de esta sesión, bloques normativos verbatim; el mensaje íntegro está en la
@@ -720,6 +809,43 @@ documenta la brecha. (Se amplía al reportar U0.)
 **L5** — U0 completada: commit `12a8b0ca5`. Evidencia en §Evidencia de verificación. Decisión
 técnica registrada: canal `error` opt-in por ruta en respuestas legacy (103 pines de igualdad exacta
 del cuerpo); `DomainError` siempre con canal. Sin U1.
+
+**L7** — owner (2026-12-28): acepta U0 y U1 (revisión independiente + 178 tests) y **autoriza completar el
+BLOQUE 1 (U0–U2)**: implementación de U2, verificación, correcciones, publicación, integración en
+main y limpieza. Modalidad: ejecución autónoma por bloques funcionales, sin confirmaciones por
+decisiones técnicas ordinarias; detenerse solo ante decisión de producto nueva, riesgo sin
+resolución segura, contradicción sustancial, operación fuera de alcance, consentimiento obligatorio
+del proveedor o bloqueo sin alternativa segura. Aclaraciones definitivas de U2 (P-08) verbatim:
+
+> Campo ausente no significa borrar información. Un NULL generado por la IA no autoriza eliminar un
+> valor válido previamente almacenado. Un valor inválido no debe destruir el último valor válido. Un
+> campo inválido no debe impedir aprovechar otros campos válidos. Validación y fallback
+> independientes por campo. Reutilizar los validadores de dominio establecidos en U1. Evitar
+> catálogos y reglas de validación duplicados. Mantener los defaults legítimos de casos nuevos. No
+> inventar información cuando no existe un valor válido. Respetar las transiciones y restricciones
+> de negocio existentes.
+
+> Distinguir explícitamente: 1. Campo ausente. 2. Campo NULL. 3. Campo vacío. 4. Campo inválido.
+> 5. Campo válido.
+
+> Auditar los descartes relevantes mediante el mecanismo existente, incluyendo campo, motivo y
+> metadata segura. No registrar contenido crudo del cliente ni respuestas completas del LLM en la
+> auditoría de descartes.
+
+> Antes de hacerlo, investigar la coexistencia de `closed` y `cerrado` en el catálogo actual. No
+> asumir equivalencia ni eliminar estados sin evidencia y autorización de producto.
+
+> No conceder al clasificador capacidad de ejecutar transiciones que el negocio no le permite,
+> aunque el valor sea sintácticamente válido.
+
+> Incorporar la mejora R2-003 de U1 si corresponde naturalmente al diseño de U2.
+
+Autoridades remotas (L7): fetch, integración de `origin/main`, ramas de entrega, push de las ramas
+del bloque 1, PRs encadenadas hacia `main` (stacked-to-main), lectura de Actions/logs, resolución de
+conflictos y fallos de CI dentro del alcance, merges de las PRs del bloque 1 con todos los requisitos
+cumplidos, eliminación de ramas remotas propias ya integradas. Prohibido: `--admin`, force push no
+autorizado, desactivar checks/protecciones, merge con checks pendientes o fallidos. Sin U3–U13, sin
+producción, sin releases/tags, sin SSH, sin migraciones no aprobadas, sin ampliar MCP.
 
 **L6** — owner (2026-12-26): U0 aceptada por el owner; **autoriza explícitamente únicamente U1**
 (vocabulario oficial y contrato de monto en la escritura; P-13 y P-07). No autoriza U2 ni posteriores.

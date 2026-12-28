@@ -41,6 +41,12 @@ CASE_STATUS_VALUES = frozenset({
     "cerrado", "closed", "finalizado", "cancelado",
 })
 CASE_PRIORITY_VALUES = frozenset({"baja", "media", "alta", "urgente"})
+# Statuses the classifier may write: the non-closing canonical ones (P-08, U2).
+# Closing a case is a business transition owned by handoff, the operator or the
+# assistant, so `cerrado`/`closed`/`finalizado`/`cancelado` are never written by
+# a classification even though they are canonical. `closed` and `cerrado` stay
+# both canonical and equivalent for the closing set; U2 does not merge them.
+NON_CLOSING_CASE_STATUSES = frozenset(CASE_STATUS_VALUES - CLOSING_CASE_STATUSES)
 # Case.service is VARCHAR(100) free text with no approved catalog (design G.4).
 CASE_SERVICE_MAX_LENGTH = 100
 # Case.amount is Numeric and the panel serializes it through float; the exact
