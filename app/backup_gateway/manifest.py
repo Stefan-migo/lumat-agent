@@ -281,7 +281,7 @@ class BackupStore:
     def __init__(self, backups_dir: Path, *, stale_after_seconds: int = 93600) -> None:
         self.backups_dir = Path(backups_dir)
         self.stale_after_seconds = stale_after_seconds
-        self._cache: dict[tuple[int, int, int, int, str], dict[str, Any]] = {}
+        self._cache: dict[tuple[int, int, int, int, int, int, str], dict[str, Any]] = {}
         self._cache_lock = threading.Lock()
 
     def _inspect_file(self, filename: str, info: os.stat_result) -> dict[str, Any]:
@@ -289,7 +289,9 @@ class BackupStore:
             info.st_dev,
             info.st_ino,
             info.st_mtime_ns,
+            info.st_ctime_ns,
             info.st_size,
+            stat.S_IMODE(info.st_mode),
             filename,
         )
         with self._cache_lock:
@@ -313,6 +315,8 @@ class BackupStore:
             result["error"] = "unsafe_file"
         except BackupNotFound:
             result["error"] = "missing"
+        except BackupUnavailable:
+            result["error"] = "unavailable"
         except OSError:
             result["error"] = "unsafe_file"
         if result["error"] is None:
@@ -328,6 +332,9 @@ class BackupStore:
             except (UnsafeBackup, BackupNotFound):
                 result["gzip_ok"] = False
                 result["error"] = "unsafe_file"
+            except BackupUnavailable:
+                result["gzip_ok"] = False
+                result["error"] = "unavailable"
             except (OSError, EOFError, ValueError, zlib.error):
                 result["gzip_ok"] = False
         if result["error"] is not None or not result["gzip_ok"]:
@@ -410,7 +417,9 @@ class BackupStore:
             restore_test = {
                 "last_success_at": restore["at"],
                 "backup_filename": restore["backup_filename"],
-                "scope": list(restore["scope"]),
+                "scope": [
+                    _safe_text(item, "unknown") for item in restore["scope"]
+                ],
             }
 
         public_records: list[dict[str, Any]] = []
@@ -494,7 +503,7 @@ class BackupStore:
             inspected = self._inspect_file(filename, info)
             if not inspected["gzip_ok"]:
                 manifest_file_problem = True
-                reason = inspected["error"] if inspected["error"] in ("unsafe_file", "missing") else "invalid_gzip"
+                reason = inspected["error"] if inspected["error"] in ("unsafe_file", "missing", "unavailable") else "invalid_gzip"
                 add_record(
                     filename=filename,
                     created_at=entry["created_at"],
@@ -533,7 +542,7 @@ class BackupStore:
             inspected = self._inspect_file(filename, info)
             created_at = _iso_from_filename(filename, info.st_mtime)
             if not inspected["gzip_ok"]:
-                reason = inspected["error"] if inspected["error"] in ("unsafe_file", "missing") else "invalid_gzip"
+                reason = inspected["error"] if inspected["error"] in ("unsafe_file", "missing", "unavailable") else "invalid_gzip"
                 add_record(
                     filename=filename,
                     created_at=created_at,
@@ -655,10 +664,10 @@ class BackupStore:
         }
         if config is not None:
             schedule = {
-                "backup_schedule": config["backup_schedule"],
-                "backup_timezone": config["backup_timezone"],
-                "restore_schedule": config["restore_schedule"],
-                "restore_timezone": config["restore_timezone"],
+                "backup_schedule": _safe_text(config["backup_schedule"]),
+                "backup_timezone": _safe_text(config["backup_timezone"]),
+                "restore_schedule": _safe_text(config["restore_schedule"]),
+                "restore_timezone": _safe_text(config["restore_timezone"]),
                 "retention_days": config["retention_days"],
                 "next_run_at": _next_cron_run(
                     config["backup_schedule"], config["backup_timezone"], now
