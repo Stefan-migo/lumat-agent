@@ -283,7 +283,7 @@ deploy, SSH, acceso a producción, cambios en main, actualización de dependenci
 
 | ID | Unidad | Specs | Route | Estado | Commit |
 | --- | --- | --- | --- | --- | --- |
-| U0 | Base del contrato programático de errores | S11, S18, S20, S22, S23 | inline (parent) | **autorizada / en curso** | — |
+| U0 | Base del contrato programático de errores | S11, S18, S20, S22, S23 | inline (parent) | **completada** | `12a8b0ca5` |
 | U1 | Vocabulario oficial y contrato de monto | S13, S7 | por asignar al autorizarse | planificada, no autorizada | — |
 | U2 | Clasificación IA campo a campo | S8 | por asignar | planificada, no autorizada | — |
 | U3 | Modelo de impacto compartido | S5 | por asignar | planificada, no autorizada | — |
@@ -303,7 +303,136 @@ Detalle completo de objetivo, aceptación, riesgos y pruebas por unidad: `odd/an
 
 ### Evidencia de verificación
 
-Se registra al cerrar cada unidad (comandos y resultados reales, RED/GREEN, commits).
+**U0** — commit `12a8b0ca5` (código + tests) y este documento.
+
+- **Archivos**: `app/errors.py` (nuevo: catálogo `ErrorCode` de 37 códigos — 12 genéricos de status,
+  25 códigos legacy ya emitidos por las rutas; `ErrorSpec`/`ERROR_SPECS`; `DomainError`;
+  `error_payload`, `error_from_exception`, `sanitize_message`, `install_error_handlers`),
+  `app/main.py` (+5 líneas: `from app.errors import install_error_handlers` y
+  `install_error_handlers(app)` en `create_app`), `tests/unit/test_error_contract_u0.py` (29 tests).
+- **Integración acotada (decisión técnica de U0)**: el canal `error` en respuestas legacy
+  (`HTTPException`/`RequestValidationError`) es **opt-in por ruta** (`install_error_handlers(app,
+  envelope_paths=())`, vacío en `create_app`), porque **103 tests** del suite fijan la igualdad exacta
+  del cuerpo de error (`response.json() == {"detail": ...}`): añadirlo globalmente rompería ese
+  contrato. `DomainError` (tipo nuevo, ninguna ruta lo lanza todavía) sí lleva siempre el canal.
+  Las rutas lo adoptan al migrar (U1–U11); U12 reconcilia los cuerpos fijados.
+- **RED**: `ModuleNotFoundError: No module named 'app.errors'` (collect) → implementación → **GREEN**:
+  `29 passed` en `tests/unit/test_error_contract_u0.py`.
+- **Comparación antes/después** (script local, /tmp, no versionado) sobre app real en 6 respuestas
+  representativas (`/health` 200, `/panel/api/me` 401, ruta inexistente 404, método no permitido 405,
+  `POST /panel/api/login` sin body 422, login con body parcial 422): **status, headers y detail
+  idénticos; DIFFS: none** (ninguna respuesta existente cambió).
+- **Tiers**: `bash scripts/test.sh gate` → rc 0. `bash scripts/test.sh shape` → rc 0 (sin shape
+  surface). `bash scripts/test.sh unit` → 37 FAILED/ERROR **idénticos al baseline** de `origin/main`
+  (`diff` vacío): todos por base de datos de test ausente (`connection refused`), no introducidos por
+  U0. **T2 `db` y T3 `full` no ejecutables en este worktree** (ver L4).
+- **Verificación independiente (`gentle-ai-verify`)**: 5 hallazgos — (1) alto: el sanitizador dejaba
+  pasar texto de excepciones internas (`KeyError:`, `psycopg2.OperationalError:`, `IntegrityError:`),
+  SQL sin espacios (`SELECT*FROM`), credenciales `Authorization: Basic …`, rutas `/app/… line N` e
+  IP:puerto; (2) `DomainError` no excluía rutas de protocolo; (3) catálogo incompleto (faltaban 20
+  códigos que las rutas ya emiten: `invalid_recipient/_category/_name/_channel/_value` y los 15 de
+  `conversations.RETRY_REASON_DETAILS`); (4) `http_status` de 9 códigos no coincidía con el status que
+  envía la ruta; (5) test vacío `assert mcp_routes or True` y docstring con 104 en vez de 103.
+  **Corregidos en `9afd2719d`**: patrón de fuga ampliado, exclusión de protocolo en `DomainError`,
+  catálogo a **57 códigos** con `http_status` alineado a las rutas, 3 tests de regresión nuevos y
+  reemplazo del test vacío. `tests/unit/test_error_contract_u0.py` → **32 passed**; comparación
+  antes/después → **DIFFS: none**; `gate` rc 0; `shape` rc 0; `unit` 37 fallos idénticos al baseline.
+- **Segunda re-verificación (acotada al sanitizador)**: **FAIL** — con la regla de palabras, paráfrasis
+  naturales seguían filtrando credenciales (passcode is hunter2, PIN is 1234, Authorization: hunter2,
+  credentials: user=admin hunter2). **Rediseño fail-closed por construcción (commit b83c8fcc2):**
+  error.message es **siempre** el mensaje por defecto del catálogo (ErrorSpec.default_message), texto
+  estático y auditado; se eliminaron _LEAK_PATTERN y sanitize_message; ningún texto de ruta, excepción
+  ni paráfrasis entra al canal. detail conserva el texto original (D-5). Tests: 34 passed; nuevos
+  test_no_dynamic_text_reaches_the_error_channel_over_http (29 cadenas) y
+  test_error_message_is_always_the_catalog_default. gate rc 0, shape rc 0, comparación DIFFS: none,
+  unit 37 fallos idénticos al baseline.
+- **Tercera verificación independiente (rediseño fail-closed)**: **PASS** en los 6 puntos
+  (garantías estructurales, 14 paráfrasis propias × 7 status + DomainError, catálogo de 57 mensajes
+  estáticos y seguros, tests/tiers, comparación byte a byte, alcance). Agregados los 3 tests de
+  regresión que propuso: paráfrasis propias (contraseña/PIN/email+DNI), catálogo estático seguro y
+  rechazo de mensaje dinámico. `tests/unit/test_error_contract_u0.py` → **42 passed**; `gate` rc 0;
+  `shape` rc 0; comparación `DIFFS: none`. Único límite: tiers con DB (T2/T3) no ejecutables en este
+  entorno (sin archivo de entorno de infraestructura).
+
+### Cierre de verificación U0 (2026-12-26)
+
+**Graphify (worktree F3)** — `graphify update .` → rc 0, 1m30s. Grafo reconstruido: **21 651 nodos /
+60 561 aristas / 1 150 comunidades**, `Built from commit: cc91e9d7` (HEAD), `graphify-out/` es
+gitignored. Reconocidos: `app/errors.py`, `ErrorCode`, `DomainError`, `error_payload`,
+`error_from_exception`, `install_error_handlers`, `ErrorSpec`, `ErrorCategory`, `ErrorRetryClass` y los
+handlers privados; `error_message` de la integración verificado con `graphify path`:
+`create_app() --calls--> install_error_handlers()` (1 salto) y
+`create_app() → install_error_handlers() → _domain_error_handler() → DomainError` (3 saltos);
+`graphify affected errors.py` lista `main.py [imports_from] app/main.py:L23` y
+`create_app() [calls] app/main.py:L117`. Warnings del update: 88 `.sql` sin nodos (`tree_sitter_sql`
+no instalado), 1 arista con confianza `EXTRAACTED_PLACEHOLDER`, etiquetas de comunidad del snapshot
+anterior (1010 → 1150) sin re-label con LLM; 8 JSON sin nodos. No se tocó el grafo del main ni de otros
+worktrees (la copia del worktree es la que se actualizó).
+
+**Diagnóstico de los 37 fallos de `scripts/test.sh unit`** — no es una sola causa; son 4 archivos con
+dependencias propias y dos huecos de provisión del worktree:
+
+| Grupo | Tests | Dependencia real |
+| --- | --- | --- |
+| `tests/unit/test_panel_memory_routes.py` | 18 | Abre `SessionLocal()`/sesiones reales y usa fixtures `panel_users`/`client` con DB: suite con DB dentro de `tests/unit` |
+| `tests/unit/test_routing_table.py` | 17 | Llaman `orchestrate()` → `app/chat/nodes/orchestrate.py:306-320` `_has_upcoming_visit()` abre `session_scope()` para consultar la próxima visita |
+| `tests/unit/test_conv_eval.py` | 1 | Importa `scripts/conv_eval.py` → `seed_harness_technicians()` (`scripts/conv_eval.py:1479` vía `:2220`) |
+| `tests/unit/test_conversations_import_cycle.py` | 1 | El subproceso ejecuta `execute_tool(..., "dashboard.summary", ...)` con `SessionLocal()` real |
+
+- `tests/unit/conftest.py` documenta el diseño **DB-free** y sobreescribe `migrated_db`/`clean_db`
+  como no-ops; por eso el resto de `tests/unit` (≈3 300) corre sin DB. Los 4 archivos anteriores
+  violan esa frontera: es una **misma clasificación de tier (`tests/unit`) con dependencias
+  heterogéneas**, no un fallo del runner ni una regresión.
+- **Provisión del worktree** (causa de los 37 en este entorno): (a) `scripts/test.sh db|full` llama
+  `infra/test-db.sh env`, que exige `infra/.env` en el worktree; (b) `tests/functional/conftest.py:66`
+  y `tests/integration/conftest.py:65` fijan `PYTHON=<worktree>/.venv/bin/python` para `db/migrate.sh`.
+  El worktree no tenía `.venv`. Mecanismo oficial por worktree: `infra/test-db.sh {up,env,port}` →
+  proyecto `lumat-test-<slug>`, puerto derivado (6266 para este worktree), contenedor `db-test` en
+  tmpfs con la contraseña de superusuario por defecto de compose (`${TEST_POSTGRES_PASSWORD:-lumat}`),
+  rol `app/app` creado por `db/migrate.sh`.
+
+**Entorno aislado preparado (local, sin secretos copiados)**:
+- Contenedor `lumat-test-asistente-consistencia-f3-db-test-1` en `0.0.0.0:6266` (proyecto
+  `lumat-test-asistente-consistencia-f3`), creado con el compose del repo `--profile test` y la
+  contraseña de test por defecto documentada en el compose; sin tocar la base de pruebas del otro
+  worktree (puerto 5503) ni `infra-db-1`.
+- `.venv` propio del worktree con `uv sync --frozen` (gitignored, sin cambios de dependencias).
+- `db/migrate.sh` aplicado hasta `090_message_recipient_phone`; conexión del rol `app` verificada.
+- **No** se pudo crear el archivo de entorno local del worktree (la política del entorno bloquea esa
+  ruta). Se ejecutó el mismo `pytest` que el wrapper invoca, con las variables que `infra/test-db.sh
+  env` produce (`DATABASE_URL=postgresql+psycopg://app:app@localhost:6266/lumat`,
+  `TEST_ADMIN_DB_URL=postgresql://lumat:lumat@localhost:6266/lumat`).
+
+**Comandos y resultados (todos con el `.venv` del worktree y la DB aislada)**:
+
+| Tier / corrida | Comando | Resultado |
+| --- | --- | --- |
+| U0 focal | `.venv/bin/python -m pytest tests/unit/test_error_contract_u0.py -q` | rc 0 — 42 passed |
+| T0 | `bash scripts/test.sh gate` | rc 0 |
+| T1 (con DB) | `bash scripts/test.sh quick` | rc 0 — 0 fallos (los 37 pasan) |
+| shape | `bash scripts/test.sh shape` y `shape c98985cac` | rc 0 / rc 0 (sin shape surface) |
+| T2 dirigido | `pytest` sobre 4 archivos antes fallidos + MCP (unit/integration) + `test_panel_contracts_f2` + `test_api_*` (auth, cases, clients, users, conversations, scheduling, technician) | rc 0 — 576 passed |
+| T3 full (1er intento) | `pytest tests/ -q` | rc 1 — abortado por `pytest-timeout` (120 s, thread) en `tests/functional/test_seed_dev.py:42` (subproceso `seed_dev.py --yes`); 720 tests (10 %) en 9m51s |
+| T3 full (reintento) | `pytest tests/ -q` (única suite en ejecución) | **rc 0, 0 FAILED/ERROR**, 21m26s; colección 7 093 tests (`gate`); el log `-qq` no imprime resumen y sus 7 056 marcas de progreso subestiman por líneas de warning intercaladas |
+
+- El timeout de `test_seed_dev` **no se reproduce en aislamiento**: el test solo pasa (rc 0) y el par
+  `test_scheduling_notifications.py + test_seed_dev.py` pasa en 18 s; el reintento de la suite
+  completa pasa. Se clasifica como **atasco intermitente del entorno** (subproceso + DB compartida),
+  no como regresión de U0 (U0 solo añade `import` + instalación de handlers en `create_app`).
+- El suite completo creció: ~7 056 tests hoy contra los ~2 822 que documenta `AGENTS.md` (medición de
+  2026-10-23); el tiempo real es ~21 min en este host frente a los ~7 min documentados. Deriva de
+  documentación, no fallo.
+- **Sin fallos en T3 ⇒ sin diff contra la base que justificar**; la comparación contra `origin/main`
+  se usó donde hubo fallos (los 37 de `unit` tenían exactamente el mismo set en la base) y en la
+  comparación byte a byte de respuestas HTTP de la verificación de U0.
+
+**Regresiones detectadas por U0**: ninguna.
+
+**Verificación independiente del cierre (gentle-ai-verify)**: **PASS** — `6a011f591..HEAD` solo toca la ficha; `app/errors.py` y `app/main.py` byte-idénticos a `6a011f591` (blobs 88a8f05f… y c82c00e2…); árbol limpio; grafo con `app/errors.py` (32 nodos), `ErrorCode`, `DomainError`, `error_payload`, `error_from_exception`, `install_error_handlers` y `graphify path create_app → install_error_handlers` (1 salto); contenedor aislado en 6266 con las otras bases intactas; U0 focal 42, `gate`, `shape`, `quick` (3 391 unit) en rc 0; los 4 archivos con dependencia de DB confirmados por su código. Dos notas: (a) la cifra de T3 del registro era un conteo de puntos del log y no el total real (corregida arriba); (b) el probe *before* contra la base no lo pudo ejecutar el hijo (su guard bloqueó un `rm -rf` en el scratch): ejecutado por el padre — `GET /panel/api/me` = **401 `{detail: unauthorized}`** en `c98985cac` y en el candidato, idéntico.
+
+**Acción manual del owner** (si se quiere el wrapper `scripts/test.sh db|full` sin exportar variables):
+colocar el archivo de entorno local del worktree (`infra/.env`) con los valores de test — la política
+del entorno bloquea crearlo o copiarlo desde este proceso.
 
 ---
 
@@ -339,4 +468,6 @@ entorno local de infraestructura en el worktree; la política de seguridad del e
 copiarlo/leerlo. Se ejecutan los tiers sin base de datos (gate, unit, focalizadas sin DB) y se
 documenta la brecha. (Se amplía al reportar U0.)
 
-**L5** — U0: ver §Evidencia de verificación (se completa al cerrar la unidad).
+**L5** — U0 completada: commit `12a8b0ca5`. Evidencia en §Evidencia de verificación. Decisión
+técnica registrada: canal `error` opt-in por ruta en respuestas legacy (103 pines de igualdad exacta
+del cuerpo); `DomainError` siempre con canal. Sin U1.

@@ -20,6 +20,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app.config import get_settings
 from app.db import SessionLocal
+from app.errors import install_error_handlers
 from app.mcp.oauth import router as mcp_oauth_router
 from app.mcp.server import router as mcp_server_router
 from app.panel.api.routes.internal_audit import router as internal_audit_router
@@ -111,6 +112,10 @@ def create_app() -> FastAPI:
     @app.get("/health", tags=["ops"])
     def health() -> dict:
         return {"status": "ok", "version": settings.app_version, "commit": settings.git_sha}
+
+    # F3 U0: additive `error` channel on error responses (status, detail and
+    # headers untouched; protocol surfaces excluded inside the handlers).
+    install_error_handlers(app)
 
     app.include_router(webhook_router)
     app.include_router(panel_router)
