@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -8,7 +8,7 @@ from app.models import User, UserRole
 from app.panel.api.deps import require_admin_json, require_operator_json, require_user_json
 from app.panel.api.serializers import to_admin_user_dict, to_user_dict
 from app.panel.deps import get_db
-from app.services import users
+from app.services import panel_sessions, users
 from app.services.audit import record_audit
 
 router = APIRouter(tags=["panel-api-users"])
@@ -66,6 +66,12 @@ def _get_user(session: Session, user_id: int) -> User:
     return user
 
 
+def _guard_backup_owner(current: User, user: User) -> None:
+    """A common admin must never mutate the protected backup owner account (F2 S5)."""
+    if user.backup_owner and user.id != current.id:
+        raise HTTPException(status_code=403, detail="backup owner account is protected")
+
+
 @router.get("/users/{user_id}")
 def get_user(
     user_id: int,
@@ -83,6 +89,7 @@ def update_user_profile(
     current: User = Depends(require_admin_json),
 ) -> dict:
     user = _get_user(session, user_id)
+    _guard_backup_owner(current, user)
     changes = {field: getattr(body, field) for field in body.model_fields_set}
     for field, value in changes.items():
         if value is not None:
@@ -142,6 +149,7 @@ def update_own_profile(
 
 @router.post("/me/password")
 def change_own_password(
+    request: Request,
     body: SelfPasswordBody,
     session: Session = Depends(get_db),
     current: User = Depends(require_user_json),
@@ -152,6 +160,22 @@ def change_own_password(
     password = _validate_password(body.new_password)
     user.password_hash = users.hash_password(password)
     users.reset_login_state(session, user)
+    if user.backup_owner:
+        keep_ids: set[int] = set()
+        current_record = getattr(request.state, "panel_session_record", None)
+        if current_record is not None:
+            keep_ids.add(current_record.id)
+        remember_row = panel_sessions.resolve_hash(
+            session, request.session.get("panel_remember_hash")
+        )
+        if remember_row is not None:
+            keep_ids.add(remember_row.id)
+        browser_row = panel_sessions.resolve_browser_session(
+            session, request.session.get("panel_browser_session")
+        )
+        if browser_row is not None:
+            keep_ids.add(browser_row.id)
+        panel_sessions.revoke_all(session, user.id, keep_ids=keep_ids)
     record_audit(session, actor=current.username, action="user.change_password", entity="user", entity_id=str(user.id), before={"password": "[redacted]"}, after={"password": "[redacted]"})
     session.commit()
     return {"ok": True}
@@ -164,6 +188,7 @@ def unlock_user(
     current: User = Depends(require_admin_json),
 ) -> dict:
     user = _get_user(session, user_id)
+    _guard_backup_owner(current, user)
     before = {"locked_until": user.locked_until.isoformat() if user.locked_until else None, "failed_logins": user.failed_logins}
     users.reset_login_state(session, user)
     safe_user = to_admin_user_dict(user)
@@ -223,6 +248,7 @@ def toggle_active(
     current: User = Depends(require_admin_json),
 ) -> dict:
     user = _get_user(session, user_id)
+    _guard_backup_owner(current, user)
     if user.id == current.id:
         raise HTTPException(status_code=403, detail="admins cannot toggle their own account")
     before = to_admin_user_dict(user)
@@ -248,6 +274,7 @@ def delete_user_route(
     current: User = Depends(require_admin_json),
 ) -> dict:
     user = _get_user(session, user_id)
+    _guard_backup_owner(current, user)
     if user.id == current.id:
         raise HTTPException(status_code=403, detail="admins cannot delete their own account")
     if user.role == UserRole.ADMIN and user.active and users.active_admin_count(session) <= 1:
@@ -284,6 +311,7 @@ def reset_user_password(
     current: User = Depends(require_admin_json),
 ) -> dict:
     user = _get_user(session, user_id)
+    _guard_backup_owner(current, user)
     if user.id == current.id:
         raise HTTPException(status_code=403, detail="admins cannot reset their own password")
     password = _validate_password(body.password)

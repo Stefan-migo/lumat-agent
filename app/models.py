@@ -312,6 +312,12 @@ class User(Base):
     mcp_enabled: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="false", nullable=False
     )
+    # 089 (F2 S5): explicit backup owner capability, independent of role. At most one
+    # row can be true (partial unique index in 089); provisioned only by CLI, never by
+    # an API body, and protected from mutations by other admins in the panel API.
+    backup_owner: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
     failed_logins: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     email: Mapped[str | None] = mapped_column(String(200))
