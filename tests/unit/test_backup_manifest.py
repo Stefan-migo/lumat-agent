@@ -383,8 +383,6 @@ def test_backup_script_publishes_atomically_with_manifest_checksum_and_retention
 
     result = _run_script(BACKUP_SH, env)
     assert result.returncode == 0, result.stderr
-    assert "backup OK: lumat-" in result.stdout
-    assert str(tmp_path) not in result.stdout + result.stderr
 
     files = _backup_files(backups)
     names = {p.name for p in files}
@@ -393,6 +391,8 @@ def test_backup_script_publishes_atomically_with_manifest_checksum_and_retention
     new_files = [p for p in files if p != historical]
     assert len(new_files) == 1
     new_file = new_files[0]
+    # Baseline stdout contract: the published path is reported on success.
+    assert f"backup OK: {new_file}" in result.stdout
     assert gzip.decompress(new_file.read_bytes()) == b"-- synthetic dump\nSELECT 1;\n"
     # No temporary or stale temp files remain.
     assert not list(backups.glob("*.tmp"))
@@ -514,13 +514,13 @@ def test_restore_test_records_failure_when_no_backup_exists(tmp_path: Path):
 
     result = _run_script(RESTORE_SH, env)
     assert result.returncode != 0
-    assert "restore FAIL: no backup found" in result.stderr
-    assert str(tmp_path) not in result.stdout + result.stderr
+    assert f"restore FAIL: no backup found in {backups}" in result.stderr
     restore = _manifest(backups)["last_restore_test"]
     assert restore["status"] == "failed"
     assert restore["backup_filename"] is None
     assert restore["scope"] == ["customers", "messages"]
-    assert restore["error"] == "no backup found"
+    # The manifest redacts paths; stdout keeps the directory context.
+    assert restore["error"] == "no backup found in [path]"
 
 
 def test_restore_test_records_failure_when_restore_psql_fails(tmp_path: Path):
@@ -661,9 +661,9 @@ def test_backup_script_env_overrides_isolate_dir_and_container(tmp_path: Path):
 
     result = _run_script(BACKUP_SH, env)
     assert result.returncode == 0, result.stderr
-    assert "backup OK: lumat-" in result.stdout
 
     files = _backup_files(isolated)
+    assert f"backup OK: {files[0]}" in result.stdout
     assert len(files) == 1
     assert gzip.decompress(files[0].read_bytes()) == b"-- synthetic dump\nSELECT 1;\n"
     manifest = _manifest(isolated)

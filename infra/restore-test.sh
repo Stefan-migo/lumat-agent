@@ -87,7 +87,7 @@ trap on_exit EXIT
 
 NEWEST="$(ls -1t "$BACKUPS_DIR"/lumat-*.sql.gz 2>/dev/null | head -1 || true)"
 if [ -z "$NEWEST" ]; then
-    fail "no backup found"
+    fail "no backup found in $BACKUPS_DIR"
 fi
 BACKUP_NAME="$(basename "$NEWEST")"
 

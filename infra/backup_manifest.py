@@ -387,7 +387,7 @@ def _gzip_valid(path: Path) -> bool:
 
 def check_backup(directory: Path, max_age: int) -> tuple[bool, str]:
     if not directory.is_dir():
-        return False, "backup_age=FAIL(no dump)"
+        return False, f"backup_age=FAIL(no dump in {directory})"
     files: list[Path] = []
     try:
         for item in directory.iterdir():
@@ -401,7 +401,7 @@ def check_backup(directory: Path, max_age: int) -> tuple[bool, str]:
     except OSError:
         return False, "backup_age=FAIL(unreadable backups directory)"
     if not files:
-        return False, "backup_age=FAIL(no dump)"
+        return False, f"backup_age=FAIL(no dump in {directory})"
 
     manifest_path = directory / MANIFEST_NAME
     manifest_present = manifest_path.exists()

@@ -133,4 +133,4 @@ if ! "$PYTHON" "$INFRA_DIR/backup_manifest.py" record-backup \
 fi
 
 SUCCESS=1
-echo "backup OK: $OUT_NAME ($(du -h "$OUT_FILE" | cut -f1))"
+echo "backup OK: $OUT_FILE ($(du -h "$OUT_FILE" | cut -f1))"
