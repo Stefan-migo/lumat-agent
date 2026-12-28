@@ -13,6 +13,7 @@ migrate.sh in container) is verified live in the apply harness.
 """
 
 from pathlib import Path
+import gzip
 import subprocess
 
 import pytest
@@ -378,11 +379,19 @@ def _run_monitor(
     infra_dir.mkdir()
     script = infra_dir / "monitor.sh"
     script.write_text(MONITOR.read_text(encoding="utf-8"), encoding="utf-8")
+    # The merged monitor validates backup integrity through its sibling manifest
+    # helper (F2 S2); copy it next to the script in the isolated harness.
+    manifest_src = REPO_ROOT / "infra" / "backup_manifest.py"
+    (infra_dir / "backup_manifest.py").write_bytes(manifest_src.read_bytes())
 
     backups = tmp_path / "backups"
     backups.mkdir()
     if backups_fresh:
-        (backups / "lumat-20260101T030000Z.sql.gz").write_bytes(b"dump")
+        # The merged F2 monitor validates gzip integrity through backup_manifest.py
+        # (S2), so the healthy fixture must be a real gzip stream.
+        (backups / "lumat-20260101T030000Z.sql.gz").write_bytes(
+            gzip.compress(b"-- synthetic dump\n")
+        )
 
     curl_log = tmp_path / "curl.log"
     docker_log = tmp_path / "docker.log"
