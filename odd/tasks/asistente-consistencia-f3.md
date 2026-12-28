@@ -167,6 +167,11 @@ decisiones complementarias D-1…D-6; S20–S23 los límites de alcance, pruebas
 > todos los consumidores y tests que mantienen comportamientos incompatibles con esta decisión.
 > Documentar explícitamente el cambio contractual y su impacto.
 
+**Aclaración del owner (L6, 2026-12-26)**: `"Normal"` se normaliza sintácticamente a `"normal"` y
+posteriormente se **RECHAZA** porque no pertenece al vocabulario oficial. No se convierte `normal` en
+`media`, no se acepta como excepción legacy y no se introducen alias semánticos. La aclaración no
+amplía el alcance aprobado de P-13.
+
 ### S14 — D-1 Recontacto de cliente archivado (APROBADA CON CONDICIONES)
 
 > Mantener al cliente archivado ante un nuevo mensaje. Preservar identidad e historial. Transferir la
@@ -284,7 +289,7 @@ deploy, SSH, acceso a producción, cambios en main, actualización de dependenci
 | ID | Unidad | Specs | Route | Estado | Commit |
 | --- | --- | --- | --- | --- | --- |
 | U0 | Base del contrato programático de errores | S11, S18, S20, S22, S23 | inline (parent) | **completada** | `12a8b0ca5` |
-| U1 | Vocabulario oficial y contrato de monto | S13, S7 | por asignar al autorizarse | planificada, no autorizada | — |
+| U1 | Vocabulario oficial y contrato de monto | S13, S7 | inline (parent) | **completada** (L6) | `fa13c40d6` (tests), `b110727fc` (código) |
 | U2 | Clasificación IA campo a campo | S8 | por asignar | planificada, no autorizada | — |
 | U3 | Modelo de impacto compartido | S5 | por asignar | planificada, no autorizada | — |
 | U4 | Elegibilidad casos y conversaciones | S4 | por asignar | planificada, no autorizada | — |
@@ -436,6 +441,221 @@ del entorno bloquea crearlo o copiarlo desde este proceso.
 
 ---
 
+### Evidencia de verificación U1 (2026-12-26)
+
+**U1 — Vocabulario oficial y contrato de monto en la escritura (S13, S7; L6)**
+
+#### Investigación de rutas de escritura (explorador + evidencia directa)
+
+El mapa completo de escrituras de `status`/`priority`/`amount`/`service` se levantó con
+`gentle-ai-explore` (handoff con `path:line`) y se verificó contra el código:
+
+| Ruta | Antes de U1 |
+| --- | --- |
+| `cases.update_case` (`cases.py:777`) | **sin validación alguna**; `status=None` = conservar, `amount`/`priority` con `_UNSET` = conservar y `None` explícito = borrar |
+| `cases.set_case_priority` (`:754`) | sin validación; no-op si el valor coincide; un `case.updated` auditado |
+| `cases.set_case_status` (`:287`) | sin validación; sincroniza `closed_at` |
+| `cases.create_manual_case` (`:362`) | validaba `amount`/`priority`/`status` (exactos, sin normalizar) y **no** `service` |
+| `cases.create_handoff_case` (`:598`) / `emergency.py:92` | `set_case_status("escalado")` (canónico) |
+| `panel POST /cases` (`routes/cases.py:163`) | `ManualCaseBody` (service libre, sin tope); `CaseValidationError` → 400 `invalid_case` o 404 |
+| `panel POST /cases/{id}/update` (`:210`) | `CaseUpdateBody` con `amount: float` (Pydantic convertía enteros y booleanos a float); **sin** catch de `CaseValidationError` → habría sido 500 |
+| `classify_intent._store_classification` (`classify_intent.py:252`) | escribía `service`/`priority`/`status` crudos del LLM y sobrescribía con `None` |
+| Asistente `cases.create` / `cases.update` (`registry.py:1686`, `:1762`) | ya delegaban en `validate_case_*`; `cases.create` validaba `service` con su propia regla (sin `trim`) |
+| `panel/seed_dev.py` | datos de dev con valores canónicos |
+
+Confirmado que **no** hay más escrituras de esas columnas en `app/` (grep de asignaciones y de
+constructores `Case(...)`), ni en MCP, webhooks, exportaciones o scripts; `serializers.py` y
+exportaciones solo leen.
+
+#### Validadores reutilizados y cambios
+
+- **Reutilizados** (sin duplicar): `validate_case_status`, `validate_case_priority`,
+  `validate_clp_amount`, `validate_case_amount`, `CaseValidationError`, `CASE_STATUS_VALUES`,
+  `CASE_PRIORITY_VALUES`, `MAX_CLP_AMOUNT` (`cases.py:36-92`), `DomainError` y el handler de U0.
+- `validate_case_status` / `validate_case_priority`: normalización **sintáctica** (trim + lowercase)
+  antes de la comprobación de vocabulario; devuelven el valor normalizado. Catálogos sin cambios.
+- `validate_case_service` (nueva, misma familia): `str` → `strip()` → no vacío → `len <= 100`, sin
+  truncar y sin catálogo. `CASE_SERVICE_MAX_LENGTH = 100` (columna `VARCHAR(100)`).
+- `CaseValidationError` gana un atributo `code` (por defecto `INVALID_PAYLOAD`) para que el adaptador
+  HTTP mapee el catálogo de U0; los consumidores que capturan por tipo siguen intactos.
+- `set_case_status` valida todo `status` no NULL; `set_case_priority` valida todo `priority` no NULL y
+  normaliza; `create_manual_case` valida `service` y **asigna** los valores normalizados de
+  `priority`/`status`/`amount`; `update_case` valida `status`/`amount`/`priority` **antes** de
+  cualquier lock, digest o escritura.
+- Panel: `CaseUpdateBody.amount` pasa a `object` para que el valor crudo llegue al dominio (antes
+  `float` convertía `1500`→`1500.0`, `true`→`1.0`). `case_update` y `case_create` capturan
+  `CaseValidationError` y lo traducen a `CodedDomainError` (422 + canal `error` de U0) o, para los
+  casos legacy, al 400 `invalid_case` existente.
+- Asistente: `CaseCreateArgs.service` delega en `validate_case_service` (deja de tener su propia
+  regla); `status`/`priority`/`amount` ya delegaban y ahora reciben la normalización.
+- Clasificador: `_store_classification` delega por campo en los validadores del dominio; un valor no
+  canónico **no se escribe** y el caso conserva el valor previo. La política por campo de U2
+  (auditoría `case.classification_discarded`, alineación de prompts, no sobrescribir con `None`)
+  **no** se implementó (sigue en U2).
+
+#### Catálogo definitivo
+
+- **Estados escribibles** (8): `abierto`, `pendiente`, `en_evaluacion`, `escalado`, `cerrado`,
+  `closed`, `finalizado`, `cancelado`. Sin `en_atencion`, sin aliases.
+- **Prioridades escribibles** (4) + ausencia: `baja`, `media`, `alta`, `urgente`; `NULL` = sin
+  prioridad. `normal` (en cualquier capitalización) se rechaza; nunca se convierte en `media` (L6).
+- **Montos**: `NULL` = desconocido/pendiente; `0` = cero explícito; enteros ≥ 0 ≤ `2**53-1`;
+  rechaza negativos, fraccionarios, `bool`, `str`, `Decimal`, no finitos y > `2**53-1`.
+  **Capacidad real**: `cases.amount` es `NUMERIC` sin precisión/escala (`db/migrations/036_case_amount.sql`),
+  así que almacena `2**53-1` con exactitud; no hay incompatibilidad con el límite técnico
+  (`test_amount_at_the_exact_ieee_754_bound_round_trips_in_the_database`).
+- **service**: texto libre opcional, `1..100` caracteres tras `trim`, sin catálogo; `NULL` histórico
+  no se convierte en `""`; omitido no sobrescribe.
+- **Omitido vs NULL**: `status=None` = conservar (no hay borrado de status por esta vía);
+  `responsible_id`/`amount`/`priority` con `_UNSET` = conservar y `None` explícito = borrar.
+
+#### Integración con U0
+
+- Códigos nuevos en `app/errors.py`: `INVALID_CASE_STATUS`, `INVALID_CASE_PRIORITY`, `INVALID_AMOUNT`,
+  `INVALID_SERVICE`, los cuatro con `http_status=422`, categoría `validation`, `retry_class=after_input`
+  y `default_message` estáticos ("invalid case status"…). **No** se agregó `/panel/api/cases` a
+  `envelope_paths`: el 422 viaja como `DomainError` (`CodedDomainError`), que ya lleva el canal `error`
+  por el handler de U0, y `detail` sigue siendo el string estático del validador (sin interpolar
+  entradas del usuario). `install_error_handlers` en `app/main.py` no cambió.
+- El catálogo pasó de 57 a **61** códigos; el pin de conteo de `tests/unit/test_error_contract_u0.py`
+  se actualizó (crecimiento aditivo autorizado en §7).
+
+#### Rupturas contractuales deliberadas
+
+1. Panel `POST /panel/api/cases/{id}/update` ya no acepta `en_atencion` ni ningún estado fuera de los
+   8 canónicos: **422** con `error.code = INVALID_CASE_STATUS` (reemplaza el pin D1
+   `test_panel_update_still_accepts_a_legacy_status_outside_the_canonical_vocabulary`, ahora
+   `test_panel_update_rejects_a_status_outside_the_canonical_vocabulary`, y el pin implícito de
+   `test_case_update_changes_status_and_responsible_audited`, que ahora usa `abierto`).
+2. Panel: `priority` `normal`/`Normal`/`critica`/`""` → **422** `INVALID_CASE_PRIORITY`; montos
+   `-1`, `1500.5`, `1.0`, `true`, `"1500"`, `2**53` → **422** `INVALID_AMOUNT` (antes se persistían).
+3. Panel: `service` vacío, solo espacios o > 100 caracteres en `POST /panel/api/cases` → **422**
+   `INVALID_SERVICE` (antes 400 `invalid_case` si llegaba a fallar, o 500 por la columna).
+4. Asistente: `validate_case_status("ESCALADO")` / `validate_case_priority("ALTA")` ahora
+   **normalizan** y aceptan (P-13 permite trim+lowercase); los pines de rechazo se movieron a
+   `en_atencion`/` EN_ATENCION `/`normal`/`Normal` y se agregaron dos tests de normalización.
+5. Clasificador: un `status`/`priority`/`service` no canónico del LLM ya no se persiste.
+
+#### Compatibilidad preservada
+
+- Lectura histórica intacta: `GET /panel/api/cases`, `cases.get` del asistente, serializadores y
+  exportaciones siguen devolviendo `en_atencion`/`critica` sin validar (pines
+  `test_cases_update_preserves_legacy_status_and_rejects_noncanonical_status_or_priority`, panel
+  `test_panel_update_keeps_a_historical_status_outside_the_vocabulary_when_untouched`).
+- Un campo histórico no incluido en la operación no se valida ni se modifica (mismos tests).
+- Sin migraciones, backfills, transformaciones masivas ni validaciones en lectura.
+- Auditoría e idempotencia de F1/F2 intactas: la validación ocurre antes del lock/digest; el replay
+  idempotente compara valores **normalizados** (`test_idempotent_replay_matches_the_normalized_values`).
+- MCP, OAuth, permisos, confirmaciones y herramientas existentes sin cambios; sin herramientas nuevas.
+- Respuestas del panel ajenas a U1 sin cambios (el helper `_case_validation_http` solo actúa sobre los
+  4 códigos nuevos; el resto conserva el 400 `invalid_case`).
+
+#### RED → GREEN (comandos y salida real)
+
+- **RED**: nuevos `tests/unit/test_cases_vocabulary.py` (75 tests) +
+  `tests/integration/test_case_vocabulary_db.py` (24) + pins reemplazados en
+  `tests/functional/test_api_cases.py` y `tests/unit/test_assistant_cases_writes.py`,
+  contra el código base `d0b5ee355` → fallos en las tres capas (dominio, integración y panel); la
+  salida quedó en `-qq` sin línea de resumen y la cola registró las últimas 45 líneas `FAILED`
+  (validadores sin `code`, sin normalización, sin `validate_case_service`; panel respondía 200/400 en
+  vez de 422; `update_case`/`set_case_priority` sin validar; el clasificador persistía `en_atencion`).
+- **GREEN** (`.venv` del worktree, DB aislada 6266): `.venv/bin/python -m pytest
+  tests/unit/test_cases_vocabulary.py tests/unit/test_assistant_cases_writes.py
+  tests/integration/test_case_vocabulary_db.py tests/functional/test_api_cases.py
+  tests/unit/test_error_contract_u0.py tests/unit/test_case_update_priority.py
+  tests/integration/test_assistant_cases_writes_db.py` → rc 0.
+
+#### Tiers (una suite a la vez, contenedor aislado `lumat-test-asistente-consistencia-f3-db-test-1`
+
+(`:6266`, migraciones hasta `090_message_recipient_phone`)
+
+| Tier / corrida | Comando | Resultado |
+| --- | --- | --- |
+| T0 gate | `bash scripts/test.sh gate` | rc 0 |
+| shape | `bash scripts/test.sh shape` | rc 0 — `no shape surface touched` |
+| T1 quick | `bash scripts/test.sh quick` (env exportado) | rc 0 — 0 FAILED/ERROR |
+| T2 dirigido | `pytest` sobre `test_api_cases.py`, `test_case_vocabulary_db.py`, `test_assistant_cases_writes_db.py`, `test_assistant_cases_concurrency.py`, `test_assistant_cases_writes.py`, `test_cases_vocabulary.py`, `test_error_contract_u0.py`, `test_case_update_priority.py`, `test_panel_contracts_f2.py`, `test_customer_consistency_f2.py`, `test_customer_domain_f2.py`, `test_chat_intent.py`, `test_emergency.py`, `test_handoff.py`, `test_cases_lineage.py`, `test_api_conversations.py` | rc 0 — 619 collected, 155 passed en el subconjunto focalizado |
+| T3 full (1er intento) | `.venv/bin/python -m pytest tests/` | rc 1 — abortado por `pytest-timeout` (120 s, thread) en `tests/functional/test_seed_dev.py:42` (subproceso `seed_dev.py --yes`) al ~9 % de la suite (~9m49s) |
+| `test_seed_dev` en aislamiento | `pytest tests/functional/test_seed_dev.py` | **1 passed en 68,65 s** (bajo el techo de 120 s, pero cerca); mismo atasco intermitente que documentó U0, no reproducido por U1 |
+| T3 full (reintento, cachés calientes) | `.venv/bin/python -m pytest tests/` (única suite en ejecución) | **rc 0 — 7217 passed, 3 warnings, 19m37s** |
+| T3 full final (tras las correcciones de la verificación independiente) | `.venv/bin/python -m pytest tests/` | **rc 0 — 7219 passed, 3 warnings, 19m24s** (los 2 tests de regresión del verificador) |
+
+- El timeout de `test_seed_dev` en el primer intento se clasifica como **atasco intermitente del
+  entorno** (subproceso + DB compartida), igual que en U0: en aislamiento pasa (68,65 s) y el
+  reintento completo pasa. U1 no toca `seed_dev.py` (semilla dev con valores canónicos), ni el
+  runner, ni los timeouts.
+- T3 no dejó ningún `FAILED`/`ERROR`: no hay diff que justificar contra la base.
+
+**Regresiones detectadas por U1**: ninguna.
+
+#### Verificación independiente (`gentle-ai-verify`)
+
+**Primer pase — FAIL** (1 blocker, 1 advisory; S13 núcleo y S7 cumplidos; focos 1, 2, 3, 4, 6 y 8
+PASS):
+
+1. **BLOCKER (foco 5, idempotencia F1)**: `update_case` armaba el digest con
+   `**(request_args or {})` **después** de los campos normalizados, así que el panel
+   (`request_args={"priority": body.priority}` crudo) pisaba la prioridad normalizada: `POST`
+   `{"priority": " MEDIA ", "request_id": "r"}` y su replay `{"priority": "media", "request_id": "r"}`
+   respondía 409 `request_id_reused` en vez de 200. **Corregido**: `request_args` se expande primero en
+   `base_args` (`app/services/cases.py`), de modo que el valor canónico normalizado manda en
+   `success_digest` y `challenge_digest`; la sobreescritura del panel ya no puede divergir.
+2. **ADVISORY (foco 7, paridad panel/asistente)**: `CaseCreateArgs.service` imponía `max_length=100`
+   sobre el texto crudo antes del `trim`, así que `"  " + "a"*99` lo aceptaba el panel y lo rechazaba
+   el asistente. **Corregido**: el campo conserva solo `min_length=1` y el techo de 100 tras `trim`
+   queda en `validate_case_service` (dueño único de la regla).
+
+Tests de regresión añadidos a `tests/functional/test_api_cases.py`:
+`test_panel_priority_idempotent_replay_matches_normalized_value` y
+`test_panel_and_assistant_trim_service_before_length_check`. Focalizados tras las correcciones:
+360 passed, rc 0 (incluye `test_panel_retry_f1.py`).
+
+**Commits de U1**: `fa13c40d6` (tests), `b110727fc` (código: dominio, errores, panel,
+asistente, clasificador) y el commit de esta documentación. Límite de slice: la rama
+`odd/asistente-consistencia-f3` acumula U0 + U1 (~5 265 líneas autoradas sobre `origin/main`, fuera
+del objetivo de ~400 por commit individual); U1 se entrega en 3 commits atómicos y revisables por
+separado. El PR sigue siendo decisión del owner.
+
+**Re-verificación acotada — PASS**: el blocker y el advisory quedaron corregidos y con test durable
+que falla sin el fix (revertidos uno a uno en un scratch): replay `" MEDIA "`→`"media"` = 200 con una
+sola auditoría y un `priority` distinto con el mismo `request_id` sigue dando 409 `request_id_reused`
+(digests de `status`/`amount`/`responsible` intactos; `request_args` solo lo usa la ruta del panel);
+panel y `CaseCreateArgs` aceptan `"  "+"a"*99` como 99 chars y rechazan `""`, `"   "`, `"\t\n"` y
+`"a"*101`; L6 confirmado en panel, `validate_case_priority`, `set_case_priority`, `create_manual_case`
+y `CaseUpdateArgs`. Suite focalizada del verificador: 282 passed, rc 0; probes propios: 13 passed, rc 0.
+
+#### Riesgos residuales
+
+1. **Clasificador (U2)**: un `status`/`priority`/`service` no canónico del LLM ya no se persiste, pero
+   el descarte no se audita y `_store_classification` sigue escribiendo `None` cuando el campo falta
+   (sobrescribe el valor previo). Es la política por campo de U2 (S8).
+2. **Frontend**: las chips de estado/prioridad del panel (`web/src`) no se tocaron; hoy no envían
+   `en_atencion` ni `normal` (grep vacío en `web/src`), pero U13 debería fijar el vocabulario en el
+   cliente y mostrar el 422 con `error.code`.
+3. **`update_case` no valida `responsible_id`** (elegibilidad de responsables = U4); el panel lo
+   sigue coercionando con `int | None | object` como antes de U1.
+4. **`service` en el asistente**: tras la re-verificación, `CaseCreateArgs.service` conserva solo
+   `min_length=1` (el schema sigue rechazando `""` con mensaje de Pydantic) y delega el `trim` y el
+   techo de 100 en `validate_case_service`, igual que el panel. Única asimetría residual: `""` lo
+   rechaza Pydantic antes del dominio en el asistente y el dominio en el panel; el resultado
+   (rechazo, sin persistencia) es el mismo.
+5. **`closed`/`cerrado`/`finalizado`/`cancelado`** siguen siendo los 4 estados de cierre de
+   `CLOSING_CASE_STATUSES`; la validación de vocabulario no cambia las reglas de transición ni el
+   recálculo de cliente de F2 (cubierto por `test_customer_domain_f2.py` y `test_handoff.py`).
+
+#### Recomendaciones técnicas para U2
+
+- Consumir `validate_case_status/priority/service` (U1) como único validador por campo y añadir la
+  auditoría `case.classification_discarded` con campo, motivo y longitud (nunca el valor crudo).
+- No escribir `None` cuando el clasificador omite un campo: distinguir “ausente” de “explícitamente
+  vacío” con un sentinel, como ya hace `update_case` con `_UNSET`.
+- Alinear `agent/personas/classify.md` y `app/services/prompts.py` al catálogo completo (8 estados,
+  4 prioridades) y quitar la promesa de 3 valores que ya no coincide con el dominio.
+- Reutilizar `CaseValidationError.code` (U1) para mapear descartes a motivos estáables, sin
+  duplicar el catálogo.
+
+---
+
 ## Log
 
 **L1** — owner (mensaje de esta sesión, bloques normativos verbatim; el mensaje íntegro está en la
@@ -471,3 +691,15 @@ documenta la brecha. (Se amplía al reportar U0.)
 **L5** — U0 completada: commit `12a8b0ca5`. Evidencia en §Evidencia de verificación. Decisión
 técnica registrada: canal `error` opt-in por ruta en respuestas legacy (103 pines de igualdad exacta
 del cuerpo); `DomainError` siempre con canal. Sin U1.
+
+**L6** — owner (2026-12-26): U0 aceptada por el owner; **autoriza explícitamente únicamente U1**
+(vocabulario oficial y contrato de monto en la escritura; P-13 y P-07). No autoriza U2 ni posteriores.
+Corrección explícita del diseño técnico (§J U1, RED/GREEN), verbatim:
+
+> "Normal" se normaliza sintácticamente a "normal" y posteriormente se RECHAZA porque no pertenece al
+> vocabulario oficial. No convertir normal en media. No aceptar normal como excepción legacy. No
+> introducir alias semánticos.
+
+Límites de L6: worktree y rama existentes; sin U2, sin frontend, sin migraciones, sin dependencias
+nuevas, sin operaciones remotas. Verificación autorizada: focalizadas, T0/T1 (`quick`), `shape`, T2 y
+T3 (`full`). Entorno aislado en 6266. Commits locales atómicos de U1 en la rama existente.
