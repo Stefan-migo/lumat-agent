@@ -35,6 +35,7 @@ from app.backup_gateway.manifest import (
     is_valid_backup_filename,
 )
 from app.backup_gateway.state import (
+    StateConflict,
     GatewayState,
     StateError,
     StateNotConfigured,
@@ -516,6 +517,15 @@ def create_app(
                 fingerprint,
                 rotate=payload.rotate,
                 now_iso=now_iso,
+                expected_owner=state.owner_username,
+                expected_auth_generation=state.auth_generation,
+            )
+        except StateConflict as exc:
+            _discard_staged_state(staged_path)
+            await fail_key(
+                "state_changed",
+                409,
+                "gateway state changed; reauthorize",
             )
         except StateError as exc:
             _discard_staged_state(staged_path)
@@ -526,6 +536,10 @@ def create_app(
                 after={"result": "state_update_failed"},
             )
             raise HTTPException(503, "gateway state unavailable") from exc
+        try:
+            written_bytes = state_path.read_bytes()
+        except OSError:
+            written_bytes = None
         try:
             await _emit_required(
                 gateway,
@@ -539,15 +553,31 @@ def create_app(
                 },
             )
         except BaseException:
+            # Only roll back our own write: a cross-process transfer or recovery
+            # may have rewritten the state concurrently, and replacing it with
+            # the pre-registration snapshot would clobber post-transfer state.
             try:
-                os.replace(staged_path, state_path)
+                current_bytes = state_path.read_bytes()
             except OSError:
-                gateway.state_unusable = True
+                current_bytes = None
+            still_ours = (
+                written_bytes is not None and current_bytes == written_bytes
+            )
+            restored = False
+            if still_ours:
                 try:
-                    state_path.unlink()
+                    os.replace(staged_path, state_path)
+                    restored = True
                 except OSError:
-                    pass
+                    restored = False
+            if not restored:
+                gateway.state_unusable = True
                 logger.critical("backup gateway state rollback failed")
+                if still_ours:
+                    try:
+                        state_path.unlink()
+                    except OSError:
+                        pass
             raise
         _discard_staged_state(staged_path)
         gateway.tickets.invalidate_all()
