@@ -22,14 +22,15 @@
 # SMTP_USER/SMTP_PASS (leave unset for an unauthenticated relay).
 set -euo pipefail
 
-HEALTH_URL="https://agente.lumat.cl/health"
-WEBHOOK_URL="https://agente.lumat.cl/webhook/whatsapp"
+HEALTH_URL="${LUMAT_MONITOR_HEALTH_URL:-https://agente.lumat.cl/health}"
+WEBHOOK_URL="${LUMAT_MONITOR_WEBHOOK_URL:-https://agente.lumat.cl/webhook/whatsapp}"
 BACKUP_MAX_AGE_SECONDS=93600  # 26 h — daily dump at 03:00, enough slack
 OPS_CONTAINER="lumat-api-1"
 DB_CONTAINER="lumat-db-1"
 
 INFRA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$INFRA_DIR")"
+PYTHON="${PYTHON:-python3}"
 LOG_TAG="[$(date -u +%FT%TZ)]"
 
 # The alert path reads its SMTP credentials from the environment (SH-2: secrets
@@ -60,11 +61,16 @@ fi
 
 # T7.1: prod no longer mounts `backups` in any service — ensure the volume
 # exists (backup.sh creates it; keeps the freshness check meaningful).
-docker volume create lumat_backups >/dev/null 2>&1 || true
-if docker volume inspect lumat_backups >/dev/null 2>&1; then
-    BACKUPS_DIR="$(docker volume inspect -f '{{.Mountpoint}}' lumat_backups)"
+# LUMAT_BACKUPS_DIR overrides the directory without touching the volume.
+if [ -n "${LUMAT_BACKUPS_DIR:-}" ]; then
+    BACKUPS_DIR="$LUMAT_BACKUPS_DIR"
 else
-    BACKUPS_DIR="$REPO_DIR/backups"
+    docker volume create lumat_backups >/dev/null 2>&1 || true
+    if docker volume inspect lumat_backups >/dev/null 2>&1; then
+        BACKUPS_DIR="$(docker volume inspect -f '{{.Mountpoint}}' lumat_backups)"
+    else
+        BACKUPS_DIR="$REPO_DIR/backups"
+    fi
 fi
 
 # Read usable email recipients from the synchronized operational snapshot.
@@ -187,17 +193,18 @@ else
     failures="${failures}webhook_probe=FAIL(HTTP $code) "
 fi
 
-# 3. backup freshness — the newest dump must be younger than 26 h.
-newest="$(ls -1t "$BACKUPS_DIR"/lumat-*.sql.gz 2>/dev/null | head -1 || true)"
-if [ -z "$newest" ]; then
-    failures="${failures}backup_age=FAIL(no dump in $BACKUPS_DIR) "
+# 3. backup freshness/consistency — atomic files plus manifest when present.
+#    Historical backups without a manifest keep working through the filesystem
+#    check; a failed last attempt or inconsistent manifest is never healthy.
+backup_status=""
+if backup_status="$("$PYTHON" "$INFRA_DIR/backup_manifest.py" check-backup \
+    --dir "$BACKUPS_DIR" --max-age "$BACKUP_MAX_AGE_SECONDS" 2>/dev/null)"; then
+    echo "$LOG_TAG $backup_status"
 else
-    age="$(( $(date +%s) - $(stat -c %Y "$newest") ))"
-    if [ "$age" -le "$BACKUP_MAX_AGE_SECONDS" ]; then
-        echo "$LOG_TAG backup_age=OK ($(basename "$newest"), ${age}s old)"
-    else
-        failures="${failures}backup_age=FAIL(${age}s old) "
+    if [ -z "$backup_status" ]; then
+        backup_status="backup_age=FAIL(check failed)"
     fi
+    failures="${failures}${backup_status} "
 fi
 
 # 4. ops runtime container — worker and sweep cron jobs run through

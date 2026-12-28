@@ -430,6 +430,18 @@ sudo /opt/lumat/infra/restore-test.sh
 Expected: one dump per day, gzipped, > 0 bytes; the `-mtime +14` count is 0;
 `restore-test.sh` exits 0 and prints `restore OK`.
 
+**F2 S2 backup hardening (2026-12-21):** `infra/backup.sh` now writes to a
+temporary file, fails on `pg_dump`/`gzip` errors (`pipefail`), validates with
+`gzip -t`, computes SHA-256 and size, publishes by atomic temp+rename and
+records a SHA-256 manifest (`backups-manifest.json`, no secrets or paths) with
+the last attempt; failed runs clean the temporary file and record the failed
+stage. `infra/restore-test.sh` records the weekly drill (tested filename and
+explicit `customers`/`messages` scope) in the manifest; it is not a claim of
+full restore. Historical `lumat-*.sql.gz` files without a manifest remain
+supported as `historical_gzip_only` (gzip verified only). See
+[`docs/panel-respaldos-arquitectura.md`](panel-respaldos-arquitectura.md) and
+[`docs/panel-respaldos-operacion.md`](panel-respaldos-operacion.md).
+
 - [x] **SH-3 backups verified — 2026-08-15 (VM):**
 
 ```bash
@@ -454,6 +466,36 @@ $ sudo crontab -l | grep -E 'backup|restore'
 the newest backup is fresh; on any failure it sends an SMTP alert. Install —
 also under **root's crontab** (reads the root-only volume path; see §7):
 
+**F2 S2 manifest-aware monitor (2026-12-21):** backup freshness is checked via
+`infra/backup_manifest.py check-backup`. When `backups-manifest.json` exists,
+the monitor fails on an invalid manifest, a failed last attempt, a missing or
+unreadable manifest-listed file, missing manifest entry or size mismatch
+(reporting `manifest=ok` on success). Historical backups without a manifest
+keep working through the filesystem freshness fallback (`manifest=absent`).
+The gateway sidecar, owner passphrase and encrypted download flow are
+documented in [`docs/panel-respaldos-operacion.md`](panel-respaldos-operacion.md)
+and [`docs/panel-respaldos-arquitectura.md`](panel-respaldos-arquitectura.md).
+
+**F2 closing round:** gateway access now requires both the independent gateway
+passphrase session and a live current panel owner authorization via the
+compose-internal `/panel/api/internal/backup-access` endpoint (shared
+`BACKUP_GATEWAY_AUDIT_TOKEN`, `BACKUP_GATEWAY_PANEL_ACCESS_URL`; unavailable
+API/token fails closed). The 5/hour and 1-concurrent download limits persist
+under the gateway `/state` volume (`download-limits.json` plus per-owner
+`flock` slot files) across restarts/processes without Redis. Owner capability
+migration is locally `089_backup_owner.sql` (087/088 are used by the concurrent
+`odd/automatizaciones-notificaciones` branch; verify numbering on integration).
+The backup scripts accept `LUMAT_BACKUPS_DIR`/`LUMAT_DB_CONTAINER`/
+`LUMAT_COMPOSE_PROJECT` and `monitor.sh` accepts `LUMAT_MONITOR_HEALTH_URL`/
+`LUMAT_MONITOR_WEBHOOK_URL` for isolated synthetic runs while keeping production
+defaults. `monitor.sh` also verifies SHA-256 checksums for manifest-tracked
+dumps and gzip integrity for the monitored/historical file, matching the
+gateway's honest states. `scripts/verify_f2_recovery.py` is the independent
+official-`age` recovery harness; `scripts/verify_f2_containers.py` is the
+disposable production-compose container verification harness (executed rc=0
+in the closing round). See [`docs/panel-respaldos-operacion.md`](panel-respaldos-operacion.md)
+§4.6–§4.9 and §5.1.
+
 ```bash
 sudo crontab -l 2>/dev/null | grep -q monitor.sh || { (sudo crontab -l 2>/dev/null; echo "*/5 * * * * /opt/lumat/infra/monitor.sh >> /var/log/lumat-monitor.log 2>&1") | sudo crontab -; }
 sudo crontab -l | grep monitor.sh
@@ -477,7 +519,8 @@ tail -5 /var/log/lumat-monitor.log
 ```
 
 Expected: `health=OK`, `webhook_probe=OK`, `backup_age=OK` (or the equivalent
-lines), `exit=0`. **Alert drill**: stop the api container for 60 s — the next
+lines, with `manifest=ok` when the manifest is present), `exit=0`. **Alert
+drill**: stop the api container for 60 s — the next
 5-min run must exit non-zero and the SMTP alert must arrive; restart the
 container (`docker start lumat-api-1`).
 
