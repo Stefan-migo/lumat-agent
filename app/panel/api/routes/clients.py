@@ -40,17 +40,18 @@ from app.models import (
 )
 from app.panel.api.deps import require_operator_json
 from app.panel.api.serializers import (
+    to_assignable_user_dict,
     to_customer_dict as _serialize_customer,
     to_equipment_dict,
     to_memory_dict,
     to_memory_relation_dict,
     to_note_dict,
-    to_user_dict,
 )
 from app.panel.deps import get_db
 from app.services import customers
 from app.services import memory as memory_service
 from app.services import relations
+from app.services import users as users_service
 from app.services.audit import record_audit
 
 router = APIRouter(tags=["panel-api-clients"])
@@ -392,8 +393,10 @@ def client_ficha(
         "memo": memo.contenido if memo is not None else "",
         "states": [s.value for s in CustomerState],
         "users": [
-            to_user_dict(u)
-            for u in session.scalars(select(User).order_by(User.username)).all()
+            to_assignable_user_dict(u)
+            for u in users_service.list_assignable_users(
+                session, domain="cases", actor=current
+            )
         ],
     }
 

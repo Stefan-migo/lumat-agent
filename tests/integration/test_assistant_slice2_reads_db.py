@@ -146,11 +146,13 @@ def test_users_assignable_conversations_domain_respects_actor_and_active_operato
             session, "users.assignable", {"domain": "conversations"},
             role="admin", owner_id=admin_id,
         )["result"]
+        # S4/U4: conversations admit active admins as well as active operators.
         assert admin_result["users"] == [
+            {"id": admin_id, "username": "admin1", "name": "Admin One", "role": "admin"},
             {"id": op1_id, "username": "op1", "name": "Oper One", "role": "operador"},
             {"id": op2_id, "username": "op2", "role": "operador"},
         ]
-        assert "name" not in admin_result["users"][1]
+        assert "name" not in admin_result["users"][2]
 
         operator_result = execute_tool(
             session, "users.assignable", {"domain": "conversations"},

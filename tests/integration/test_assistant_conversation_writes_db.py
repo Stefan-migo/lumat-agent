@@ -32,7 +32,7 @@ from app.models import (
     User,
     UserRole,
 )
-from app.services import conversations
+from app.services import conversations, users
 from app.services.agent_chat import approve_plan
 from app.services.prompts import load_assistant_config
 
@@ -629,13 +629,17 @@ def test_conversations_assign_rejects_ineligible_targets_without_write(migrated_
         inactive = _user(session, role="operador", active=False)
         technician = _user(session, role="tecnico", active=True)
         other_admin = _user(session, role="admin", active=True)
+        # S4/U4: active admins are now eligible for conversations.
+        assert users.eligible_responsible_user(
+            session, domain="conversations", user_id=other_admin.id, actor=admin
+        ) is other_admin
         customer = _seed_customer(session)
         conversation = _seed_conversation(
             session, customer=customer, state=ConversationState.HUMAN
         )
         session.commit()
 
-        for target_id in (inactive.id, technician.id, other_admin.id, 999999):
+        for target_id in (inactive.id, technician.id, 999999):
             with pytest.raises(
                 ToolValidationError, match="^assignment target must be an active operator$"
             ):
@@ -649,6 +653,33 @@ def test_conversations_assign_rejects_ineligible_targets_without_write(migrated_
             assert row.responsible_id is None
             assert row.version == 0
             assert _audits(session, "conversation.assignment_changed", str(conversation.id)) == []
+
+
+def test_conversations_assign_by_admin_accepts_an_active_admin_target(migrated_db):
+    with SessionLocal() as session:
+        admin = _user(session, role="admin")
+        target = _user(session, role="admin", active=True)
+        customer = _seed_customer(session)
+        conversation = _seed_conversation(
+            session, customer=customer, state=ConversationState.HUMAN
+        )
+        session.commit()
+
+        result = _execute(
+            session,
+            "conversations.assign",
+            {"conversation_id": conversation.id, "responsible_id": target.id},
+            actor=admin,
+        )
+        session.commit()
+
+        assert result["result"]["responsible_id"] == target.id
+        row = session.get(Conversation, conversation.id)
+        assert row.responsible_id == target.id
+        assert row.version == 1
+        audits = _audits(session, "conversation.assignment_changed", str(conversation.id))
+        assert len(audits) == 1
+        assert audits[0].after["responsible_id"] == target.id
 
 
 def test_conversations_assign_enforces_operator_self_and_clear_rules(migrated_db):

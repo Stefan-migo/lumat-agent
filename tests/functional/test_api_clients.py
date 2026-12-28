@@ -33,7 +33,9 @@ from app.models import (  # noqa: E402
     AppointmentHistory,
     AppointmentStatus,
     User,
+    UserRole,
 )
+from app.services import users as users_service
 
 
 def _seed_customer(
@@ -650,7 +652,8 @@ def test_client_ficha_returns_full_payload(client, make_user):
     assert resp.status_code == 200
     body = resp.json()
     assert set(body.keys()) == {"customer", "history", "notes", "memo", "states", "users"}
-    assert all(set(user) == {"id", "username"} for user in body["users"])
+    # S4/U4: users is the assignable projection {id, username, name, role}.
+    assert all(set(user) == {"id", "username", "name", "role"} for user in body["users"])
     assert {user["username"] for user in body["users"]} >= {"oper"}
     # customer: snake_case service keys, ISO-8601 datetimes, no ORM leak
     customer = body["customer"]
@@ -1296,3 +1299,55 @@ def test_client_ficha_case_rows_carry_the_evaluation_start(client, make_user):
     case_row = client.get(f"/panel/api/clients/{customer_id}").json()["history"]["cases"][0]
     assert case_row["evaluation_started_at"] is not None
     assert case_row["evaluation_started_by"] == "oper"
+
+
+def test_client_ficha_users_projection_matches_assignable_cases_domain(
+    client, make_user
+):
+    """S4/U4: users is exactly the active case-assignable projection."""
+    customer_id = _seed_customer()
+    make_user("actor", "actor-pass", role="operador")
+    with SessionLocal() as session:
+        rows = [
+            User(
+                username="admin_two", password_hash="unused", role=UserRole.ADMIN,
+                active=True, name="Admin Two",
+            ),
+            User(
+                username="tech_two", password_hash="unused", role=UserRole.TECNICO,
+                active=True, name=None,
+            ),
+            User(
+                username="off_admin", password_hash="unused", role=UserRole.ADMIN,
+                active=False, name="Off Admin",
+            ),
+            User(
+                username="off_oper", password_hash="unused", role=UserRole.OPERADOR,
+                active=False, name="Off Oper",
+            ),
+            User(
+                username="off_tech", password_hash="unused", role=UserRole.TECNICO,
+                active=False, name="Off Tech",
+            ),
+        ]
+        session.add_all(rows)
+        session.commit()
+    _login(client, "actor", "actor-pass")
+
+    response = client.get(f"/panel/api/clients/{customer_id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    with SessionLocal() as session:
+        actor = session.scalar(select(User).where(User.username == "actor"))
+        expected = [
+            {"id": user.id, "username": user.username, "name": user.name, "role": user.role.value}
+            for user in users_service.list_assignable_users(
+                session, domain="cases", actor=actor
+            )
+        ]
+    assert body["users"] == expected
+    assert all(set(user) == {"id", "username", "name", "role"} for user in body["users"])
+    usernames = {user["username"] for user in body["users"]}
+    assert {"actor", "admin_two", "tech_two"} <= usernames
+    assert usernames.isdisjoint({"off_admin", "off_oper", "off_tech"})

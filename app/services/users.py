@@ -125,7 +125,7 @@ def list_users(session: Session) -> list[User]:
 
 
 ASSIGNABLE_ROLES_BY_DOMAIN = {
-    "conversations": frozenset({UserRole.OPERADOR}),
+    "conversations": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "cases": frozenset({UserRole.ADMIN, UserRole.OPERADOR, UserRole.TECNICO}),
 }
 
@@ -140,8 +140,9 @@ def list_assignable_users(
 ) -> list[User]:
     """Active users eligible to be responsible for `domain`, respecting the actor.
 
-    `conversations` is operator-only and an operator can only see themself; a missing
-    actor fails closed. `cases` is open to active admins, operators and technicians.
+    `conversations` admits active admins and operators; an admin sees every eligible
+    user while a non-admin actor can only see themself, and a missing actor fails closed.
+    `cases` is open to active admins, operators and technicians.
     Only identity/display columns are loaded, never emails, phones, positions or
     credential hashes.
     """
@@ -179,12 +180,15 @@ def eligible_responsible_user(
     domain: str,
     user_id: int,
     actor: User | None = None,
+    for_update: bool = False,
 ) -> User | None:
     """Return the active, domain-eligible responsible user, or None when ineligible.
 
     Reuses the same role and actor rules as `list_assignable_users`: `conversations`
-    requires an actor and a non-admin actor may only reach themself; `cases` accepts
-    any active admin, operator or technician.
+    admits active admins and operators, requires an actor, and a non-admin actor may
+    only reach themself; `cases` accepts any active admin, operator or technician.
+    `for_update=True` locks and refreshes the target User row (`FOR UPDATE`) so a
+    concurrent deactivation or role change cannot interleave with the assignment.
     """
     roles = ASSIGNABLE_ROLES_BY_DOMAIN.get(domain)
     if roles is None:
@@ -196,7 +200,15 @@ def eligible_responsible_user(
             return None
         if actor.role != UserRole.ADMIN and actor.id != user_id:
             return None
-    user = session.get(User, user_id)
+    if for_update:
+        user = session.scalar(
+            select(User)
+            .where(User.id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    else:
+        user = session.get(User, user_id)
     if user is None or user.active is not True:
         return None
     if user.role not in roles:

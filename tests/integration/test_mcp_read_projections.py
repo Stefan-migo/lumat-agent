@@ -210,15 +210,20 @@ def test_mcp_users_assignable_projection_permissions_and_isolation():
             role="admin",
         )
         admin_rows = admin_out["result"]["users"]
-        assert [row["id"] for row in admin_rows] == [op_a_id, op_b_id]
+        # S4/U4: conversations admit active admins as well as active operators.
+        assert [row["id"] for row in admin_rows] == [admin_id, op_a_id, op_b_id]
         assert admin_rows[0] == {
+            "id": admin_id, "username": "mcp-assign-admin",
+            "name": "Admin One", "role": "admin",
+        }
+        assert admin_rows[1] == {
             "id": op_a_id, "username": "mcp-assign-op-a",
             "name": "Oper A", "role": "operador",
         }
-        assert admin_rows[1] == {
+        assert admin_rows[2] == {
             "id": op_b_id, "username": "mcp-assign-op-b", "role": "operador",
         }
-        assert "name" not in admin_rows[1]
+        assert "name" not in admin_rows[2]
         for row in admin_rows:
             assert set(row) <= {"id", "username", "name", "role"}
 

@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.chat.state import set_conversation_state
 from app.config import get_settings
+from app.errors import ErrorCode
 from app.models import AuditLog, Conversation, ConversationEvent, ConversationState, Customer, DeliveryStatus, Message, MessageDirection, MessageStatus, MessageType, NotificationTemplateVersion, User
 from app.services.audit import record_audit
 from app.services.commitments import record_from_message
@@ -52,7 +53,13 @@ CONVERSATION_STATE_VALUES = frozenset(state.value for state in ConversationState
 
 
 class ConversationValidationError(ValueError):
-    def __init__(self, detail: str, *, status: int = 422, code: str | None = None):
+    def __init__(
+        self,
+        detail: str,
+        *,
+        status: int = 422,
+        code: ErrorCode | str | None = None,
+    ):
         super().__init__(detail)
         self.detail = detail
         self.status = status
@@ -78,6 +85,7 @@ def validate_assignment(
     actor: User,
     responsible_id: int | None,
     current_responsible_id: int | None,
+    lock_target: bool = False,
 ) -> User | None:
     if responsible_id is not None and (
         isinstance(responsible_id, bool) or not isinstance(responsible_id, int)
@@ -98,10 +106,17 @@ def validate_assignment(
     from app.services import users
 
     target = users.eligible_responsible_user(
-        session, domain="conversations", user_id=responsible_id, actor=actor
+        session,
+        domain="conversations",
+        user_id=responsible_id,
+        actor=actor,
+        for_update=lock_target,
     )
     if target is None:
-        raise ConversationValidationError("assignment target must be an active operator")
+        raise ConversationValidationError(
+            "assignment target must be an active operator",
+            code=ErrorCode.INELIGIBLE_RESPONSIBLE,
+        )
     return target
 
 
@@ -244,7 +259,7 @@ def _duplicate(
     return False
 
 
-def _reject(session: Session, conversation: Conversation, actor: User, action: str, request_id: str, detail: str, payload: dict, status: int | None = None, *, commit: bool = True):
+def _reject(session: Session, conversation: Conversation, actor: User, action: str, request_id: str, detail: str, payload: dict, status: int | None = None, *, commit: bool = True, code: ErrorCode | str | None = None):
     """Audit and refuse a command.
 
     `commit=False` keeps the rejection inside the caller's transaction (the assistant
@@ -260,7 +275,10 @@ def _reject(session: Session, conversation: Conversation, actor: User, action: s
         session.commit()
     else:
         session.flush()
-    raise HTTPException(status_code=status or (409 if "version" in detail or "transition" in detail else 403), detail=detail)
+    error = HTTPException(status_code=status or (409 if "version" in detail or "transition" in detail else 403), detail=detail)
+    if code is not None:
+        error.response_error_code = code
+    raise error
 
 
 def _lock_conversation(session: Session, conversation_id: int) -> Conversation | None:
@@ -340,9 +358,14 @@ def assign(session: Session, conversation_id: int, actor: User, responsible_id: 
             actor=actor,
             responsible_id=responsible_id,
             current_responsible_id=conversation.responsible_id,
+            lock_target=True,
         )
     except ConversationValidationError as exc:
-        _reject(session, conversation, actor, "conversation.assignment_rejected", request_id, exc.detail, payload, exc.status, commit=commit)
+        _reject(
+            session, conversation, actor, "conversation.assignment_rejected",
+            request_id, exc.detail, payload, exc.status, commit=commit,
+            code=exc.code,
+        )
 
     before = _to_conversation_dict(conversation)
     conversation.responsible_id = responsible_id
