@@ -65,6 +65,8 @@ services:
       # means the allowlist accepts no host at all. Off by default.
       MCP_DCR_ENABLED: ${MCP_DCR_ENABLED:-false}
       MCP_DCR_REDIRECT_HOSTS: ${MCP_DCR_REDIRECT_HOSTS:-}
+      # F2 S10: shared internal token for the gateway-owned audit sink endpoint.
+      BACKUP_GATEWAY_AUDIT_TOKEN: ${BACKUP_GATEWAY_AUDIT_TOKEN:-}
     networks:
       - internal
       - default
@@ -82,6 +84,44 @@ services:
       sh -c "DATABASE_URL=postgresql://lumat:$$POSTGRES_PASSWORD@db:5432/lumat
       APP_DB_PASSWORD=$$APP_DB_PASSWORD db/migrate.sh &&
       exec uvicorn app.main:app --host 0.0.0.0 --port 8000"
+
+  backup-gateway:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.backup-gateway
+    image: lumat-backup-gateway:prod
+    restart: unless-stopped
+    # F2 S6: dedicated, minimal sidecar. No root, no published ports, no
+    # Docker socket, no PostgreSQL/media/Meta/LLM/SMTP env/secrets, no main
+    # app code; only a read-only backups mount and its own writable state.
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - backups:/backups:ro
+      - backup-gateway-state:/state
+    environment:
+      BACKUP_GATEWAY_STATE_DIR: /state
+      BACKUP_GATEWAY_BACKUPS_DIR: /backups
+      BACKUP_GATEWAY_AUDIT_URL: http://api:8000/panel/api/internal/audit
+      BACKUP_GATEWAY_PANEL_ACCESS_URL: http://api:8000/panel/api/internal/backup-access
+      BACKUP_GATEWAY_AUDIT_TOKEN: ${BACKUP_GATEWAY_AUDIT_TOKEN:-}
+      BACKUP_GATEWAY_COOKIE_SECURE: "true"
+    networks:
+      - default
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
   db:
     networks:
@@ -149,3 +189,4 @@ volumes:
   certbot-certs:
   certbot-webroot:
   embed-cache:
+  backup-gateway-state:

@@ -350,6 +350,8 @@ class StateStore:
         *,
         rotate: bool,
         now_iso: str,
+        expected_owner: str | None = None,
+        expected_auth_generation: int | None = None,
     ) -> dict[str, Any]:
         try:
             recipient = validate_age_recipient(public_key)
@@ -359,6 +361,13 @@ class StateStore:
             raise StateConflict("fingerprint mismatch")
         with self._lock():
             state = self.load()
+            if expected_owner is not None and state.owner_username != expected_owner:
+                raise StateConflict("gateway owner changed")
+            if (
+                expected_auth_generation is not None
+                and state.auth_generation != expected_auth_generation
+            ):
+                raise StateConflict("gateway authorization changed")
             if state.public_key is not None and not rotate:
                 raise StateConflict("key already configured")
             state.public_key = recipient
