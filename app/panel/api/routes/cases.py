@@ -15,6 +15,13 @@ clear" sentinel through: omitting the field keeps the assignment, `null`
 explicitly clears it (service `_UNSET` contract). Errors are JSON
 {"detail": ...} (PDW-API-3): 401 from the JSON-401 dep (D4, PDW-AUTH-1), 404
 for a missing case. No redirects, no CORS (D1).
+
+F3 U1 (P-13, P-07): a case write that leaves the domain vocabulary, the amount
+contract or the service text rules answers **HTTP 422** with the U0 `error`
+channel (`INVALID_CASE_STATUS`, `INVALID_CASE_PRIORITY`, `INVALID_AMOUNT`,
+`INVALID_SERVICE`). It is raised as a `DomainError`, so it carries the channel
+without opting any panel prefix into the legacy envelope allow-list, and the
+`detail` string is the domain validator's static message.
 """
 
 from __future__ import annotations
@@ -24,6 +31,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.errors import CodedDomainError, ErrorCode
 from app.models import Customer, User
 from app.panel.api.deps import require_operator_json
 from app.panel.api.serializers import to_case_dict, to_customer_dict, to_user_dict
@@ -44,7 +52,11 @@ _UNSET = cases_service._UNSET
 class CaseUpdateBody(BaseModel):
     status: str | None = None
     responsible_id: int | None | object = _UNSET
-    amount: float | None | object = _UNSET
+    # amount stays untyped on purpose: the domain validator owns the money
+    # contract (P-07), so a non-canonical value must reach it and be refused
+    # with its own catalog code instead of a generic body error. The old
+    # `float` annotation coerced ints and booleans before validation.
+    amount: object = _UNSET
     priority: str | None | object = _UNSET
     request_id: str | None = Field(default=None, min_length=1, max_length=128)
     confirm_new_cycle: bool = False
@@ -74,6 +86,32 @@ class ManualCaseBody(BaseModel):
 
 def _state_value(state) -> str | None:
     return state.value if hasattr(state, "value") else state
+
+
+_CASE_FIELD_ERROR_CODES = frozenset({
+    ErrorCode.INVALID_CASE_STATUS,
+    ErrorCode.INVALID_CASE_PRIORITY,
+    ErrorCode.INVALID_AMOUNT,
+    ErrorCode.INVALID_SERVICE,
+})
+
+
+def _case_validation_http(exc: cases_service.CaseValidationError) -> Exception:
+    """Translate a case write refusal into this channel's representation.
+
+    The U1 field refusals reach the client as HTTP 422 with the U0 `error`
+    channel (raised as a `DomainError`, which always carries it): no prefix is
+    added to the envelope allow-list and no unrelated panel route changes.
+    """
+    if exc.code in _CASE_FIELD_ERROR_CODES:
+        return CodedDomainError(exc.code, str(exc))
+    return HTTPException(
+        status_code=400,
+        detail={
+            "code": "invalid_case",
+            "message": "No se pudo crear el caso con los datos ingresados.",
+        },
+    )
 
 
 def _archived_detail(operation: str) -> dict:
@@ -198,10 +236,7 @@ def case_create(
         session.rollback()
         if str(exc) == "customer not found":
             raise HTTPException(status_code=404, detail="customer not found") from exc
-        raise HTTPException(
-            status_code=400,
-            detail={"code": "invalid_case", "message": "No se pudo crear el caso con los datos ingresados."},
-        ) from exc
+        raise _case_validation_http(exc) from exc
     session.commit()
     return {"ok": True, "case": to_case_dict(case)}
 
@@ -268,6 +303,9 @@ def case_update(
         raise HTTPException(
             status_code=409, detail=_request_id_reused_detail()
         ) from exc
+    except cases_service.CaseValidationError as exc:
+        session.rollback()
+        raise _case_validation_http(exc) from exc
     session.commit()
     return {"ok": True, "case": to_case_dict(case)}
 

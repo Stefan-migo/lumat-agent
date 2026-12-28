@@ -357,7 +357,12 @@ Ola 5  U12 (errores) ──> U13 (panel)
 - **Contratos**: panel y asistente rechazan ahora valores que antes aceptaban (422 `invalid_case_status|invalid_case_priority|invalid_amount|invalid_service`). Ruptura declarada: aceptar `en_atencion` (los 2 pines) y montos decimales/negativos. Nada más.
 - **Reutilizar**: validadores existentes (`cases.py:56-88`), `CaseValidationError`, el handler de U0.
 - **Riesgos**: tests que envíen valores laxos en otras suites; el resolvedor de `service` en casos con `service` NULL (no debe convertirse en `""`); `export`/`serializers` leen valores históricos (lectura tolerante, no se valida en lectura).
-- **RED/GREEN**: RED por campo: `update_case(status="en_atencion")` hoy no lanza → tras el cambio lanza `CaseValidationError`; `amount=1500.5` y `-1` rechazados; `amount=None` aceptado; `priority="MEDIA "` normaliza a `media`; `priority="normal"` rechazado; `service=""` rechazado; `set_case_priority("Normal")` normaliza.
+- **RED/GREEN**: RED por campo: `update_case(status="en_atencion")` hoy no lanza → tras el cambio lanza `CaseValidationError`; `amount=1500.5` y `-1` rechazados; `amount=None` aceptado; `priority="MEDIA "` normaliza a `media`; `service=""` rechazado.
+- **Aclaración del owner (L6, 2026-12-26) — normalización de `priority`**: la normalización sintáctica
+  (`trim` + `lowercase`) ocurre **antes** de la validación de vocabulario. Por eso `"Normal"` →
+  `"normal"` y **se rechaza** (no pertenece al vocabulario oficial); `" MEDIA "` → `"media"` y se acepta.
+  No hay conversión `normal → media`, ni excepción legacy, ni alias semánticos. Vale igual para
+  `update_case`, `set_case_priority` y `create_manual_case`.
 - **Regresión**: `tests/functional/test_api_cases.py` completo (actualizando los 2 pines), `tests/unit/test_assistant_cases_writes.py`, `tests/integration/test_assistant_cases_writes_db.py`, `bash scripts/test.sh quick`.
 - **Aceptación**: ninguna escritura persiste `status` fuera de los 8 canónicos ni `priority` fuera de 4+NULL; `amount` nunca decimal/negativo; `service` nunca >100; valores históricos se siguen leyendo igual; los 2 pines actualizados con 422.
 - **Reversión**: commit único reversible (solo validación; sin datos tocados).

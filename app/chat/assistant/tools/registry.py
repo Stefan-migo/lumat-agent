@@ -293,16 +293,18 @@ class CaseGetArgs(BaseModel):
 class CaseCreateArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     customer_id: int = Field(gt=0)
-    service: str = Field(min_length=1, max_length=100)
+    # The 100-character ceiling belongs to the domain rule, which trims first:
+    # a raw `max_length` here would reject `"  " + 99 chars` that the panel
+    # accepts, giving the two channels different service contracts.
+    service: str = Field(min_length=1)
     summary: str | None = Field(default=None, max_length=6000)
     amount: StrictInt | None = None
 
     @field_validator("service")
     @classmethod
-    def validate_service_not_blank(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("service cannot be empty")
-        return value
+    def validate_service(cls, value: str) -> str:
+        # U1: the domain owns the service contract (trim, non-empty, <=100).
+        return cases.validate_case_service(value)
 
     @field_validator("amount")
     @classmethod

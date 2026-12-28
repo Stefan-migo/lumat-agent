@@ -116,6 +116,11 @@ class ErrorCode(str, Enum):
     INVALID_PHONE = "INVALID_PHONE"
     INVALID_PAYLOAD = "INVALID_PAYLOAD"
     INVALID_CASE = "INVALID_CASE"
+    # Case write contract (F3 U1: P-13 vocabulary, P-07 amount, service text)
+    INVALID_CASE_STATUS = "INVALID_CASE_STATUS"
+    INVALID_CASE_PRIORITY = "INVALID_CASE_PRIORITY"
+    INVALID_AMOUNT = "INVALID_AMOUNT"
+    INVALID_SERVICE = "INVALID_SERVICE"
     EMPTY_PROFILE_FIELD = "EMPTY_PROFILE_FIELD"
     DUPLICATE_RECIPIENT = "DUPLICATE_RECIPIENT"
 
@@ -225,6 +230,15 @@ ERROR_SPECS: dict[ErrorCode, ErrorSpec] = {
     ErrorCode.INVALID_PHONE: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid phone", 422),
     ErrorCode.INVALID_PAYLOAD: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid payload", 422),
     ErrorCode.INVALID_CASE: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid case", 400),
+    # Case write contract (F3 U1): every refusal is a 422 and the message stays static.
+    ErrorCode.INVALID_CASE_STATUS: _spec(
+        _C.VALIDATION, _R.AFTER_INPUT, "invalid case status", 422
+    ),
+    ErrorCode.INVALID_CASE_PRIORITY: _spec(
+        _C.VALIDATION, _R.AFTER_INPUT, "invalid case priority", 422
+    ),
+    ErrorCode.INVALID_AMOUNT: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid amount", 422),
+    ErrorCode.INVALID_SERVICE: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid service", 422),
     ErrorCode.EMPTY_PROFILE_FIELD: _spec(_C.VALIDATION, _R.AFTER_INPUT, "empty profile field", 400),
     ErrorCode.DUPLICATE_RECIPIENT: _spec(_C.CONFLICT, _R.AFTER_INPUT, "duplicate recipient", 422),
     # Recipient validation (all mapped to HTTP 422 by the panel route)
@@ -328,6 +342,19 @@ class DomainError(Exception):
         if self.http_status is not None:
             return self.http_status
         return ERROR_SPECS[self.code].http_status
+
+
+class CodedDomainError(DomainError):
+    """A `DomainError` whose code an adapter supplies at construction.
+
+    Domain services keep raising their own typed errors (so existing consumers
+    stay intact); the HTTP adapter maps a recognised code onto the error
+    catalog with this class, which always carries the U0 `error` channel.
+    """
+
+    def __init__(self, code: ErrorCode, message: str | None = None) -> None:
+        self.code = code
+        super().__init__(message)
 
 
 def _code_for_status(status_code: int) -> ErrorCode:
