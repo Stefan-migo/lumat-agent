@@ -819,6 +819,70 @@ def start_case_evaluation(session: Session, case: Case, *, actor: str) -> Case:
 _UNSET = object()  # sentinel: distinguish "keep" from "explicitly clear"
 
 
+def _digest_variants(
+    digest: str, base_args: dict, amount, confirm_new_cycle: bool, *, success: bool
+) -> list[str]:
+    """Accepted digests for one request: canonical first, then the pre-U1 panel one.
+
+    Before U1 the panel typed `amount` as float, so a JSON integer 1500 was hashed
+    as 1500.0. A request in flight across the deploy must keep replaying and keep
+    its pending confirmation challenge under that earlier digest.
+    """
+    digests = [digest]
+    if isinstance(amount, int) and not isinstance(amount, bool):
+        from app.services import idempotency
+
+        legacy = {**base_args, "amount": float(amount)}
+        if success:
+            digests.append(idempotency.success_args_digest(
+                {**legacy, "confirm_new_cycle": confirm_new_cycle}
+            ))
+        else:
+            digests.append(idempotency.challenge_args_digest(legacy))
+    return digests
+
+
+def _find_replay_audit(session, *, digests, actor_id, operation, request_id, success_actions):
+    """Replay across every accepted digest; raise reuse only when none matches."""
+    from app.services import idempotency
+
+    reused = None
+    for digest in digests:
+        try:
+            replay = idempotency.find_success_audit(
+                session, actor_id=actor_id, operation=operation,
+                request_id=request_id, args_digest=digest,
+                success_actions=success_actions,
+            )
+        except idempotency.RequestIdReusedError as exc:
+            reused = exc
+            continue
+        if replay is not None:
+            return replay
+    if reused is not None:
+        raise reused
+    return None
+
+
+def _assert_challenge_args_compatible(session, *, digests, actor_id, operation, request_id):
+    """Same tolerance for a pending confirmation challenge recorded pre-U1."""
+    from app.services import idempotency
+
+    reused = None
+    for digest in digests:
+        try:
+            idempotency.assert_challenge_args_compatible(
+                session, actor_id=actor_id, operation=operation,
+                request_id=request_id, base_args_digest=digest,
+            )
+        except idempotency.RequestIdReusedError as exc:
+            reused = exc
+            continue
+        return
+    if reused is not None:
+        raise reused
+
+
 def set_case_priority(session: Session, case: Case, priority: str | None, *, actor: str) -> Case:
     """Write the case priority under the audited contract `update_case` uses (SH-5).
 
@@ -927,12 +991,14 @@ def update_case(
             operation=operation,
             request_id=request_id,
         )
-        replay = idempotency.find_success_audit(
+        replay = _find_replay_audit(
             session,
+            digests=_digest_variants(
+                success_digest, base_args, amount, confirm_new_cycle, success=True
+            ),
             actor_id=actor_key,
             operation=operation,
             request_id=request_id,
-            args_digest=success_digest,
             success_actions=("case.updated",),
         )
         if replay is not None:
@@ -947,12 +1013,14 @@ def update_case(
             if existing is None:
                 raise CaseValidationError("replayed case not found")
             return existing
-        idempotency.assert_challenge_args_compatible(
+        _assert_challenge_args_compatible(
             session,
+            digests=_digest_variants(
+                challenge_digest, base_args, amount, confirm_new_cycle, success=False
+            ),
             actor_id=actor_key,
             operation=operation,
             request_id=request_id,
-            base_args_digest=challenge_digest,
         )
 
     peeked_status = case.status

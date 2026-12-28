@@ -919,6 +919,44 @@ def test_panel_create_rejects_a_blank_or_overlong_service_with_422(
         assert session.query(Case).filter_by(customer_id=customer_id).count() == 0
 
 
+def test_panel_update_replays_a_pre_u1_float_amount_idempotency_record(client, make_user):
+    """F1 compatibility: pre-U1 panel hashed a JSON integer amount as float (1500.0)."""
+    from app.services import idempotency as idempotency_service
+
+    case_id = _seed_case(status="abierto")
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+    legacy_digest = idempotency_service.success_args_digest({
+        "customer_id": _case_row(case_id).customer_id, "case_id": case_id, "status": None,
+        "responsible_id": "unchanged", "amount": 1500.0, "priority": "unchanged",
+        "confirm_new_cycle": False,
+    })
+    with SessionLocal() as session:
+        operator = session.scalar(select(User).where(User.username == "oper"))
+        session.add(AuditLog(
+            actor="oper", action="case.updated", entity="case", entity_id=str(case_id),
+            before={"status": "abierto", "responsible_id": None, "amount": None},
+            after={"status": "abierto", "responsible_id": None, "amount": 1500.0, "request":
+                   idempotency_service.request_metadata(
+                       actor_id=operator.id, actor="oper", operation="panel.cases.update",
+                       request_id="legacy-float-1", args_digest=legacy_digest)},
+        ))
+        session.commit()
+
+    replay = client.post(
+        f"/panel/api/cases/{case_id}/update",
+        json={"amount": 1500, "request_id": "legacy-float-1"}, follow_redirects=False,
+    )
+
+    assert replay.status_code == 200
+    assert replay.json()["case"]["id"] == case_id
+    with SessionLocal() as session:
+        audits = session.scalars(select(AuditLog).where(
+            AuditLog.action == "case.updated", AuditLog.entity_id == str(case_id)
+        )).all()
+    assert len(audits) == 1
+
+
 def test_panel_priority_idempotent_replay_matches_normalized_value(client, make_user):
     """U1 + F1: `" MEDIA "` and `"media"` are the same request for idempotency."""
     case_id = _seed_case(status="abierto")
