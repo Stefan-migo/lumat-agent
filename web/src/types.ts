@@ -526,6 +526,15 @@ export interface ChatbotSignalConversations {
   conversations: ChatbotSignalConversation[];
 }
 
+export interface ImpactCounts {
+  open_cases: number;
+  future_visits: number;
+  active_conversations: number;
+  pending_commitments: number;
+  pending_notifications: number;
+  pending_automations: number;
+}
+
 export interface Conversation {
   id: number;
   customer_id: number;

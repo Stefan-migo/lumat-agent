@@ -128,7 +128,8 @@ def clean_db(migrated_db):
     """Reset webhook-related tables before every test (shared test DB)."""
     with psycopg.connect(ADMIN_DB_URL, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE audit_log, conversation_events, cases, messages, conversations, customers "
+            "TRUNCATE notification_attempts, panel_notifications, notification_operations, "
+            "audit_log, conversation_events, cases, messages, conversations, customers "
             "RESTART IDENTITY CASCADE"
         )
     yield
@@ -1599,3 +1600,109 @@ def test_media_failure_does_not_make_a_burst_answer_twice(
     assert text.status == MessageStatus.PROCESSED
     assert photo.status == MessageStatus.RECEIVED
     assert photo.media_attempts == 1
+
+
+def test_concurrent_inbound_messages_for_same_customer_create_one_open_conversation(
+    migrated_db,
+):
+    """F3 U8 (S2/P-02): concurrent ingest collapses into ONE open conversation.
+
+    A real two-thread race against Postgres: both messages pass the open-
+    conversation SELECT before either INSERT can commit. The advisory lock keyed
+    on the customer id has to serialize the second transaction so it sees the
+    first conversation and both messages persist in that single row.
+    """
+    from app.services.customers import get_or_create_customer
+    from app.webhook.ingest import NormalizedMessage, persist_message
+
+    with SessionLocal() as session:
+        customer = get_or_create_customer(session, "+56912345678")
+        session.commit()
+        customer_id = customer.id
+
+    def normalized(wamid: str, text: str) -> NormalizedMessage:
+        return NormalizedMessage(
+            wamid=wamid,
+            phone_e164="+56912345678",
+            msg_type=MessageType.TEXT,
+            text=text,
+            media_url=None,
+            payload={},
+        )
+
+    thread_errors: list[BaseException] = []
+
+    def send(message: NormalizedMessage) -> None:
+        try:
+            with SessionLocal() as session:
+                persist_message(session, message)
+                session.commit()
+        except BaseException as exc:  # surfaced in the timeout message
+            thread_errors.append(exc)
+
+    locker = psycopg.connect(ADMIN_DB_URL)
+    try:
+        # Block INSERTs on conversations while allowing both transactions to run
+        # their open-conversation SELECT and reach the lock.
+        locker.execute("LOCK TABLE conversations IN SHARE MODE")
+        first = threading.Thread(
+            target=send, args=(normalized("wamid.race.1", "primero"),)
+        )
+        first.start()
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            waiting = locker.execute(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() "
+                "AND pid <> pg_backend_pid() "
+                "AND wait_event_type = 'Lock' "
+                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+            ).fetchone()[0]
+            if waiting >= 1:
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail(
+                "first inbound never blocked on the conversations insert: "
+                f"thread_errors={thread_errors!r}"
+            )
+
+        second = threading.Thread(
+            target=send, args=(normalized("wamid.race.2", "segundo"),)
+        )
+        second.start()
+        # Give the second thread time to leave its SELECT and wait for either the
+        # customer advisory lock (fixed) or the same table lock (raced).
+        time.sleep(0.3)
+        locker.rollback()
+    finally:
+        locker.close()
+
+    first.join(10.0)
+    second.join(10.0)
+    assert not first.is_alive() and not second.is_alive()
+
+    with SessionLocal() as session:
+        open_conversations = list(
+            session.scalars(
+                select(Conversation).where(
+                    Conversation.customer_id == customer_id,
+                    Conversation.state != ConversationState.CLOSED,
+                )
+            )
+        )
+        messages = list(
+            session.scalars(
+                select(Message)
+                .where(Message.wamid.in_(("wamid.race.1", "wamid.race.2")))
+                .order_by(Message.id)
+            )
+        )
+    assert len(open_conversations) == 1
+    assert {message.wamid for message in messages} == {
+        "wamid.race.1",
+        "wamid.race.2",
+    }
+    assert {message.conversation_id for message in messages} == {
+        open_conversations[0].id
+    }

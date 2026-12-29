@@ -116,6 +116,9 @@ it('refetches the thread after a successful close command', async () => {
     if (path.endsWith('/state')) {
       return new Response(JSON.stringify({ ok: true, conversation: closedThread.conversation }), { status: 200 });
     }
+    if (path.includes('/panel/api/impact?')) {
+      return new Response(JSON.stringify({ open_cases: 0, future_visits: 0, active_conversations: 1, pending_commitments: 0, pending_notifications: 0, pending_automations: 0 }), { status: 200 });
+    }
     threadRequests += 1;
     return new Response(JSON.stringify(threadRequests === 1 ? thread : closedThread), { status: 200 });
   });
@@ -128,7 +131,76 @@ it('refetches the thread after a successful close command', async () => {
 
   expect(await screen.findByText(/Cerrada/)).toBeInTheDocument();
   expect(threadRequests).toBe(2);
+  expect(fetchMock).toHaveBeenCalledWith('/panel/api/impact?entity=conversation&id=9', expect.anything());
   expect(fetchMock).toHaveBeenCalledWith('/panel/api/conversations/9/state', expect.objectContaining({ method: 'POST' }));
+});
+
+it('warns before closing a conversation with open cases and only closes after confirmation', async () => {
+  const closedThread = {
+    ...thread,
+    conversation: { ...thread.conversation, state: 'closed' },
+  };
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const path = String(input);
+    if (path.includes('/panel/api/impact?')) {
+      return new Response(JSON.stringify({ open_cases: 2, future_visits: 1, active_conversations: 1, pending_commitments: 0, pending_notifications: 0, pending_automations: 0 }), { status: 200 });
+    }
+    if (path.endsWith('/state')) {
+      return new Response(JSON.stringify({ ok: true, conversation: closedThread.conversation }), { status: 200 });
+    }
+    return new Response(JSON.stringify(thread), { status: 200 });
+  });
+  const user = userEvent.setup();
+
+  render(<ConversationThread interactive conversationId={9} />);
+  await screen.findByText(/Atención humana/);
+  await user.click(screen.getByRole('button', { name: 'Acciones de la conversación' }));
+  await user.click(await screen.findByRole('menuitem', { name: 'Cerrar conversación' }));
+
+  const dialog = await screen.findByRole('dialog', { name: /Cerrar conversación #9/i });
+  expect(within(dialog).getByText(/2 casos abiertos/i)).toBeInTheDocument();
+  expect(within(dialog).getByText(/no cierra/i)).toBeInTheDocument();
+  expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/state'))).toBe(false);
+
+  await user.click(within(dialog).getByRole('button', { name: 'Confirmar cierre' }));
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/conversations/9/state', expect.objectContaining({ method: 'POST' })));
+});
+
+it('does not close a conversation when the impact check fails', async () => {
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const path = String(input);
+    if (path.includes('/panel/api/impact?')) {
+      return new Response(JSON.stringify({ detail: 'impact unavailable' }), { status: 500 });
+    }
+    return new Response(JSON.stringify(thread), { status: 200 });
+  });
+  const user = userEvent.setup();
+
+  render(<ConversationThread interactive conversationId={9} />);
+  await screen.findByText(/Atención humana/);
+  await user.click(screen.getByRole('button', { name: 'Acciones de la conversación' }));
+  await user.click(await screen.findByRole('menuitem', { name: 'Cerrar conversación' }));
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(/impacto/i);
+  expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/state'))).toBe(false);
+});
+
+it('does not carry a pending close confirmation to another conversation', async () => {
+  let releaseImpact: (value: Response) => void = () => {};
+  const impactPromise = new Promise<Response>((resolve) => { releaseImpact = resolve; });
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    if (String(input).includes('/panel/api/impact?')) return impactPromise;
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  });
+  const user = userEvent.setup();
+  const { rerender } = render(<ConversationThread interactive data={thread} />);
+  await user.click(screen.getByRole('button', { name: 'Acciones de la conversación' }));
+  await user.click(await screen.findByRole('menuitem', { name: 'Cerrar conversación' }));
+  rerender(<ConversationThread interactive data={{ ...thread, conversation: { ...thread.conversation, id: 10 } }} />);
+  releaseImpact(new Response(JSON.stringify({ open_cases: 2, future_visits: 0, active_conversations: 1, pending_commitments: 0, pending_notifications: 0, pending_automations: 0 }), { status: 200 }));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(screen.queryByRole('dialog', { name: /Cerrar conversación/ })).not.toBeInTheDocument();
+  expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/state'))).toBe(false);
 });
 
 describe('conversation message media', () => {

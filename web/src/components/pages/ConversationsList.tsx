@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { Check, ChevronDown, ChevronRight, UserRound, UserRoundPlus, WifiOff, X } from "lucide-react";
-import { ApiError, acknowledgeCase, changeConversationState, listActiveConversations, listConversations, takeConversation } from "../../api";
+import { Check, ChevronDown, ChevronRight, ShieldAlert, UserRound, UserRoundPlus, WifiOff, X } from "lucide-react";
+import { ApiError, acknowledgeCase, apiErrorMessage, changeConversationState, getConversationImpact, listActiveConversations, listConversations, takeConversation } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
 import type { Conversation, ConversationsResponse } from "../../types";
 import { Button } from "../primitives/Button";
+import { Dialog } from "../primitives/Dialog";
 import { Badge } from "../primitives/Badge";
 import { Avatar } from "../primitives/Avatar";
 import { Icon } from "../primitives/Icon";
@@ -69,6 +70,8 @@ export function ConversationsList({ data: controlledData, state: controlledState
   const [localSelectedId, setSelectedId] = useState<number>();
   const selectedId = selectedConversationId === undefined ? localSelectedId : selectedConversationId;
   const [busyId, setBusyId] = useState<number>();
+  const [closeConfirm, setCloseConfirm] = useState<{ conversation: Conversation; openCases: number } | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const filters = useMemo(() => ({ ...tabFilters(tab), q: query || undefined, responsible_id: assignment === "mine" ? currentUserId : undefined, limit: 10, offset }), [tab, query, assignment, currentUserId, offset]);
   const fetchConversations = useCallback(() => listConversations(filters), [filters, refreshKey]);
   const fetchKey = `${refreshKey}:${requestRevision}:${JSON.stringify(filters)}`.split("").reduce((hash, char) => (hash * 31 + char.charCodeAt(0)) >>> 0, 0);
@@ -92,6 +95,32 @@ export function ConversationsList({ data: controlledData, state: controlledState
   }, [controlledData, filters, retry]);
 
   const runAction = async (id: number, action: () => Promise<unknown>) => { setBusyId(id); try { await action(); retry(); } finally { setBusyId(undefined); } };
+  /** F3 U8 (S2/P-02): closing with open cases is never blocked, but asks first. */
+  const requestClose = async (conversation: Conversation) => {
+    setBusyId(conversation.id);
+    setActionError(null);
+    let openCases = 0;
+    try {
+      const impact = await getConversationImpact(conversation.id);
+      openCases = impact.open_cases;
+    } catch (error) {
+      setActionError(apiErrorMessage(error, "No pudimos comprobar el impacto antes de cerrar."));
+      setBusyId(undefined);
+      return;
+    }
+    setBusyId(undefined);
+    if (openCases > 0) {
+      setCloseConfirm({ conversation, openCases });
+      return;
+    }
+    await runAction(conversation.id, () => changeConversationState(conversation.id, "closed", conversation.version ?? 0));
+  };
+  const confirmClose = () => {
+    if (!closeConfirm) return;
+    const { conversation } = closeConfirm;
+    setCloseConfirm(null);
+    void runAction(conversation.id, () => changeConversationState(conversation.id, "closed", conversation.version ?? 0));
+  };
   const nameFor = (c: Conversation) => c.customer?.name ?? customerName?.(c.customer_id) ?? `Cliente #${c.customer_id}`;
   const openThread = (c: Conversation) => { setSelectedId(c.id); onOpenThread?.(c.id); };
   const menuItems = (c: Conversation): MenuItem[] => [
@@ -111,7 +140,7 @@ export function ConversationsList({ data: controlledData, state: controlledState
     {menuItems(c).length ? <Menu trigger="icon" align="end" collisionPadding={8} label={`Acciones para ${nameFor(c)}`} disabled={busyId === c.id} items={menuItems(c)} onSelect={(value) => {
       if (value === "acknowledge") void runAction(c.id, () => acknowledgeCase(c.case_id!));
       else if (value === "to-bot") void runAction(c.id, () => changeConversationState(c.id, "bot", c.version ?? 0));
-      else if (value === "close") void runAction(c.id, () => changeConversationState(c.id, "closed", c.version ?? 0));
+      else if (value === "close") void requestClose(c);
     }} /> : null}
   </div>;
   const columns: Column<Conversation>[] = [
@@ -154,6 +183,7 @@ export function ConversationsList({ data: controlledData, state: controlledState
     : <EmptyState title={data?.items === undefined ? "No hay registros" : "No hay conversaciones"} description="No existen conversaciones para mostrar." />;
   return <PageFrame className="conversations-page" title="Conversaciones" titleAdornment={<Badge>{total}</Badge>} subtitle="Revisa y gestiona la atención de tus clientes." meta={data ? undefined : "Cola de conversaciones"} state={stateMessage(state, fetched.error)}>
       {connection !== "connected" ? <p className="conversations-offline" role="status"><Icon icon={WifiOff} aria-hidden="true" /><strong>{connection === "reconnecting" ? "Reconectando la conexión en tiempo real." : "Sin conexión en tiempo real."}</strong><span>Los datos guardados siguen disponibles.</span></p> : null}
+      {actionError ? <StateMessage tone="danger" role="alert" title="No pudimos cerrar la conversación" detail={actionError} /> : null}
       <section className="conversations-list__queue" aria-label="Filtros de conversaciones"><Tabs tabs={tabs} activeTab={tab} onTabChange={(value) => changeTab(value as QueueTab)} ariaLabel="Cola de conversaciones">{() => <div className="table-card conversations-list__card">
         <div className="table-toolbar"><SearchInput key={searchResetKey} defaultValue={query} aria-label="Buscar conversaciones" placeholder="Buscar cliente, teléfono o resumen" onSearch={(value) => { setQuery(value); setOffset(0); setRequestRevision((revision) => revision + 1); }} />{currentUserId !== undefined ? <DropdownMenu.Root>
           <DropdownMenu.Trigger asChild>
@@ -202,5 +232,12 @@ export function ConversationsList({ data: controlledData, state: controlledState
         </ul></> : null}
         {state === "ready" ? <footer className="table-footer"><span className="table-footer__count">Mostrando {rangeStart}–{rangeEnd} de {total} conversaciones</span>{pageCount > 1 ? <Pagination page={page} pageCount={pageCount} onPageChange={(nextPage) => setOffset((nextPage - 1) * limit)} ariaLabel="Paginación de conversaciones" /> : null}</footer> : null}
       </div>}</Tabs></section>
+      {closeConfirm ? <Dialog open onClose={() => setCloseConfirm(null)} title={`Cerrar conversación #${closeConfirm.conversation.id}`} description="La conversación se cerrará. Los casos y visitas asociados no se modifican." icon={ShieldAlert} variant="sheet">
+        <p className="dialog__message" role="status">Esta conversación tiene {closeConfirm.openCases} {closeConfirm.openCases === 1 ? "caso abierto" : "casos abiertos"}. Cerrarla no cierra ni modifica esos casos ni sus visitas.</p>
+        <div className="dialog__actions">
+          <Button variant="secondary" disabled={busyId === closeConfirm.conversation.id} onClick={() => setCloseConfirm(null)}>Cancelar</Button>
+          <Button disabled={busyId === closeConfirm.conversation.id} onClick={confirmClose}>{busyId === closeConfirm.conversation.id ? "Cerrando…" : "Confirmar cierre"}</Button>
+        </div>
+      </Dialog> : null}
    </PageFrame>;
 }
