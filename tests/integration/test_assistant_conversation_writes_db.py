@@ -375,10 +375,39 @@ def test_conversations_set_state_human_to_closed_closes_and_audits(migrated_db):
         assert audits[0].after["payload"] == {"state": "closed", "expected_version": 0}
 
 
+def test_conversations_set_state_bot_to_closed_is_legal_and_audited(migrated_db):
+    """S1/U7: BOT -> CLOSED (farewell-style close) is now a legal edge."""
+    with SessionLocal() as session:
+        actor = _user(session, role="admin")
+        customer = _seed_customer(session)
+        conversation = _seed_conversation(
+            session, customer=customer, state=ConversationState.BOT
+        )
+        session.commit()
+
+        result = _execute(
+            session,
+            "conversations.set_state",
+            {"conversation_id": conversation.id, "state": "closed"},
+            actor=actor,
+        )
+        session.commit()
+
+        assert result["result"]["state"] == "closed"
+        assert result["result"]["version"] == 1
+        row = session.get(Conversation, conversation.id)
+        assert row.state == ConversationState.CLOSED
+        assert row.closed_at is not None
+        audits = _audits(session, "conversation.state_changed", str(conversation.id))
+        assert len(audits) == 1
+        assert audits[0].after["from"] == "bot"
+        assert audits[0].after["to"] == "closed"
+        assert audits[0].after["cause"].startswith("panel:")
+
+
 @pytest.mark.parametrize(
     ("current", "target"),
     [
-        (ConversationState.BOT, "closed"),
         (ConversationState.BOT, "bot"),
         (ConversationState.HUMAN, "human"),
         (ConversationState.CLOSED, "human"),
@@ -977,7 +1006,7 @@ def test_panel_conversation_service_contract_keeps_statuses_and_messages(migrate
 
         with pytest.raises(HTTPException) as illegal:
             conversations.change_state(
-                session, bot.id, admin, ConversationState.CLOSED, 0, "svc-illegal"
+                session, bot.id, admin, ConversationState.BOT, 0, "svc-illegal"
             )
         assert (illegal.value.status_code, illegal.value.detail) == (
             409,

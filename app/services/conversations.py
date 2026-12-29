@@ -15,9 +15,9 @@ import uuid
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.chat.state import set_conversation_state
+from app.chat.state import _apply_conversation_state
 from app.config import get_settings
-from app.errors import ErrorCode
+from app.errors import DomainError, ErrorCode
 from app.models import AuditLog, Conversation, ConversationEvent, ConversationState, Customer, DeliveryStatus, Message, MessageDirection, MessageStatus, MessageType, NotificationTemplateVersion, User
 from app.services.audit import record_audit
 from app.services.commitments import record_from_message
@@ -43,8 +43,13 @@ def _to_conversation_dict(conversation: Conversation) -> dict:
     return to_conversation_dict(conversation)
 
 
+# S1/P-01: explicit transition matrix. BOT -> CLOSED is the farewell auto-close
+# emitted by the closure gate; same-state transitions are not transitions and are
+# rejected by the panel/assistant command path (node calls treat them as a no-op).
+EMERGENCY_TRANSITION_CAUSE = "emergency_strong_hit"
+
 LEGAL_TRANSITIONS = {
-    ConversationState.BOT: {ConversationState.HUMAN},
+    ConversationState.BOT: {ConversationState.HUMAN, ConversationState.CLOSED},
     ConversationState.HUMAN: {ConversationState.BOT, ConversationState.CLOSED},
     ConversationState.CLOSED: {ConversationState.BOT},
 }
@@ -66,6 +71,23 @@ class ConversationValidationError(ValueError):
         self.code = code
 
 
+class ConversationClosedError(ConversationValidationError, DomainError):
+    """Assignment refusal on a CLOSED conversation (409, error.code CONVERSATION_CLOSED).
+
+    It is also a `ConversationValidationError` so the assistant tool boundary keeps
+    its typed validation path; the `DomainError` half carries the U0 error channel
+    with a 409 override while `ERROR_SPECS[CONVERSATION_CLOSED]` stays 422 for retry.
+    """
+
+    code = ErrorCode.CONVERSATION_CLOSED
+    http_status = 409
+
+    def __init__(self, message: str = "conversation is closed"):
+        super().__init__(message, status=409, code=ErrorCode.CONVERSATION_CLOSED)
+        self.message = message
+        self.details = None
+
+
 def validate_conversation_state(value) -> ConversationState:
     if isinstance(value, ConversationState):
         return value
@@ -74,7 +96,16 @@ def validate_conversation_state(value) -> ConversationState:
     raise ConversationValidationError("state must be one of: bot, closed, human")
 
 
-def assert_legal_transition(conversation, state: ConversationState) -> None:
+def assert_legal_transition(
+    conversation,
+    state: ConversationState,
+    *,
+    cause: str | None = None,
+) -> None:
+    if cause == EMERGENCY_TRANSITION_CAUSE and state == ConversationState.HUMAN:
+        # Documented H.3 exception: an emergency strong hit may reach a human from
+        # any state, including CLOSED.
+        return
     if state not in LEGAL_TRANSITIONS.get(conversation.state, set()):
         raise ConversationValidationError("illegal conversation state transition", status=409)
 
@@ -259,7 +290,7 @@ def _duplicate(
     return False
 
 
-def _reject(session: Session, conversation: Conversation, actor: User, action: str, request_id: str, detail: str, payload: dict, status: int | None = None, *, commit: bool = True, code: ErrorCode | str | None = None):
+def _reject(session: Session, conversation: Conversation, actor: User, action: str, request_id: str, detail: str, payload: dict, status: int | None = None, *, commit: bool = True, code: ErrorCode | str | None = None, domain_error: type[DomainError] | None = None):
     """Audit and refuse a command.
 
     `commit=False` keeps the rejection inside the caller's transaction (the assistant
@@ -275,6 +306,8 @@ def _reject(session: Session, conversation: Conversation, actor: User, action: s
         session.commit()
     else:
         session.flush()
+    if domain_error is not None:
+        raise domain_error(detail)
     error = HTTPException(status_code=status or (409 if "version" in detail or "transition" in detail else 403), detail=detail)
     if code is not None:
         error.response_error_code = code
@@ -282,17 +315,20 @@ def _reject(session: Session, conversation: Conversation, actor: User, action: s
 
 
 def _lock_conversation(session: Session, conversation_id: int) -> Conversation | None:
-    """Lock the conversation row and reload it from the database.
+    """Lock the conversation row and force a fresh read of the identity map.
 
-    `populate_existing` refreshes the Session identity map, so a concurrent committed
-    change is seen by the version and precondition checks instead of the stale copy
-    loaded during earlier validation.
+    Chat nodes and panel commands often loaded the Conversation earlier in the
+    same Session. `with_for_update` serializes concurrent writers on the row and
+    `populate_existing` overwrites that cached instance from the row read under
+    the lock, so the matrix decision, version bump, closed_at and audit always
+    read the locked committed state. Callers must continue on the returned
+    instance rather than a previously captured copy.
     """
-    return session.scalar(
-        select(Conversation)
-        .where(Conversation.id == conversation_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
+    return session.get(
+        Conversation,
+        conversation_id,
+        with_for_update=True,
+        populate_existing=True,
     )
 
 
@@ -303,6 +339,98 @@ def _run_precondition_check(session, conversation, precondition_check, actor, ac
         precondition_check(session, conversation)
     except ConversationValidationError as exc:
         _reject(session, conversation, actor, action, request_id, exc.detail, payload, exc.status, commit=commit)
+
+
+def _apply_transition_locked(
+    session: Session,
+    conversation: Conversation,
+    state: ConversationState,
+    *,
+    cause: str,
+    actor: str,
+    audit_actor: str | None = None,
+    audit_after: dict | None = None,
+    on_applied=None,
+) -> Conversation:
+    """Apply one authorized transition to an already-locked conversation.
+
+    Bumps the version, writes the private state event and side effects, and emits
+    exactly one `conversation.state_changed` audit carrying cause/actor/from/to
+    (plus optional panel idempotency metadata).
+    """
+    previous_state = conversation.state
+    before = _to_conversation_dict(conversation)
+    conversation.version += 1
+    _apply_conversation_state(session, conversation, state, cause=cause, actor=actor)
+    if on_applied is not None:
+        on_applied(conversation)
+    after = {
+        **_to_conversation_dict(conversation),
+        "cause": cause,
+        "actor": actor,
+        "from": previous_state.value,
+        "to": state.value,
+    }
+    if audit_after:
+        after.update(audit_after)
+    record_audit(
+        session,
+        actor=audit_actor or actor,
+        action="conversation.state_changed",
+        entity="conversation",
+        entity_id=str(conversation.id),
+        before=before,
+        after=after,
+    )
+    session.flush()
+    return conversation
+
+
+def apply_transition(
+    session: Session,
+    conversation_id: int,
+    state: ConversationState,
+    *,
+    cause: str,
+    actor: str = "rule",
+) -> Conversation:
+    """Single domain gateway for node-driven conversation state transitions.
+
+    Row-locks and refreshes the conversation, enforces the approved matrix
+    (including the documented emergency exception), bumps the version, and
+    audits the transition exactly once with cause/actor/from/to.
+
+    Node callers degrade to an idempotent no-op when the locked state makes the
+    requested transition illegal: a same-state call, or a transition invalidated
+    by a concurrent writer (for example a panel close that already won before a
+    handoff, or a farewell racing another close). Nothing is written and the
+    locked conversation is returned so the node continues from the authoritative
+    state. The closure stays intact (state, closed_at and version untouched) and
+    the emergency exception still lets `any -> HUMAN` with cause
+    `emergency_strong_hit`, clearing closed_at coherently. Strict panel commands
+    keep their rejection path through `change_state`/`assert_legal_transition`.
+    """
+    state = validate_conversation_state(state)
+    conversation = _lock_conversation(session, conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    if conversation.state == state:
+        return conversation
+    try:
+        assert_legal_transition(conversation, state, cause=cause)
+    except ConversationValidationError:
+        logger.info(
+            "node transition ignored for conversation %s: %s -> %s (cause=%s) "
+            "is illegal after the locked state was refreshed",
+            conversation_id,
+            conversation.state.value,
+            state.value,
+            cause,
+        )
+        return conversation
+    return _apply_transition_locked(
+        session, conversation, state, cause=cause, actor=actor
+    )
 
 
 def change_state(session: Session, conversation_id: int, actor: User, state: ConversationState, expected_version: int, request_id: str, *, commit: bool = True, precondition_check=None) -> Conversation:
@@ -318,25 +446,27 @@ def change_state(session: Session, conversation_id: int, actor: User, state: Con
         session, conversation, precondition_check, actor,
         "conversation.state_rejected", request_id, payload, commit=commit,
     )
+    cause = f"panel:{request_id}"
     try:
-        assert_legal_transition(conversation, state)
+        assert_legal_transition(conversation, state, cause=cause)
     except ConversationValidationError as exc:
         _reject(session, conversation, actor, "conversation.state_rejected", request_id, exc.detail, payload, commit=commit)
 
-    before = _to_conversation_dict(conversation)
-    set_conversation_state(session, conversation, state, cause=f"panel:{request_id}", actor=actor.username)
-    if state == ConversationState.HUMAN and conversation.responsible_id is None:
-        conversation.responsible_id = actor.id
-    elif state == ConversationState.BOT and conversation.responsible_id == actor.id:
-        conversation.responsible_id = None
-    conversation.version += 1
-    record_audit(
-        session, actor=actor.username, action="conversation.state_changed", entity="conversation",
-        entity_id=str(conversation.id), before=before,
-        after={**_to_conversation_dict(conversation), "request_id": request_id, "operation": "state", "payload": payload},
+    def _adjust_responsible(target: Conversation) -> None:
+        if state == ConversationState.HUMAN and target.responsible_id is None:
+            target.responsible_id = actor.id
+        elif state == ConversationState.BOT and target.responsible_id == actor.id:
+            target.responsible_id = None
+
+    return _apply_transition_locked(
+        session,
+        conversation,
+        state,
+        cause=cause,
+        actor=actor.username,
+        audit_after={"request_id": request_id, "operation": "state", "payload": payload},
+        on_applied=_adjust_responsible,
     )
-    session.flush()
-    return conversation
 
 
 def assign(session: Session, conversation_id: int, actor: User, responsible_id: int | None, expected_version: int, request_id: str, *, commit: bool = True, precondition_check=None) -> Conversation:
@@ -352,6 +482,12 @@ def assign(session: Session, conversation_id: int, actor: User, responsible_id: 
         session, conversation, precondition_check, actor,
         "conversation.assignment_rejected", request_id, payload, commit=commit,
     )
+    if conversation.state == ConversationState.CLOSED:
+        _reject(
+            session, conversation, actor, "conversation.assignment_rejected",
+            request_id, "conversation is closed", payload, 409, commit=commit,
+            code=ErrorCode.CONVERSATION_CLOSED, domain_error=ConversationClosedError,
+        )
     try:
         validate_assignment(
             session,

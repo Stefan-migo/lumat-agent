@@ -226,7 +226,7 @@ def drop_pending_capture(captured: dict | None) -> dict | None:
     return captured
 
 
-def set_conversation_state(
+def _apply_conversation_state(
     session: Session,
     conversation: Conversation,
     new_state: ConvState,
@@ -234,17 +234,19 @@ def set_conversation_state(
     cause: str,
     actor: str = "rule",
 ) -> Conversation:
-    """Transition a conversation's bot/human/closed state (HH-1).
+    """Private apply step for one already-authorized conversation transition.
 
-    Every transition writes one `state_change` row on `conversation_events`
-    with timestamp + cause + actor (system | bot | rule) — the operador-
-    visible transition log (audit_log stays admin-only, SH-5). A close also
-    stamps `closed_at`. A no-op transition writes nothing.
+    Only the domain gateway (`app.services.conversations`) calls this: it owns
+    the transition matrix, row lock, version bump, and `conversation.state_changed`
+    audit. This helper writes the `state_change` operador-visible event
+    (timestamp + cause + actor), stamps or clears `closed_at` coherently, runs
+    the close handler, and stages the realtime event. A no-op writes nothing.
     """
     if conversation.state == new_state:
         return conversation
-    before = conversation.state.value
-    if conversation.state == ConvState.HUMAN and new_state == ConvState.BOT:
+    previous_state = conversation.state
+    before = previous_state.value
+    if previous_state == ConvState.HUMAN and new_state == ConvState.BOT:
         # F6b/T5 (S5): returning attention to the bot drops the stale capture
         # marker while keeping every captured field, `_skipped` and turn_count
         # so the flow resumes instead of re-asking answered questions.
@@ -262,6 +264,10 @@ def set_conversation_state(
             conversation,
             acta_text=conversation.summary or "",
         )
+    elif previous_state == ConvState.CLOSED or new_state == ConvState.BOT:
+        # S1/P-01: reopening clears the stale closure timestamp; leaving CLOSED
+        # through the emergency exception must keep state and closed_at coherent.
+        conversation.closed_at = None
     session.add(
         ConversationEvent(
             conversation_id=conversation.id,

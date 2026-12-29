@@ -242,13 +242,12 @@ def test_state_transition_publishes_conversation_event(migrated_db, monkeypatch)
         _, conversation = _conversation(session)
         session.commit()
 
-    from app.chat.state import set_conversation_state
+    from app.services.conversations import apply_transition
 
     with session_scope() as session:
-        conversation = session.get(Conversation, conversation.id)
-        set_conversation_state(
+        apply_transition(
             session,
-            conversation,
+            conversation.id,
             ConversationStateEnum.HUMAN,
             cause="persona",
             actor="rule",
@@ -280,13 +279,12 @@ def test_state_transition_publication_failure_does_not_rollback_transition(
         _, conversation = _conversation(session)
         session.commit()
 
-    from app.chat.state import set_conversation_state
+    from app.services.conversations import apply_transition
 
     with session_scope() as session:
-        conversation = session.get(Conversation, conversation.id)
-        set_conversation_state(
+        apply_transition(
             session,
-            conversation,
+            conversation.id,
             ConversationStateEnum.HUMAN,
             cause="persona",
             actor="rule",
