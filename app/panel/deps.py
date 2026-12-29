@@ -91,7 +91,7 @@ def restore_panel_user(request, session: Session, response: Response | None = No
             )
         if session_valid:
             user = session.get(User, user_id)
-            if user is None or not user.active:
+            if user is None or not user.active or is_locked(user):
                 return None
             if raw_token:
                 record = panel_sessions.resolve(session, raw_token)
