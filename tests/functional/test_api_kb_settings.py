@@ -940,6 +940,8 @@ def test_settings_get_returns_all_sections_and_snapshot(client, make_user):
         "options",
         # S5: admin simulation toggle state exposed by GET /settings.
         "chatbot",
+        # F1-E1: contextual vigencia catalog section.
+        "vigencias",
     }
     assert set(body.keys()) == expected_keys
     assert body["chatbot"] == {"simulation_enabled": False}
