@@ -190,10 +190,16 @@ def _customer_or_404(session: Session, customer_id: int) -> customers.Customer:
     return customer
 
 
-def to_customer_dict(customer: customers.Customer) -> dict:
+def to_customer_dict(
+    customer: customers.Customer, *, session=None, allowed_transitions=None
+) -> dict:
     """Add address-validation outcome to every client route read model."""
+    if allowed_transitions is None and session is not None:
+        allowed_transitions = customers.customer_allowed_transitions(
+            session, customer
+        )
     return {
-        **_serialize_customer(customer),
+        **_serialize_customer(customer, allowed_transitions=allowed_transitions),
         "direccion_estado": customer.direccion_estado,
         "direccion_fuente": customer.direccion_fuente,
         "direccion_validada_at": (
@@ -254,7 +260,13 @@ def clients_list(
         only_archived=only_archived,
         consent=consent, sort=sort,
     )
-    return {"clients": [to_customer_dict(c) for c in found], "query": q or ""}
+    allowed = customers.customer_allowed_transitions_bulk(session, found)
+    return {
+        "clients": [
+            to_customer_dict(c, allowed_transitions=allowed.get(c.id)) for c in found
+        ],
+        "query": q or "",
+    }
 
 
 @router.post("/clients", status_code=status.HTTP_201_CREATED)
@@ -283,7 +295,7 @@ def client_create(
             status_code=422, detail={"code": "invalid_phone", "message": str(exc)}
         )
     session.commit()
-    return {"customer": to_customer_dict(customer)}
+    return {"customer": to_customer_dict(customer, session=session)}
 
 
 @router.patch("/clients/{customer_id}")
@@ -321,7 +333,7 @@ def client_profile_update(
             after=after,
         )
     session.commit()
-    return {"customer": to_customer_dict(customer)}
+    return {"customer": to_customer_dict(customer, session=session)}
 
 
 @router.post("/clients/{customer_id}/consent")
@@ -345,7 +357,7 @@ def client_consent_update(
             after={"consent_status": body.consent},
         )
     session.commit()
-    return {"customer": to_customer_dict(customer)}
+    return {"customer": to_customer_dict(customer, session=session)}
 
 
 @router.get("/clients/{customer_id}")
@@ -378,7 +390,10 @@ def client_ficha(
         .limit(1)
     ) is not None
     return {
-        "customer": {**to_customer_dict(customer), "possible_new_cycle": possible_new_cycle},
+        "customer": {
+            **to_customer_dict(customer, session=session),
+            "possible_new_cycle": possible_new_cycle,
+        },
         "history": customers.customer_history(
             session, customer_id, messages_limit,
             include_archived_cases=include_archived_cases,
@@ -459,7 +474,7 @@ def client_merge(
         if replay is not None:
             replay_survivor, replay_after = replay
             result = {
-                "survivor": to_customer_dict(replay_survivor),
+                "survivor": to_customer_dict(replay_survivor, session=session),
                 "moved": dict(replay_after.get("moved") or {}),
             }
             session.commit()
@@ -497,7 +512,10 @@ def client_merge(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     session.commit()
-    return {"survivor": to_customer_dict(survivor), "moved": preview["moved"]}
+    return {
+        "survivor": to_customer_dict(survivor, session=session),
+        "moved": preview["moved"],
+    }
 
 
 @router.post("/clients/{customer_id}/archive")
@@ -508,8 +526,12 @@ def client_archive(
 ) -> dict:
     customer = _customer_or_404(session, customer_id)
     customers.archive_customer(session, customer, actor=current.username)
+    impact = customers.archive_customer_impact(session, customer_id)
     session.commit()
-    return {"customer": to_customer_dict(customer)}
+    return {
+        "customer": to_customer_dict(customer, session=session),
+        "impact": impact,
+    }
 
 
 @router.post("/clients/{customer_id}/unarchive")
@@ -521,7 +543,7 @@ def client_unarchive(
     customer = _customer_or_404(session, customer_id)
     customers.unarchive_customer(session, customer, actor=current.username)
     session.commit()
-    return {"customer": to_customer_dict(customer)}
+    return {"customer": to_customer_dict(customer, session=session)}
 
 
 @router.post("/clients/{customer_id}/notes")

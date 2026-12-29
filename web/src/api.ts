@@ -275,6 +275,7 @@ export const acknowledgeCase = (id: number) => postJson<AcknowledgeCaseResponse>
 export const listActiveConversations = () => apiFetch<ActiveConversationsResponse>('/panel/api/conversations/active');
 export const getConversation = (id: number, messagesLimit?: number) => apiFetch<ConversationThread>(`/panel/api/conversations/${id}${messagesLimit ? `?messages_limit=${messagesLimit}` : ""}`);
 export const getConversationImpact = (id: number) => apiFetch<ImpactCounts>(`/panel/api/impact?entity=conversation&id=${id}`);
+export const getCustomerImpact = (id: number) => apiFetch<ImpactCounts>(`/panel/api/impact?entity=customer&id=${id}`);
 export const changeConversationState = (id: number, state: ConversationState, expected_version: number) => command<{ ok: true; conversation: Conversation }>(`/panel/api/conversations/${id}/state`, { state, expected_version, request_id: requestId() });
 export const sendMessage = (id: number, body: { text: string; request_id?: string }) => command<{ ok: true; message: Message }>(`/panel/api/conversations/${id}/messages`, { ...body, request_id: body.request_id ?? requestId() });
 export const listConversationTemplates = (id: number) => apiFetch<ConversationTemplatesResponse>(`/panel/api/conversations/${id}/templates`);

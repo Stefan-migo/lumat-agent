@@ -335,6 +335,19 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
                 operation_rule_ids.append(rule.id)
             continue
 
+        # F3 U9 (S3/D-1): commercial customer automations never reach an archived
+        # customer; admin/internal notices keep flowing for the team.
+        archived_customer = None
+        targets_customer = (
+            recipe.recipient_target == "customer"
+            if recipe is not None
+            else rule.recipient_target != "admin"
+        )
+        if targets_customer:
+            from app.services.customers import archived_customer_for_event
+
+            archived_customer = archived_customer_for_event(session, event)
+
         if installation is not None and recipe is not None:
             channels = active_channels(
                 installation.parameters or {},
@@ -442,6 +455,20 @@ def evaluate_event(session: Session, event: DomainEvent) -> list[int]:
             outcome, reason = "skipped", "policy_not_allowed"
         elif not _matches(rule.conditions or {}, event.payload or {}):
             outcome, reason = "skipped", "conditions_not_matched"
+        elif archived_customer is not None:
+            outcome, reason = "skipped", "customer_archived"
+            record_audit(
+                session,
+                actor="system",
+                action="automation.skipped",
+                entity="automation_rule",
+                entity_id=str(rule.id),
+                after={
+                    "reason": reason,
+                    "event_id": event.id,
+                    "customer_id": archived_customer.id,
+                },
+            )
         elif cooldown_blocks(
             session, rule=rule, recipe=recipe, entity_type=event.entity_type,
             entity_id=event.entity_id, payload=event.payload, now=now,

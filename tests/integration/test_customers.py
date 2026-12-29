@@ -443,12 +443,15 @@ def test_archive_and_unarchive_are_audited_and_idempotent():
         ]
 
 
-def test_get_or_create_auto_unarchives_archived_customer_once():
+def test_get_or_create_keeps_archived_customer_without_auto_unarchive():
+    """F3 U9 / D-1: an inbound contact never reactivates an archived customer."""
     from app.models import AuditLog
 
+    archived_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
     with SessionLocal() as session:
         customer = customers.get_or_create_customer(session, "56912345678")
-        customers.archive_customer(session, customer, actor="operador1")
+        customer.state = CustomerState.FINALIZADO
+        customer.archived_at = archived_at
         session.commit()
         customer_id = customer.id
 
@@ -456,14 +459,12 @@ def test_get_or_create_auto_unarchives_archived_customer_once():
         customer = customers.get_or_create_customer(session, "56912345678")
         session.commit()
         assert customer.id == customer_id
-        assert customer.archived_at is None
-        audit = session.scalar(
+        assert customer.archived_at == archived_at
+        assert customer.state is CustomerState.FINALIZADO
+        assert session.scalar(
             select(AuditLog).where(AuditLog.action == "customer.auto_unarchived")
-        )
-        assert audit is not None
-        assert audit.actor == "system"
-        assert audit.before["archived_at"] is not None
-        assert audit.after == {"archived_at": None}
+        ) is None
+        assert session.scalar(select(func.count(Customer.id))) == 1
 
 
 def test_get_or_create_customer_resolves_merged_phone_without_unarchiving_tombstone():
@@ -856,3 +857,175 @@ def test_manual_open_state_is_rederived_by_next_fact_but_closed_state_is_sticky(
         assert session.scalar(select(func.count(AuditLog.id)).where(
             AuditLog.action == "customer.state_change", AuditLog.entity_id == str(guarded.id)
         )) == before
+
+
+# ---------------------------------------------------------------------------
+# F3 U9 review — reference resolution follows the merge chain (R1-001/R3-002)
+# ---------------------------------------------------------------------------
+
+
+def _merged_pair(session) -> tuple[Customer, Customer]:
+    survivor = customers.get_or_create_customer(session, "56911110000")
+    loser = customers.get_or_create_customer(session, "56922220000")
+    customers.merge_customers(session, survivor, loser, actor="operator")
+    session.flush()
+    return survivor, loser
+
+
+def test_resolve_customer_reference_follows_the_merged_tombstone():
+    """R1-001/R3-002: a merged-away row never stands for the live customer."""
+    from types import SimpleNamespace
+
+    with SessionLocal() as session:
+        survivor, loser = _merged_pair(session)
+        survivor_id, loser_id = survivor.id, loser.id
+        loser_phone = loser.phone_e164
+        assert loser.merged_into_customer_id == survivor.id
+        assert loser.archived_at is not None
+
+        by_payload = customers.resolve_customer_reference(
+            session, payload={"customer_id": loser_id}
+        )
+        by_entity = customers.resolve_customer_reference(
+            session, entity_type="customer", entity_id=str(loser_id)
+        )
+        by_phone = customers.resolve_customer_reference(
+            session, payload={"phone": loser_phone}
+        )
+        by_recipient = customers.resolve_customer_reference(
+            session, payload={"recipient": loser_phone}
+        )
+        archived = customers.archived_customer_for_event(
+            session,
+            SimpleNamespace(
+                entity_type="customer",
+                entity_id=str(loser_id),
+                payload={"customer_id": loser_id},
+            ),
+        )
+
+        assert by_payload is not None and by_payload.id == survivor_id
+        assert by_entity is not None and by_entity.id == survivor_id
+        assert by_phone is not None and by_phone.id == survivor_id
+        assert by_recipient is not None and by_recipient.id == survivor_id
+        assert archived is None
+
+
+def test_resolve_customer_reference_keeps_an_archived_survivor_archived():
+    """A merged reference reaches the survivor; if that survivor is archived the
+    D-1 exclusion still applies (no bypass through the tombstone)."""
+    from types import SimpleNamespace
+
+    with SessionLocal() as session:
+        survivor, loser = _merged_pair(session)
+        customers.archive_customer(session, survivor, actor="operator")
+        loser_id, survivor_id = loser.id, survivor.id
+
+        resolved = customers.resolve_customer_reference(
+            session, entity_type="customer", entity_id=str(loser_id)
+        )
+        archived = customers.archived_customer_for_event(
+            session,
+            SimpleNamespace(
+                entity_type="customer", entity_id=str(loser_id), payload={}
+            ),
+        )
+
+        assert resolved is not None and resolved.id == survivor_id
+        assert resolved.archived_at is not None
+        assert archived is not None and archived.id == survivor_id
+
+
+def test_resolve_customer_reference_follows_a_multi_hop_merge_chain():
+    """The service rejects merging a tombstone, so a chain is built by hand:
+    resolution still walks every hop to the live survivor."""
+    with SessionLocal() as session:
+        first = customers.get_or_create_customer(session, "56911110001")
+        second = customers.get_or_create_customer(session, "56922220001")
+        third = customers.get_or_create_customer(session, "56933330001")
+        now = datetime.now(timezone.utc)
+        second.merged_into_customer_id = third.id
+        second.archived_at = now
+        first.merged_into_customer_id = second.id
+        first.archived_at = now
+        session.flush()
+
+        resolved = customers.resolve_customer_reference(
+            session, payload={"customer_id": first.id}
+        )
+
+        assert resolved is not None and resolved.id == third.id
+        assert resolved.archived_at is None
+
+
+def test_resolve_customer_reference_returns_none_for_broken_or_unknown_references():
+    """Inconsistent rows and unknown ids leave the reference unresolved; they
+    never raise inside automation evaluation or notification claiming."""
+    with SessionLocal() as session:
+        first = customers.get_or_create_customer(session, "56911110002")
+        second = customers.get_or_create_customer(session, "56922220002")
+        first.merged_into_customer_id = second.id
+        second.merged_into_customer_id = first.id  # cycle
+        session.flush()
+
+        assert customers.resolve_customer_reference(
+            session, payload={"customer_id": first.id}
+        ) is None
+        assert customers.resolve_customer_reference(
+            session, entity_type="customer", entity_id="999999"
+        ) is None
+        assert customers.resolve_customer_reference(
+            session, payload={"customer_id": "not-a-number"}
+        ) is None
+        assert customers.resolve_customer_reference(
+            session, payload={"customer_id": [1, 2]}
+        ) is None
+
+
+def test_resolve_customer_reference_ignores_email_and_malformed_recipients():
+    """R4-normalize-recipient-exception: a non-phone recipient is skipped, not
+    normalized into a phone that could match an unrelated customer."""
+    with SessionLocal() as session:
+        one_digit = customers.get_or_create_customer(session, "1")
+        assert one_digit.phone_e164 == "+1"
+        session.flush()
+
+        assert customers.resolve_customer_reference(
+            session, payload={"recipient": "cliente1@example.com"}
+        ) is None
+        assert customers.resolve_customer_reference(
+            session, payload={"phone": "no-es-telefono", "recipient": "   "}
+        ) is None
+        assert customers.resolve_customer_reference(
+            session, payload={"phone_e164": 56911110000}
+        ) is None
+
+
+def test_resolve_customer_reference_preserves_the_tombstone_and_writes_nothing():
+    """Resolution is read-only: the historical attribution (tombstone row,
+    merge pointer, archival timestamp) stays and no audit row is duplicated."""
+    from types import SimpleNamespace
+
+    with SessionLocal() as session:
+        survivor, loser = _merged_pair(session)
+        survivor_id, loser_id = survivor.id, loser.id
+        session.commit()
+        before_audits = session.scalar(select(func.count(AuditLog.id)))
+
+    with SessionLocal() as fresh:
+        resolved = customers.resolve_customer_reference(
+            fresh, payload={"customer_id": loser_id}
+        )
+        again = customers.archived_customer_for_event(
+            fresh,
+            SimpleNamespace(
+                entity_type="customer", entity_id=str(loser_id), payload={}
+            ),
+        )
+        tombstone = fresh.get(Customer, loser_id)
+        assert resolved is not None and resolved.id == survivor_id
+        assert again is None
+        assert tombstone is not None
+        assert tombstone.merged_into_customer_id == survivor_id
+        assert tombstone.archived_at is not None
+        assert fresh.scalar(select(func.count(AuditLog.id))) == before_audits

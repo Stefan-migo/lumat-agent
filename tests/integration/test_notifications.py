@@ -577,3 +577,92 @@ def test_followup_whatsapp_failure_exhausts_without_owner_email_redirect(migrate
             NotificationOperation.idempotency_key == f"notification-failure:{operation.id}"
         )) is not None
         session.commit()
+
+
+def test_pending_customer_reminder_to_archived_customer_is_cancelled_without_delivery(
+    migrated_db, monkeypatch
+):
+    """F3 U9 / S3: automation/reminder operations never reach an archived customer;
+    internal panel notices stay visible."""
+    from app.models import PanelNotification, User, UserRole
+
+    now = datetime.now(timezone.utc)
+    calls = []
+    monkeypatch.setattr(
+        notifications, "send_whatsapp", lambda *args: calls.append(args) or "wamid"
+    )
+    with SessionLocal() as session:
+        customer = Customer(
+            phone_e164="+56944440001",
+            archived_at=now - timedelta(days=1),
+        )
+        admin = User(
+            username=f"notif-arch-{uuid4().hex[:8]}",
+            password_hash="x",
+            role=UserRole.ADMIN,
+            active=True,
+        )
+        session.add_all([customer, admin])
+        session.flush()
+        operation = notifications.create_operation(
+            session,
+            recipient=customer.phone_e164,
+            channel="whatsapp",
+            content="Recordatorio",
+            source_entity="customer",
+            source_id=str(customer.id),
+            idempotency_key=f"customer:{customer.id}:reminder:24h",
+            next_attempt_at=now,
+            status="pending",
+        )
+        notifications.notify_admins(
+            session,
+            title="Recontacto de cliente archivado",
+            content="El cliente archivado volvió a escribir.",
+            source="handoff",
+            event="conversation.handoff",
+            source_id=customer.id,
+            dedupe_key=f"recontact:{customer.id}",
+            destination_entity="customer",
+            destination_id=customer.id,
+        )
+        session.commit()
+        operation_id = operation.id
+        admin_id = admin.id
+        customer_id = customer.id
+
+    with SessionLocal() as session:
+        assert notifications.process_operation(session, operation_id, now=now) is False
+        session.commit()
+
+    assert calls == []
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, operation_id)
+        assert operation.status == "cancelled"
+        assert operation.attempts == 0
+        assert operation.error == "customer is archived"
+        skipped = session.scalar(
+            select(AuditLog).where(
+                AuditLog.action == "notification.skipped",
+                AuditLog.entity_id == str(operation_id),
+            )
+        )
+        assert skipped is not None
+        assert skipped.after["reason"] == "customer_archived"
+        assert skipped.after["customer_id"] == customer_id
+        panel_operation = session.scalar(
+            select(NotificationOperation).where(
+                NotificationOperation.idempotency_key
+                == f"panel:recontact:{customer_id}"
+            )
+        )
+        assert panel_operation is not None
+        assert panel_operation.status == "sent"
+        notice = session.scalar(
+            select(PanelNotification).where(
+                PanelNotification.operation_id == panel_operation.id,
+                PanelNotification.user_id == admin_id,
+            )
+        )
+        assert notice is not None
+        assert notice.status == "sent"
