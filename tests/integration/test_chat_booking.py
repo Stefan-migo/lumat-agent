@@ -1053,7 +1053,8 @@ def test_the_hours_a_preview_listed_are_not_listed_again(mock_openai_chat):
     )
 
     assert len(refined) == 1
-    assert "1." not in refined[0]
+    # No numbered option line; a date label such as "01/01." must not false-positive.
+    assert not any(line.lstrip().startswith("1.") for line in refined[0].splitlines())
     assert "09:00" not in refined[0]
     assert "¿Cuál te acomoda?" in refined[0]
     with SessionLocal() as session:
@@ -1254,3 +1255,69 @@ def test_the_preview_note_is_consumed_once(mock_openai_chat):
     assert second == [REPLY_TEXT_DEFAULTS["booking_unclear"]]
     with SessionLocal() as session:
         assert session.query(Appointment).count() == 0
+
+
+def test_assignment_offers_never_include_ineligible_or_unconfigured_technicians(migrated_db):
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    start = (now + timedelta(days=2)).replace(hour=9, minute=0)
+    with SessionLocal() as session:
+        set_setting(session, "hours.timezone", "UTC")
+        inactive = User(
+            username="offer-inactive", password_hash="test",
+            role=UserRole.TECNICO, active=False,
+        )
+        unconfigured = User(
+            username="offer-unconfigured", password_hash="test",
+            role=UserRole.TECNICO, active=True,
+        )
+        operator = User(
+            username="offer-operator", password_hash="test",
+            role=UserRole.OPERADOR, active=True,
+        )
+        configured = User(
+            username="offer-configured", password_hash="test",
+            role=UserRole.TECNICO, active=True,
+        )
+        session.add_all([inactive, unconfigured, operator, configured])
+        session.flush()
+        for technician in (inactive, operator, configured):
+            scheduling.add_availability(
+                session,
+                technician_id=technician.id,
+                starts_at=start,
+                ends_at=start + timedelta(hours=3),
+            )
+        session.commit()
+        configured_id = configured.id
+
+        slots = scheduling.open_slots_for_assignment(
+            session, now=now, days=3, duration_minutes=60, limit=20,
+        )
+
+    assert slots
+    assert {technician_id for technician_id, _, _ in slots} == {configured_id}
+
+
+def test_chat_booking_never_passes_the_manual_exception_flag(mock_openai_chat, monkeypatch):
+    conv_id, customer_id, case_id, tech_id, _ = _seed_conversation()
+    with SessionLocal() as session:
+        _available_slot(session, tech_id, datetime.now(timezone.utc))
+        session.commit()
+    observed = {}
+    real_book = scheduling.book
+
+    def spy(*args, **kwargs):
+        observed.update(kwargs)
+        return real_book(*args, **kwargs)
+
+    monkeypatch.setattr(scheduling, "book", spy)
+    _invoke(conv_id, _add_message(conv_id, "si", "wamid.booking.exception.ask"))
+    _invoke(conv_id, _add_message(conv_id, "1", "wamid.booking.exception.confirm"))
+
+    assert observed.get("allow_unconfigured_technician", False) is False
+    assert observed.get("reason") is None
+    with SessionLocal() as session:
+        appointment = session.scalar(select(Appointment).where(Appointment.customer_id == customer_id))
+        assert appointment is not None
+        assert appointment.technician_id == tech_id
+        assert appointment.case_id == case_id

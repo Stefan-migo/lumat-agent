@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.models import User, UserRole
 from app.panel.api.deps import require_admin_json, require_operator_json, require_user_json
-from app.panel.api.serializers import to_admin_user_dict, to_user_dict
+from app.panel.api.serializers import to_admin_user_dict, to_technician_dict
 from app.panel.deps import get_db
 from app.services import panel_sessions, users
 from app.services.audit import record_audit
@@ -208,10 +208,10 @@ def list_users(
 def list_technicians(
     session: Session = Depends(get_db), current: User = Depends(require_operator_json)
 ) -> dict:
-    technicians = session.scalars(
-        select(User).where(User.role == UserRole.TECNICO).order_by(User.username)
-    ).all()
-    return {"technicians": [to_user_dict(user) for user in technicians]}
+    technicians = users.list_assignable_users(
+        session, domain="technicians", actor=current, limit=None
+    )
+    return {"technicians": [to_technician_dict(user) for user in technicians]}
 
 
 @router.post("/users", status_code=status.HTTP_201_CREATED)

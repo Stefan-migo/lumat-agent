@@ -26,6 +26,7 @@ from app.models import (
     Customer,
     CustomerState,
     DomainEvent,
+    TechnicianAvailability,
 )
 from app.services import customers, idempotency
 
@@ -43,6 +44,20 @@ def _login(client, username: str, password: str) -> None:
 
 def _request_id() -> str:
     return f"req-{uuid4().hex}"
+
+
+def _bookable_technician(make_user, username="tech", password="tech-pass"):
+    """F3 U5 (S4): an active TECNICO with configured availability for the booking window."""
+    technician_id = make_user(username, password, role="tecnico")
+    with SessionLocal() as session:
+        now = datetime.now(timezone.utc)
+        session.add(TechnicianAvailability(
+            technician_id=technician_id,
+            starts_at=now - timedelta(days=1),
+            ends_at=now + timedelta(days=30),
+        ))
+        session.commit()
+    return technician_id
 
 
 def _seed_customer(
@@ -208,7 +223,7 @@ def _seed_merge_pair(
 
 
 def test_active_customer_existing_success_shapes_are_preserved(client, make_user):
-    technician_id = make_user("tech", "tech-pass", role="tecnico")
+    technician_id = _bookable_technician(make_user)
     customer_id, case_id = _seed_customer(
         state=CustomerState.NUEVO, case_status="abierto"
     )
@@ -250,7 +265,7 @@ def test_active_customer_existing_success_shapes_are_preserved(client, make_user
 def test_panel_request_bodies_reject_invalid_request_id(
     client, make_user, bad_request_id
 ):
-    technician_id = make_user("tech", "tech-pass", role="tecnico")
+    technician_id = _bookable_technician(make_user)
     customer_id, case_id = _seed_customer(case_status="abierto")
     other_id, _ = _seed_customer(state=CustomerState.NUEVO)
     make_user("oper", "oper-pass", role="operador")
@@ -382,7 +397,7 @@ def test_closed_case_confirmation_roundtrip_replay_and_request_id_reuse(
 def test_closed_appointment_confirmation_roundtrip_replay_and_request_id_reuse(
     client, make_user
 ):
-    technician_id = make_user("tech", "tech-pass", role="tecnico")
+    technician_id = _bookable_technician(make_user)
     customer_id, case_id = _seed_customer(
         state=CustomerState.FINALIZADO, case_status="cerrado"
     )
@@ -598,7 +613,7 @@ def test_stale_confirmation_after_state_change_requires_new_confirmation(
 def test_stale_booking_confirmation_after_state_change_requires_new_confirmation(
     client, make_user
 ):
-    technician_id = make_user("tech", "tech-pass", role="tecnico")
+    technician_id = _bookable_technician(make_user)
     customer_id, case_id = _seed_customer(
         state=CustomerState.FINALIZADO, case_status="cerrado"
     )
@@ -657,7 +672,7 @@ def test_stale_booking_confirmation_after_state_change_requires_new_confirmation
 def test_legacy_requests_without_request_id_active_works_closed_cannot_confirm(
     client, make_user
 ):
-    technician_id = make_user("tech", "tech-pass", role="tecnico")
+    technician_id = _bookable_technician(make_user)
     active_id, active_case_id = _seed_customer(
         state=CustomerState.NUEVO, case_status="abierto"
     )
@@ -1504,7 +1519,7 @@ def test_panel_case_update_stale_confirmation_after_case_change_refreshes_challe
 def test_panel_case_update_non_reopening_edits_never_require_confirmation(
     client, make_user
 ):
-    technician_id = make_user("tech", "tech-pass", role="tecnico")
+    technician_id = _bookable_technician(make_user)
     closed_customer_id, closed_case_id = _seed_customer(
         state=CustomerState.FINALIZADO, case_status="cerrado"
     )

@@ -1,6 +1,6 @@
 """Push fan-out follows the visit audience, not only the admin audience."""
 
-from datetime import date, time
+from datetime import date, datetime, time, timezone
 
 import psycopg
 import pytest
@@ -60,6 +60,13 @@ def test_visit_push_targets_assigned_technician_but_not_unassigned_technician():
         session.flush()
         assigned_subscription_id = assigned_subscription.id
         unassigned_subscription_id = unassigned_subscription.id
+        # F3 U5 (S4): the booked visit requires an active configured TECNICO.
+        scheduling.add_availability(
+            session,
+            technician_id=assigned,
+            starts_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+            ends_at=datetime(2040, 1, 1, tzinfo=timezone.utc),
+        )
 
         customer = Customer(phone_e164="+56911114444")
         session.add(customer)

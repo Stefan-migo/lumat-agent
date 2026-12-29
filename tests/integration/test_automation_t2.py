@@ -47,6 +47,13 @@ def _linked_rows(session):
     customer = Customer(phone_e164=f"+569{uuid4().int % 10**8:08d}", email=f"t2-{suffix}@example.com")
     session.add_all([technician, customer])
     session.flush()
+    # F3 U5 (S4): bookings and reschedules require configured availability.
+    scheduling.add_availability(
+        session,
+        technician_id=technician.id,
+        starts_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        ends_at=datetime(2040, 1, 1, tzinfo=timezone.utc),
+    )
     conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
     session.add(conversation)
     session.flush()
@@ -597,6 +604,13 @@ def test_same_time_technician_reschedule_keeps_pending_reminder(migrated_db):
         other = User(username=f"t2-tech2-{uuid4().hex[:8]}", password_hash="x", role=UserRole.TECNICO)
         session.add(other)
         session.flush()
+        # F3 U5 (S4): the reassigned technician must also be configured.
+        scheduling.add_availability(
+            session,
+            technician_id=other.id,
+            starts_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+            ends_at=datetime(2040, 1, 1, tzinfo=timezone.utc),
+        )
         assert other.id != technician.id
 
         scheduling.reschedule(
