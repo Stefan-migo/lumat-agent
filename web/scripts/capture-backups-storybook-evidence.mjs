@@ -130,7 +130,16 @@ try {
 
   for (const { state, storyId, scrollTo } of STORIES) {
     const url = `${origin}/iframe.html?id=${storyId}&viewMode=story`;
-    await page.goto(url, { waitUntil: "networkidle" });
+    const response = await page.goto(url, { waitUntil: "networkidle" });
+    if (!response?.ok()) {
+      throw new Error(`${storyId}: navigation failed at ${url} (run "npm run build-storybook" first)`);
+    }
+    const panel = page.locator("#storybook-root .backups-panel").first();
+    try {
+      await panel.waitFor({ state: "visible", timeout: 15000 });
+    } catch {
+      throw new Error(`${storyId}: expected Backups panel did not render at ${url}`);
+    }
     await waitForStableLayout(page);
     if (scrollTo) {
       await page.locator(scrollTo).first().evaluate((element) =>
