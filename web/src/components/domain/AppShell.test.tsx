@@ -1117,3 +1117,166 @@ describe('AppShell — agent shell grammar', () => {
     expect(screen.queryByRole('region', { name: 'Conversaciones activas' })).not.toBeInTheDocument();
   });
 });
+
+describe('AppShell — emergency acknowledgement gate across entry points', () => {
+  const pendingEmergency = {
+    id: 22,
+    summary: 'Fuga de gas en la cocina',
+    service: 'Gasfitería',
+    escalated_at: '2026-09-27T17:00:00Z',
+    created_at: '2026-09-27T16:50:00Z',
+  };
+  const pendingConversation = {
+    id: 44,
+    customer_id: 12,
+    wa_phone: '+56911112222',
+    state: 'human',
+    version: 1,
+    summary: 'No enciende',
+    latest_inbound_at: null,
+    reply_window_open: true,
+    delivery_summary: { failed: 0, pending: 0, sending: 0, sent: 0, unknown: 0 },
+    last_message_at: null,
+    created_at: '2026-09-27T10:00:00Z',
+    closed_at: null,
+    customer: { id: 12, name: 'Lucía', phone_e164: '+56911112222' },
+    case: { id: 22, service: 'Gasfitería', priority: 'high', status: 'open', emergency: true, summary: 'Fuga de gas en la cocina', acknowledged_at: null, closed_at: null, ack_by: null },
+    case_id: 22,
+    emergency: true,
+    acknowledged_at: null,
+  };
+  const pendingThreadPayload = { conversation: pendingConversation, messages: [], messages_total: 0, pending_emergencies: [pendingEmergency], content_locked: true };
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  const stubAllTiers = (matches: boolean) => vi.stubGlobal('matchMedia', vi.fn((media: string) => ({ media, matches, addEventListener: vi.fn(), removeEventListener: vi.fn() })));
+  const localTime = (iso: string) => new Intl.DateTimeFormat('es-CL', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(iso));
+
+  it('gates a direct conversation URL and returns to the queue on Volver without acknowledging', async () => {
+    stubAllTiers(false);
+    window.history.replaceState({}, '', '/panel/app/conversations/44');
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(String(input), window.location.origin);
+      if (url.pathname === '/panel/api/conversations/44') return json(pendingThreadPayload);
+      if (url.pathname === '/panel/api/conversations') return json({ items: [pendingConversation], total: 1, offset: 0, limit: 10, counts: { all: 1, human: 0, emergency: 1, case: 1, closed: 0 } });
+      if (url.pathname === '/panel/api/notifications') return json({ notifications: [] });
+      if (url.pathname === '/panel/api/chat/active-runs') return json({ active_runs: [] });
+      return json({});
+    });
+    try {
+      render(<AppShell user={operador} />);
+      const dialog = await screen.findByRole('dialog', { name: 'Emergencia pendiente de atención' });
+      expect(screen.queryByText('Hola')).not.toBeInTheDocument();
+      expect(screen.queryByRole('region', { name: 'Mensajes de la conversación' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('textbox', { name: /respuesta/i })).not.toBeInTheDocument();
+
+      await userEvent.setup().click(within(dialog).getByRole('button', { name: 'Volver' }));
+
+      await waitFor(() => expect(window.location.pathname).toBe('/panel/app/conversations'));
+      expect(screen.queryByRole('dialog', { name: 'Emergencia pendiente de atención' })).not.toBeInTheDocument();
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/ack'))).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('gates a conversation opened from the list queue', async () => {
+    stubAllTiers(false);
+    window.history.replaceState({}, '', '/panel/app/conversations');
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(String(input), window.location.origin);
+      if (url.pathname === '/panel/api/conversations') return json({ items: [pendingConversation], total: 1, offset: 0, limit: 10, counts: { all: 1, human: 0, emergency: 1, case: 1, closed: 0 } });
+      if (url.pathname === '/panel/api/conversations/44') return json(pendingThreadPayload);
+      if (url.pathname === '/panel/api/notifications') return json({ notifications: [] });
+      if (url.pathname === '/panel/api/chat/active-runs') return json({ active_runs: [] });
+      return json({});
+    });
+    try {
+      render(<AppShell user={operador} />);
+      await userEvent.setup().click(await screen.findByRole('button', { name: 'Abrir conversación #44' }));
+      expect(await screen.findByRole('dialog', { name: 'Emergencia pendiente de atención' })).toBeInTheDocument();
+      expect(screen.queryByRole('region', { name: 'Mensajes de la conversación' })).not.toBeInTheDocument();
+      expect(window.location.pathname).toBe('/panel/app/conversations/44');
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('gates a conversation opened from the dashboard, refreshes detail and queue after ack, and shows the indicator', async () => {
+    stubAllTiers(true);
+    window.history.replaceState({}, '', '/panel/app/');
+    const ackedAt = '2026-09-27T17:32:00Z';
+    let acknowledged = false;
+    let threadGets = 0;
+    let listGets = 0;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(String(input), window.location.origin);
+      if (url.pathname === '/panel/api/cases/22/ack') {
+        acknowledged = true;
+        return json({ ok: true, acknowledged: true, case: { id: 22, acknowledged_at: ackedAt, ack_by: 'Stefan', emergency: true } });
+      }
+      if (url.pathname === '/panel/api/conversations/44') {
+        threadGets += 1;
+        if (!acknowledged) return json(pendingThreadPayload);
+        return json({
+          conversation: {
+            ...pendingConversation,
+            acknowledged_at: ackedAt,
+            case: { ...pendingConversation.case, acknowledged_at: ackedAt, ack_by: 'Stefan' },
+          },
+          messages: [{ id: 1, conversation_id: 44, direction: 'inbound', msg_type: 'text', text: 'Hola', media_url: null, created_at: '2026-09-27T17:30:00Z' }],
+          messages_total: 1,
+          pending_emergencies: [],
+          content_locked: false,
+        });
+      }
+      if (url.pathname === '/panel/api/conversations') {
+        listGets += 1;
+        const emergency = acknowledged ? 0 : 1;
+        return json({
+          items: [{ ...pendingConversation, acknowledged_at: acknowledged ? ackedAt : null }],
+          total: 1,
+          offset: 0,
+          limit: 10,
+          counts: { all: 1, human: 0, emergency, case: 1, closed: 0 },
+        });
+      }
+      if (url.pathname === '/panel/api/kpis') return json({ contacts: 0, motivos: [], derived: 0, visit_requests: 0, window_days: 7, window_start: '2026-09-27' });
+      if (url.pathname === '/panel/api/dashboard/today') return json({
+        tz: 'America/Santiago',
+        local_date: '2026-09-27',
+        appointments_today: [],
+        unanswered_conversations: [],
+        urgent_cases: [{ id: 6, customer_id: 12, conversation_id: 44, customer_name: 'Lucía', service: 'calefont', summary: 'No enciende', emergency: true, escalated_at: '2026-09-27T10:00:00Z' }],
+        urgent_cases_total: 1,
+      });
+      if (url.pathname === '/panel/api/dashboard/trend') return json({ buckets: [] });
+      if (url.pathname === '/panel/api/notifications') return json({ notifications: [] });
+      if (url.pathname === '/panel/api/chat/active-runs') return json({ active_runs: [] });
+      return json({});
+    });
+    try {
+      const user = userEvent.setup();
+      render(<AppShell user={admin} />);
+      await user.click(await screen.findByRole('button', { name: 'Lucía' }));
+
+      const dialog = await screen.findByRole('dialog', { name: 'Emergencia pendiente de atención' });
+      expect(screen.queryByText('Hola')).not.toBeInTheDocument();
+      await user.click(within(dialog).getByRole('button', { name: 'Reconocer emergencia' }));
+
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Emergencia pendiente de atención' })).not.toBeInTheDocument());
+      expect(await screen.findByText('Hola')).toBeInTheDocument();
+      expect(await screen.findByRole('tab', { name: /emergencias.*0/i })).toBeInTheDocument();
+      await waitFor(() => expect(listGets).toBeGreaterThanOrEqual(2));
+      expect(threadGets).toBeGreaterThanOrEqual(2);
+      expect(fetchMock).toHaveBeenCalledWith('/panel/api/cases/22/ack', expect.objectContaining({ method: 'POST' }));
+      expect(window.location.pathname).toBe('/panel/app/conversations/44');
+
+      await user.click(screen.getByRole('button', { name: 'Detalles del cliente' }));
+      expect(screen.getByText(`Emergencia reconocida por Stefan · ${localTime(ackedAt)}`)).toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+});

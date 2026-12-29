@@ -555,6 +555,8 @@ Required content:
 - `Motivos` table or equivalent ranked breakdown;
 - clear empty, loading, stale, partial-error, and fatal-error states.
 
+- The `Urgentes` card shows the real pending-emergency total (`urgent_cases_total`, falling back to the visible row count when the field is absent), keeps at most three rows, and its footer link opens the Emergencias queue (`conversationTab: 'emergency'`). Each row keeps its own conversation or client destination.
+
 Do not add autonomous-resolution, response-time, satisfaction, or revenue metrics until the backend defines and verifies their formulas.
 
 ### Clientes
@@ -641,6 +643,8 @@ unfinished surface, not a minimal one.
 - Retry is projected by the backend per message (`retry_eligible`, `retry_reason`, `retry_detail`, `retry_next_step`); the thread renders that projection and never derives eligibility from local state. `Reintentar entrega #<id>` appears only when the projection says eligible, disables while a retry is in flight, ignores a second click, refreshes the thread after 409/422 and on success, and announces the outcome (`role="status"`).
 - A failed, unknown, pending or sending outbound message whose projection blocks retry shows one readable reason beside the composer and the next step named by `retry_next_step`: take control for a bot-owned conversation, reactivate attention for a closed one, open the approved-template flow for a failed template or lapsed window, unarchive from the customer record, start a new verified send when the recipient changed or is unknown/merged, reconcile an uncertain delivery, wait for an in-flight send, or attach media again. Raw provider errors and sensitive identifiers never reach this copy.
 - An unknown delivery reads as uncertain (`Entrega sin confirmar`), never as a confirmed failure or an ordinary retry. A 502 reports the generic outcome `No pudimos entregar el mensaje.` without echoing the upstream body. A lapsed `reply_window_expires_at` refreshes the open thread so the composer and projection switch without a manual reload.
+- Opening any conversation with `pending_emergencies` blocks every thread surface — header, messages and composer — behind the mandatory acknowledgement `Dialog` `Emergencia pendiente de atención`, which names Cliente, Motivo, Tiempo transcurrido and the exact confirmation message, with `Volver` and `Reconocer emergencia` actions. Loading the detail never reveals content before the acknowledgement state is known. Escape, the close control and `Volver` return to the queue without acknowledging; a failed acknowledgement keeps the emergency pending, shows an inline `alert` inside the dialog and allows retrying or going back. Each action acknowledges one case; when more pending cases remain the dialog shows the next one. Success refreshes the thread and queue counters without a manual reload.
+- Once acknowledged, the conversation context shows the persistent, discreet indicator `Emergencia reconocida por <ack_by> · HH:MM` (local es-CL time) in place of `Pendiente`; acknowledging never resolves, closes or reassigns the case.
 
 ### Notificaciones
 
