@@ -40,6 +40,7 @@ from sqlalchemy.orm import Session
 
 from app.models import AuditLog, Settings
 from app.services.audit import record_audit
+from app.services.vigencia_catalog import CATALOG as VIGENCIA_CATALOG, settings_key_for
 
 logger = logging.getLogger(__name__)
 _MESSAGE_TEMPLATE_SLOT_RE = re.compile(r"\{\{\s*(\w+)\s*\}\}")
@@ -61,6 +62,9 @@ MESSAGE_TEMPLATES_KEY = "messages.templates"
 # (`chat.conduct.orden` in T10).
 CAPTURE_QUESTIONS_KEY = "capture.questions"
 SIMULATION_ENABLED_KEY = "chatbot.simulation_enabled"
+# F1-E1: contextual resolution engine feature flag. Off by default; only an
+# explicit boolean True enables the observation engine.
+CONTEXTUAL_ENGINE_ENABLED_KEY = "contextual_engine.enabled"
 
 # S10: the conduct object — capture order, question budget per message and
 # active derivation rules. Closed options only: the five invariants of S19 are
@@ -665,7 +669,14 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     # AP-8 (T5.5): dashboard KPI time window in days (SQL counts over the
     # last N days). Panel-editable via the generic settings KV surface.
     "kpi.window_days": 7,
+    CONTEXTUAL_ENGINE_ENABLED_KEY: False,
 }
+
+# I2-D7-3: contextual vigencia defaults come from the canonical catalog (single
+# source of truth). Derived here so SETTINGS_DEFAULTS never duplicates them.
+SETTINGS_DEFAULTS.update(
+    {settings_key_for(spec.id): spec.default for spec in VIGENCIA_CATALOG.values()}
+)
 
 
 def get_setting(session: Session, key: str, default: Any = None) -> Any:
