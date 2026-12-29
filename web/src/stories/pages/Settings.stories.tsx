@@ -1,7 +1,18 @@
 import type { Meta, StoryObj } from "@storybook/react";
 import { Settings, type SettingsState } from "../../components/pages/Settings";
 import { PushSettings } from "../../components/pages/PushSettings";
+import { BackupsPanel, type BackupsPanelProps } from "../../components/pages/BackupsPanel";
 import { settings } from "./_shared/mockData/settings";
+import {
+  backupsErrorMessage,
+  backupsGenerationFailedStatus,
+  backupsHistoryStatus,
+  backupsPartialStatus,
+  backupsStaleStatus,
+  backupsStatus,
+  backupsUnavailableStatus,
+  backupsUnconfiguredStatus,
+} from "./_shared/mockData/backups";
 import type { AssistantCapabilities } from "../../types";
 
 const capabilities: AssistantCapabilities = {
@@ -28,6 +39,10 @@ export function SettingsView({ state = "ready" }: { state?: SettingsState }) {
   return <Settings data={settings} state={state} capabilities={capabilities} />;
 }
 
+export function BackupsView({ status = backupsStatus, ...props }: BackupsPanelProps = {}) {
+  return <BackupsPanel status={status} {...props} />;
+}
+
 const meta = {
   title: "pages/Settings",
   parameters: {
@@ -38,11 +53,12 @@ const meta = {
           'Panel de configuración agrupado por consecuencia de negocio, con explicaciones en español, una acción de guardado por grupo persistido, sintaxis avanzada separada/validada y gasto en tabla numérica (DS-UI-COPY/STATES/TABLES).\n\n' +
           "**Uso** — el administrador de la configuración.\n" +
           "**Estados** — listo, guardado, guardando, validación, error de servidor y datos obsoletos.\n" +
+          "**Respaldos** — matriz completa: sin configurar, asistente de clave inicial/generación/custodia, operativo, historial, reautenticación de descarga, error de descarga, rotación, pérdida de clave, atrasado, no disponible, fallo de generación, parcial, error, denegado, bloqueado y cargando.\n" +
           "**Fuente** — mock page-first con la forma del serializer productivo; el wiring de producción no cambia.",
       },
     },
   },
-  excludeStories: ["SettingsView"],
+  excludeStories: ["SettingsView", "BackupsView"],
 } satisfies Meta;
 
 export default meta;
@@ -64,4 +80,81 @@ export const PushPermission: Story = {
 
 export const PushFallback: Story = {
   render: () => <PushSettings embedded supported={false} />,
+};
+
+export const Backups: Story = {
+  render: () => <BackupsView />,
+};
+
+export const BackupsUnconfigured: Story = {
+  render: () => <BackupsView status={backupsUnconfiguredStatus} />,
+};
+
+export const BackupsKeyWizard: Story = {
+  render: () => <BackupsView status={backupsUnconfiguredStatus} initialWizard={{}} />,
+};
+
+export const BackupsKeyWizardGenerated: Story = {
+  render: () => <BackupsView status={backupsUnconfiguredStatus} initialWizard={{ generated: true }} />,
+};
+
+export const BackupsKeyWizardCustody: Story = {
+  render: () => <BackupsView status={backupsUnconfiguredStatus} initialWizard={{ generated: true, downloaded: true, custodyConfirmed: true }} />,
+};
+
+export const BackupsHistory: Story = {
+  render: () => <BackupsView status={backupsHistoryStatus} />,
+};
+
+export const BackupsDownloadReauth: Story = {
+  render: () => <BackupsView status={backupsStatus} initialDownload={{ backupId: "2" }} />,
+};
+
+export const BackupsDownloadError: Story = {
+  render: () => (
+    <BackupsView
+      status={backupsStatus}
+      initialDownload={{ backupId: "2", confirmed: true, error: "La autorización de descarga expiró o ya fue utilizada. Intenta nuevamente." }}
+    />
+  ),
+};
+
+export const BackupsRotation: Story = {
+  render: () => <BackupsView status={backupsStatus} initialWizard={{ rotate: true, generated: true, downloaded: true, custodyConfirmed: true }} />,
+};
+
+export const BackupsKeyLossGuidance: Story = {
+  render: () => <BackupsView status={backupsStatus} initialGuideOpen />,
+};
+
+export const BackupsStale: Story = {
+  render: () => <BackupsView status={backupsStaleStatus} />,
+};
+
+export const BackupsUnavailable: Story = {
+  render: () => <BackupsView status={backupsUnavailableStatus} />,
+};
+
+export const BackupsGenerationFailed: Story = {
+  render: () => <BackupsView status={backupsGenerationFailedStatus} />,
+};
+
+export const BackupsPartial: Story = {
+  render: () => <BackupsView status={backupsPartialStatus} />,
+};
+
+export const BackupsError: Story = {
+  render: () => <BackupsView state="error" errorMessage={backupsErrorMessage} />,
+};
+
+export const BackupsDenied: Story = {
+  render: () => <BackupsView state="denied" />,
+};
+
+export const BackupsLocked: Story = {
+  render: () => <BackupsView state="locked" />,
+};
+
+export const BackupsLoading: Story = {
+  render: () => <BackupsView state="loading" />,
 };
