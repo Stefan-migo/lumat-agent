@@ -291,10 +291,10 @@ deploy, SSH, acceso a producción, cambios en main, actualización de dependenci
 | U0 | Base del contrato programático de errores | S11, S18, S20, S22, S23 | inline (parent) | **completada** | `12a8b0ca5` |
 | U1 | Vocabulario oficial y contrato de monto | S13, S7 | inline (parent) | **completada** (L6) | `fa13c40d6` (tests), `b110727fc` (código) |
 | U2 | Clasificación IA campo a campo | S8 | inline (parent) | **completada** (L7) | `876c88722` (tests), `6b3d00a67` (código) |
-| U3 | Modelo de impacto compartido | S5 | por asignar | planificada, no autorizada | — |
-| U4 | Elegibilidad casos y conversaciones | S4 | por asignar | planificada, no autorizada | — |
-| U5 | Elegibilidad de técnicos, horarios y configuración | S4, S16 | por asignar | planificada, no autorizada | — |
-| U6 | Ciclo de vida del usuario (desactivación/eliminación) | S6, S15 | por asignar | planificada, no autorizada | — |
+| U3 | Modelo de impacto compartido | S5 | por asignar | bloque 2 autorizado (L8) | — |
+| U4 | Elegibilidad casos y conversaciones | S4 | por asignar | bloque 2 autorizado (L8) | — |
+| U5 | Elegibilidad de técnicos, horarios y configuración | S4, S16 | por asignar | bloque 2 autorizado (L8) | — |
+| U6 | Ciclo de vida del usuario (desactivación/eliminación) | S6, S15 | por asignar | bloque 2 autorizado (L8) | — |
 | U7 | Puerta única de transiciones de conversación | S1 | por asignar | planificada, no autorizada | — |
 | U8 | Continuidad de conversación y atención humana | S2 | por asignar | planificada, no autorizada | — |
 | U9 | Política de clientes archivados | S3, S14 | por asignar | planificada, no autorizada | — |
@@ -772,6 +772,31 @@ se añadió el camino del nodo end-to-end con claves omitidas.
 **Commits de U2**: `876c88722` (tests), `6b3d00a67` (código + prompts), `adaf68a66` (docs),
 `abfc9332d` (corrección del advisory) y el commit de esta documentación.
 
+### Evidencia de verificación U3 (2026-12-28)
+
+**Alcance**: S5 (P-05) — modelo de impacto compartido, solo lectura.
+
+- **Archivos**: `app/services/impact.py` (nuevo: `impact_for_customer`, `impact_for_user`,
+  `impact_for_conversation`, `impact_for`, predicados canónicos reutilizados —
+  `cases.case_is_open_expr`, `cases.not_simulated_expr`; `InvalidImpactEntity` 422,
+  `ImpactEntityNotFound` 404; una sola SELECT agregada de seis conteos), `app/panel/api/routes/impact.py`
+  (nuevo: `GET /panel/api/impact?entity=customer|user|conversation&id=…`), `app/panel/api/__init__.py`
+  (registro del router), `tests/unit/test_impact.py` (7 tests), `tests/functional/test_api_impact.py`
+  (13 tests).
+- **Contrato**: respuesta plana `{open_cases, future_visits, active_conversations,
+  pending_commitments, pending_notifications, pending_automations}`; caso abierto =
+  `case_is_open_expr`; visita futura = `BOOKED` con `starts_at >= now`; conversación activa =
+  `state != closed`; compromiso pendiente = `Commitment.status == "pendiente"`; notificación pendiente
+  = `pending|retryable`; automatización pendiente = `DomainEvent.status == "pending"`. Filas
+  `simulated` excluidas (conversación simulada = 404 operacional); el servicio no escribe, no audita y
+  no decide bloqueos.
+- **Autorización**: sesión de panel; `entity=user` solo admin; `customer|conversation` admin u
+  operador; técnico 403; chequeo de rol antes de cualquier lookup (sin filtrar existencia).
+- **TDD**: RED `tests/unit/test_impact.py` → `ImportError: cannot import name 'impact'`;
+  RED `tests/functional/test_api_impact.py` → 13 fallos (ruta inexistente → 404). GREEN: focalizados
+  20 passed; T1 `tests/unit` 3649 passed; T0 collect-only rc 0.
+- **Regresión**: sin pines existentes modificados; `shape` no requerido (no toca superficies shape).
+
 ---
 
 ## Log
@@ -858,3 +883,80 @@ Corrección explícita del diseño técnico (§J U1, RED/GREEN), verbatim:
 Límites de L6: worktree y rama existentes; sin U2, sin frontend, sin migraciones, sin dependencias
 nuevas, sin operaciones remotas. Verificación autorizada: focalizadas, T0/T1 (`quick`), `shape`, T2 y
 T3 (`full`). Entorno aislado en 6266. Commits locales atómicos de U1 en la rama existente.
+
+**L8** — owner (2026-12-28, mensaje de esta sesión): aceptado el cierre del bloque 1 (U0–U2,
+integrado en `main` = `6eaad4f0b` vía PR #1020/#1024/#1022/#1023). **Autoriza la ejecución completa
+del BLOQUE 2 (U3–U6)**: implementación, pruebas, verificaciones, correcciones, commits, publicación,
+PRs encadenadas (stacked-to-main), merge y limpieza. Modalidad autónoma hasta completar el bloque;
+detenerse solo ante decisión de producto nueva, contradicción sustancial, riesgo técnico sin
+resolución segura, consentimiento obligatorio del proveedor, operación fuera de alcance o bloqueo sin
+alternativa segura. Autorizado: fetch de origin, worktree ODD nuevo desde `origin/main` actualizado
+(feature `asistente-consistencia-f3-b2`, branch `odd/asistente-consistencia-f3-b2`), provisión del
+entorno aislado de desarrollo y pruebas, y operaciones remotas sobre `Stefan-migo/lumat-agent`
+(consultar, fetch, integrar `origin/main`, ramas de entrega, push, PRs, Actions/logs, corregir
+conflictos y fallos de CI del alcance, merges con requisitos cumplidos, eliminar ramas propias
+integradas). Reutilizar esta ficha y su mirror; sin segunda especificación. Main local intacto
+(trabajo ajeno sin versionar); sin `--admin`, sin force push, sin desactivar checks ni protecciones,
+sin merge con checks pendientes o fallidos, sin tocar pruebas ajenas para disimular regresiones. Sin
+U7+; sin producción, SSH, releases/tags, deploy, migraciones no aprobadas, dependencias nuevas no
+justificadas, ampliación del MCP, cambios fuera del bloque 2. Limpieza: borrar ramas/worktrees propios
+del bloque 2 integrados y archivos temporales propios; **no** borrar volúmenes persistentes ni
+ejecutar `docker compose down -v` (los contenedores aislados propios pueden detenerse conservando
+sus volúmenes). Reglas definitivas del bloque (verbatim resumido de la autorización):
+
+> U3 (P-05): mecanismo compartido de consulta de impacto antes de acciones administrativas
+> relevantes; consultas agregadas y eficientes; fuente de verdad en el dominio; reutilizable por
+> adaptadores; respeta permisos/aislamiento/visibilidad; no revela recursos no autorizados; sin
+> efectos secundarios; no cancela ni reasigna compromisos; distingue advertencias informativas de
+> bloqueos obligatorios de integridad; no reemplaza la validación efectiva al ejecutar.
+
+> U4 (P-04/HN-01): Conversaciones: ADMIN y OPERADOR activos. Casos: ADMIN, OPERADOR y TECNICO
+> activos. Usuarios inactivos no elegibles para nuevas asignaciones. La elegibilidad del destinatario
+> NO amplía los permisos del actor. Centralizar elegibilidad y reutilizarla en listados, selectores,
+> asignaciones/reasignaciones, escrituras de dominio, herramientas del asistente y adaptadores del
+> panel. No confiar solo en filtros de UI. Verificar concurrencia entre asignación, desactivación y
+> cambio de rol. Preservar atribución histórica y compromisos existentes; sin reasignaciones
+> silenciosas; no adelantar U7–U8.
+
+> U5 (P-04/D-3): sólo TECNICO activos reciben nuevas visitas técnicas; la configuración de horarios
+> respeta elegibilidad y permisos del actor; técnico sin configuración horaria suficiente no está
+> automáticamente disponible para reservas automáticas; no ofrecer horarios automáticos sin
+> disponibilidad válida; preservar compromisos e histórico. Excepción manual: exclusivamente ADMIN u
+> OPERADOR con permisos suficientes, solicitud explícita, motivo obligatorio no vacío, auditoría
+> obligatoria, nunca desde chatbot ni reservas automáticas, nunca para técnicos desactivados o no
+> elegibles, nunca ignorar solapamientos/conflictos, nunca eludir otras restricciones de integridad;
+> resuelve exclusivamente la ausencia de configuración horaria suficiente y no se usa para ignorar
+> indisponibilidades explícitamente configuradas. Coherencia entre disponibilidad publicada,
+> selección de horarios, reservas y reprogramaciones. No adelantar U10.
+
+> U6 (P-06/D-2): desactivación habitual, eliminación definitiva excepcional; catálogo de referencias:
+> operativas bloquean eliminación ante dependencias incompatibles, históricas conservan atribución y
+> trazabilidad, auxiliares se eliminan solo cuando corresponda y resulte seguro. Desactivación:
+> impedir nuevas ejecuciones, revocar sesiones y accesos, verificar accesos MCP y autorización
+> existentes, no entregar resultados sensibles tras revocación, revalidar autorización antes de
+> efectos sensibles pendientes, preservar operaciones ya confirmadas y su auditoría, no asumir
+> autorización inicial permanente, analizar cambios de rol que reduzcan privilegios. Resolver
+> proporcionalmente carreras entre autorización, desactivación y ejecución de efectos sin
+> infraestructura distribuida innecesaria; no debilitar autenticación/autorización/confirmaciones/
+> aislamiento. Atención a B-09; distinguir evidencia de pruebas locales de comportamiento productivo
+> observado; no marcar B-09 resuelto por inferencia. Sin migraciones ni cambios de esquema.
+
+> Transversal: preservar contrato U0, validaciones U1, clasificación/preservación U2, idempotencia y
+> confirmaciones F1, continuidad y protección F2, contratos HTTP existentes; aislamiento por proyecto
+> y actor; auditoría consistente; integridad transaccional; compatibilidad de lectura histórica. MCP
+> sigue exclusivamente de lectura. `closed` y `cerrado` coexisten sin unificar. TDD RED → GREEN →
+> REFACTOR; focalizadas, quick, shape y tiers de integración; `full` por shape, integración con main,
+> cierre de bloque y preparación de PRs; gate de frontend si se modifica `web/`; una suite por
+> worktree; timeouts originales. Verificaciones independientes y revisión nativa según reglas del
+> proyecto.
+
+**L9** — entorno bloque 2 (2026-12-28): worktree `../lumat-agent-odd-asistente-consistencia-f3-b2`
+creado con `git worktree add -b odd/asistente-consistencia-f3-b2 <path> origin/main` (base
+`6eaad4f0b`; U0/U1/U2 presentes). `uv sync --frozen`. La política de seguridad del entorno bloquea
+leer/copiar/escribir `infra/.env`, por lo que el `db-test` aislado se levantó con variables de
+entorno en línea (`docker compose ... --profile test up -d db-test`, puerto derivado 5899, datos en
+tmpfs, sin volúmenes persistentes) y los tests reciben `DATABASE_URL`/`TEST_ADMIN_DB_URL` por
+variable de entorno. Graphify: snapshot copiado `graphify-out/{graph.json,GRAPH_REPORT.md}`
+(2026-12-15, previo a F1/F2); consultas: `update_case()` (app/services/cases.py:314),
+`record_audit()` (app/services/audit.py:18), `availability()` (app/services/scheduling.py:535),
+`logout()` (app/panel/api/routes/auth.py:148).
