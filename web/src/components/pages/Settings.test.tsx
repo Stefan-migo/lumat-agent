@@ -5,6 +5,7 @@ import type { Settings as SettingsData } from "../../types";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Settings } from "./Settings";
+import { unlockBackupsSession } from "../../api";
 import { WEEKDAY_NAMES } from "../shared/agendaTime";
 import { ToastProvider } from "../primitives/Toast";
 import type { ReactElement } from "react";
@@ -86,7 +87,7 @@ const settings = (overrides: Partial<SettingsWithOptions> = {}): SettingsWithOpt
 const capabilities = { tools: [], personas: [], prompts: [], kb_available: true, memory_available: true };
 const groupForSection: Record<string, string> = {
   Agente: "Chatbot", Persona: "Chatbot", Conducta: "Chatbot", Mensajes: "Chatbot",
-  "Horarios y avisos": "Operación", Cobertura: "Operación", Tarifas: "Operación",
+  "Horarios y avisos": "Operación", Cobertura: "Operación", Tarifas: "Operación", Respaldos: "Operación",
   Capacidades: "Integraciones", "API key de modelos": "Integraciones", Correo: "Integraciones", Costos: "Costos",
   Dispositivos: "Cuenta", Notificaciones: "Integraciones",
 };
@@ -202,6 +203,30 @@ describe("Settings", () => {
     expect(screen.getByRole("button", { name: "Guardar cambios" })).toBeEnabled();
     expect(fetchSpy.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
   });
+  it("renders Respaldos under Operación and mounts the backup panel", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input) === "/panel/api/backups/status") {
+        return new Response(JSON.stringify({
+          generated_at: "2026-11-12T09:00:00Z",
+          system_state: "unconfigured",
+          generation: { last_success_at: null, filename: null, size_bytes: null, age_seconds: null, last_attempt: null },
+          schedule: { backup_schedule: null, backup_timezone: null, restore_schedule: null, restore_timezone: null, retention_days: 14, next_run_at: null },
+          restore_test: null,
+          storage: { available_backups: 0, total_bytes: 0, retention_days: 14 },
+          key: { configured: false, public_key: null, fingerprint: null, registered_at: null, version: null },
+          backups: [],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ technicians: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    renderSettings(<Settings data={settings()} state="ready" capabilities={capabilities} />);
+    await selectSection(user, "Respaldos");
+    expect(screen.getByRole("heading", { name: "Respaldos" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Estado general" })).toBeInTheDocument();
+    expect(await screen.findByText("Sistema no configurado")).toBeInTheDocument();
+  });
+
   it("uses contextual decorative icons for all six derivation cases", async () => {
     const user = userEvent.setup();
     renderSettings(<Settings data={settings()} state="ready" capabilities={capabilities} />);
@@ -316,7 +341,7 @@ describe("Settings", () => {
     const members = () => within(screen.getByRole("tablist", { name: "Secciones de configuración" })).getAllByRole("tab").map((tab) => tab.textContent);
     expect(members()).toEqual(["Agente", "Persona", "Conducta", "Mensajes"]);
     await user.click(screen.getByRole("tab", { name: "Operación" }));
-    expect(members()).toEqual(["Horarios y avisos", "Cobertura", "Tarifas"]);
+    expect(members()).toEqual(["Horarios y avisos", "Cobertura", "Tarifas", "Respaldos"]);
     await user.click(screen.getByRole("tab", { name: "Integraciones" }));
     expect(members()).toEqual(["Capacidades", "API key de modelos", "Correo", "Notificaciones"]);
     await user.click(screen.getByRole("tab", { name: "Costos" }));
@@ -1354,5 +1379,23 @@ describe("Settings", () => {
     await waitFor(() => expect(fetchSpy).toHaveBeenCalledWith("/panel/api/settings/durations", expect.objectContaining({
       body: JSON.stringify({ service_durations: { Calefont: 90 } }),
     })));
+  });
+});
+
+describe("backups gateway client", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("posts the session passphrase as JSON with the JSON content type", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 204 }));
+    await unlockBackupsSession("gateway-passphrase");
+    expect(fetchSpy).toHaveBeenCalledWith(
+      "/panel/api/backups/session",
+      expect.objectContaining({
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ passphrase: "gateway-passphrase" }),
+      }),
+    );
   });
 });
