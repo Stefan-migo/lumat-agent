@@ -63,6 +63,9 @@ def test_install_age_cli_requires_verifiable_matching_checksum(
 KEYGEN = REPO_ROOT / "scripts" / "f2_keygen_recovery.mjs"
 
 
+FRONTEND_DEPS = REPO_ROOT / "web" / "node_modules" / "@noble" / "curves"
+
+
 def _node():
     node = shutil.which("node")
     if node is None:
@@ -71,6 +74,8 @@ def _node():
     major = version.stdout.strip().lstrip("v").split(".")[0]
     if version.returncode != 0 or not major.isdigit() or int(major) < 22:
         pytest.skip("node 22+ is required for the keygen helper")
+    if not FRONTEND_DEPS.is_dir():
+        pytest.skip("web dependencies are required for the keygen helper (run npm ci in web/)")
     return node
 
 
