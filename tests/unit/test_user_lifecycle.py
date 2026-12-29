@@ -19,6 +19,9 @@ from app.chat.assistant.approval import (
 )
 from app.errors import ERROR_SPECS, ErrorCategory, ErrorCode, ErrorSpec, error_payload
 from app.services.users import UserDeleteBlocked
+from app.chat.assistant.tools import registry as tool_registry
+from app.chat.assistant.tools.registry import TOOL_REGISTRY, ApprovalClass, ToolDefinition, execute_tool
+from pydantic import BaseModel, ConfigDict
 
 
 def test_user_delete_blocked_has_a_409_conflict_catalog_entry():
@@ -57,3 +60,57 @@ def test_revalidate_actor_refuses_inactive_actor_and_role_change():
 
     active_admin = SimpleNamespace(id=1, active=True, role=SimpleNamespace(value="admin"))
     assert revalidate_actor_authorization(None, active_admin, expected_role="admin") is active_admin
+
+
+class _NoArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+def _install_actor_tool(monkeypatch, called):
+    def handler(_session, _args, *, actor=None):
+        called.append(actor)
+        return {"ok": True}
+
+    definition = ToolDefinition(
+        "lifecycle.missing_actor",
+        _NoArgs,
+        False,
+        handler,
+        "A9 actor test write",
+        tier="default",
+        approval=ApprovalClass.LOW_RISK_WRITE,
+        justification="A9 actor test write",
+    )
+    monkeypatch.setitem(TOOL_REGISTRY, "lifecycle.missing_actor", definition)
+    monkeypatch.setattr(tool_registry, "is_tool_allowed_for_role", lambda _name, _role: True)
+
+
+def test_execute_tool_refuses_user_owned_execution_when_actor_row_is_missing(monkeypatch):
+    called: list = []
+    _install_actor_tool(monkeypatch, called)
+
+    class MissingActorSession:
+        def get(self, _model, _ident):
+            return None
+
+    with pytest.raises(ActorAuthorizationRevoked):
+        execute_tool(
+            MissingActorSession(), "lifecycle.missing_actor", {}, role="admin", owner_id=99
+        )
+    assert called == []
+
+
+def test_execute_tool_allows_internal_context_without_owner(monkeypatch):
+    called: list = []
+    _install_actor_tool(monkeypatch, called)
+
+    class SessionWithoutActor:
+        def get(self, _model, _ident):
+            raise AssertionError("owner_id=None must not look up an actor")
+
+    result = execute_tool(
+        SessionWithoutActor(), "lifecycle.missing_actor", {}, role="admin", owner_id=None
+    )
+
+    assert result["status"] == "completed"
+    assert called == [None]
