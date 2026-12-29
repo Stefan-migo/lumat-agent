@@ -20,10 +20,11 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
-from app.db import SessionLocal  # noqa: E402
+from app.db import SessionLocal, engine  # noqa: E402
 from app.chat.state import ConversationState as ChatConversationState  # noqa: E402
+from app.errors import ErrorCode  # noqa: E402
 from app.models import (  # noqa: E402
     AuditLog,
     Case,
@@ -38,6 +39,8 @@ from app.models import (  # noqa: E402
     User,
     UserRole,
 )
+from app.services import cases as cases_service  # noqa: E402
+from app.services import users as users_service  # noqa: E402
 from app.services.cases import create_handoff_case  # noqa: E402
 
 
@@ -1053,3 +1056,237 @@ def test_panel_priority_update_writes_one_audit_and_clears_with_null(client, mak
     assert cleared.status_code == 200
     assert cleared.json()["case"]["priority"] is None
     assert _case_row(case_id).priority is None
+
+
+def test_cases_list_users_projection_matches_assignable_cases_domain(
+    client, make_user
+):
+    """S4/U4: users is exactly the active case-assignable projection."""
+    make_user("actor", "actor-pass", role="operador")
+    with SessionLocal() as session:
+        session.add_all([
+            User(
+                username="admin_two", password_hash="unused", role=UserRole.ADMIN,
+                active=True, name="Admin Two",
+            ),
+            User(
+                username="tech_two", password_hash="unused", role=UserRole.TECNICO,
+                active=True, name=None,
+            ),
+            User(
+                username="off_admin", password_hash="unused", role=UserRole.ADMIN,
+                active=False, name="Off Admin",
+            ),
+            User(
+                username="off_oper", password_hash="unused", role=UserRole.OPERADOR,
+                active=False, name="Off Oper",
+            ),
+        ])
+        session.commit()
+    _seed_case(status="escalado")
+    _login(client, "actor", "actor-pass")
+
+    response = client.get("/panel/api/cases")
+
+    assert response.status_code == 200
+    body = response.json()
+    with SessionLocal() as session:
+        actor = session.scalar(select(User).where(User.username == "actor"))
+        expected = [
+            {"id": user.id, "username": user.username, "name": user.name, "role": user.role.value}
+            for user in users_service.list_assignable_users(
+                session, domain="cases", actor=actor
+            )
+        ]
+    assert body["users"] == expected
+    assert all(set(user) == {"id", "username", "name", "role"} for user in body["users"])
+    usernames = {user["username"] for user in body["users"]}
+    assert {"actor", "admin_two", "tech_two"} <= usernames
+    assert usernames.isdisjoint({"off_admin", "off_oper"})
+
+
+def test_panel_update_rejects_ineligible_responsible_without_persisting(
+    client, make_user
+):
+    """S4/U4: update validates responsible and rejects ineligible targets 422."""
+    case_id = _seed_case(status="escalado")
+    make_user("oper", "oper-pass", role="operador")
+    with SessionLocal() as session:
+        current = User(
+            username="current", password_hash="unused", role=UserRole.OPERADOR,
+            active=True,
+        )
+        inactive_admin = User(
+            username="off_admin", password_hash="unused", role=UserRole.ADMIN,
+            active=False,
+        )
+        inactive_tech = User(
+            username="off_tech", password_hash="unused", role=UserRole.TECNICO,
+            active=False,
+        )
+        session.add_all([current, inactive_admin, inactive_tech])
+        session.flush()
+        case = session.get(Case, case_id)
+        case.responsible_id = current.id
+        session.commit()
+        current_id, inactive_admin_id, inactive_tech_id = (
+            current.id, inactive_admin.id, inactive_tech.id,
+        )
+    _login(client)
+
+    for target in (inactive_admin_id, inactive_tech_id, 999999):
+        response = client.post(
+            f"/panel/api/cases/{case_id}/update",
+            json={"responsible_id": target},
+            follow_redirects=False,
+        )
+        assert response.status_code == 422
+        body = response.json()
+        assert body["detail"] == "responsible user is not eligible for cases"
+        assert body["error"]["code"] == "INELIGIBLE_RESPONSIBLE"
+        assert body["error"]["category"] == "validation"
+        assert body["error"]["retryable"] is False
+        assert body["error"]["retry_class"] == "after_input"
+        assert body["error"]["message"] == "ineligible responsible"
+        assert _case_row(case_id).responsible_id == current_id
+    with SessionLocal() as session:
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "case.updated")
+        ).all()
+        assert audits == []
+        events = session.scalars(
+            select(DomainEvent).where(DomainEvent.event_type == "case.updated")
+        ).all()
+        assert events == []
+
+
+def test_technician_cannot_update_case_responsible(client, make_user):
+    """Panel actor permissions stay enforced before destination eligibility."""
+    case_id = _seed_case(status="escalado")
+    make_user("tech", "tech-pass", role="tecnico")
+    make_user("target", "target-pass", role="operador")
+    with SessionLocal() as session:
+        target_id = session.scalar(
+            select(User.id).where(User.username == "target")
+        )
+    _login(client, "tech", "tech-pass")
+
+    response = client.post(
+        f"/panel/api/cases/{case_id}/update",
+        json={"responsible_id": target_id},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "panel role required"}
+    assert _case_row(case_id).responsible_id is None
+    with SessionLocal() as session:
+        assert session.scalars(
+            select(AuditLog).where(AuditLog.action == "case.updated")
+        ).all() == []
+
+
+def test_historical_ineligible_case_responsible_is_readable_and_preserved(
+    client, make_user
+):
+    """S4/U4: historical attribution stays readable; other updates do not reassign."""
+    case_id = _seed_case(status="escalado")
+    make_user("oper", "oper-pass", role="operador")
+    with SessionLocal() as session:
+        former = User(
+            username="former-tech", password_hash="unused", role=UserRole.TECNICO,
+            active=True,
+        )
+        session.add(former)
+        session.flush()
+        case = session.get(Case, case_id)
+        case.responsible_id = former.id
+        session.commit()
+        former_id = former.id
+        former.active = False
+        session.commit()
+    _login(client)
+
+    listing = client.get("/panel/api/cases")
+    assert listing.status_code == 200
+    payload = listing.json()
+    listed_case = next(item for item in payload["cases"] if item["id"] == case_id)
+    assert listed_case["responsible_id"] == former_id
+    assert "former-tech" not in {user["username"] for user in payload["users"]}
+
+    updated = client.post(
+        f"/panel/api/cases/{case_id}/update",
+        json={"status": "pendiente"},
+        follow_redirects=False,
+    )
+    assert updated.status_code == 200
+    assert updated.json()["case"]["responsible_id"] == former_id
+    assert _case_row(case_id).responsible_id == former_id
+    with SessionLocal() as session:
+        audit = session.scalar(
+            select(AuditLog).where(AuditLog.action == "case.updated")
+        )
+        assert audit.after["responsible_id"] == former_id
+
+
+def _for_update_tables(statements: list[str]) -> list[str]:
+    tables: list[str] = []
+    for statement in statements:
+        low = statement.lower()
+        for table in ("customers", "cases", "users"):
+            if f"from {table}" in low and table not in tables:
+                tables.append(table)
+    return tables
+
+
+def test_create_manual_case_locks_customer_then_user_and_rejects_ineligible():
+    """S4/U4: create_manual_case reuses the User lock and refuses inactive targets."""
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56933334444", name="Lock Order")
+        technician = User(
+            username="create-tech", password_hash="unused", role=UserRole.TECNICO,
+            active=True,
+        )
+        inactive = User(
+            username="create-off", password_hash="unused", role=UserRole.TECNICO,
+            active=False,
+        )
+        session.add_all([customer, technician, inactive])
+        session.flush()
+        customer_id, technician_id, inactive_id = customer.id, technician.id, inactive.id
+        session.commit()
+
+    statements: list[str] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if "for update" in statement.lower():
+            statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with SessionLocal() as session:
+            case = cases_service.create_manual_case(
+                session, customer_id, "reparacion",
+                responsible_id=technician_id, actor="oper",
+            )
+            session.commit()
+            assert case.responsible_id == technician_id
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert _for_update_tables(statements) == ["customers", "users"]
+
+    with SessionLocal() as session:
+        before_case_ids = set(
+            session.scalars(select(Case.id).where(Case.customer_id == customer_id)).all()
+        )
+        with pytest.raises(cases_service.CaseValidationError) as exc:
+            cases_service.create_manual_case(
+                session, customer_id, "reparacion",
+                responsible_id=inactive_id, actor="oper",
+            )
+        assert exc.value.code == ErrorCode.INELIGIBLE_RESPONSIBLE
+        session.rollback()
+        after_case_ids = set(
+            session.scalars(select(Case.id).where(Case.customer_id == customer_id)).all()
+        )
+        assert after_case_ids == before_case_ids

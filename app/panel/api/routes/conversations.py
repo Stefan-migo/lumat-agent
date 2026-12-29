@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, case as sql_case, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
+from app.errors import CodedDomainError, ErrorCode
 from app.models import Case, Conversation, ConversationState, Customer, DeliveryStatus, Message, MessageDirection, User
 from app.config import get_settings
 from app.panel.api.deps import require_operator_json
@@ -324,7 +325,12 @@ def state_command(conversation_id: int, body: StateCommand, session: Session = D
 
 @router.post("/conversations/{conversation_id}/assignment")
 def assignment_command(conversation_id: int, body: AssignmentCommand, session: Session = Depends(get_db), current: User = Depends(require_operator_json)) -> dict:
-    conversation = assign(session, conversation_id, current, body.responsible_id, body.expected_version, body.request_id)
+    try:
+        conversation = assign(session, conversation_id, current, body.responsible_id, body.expected_version, body.request_id)
+    except HTTPException as exc:
+        if getattr(exc, "response_error_code", None) == ErrorCode.INELIGIBLE_RESPONSIBLE:
+            raise CodedDomainError(ErrorCode.INELIGIBLE_RESPONSIBLE, exc.detail) from exc
+        raise
     return {"ok": True, "conversation": _conversation_payload(session, conversation)}
 
 

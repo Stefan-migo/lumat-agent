@@ -797,6 +797,39 @@ se añadió el camino del nodo end-to-end con claves omitidas.
   20 passed; T1 `tests/unit` 3649 passed; T0 collect-only rc 0.
 - **Regresión**: sin pines existentes modificados; `shape` no requerido (no toca superficies shape).
 
+### Evidencia de verificación U4 (2026-12-28)
+
+**Alcance**: S4 (P-04, parte 1) — elegibilidad de responsables en casos y conversaciones + locks.
+
+- **Catálogo**: `ASSIGNABLE_ROLES_BY_DOMAIN["conversations"]` = `{ADMIN, OPERADOR}` activos;
+  `cases` = `{ADMIN, OPERADOR, TECNICO}` activos sin cambios. Inactivos nunca elegibles.
+- **Escritura de casos**: `update_case` valida y bloquea el `User` destino (`FOR UPDATE`,
+  `current_case_responsible`) antes de escribir; `create_manual_case` toma el mismo lock tras el lock
+  de `Customer`; orden global `Customer → Case → User → Appointment`.
+- **Conversaciones**: `validate_assignment` conserva "operador sólo a sí mismo", admite admin como
+  destino y bloquea el `User` destino (`lock_target=True`) en `assign`.
+- **Contrato**: nuevo `ErrorCode.INELIGIBLE_RESPONSIBLE` (422, canal `error` aditivo; `detail`
+  existente intacto). `to_assignable_user_dict` `{id, username, name, role}`; `to_user_dict` sin
+  cambios. `GET /panel/api/cases` y `GET /panel/api/clients/{id}` exponen `users` = exactamente
+  `list_assignable_users(domain="cases")`.
+- **Histórico**: responsables existentes siguen legibles aunque hoy sean inelegibles; sin
+  reasignación automática.
+- **Archivos**: `app/services/{users,cases,conversations}.py`,
+  `app/panel/api/routes/{cases,clients,conversations}.py`, `app/panel/api/serializers.py`,
+  `app/errors.py`; tests nuevos `tests/unit/test_eligibility_domains.py`,
+  `tests/functional/test_eligibility_concurrency.py`; ampliados `test_api_cases.py`,
+  `test_api_clients.py`, `test_api_conversations.py`.
+- **Concurrencia** (`tests/functional/test_eligibility_concurrency.py`, dos hilos + `threading.Event`):
+  asignación vs desactivación y asignación vs cambio de rol en casos y conversaciones; nunca queda
+  persistido un responsable inelegible y no hay deadlock bajo el orden de locks documentado.
+- **Pines actualizados por decisión aprobada (S4/U4)**: `tests/unit/test_error_contract_u0.py`
+  (conteo 61→62), `test_assistant_cases_writes.py`, `test_assistant_conversations_domain.py`,
+  `tests/integration/test_assistant_conversation_writes_db.py`,
+  `tests/integration/test_assistant_slice2_reads_db.py`, `tests/integration/test_mcp_read_projections.py`
+  (admin activo pasa a ser elegible en `domain="conversations"`).
+- **TDD**: RED focalizado → 10 fallos unit + 14 fallos functional/concurrencia; GREEN 401 passed en
+  el set focalizado, T1 `tests/unit` 3656 passed, T0 collect-only rc 0.
+
 ---
 
 ## Log

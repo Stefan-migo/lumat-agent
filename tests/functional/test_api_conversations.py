@@ -30,6 +30,7 @@ from app.models import (  # noqa: E402
     MessageDirection,
     MessageType,
     User,
+    UserRole,
 )
 from app.services.conversations import change_state
 
@@ -674,7 +675,10 @@ def test_assignment_enforces_owner_rules_and_audits_denials(client, make_user):
         json={"responsible_id": other_id, "expected_version": 1, "request_id": "inactive"},
     )
     assert invalid.status_code == 422
-    assert invalid.json() == {"detail": "assignment target must be an active operator"}
+    body = invalid.json()
+    # D-5/U0: legacy detail string unchanged; U4 adds the additive error channel.
+    assert body["detail"] == "assignment target must be an active operator"
+    assert body["error"]["code"] == "INELIGIBLE_RESPONSIBLE"
 
 
 def test_list_supports_state_and_assignee_filters(client, make_user):
@@ -784,7 +788,9 @@ def test_nonexistent_assignment_target_is_rejected_and_audited(client, make_user
     )
 
     assert response.status_code == 422
-    assert response.json() == {"detail": "assignment target must be an active operator"}
+    body = response.json()
+    assert body["detail"] == "assignment target must be an active operator"
+    assert body["error"]["code"] == "INELIGIBLE_RESPONSIBLE"
     with SessionLocal() as session:
         audit = session.scalar(
             select(AuditLog).where(
@@ -870,3 +876,94 @@ def test_concurrent_state_commands_serialize_on_conversation_row(make_user):
         conversation = session.get(Conversation, conversation_id)
         assert conversation.state == ConversationState.HUMAN
         assert conversation.version == 1
+
+
+def test_admin_assigns_conversation_to_an_active_admin_third_party(client, make_user):
+    """S4/U4: conversations admit active admins as eligible destinations."""
+    _, conversation_id = _seed_conversation(state=ConversationState.HUMAN)
+    admin_id = make_user("admin", "admin-pass", role="admin")
+    other_admin_id = make_user("other-admin", "other-pass", role="admin")
+    _login(client, "admin", "admin-pass")
+
+    response = client.post(
+        f"/panel/api/conversations/{conversation_id}/assignment",
+        json={
+            "responsible_id": other_admin_id,
+            "expected_version": 0,
+            "request_id": "assign-admin",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["conversation"]["responsible_id"] == other_admin_id
+    with SessionLocal() as session:
+        row = session.get(Conversation, conversation_id)
+        assert row.responsible_id == other_admin_id
+        assert row.version == 1
+        audit = session.scalar(
+            select(AuditLog).where(
+                AuditLog.after["request_id"].as_string() == "assign-admin"
+            )
+        )
+        assert audit.action == "conversation.assignment_changed"
+        assert audit.actor == "admin"
+        assert audit.after["responsible_id"] == other_admin_id
+        assert admin_id != other_admin_id
+
+
+def test_operator_cannot_assign_conversation_to_an_eligible_admin(client, make_user):
+    """S4/U4: destination eligibility does not widen the operator's own rules."""
+    _, conversation_id = _seed_conversation(state=ConversationState.HUMAN)
+    operator_id = make_user("oper", "oper-pass", role="operador")
+    admin_id = make_user("admin", "admin-pass", role="admin")
+    _login(client)
+
+    response = client.post(
+        f"/panel/api/conversations/{conversation_id}/assignment",
+        json={
+            "responsible_id": admin_id,
+            "expected_version": 0,
+            "request_id": "operator-admin",
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "operators may assign only themselves"}
+    with SessionLocal() as session:
+        row = session.get(Conversation, conversation_id)
+        assert row.responsible_id is None
+        assert row.version == 0
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "conversation.assignment_changed")
+        ).all()
+        assert audits == []
+        assert operator_id != admin_id
+
+
+def test_historical_ineligible_conversation_responsible_stays_readable(client, make_user):
+    """S4/U4: historical attribution is preserved; no silent reassignment."""
+    _, conversation_id = _seed_conversation(state=ConversationState.HUMAN)
+    technician_id = make_user("former-tech", "tech-pass", role="tecnico")
+    make_user("oper", "oper-pass", role="operador")
+    with SessionLocal() as session:
+        row = session.get(Conversation, conversation_id)
+        row.responsible_id = technician_id
+        session.commit()
+    _login(client)
+
+    detail = client.get(f"/panel/api/conversations/{conversation_id}")
+    listing = client.get("/panel/api/conversations")
+
+    assert detail.status_code == 200
+    assert detail.json()["conversation"]["responsible_id"] == technician_id
+    assert listing.status_code == 200
+    listed = next(
+        item for item in listing.json()["items"] if item["id"] == conversation_id
+    )
+    assert listed["responsible_id"] == technician_id
+    with SessionLocal() as session:
+        assert session.get(Conversation, conversation_id).responsible_id == technician_id
+        active_users = session.scalars(
+            select(User).where(User.id == technician_id)
+        ).one()
+        assert active_users.role is UserRole.TECNICO

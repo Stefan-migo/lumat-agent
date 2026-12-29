@@ -121,6 +121,8 @@ class ErrorCode(str, Enum):
     INVALID_CASE_PRIORITY = "INVALID_CASE_PRIORITY"
     INVALID_AMOUNT = "INVALID_AMOUNT"
     INVALID_SERVICE = "INVALID_SERVICE"
+    # Responsible eligibility (F3 U4: S4 cases/conversations)
+    INELIGIBLE_RESPONSIBLE = "INELIGIBLE_RESPONSIBLE"
     EMPTY_PROFILE_FIELD = "EMPTY_PROFILE_FIELD"
     DUPLICATE_RECIPIENT = "DUPLICATE_RECIPIENT"
 
@@ -239,6 +241,9 @@ ERROR_SPECS: dict[ErrorCode, ErrorSpec] = {
     ),
     ErrorCode.INVALID_AMOUNT: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid amount", 422),
     ErrorCode.INVALID_SERVICE: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid service", 422),
+    ErrorCode.INELIGIBLE_RESPONSIBLE: _spec(
+        _C.VALIDATION, _R.AFTER_INPUT, "ineligible responsible", 422
+    ),
     ErrorCode.EMPTY_PROFILE_FIELD: _spec(_C.VALIDATION, _R.AFTER_INPUT, "empty profile field", 400),
     ErrorCode.DUPLICATE_RECIPIENT: _spec(_C.CONFLICT, _R.AFTER_INPUT, "duplicate recipient", 422),
     # Recipient validation (all mapped to HTTP 422 by the panel route)
