@@ -3,8 +3,18 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { settings } from "./_shared/mockData/settings";
 import { Settings } from "../../components/pages/Settings";
-import { SettingsView } from "./Settings.stories";
+import { BackupsView, SettingsView } from "./Settings.stories";
 import * as settingsStories from "./Settings.stories";
+import {
+  backupsErrorMessage,
+  backupsGenerationFailedStatus,
+  backupsHistoryStatus,
+  backupsPartialStatus,
+  backupsStaleStatus,
+  backupsStatus,
+  backupsUnavailableStatus,
+  backupsUnconfiguredStatus,
+} from "./_shared/mockData/backups";
 import type { AssistantCapabilities } from "../../types";
 import { ToastProvider } from "../../components/primitives/Toast";
 import type { ReactElement } from "react";
@@ -25,7 +35,7 @@ const capabilities: AssistantCapabilities = {
 
 const groupForSection: Record<string, string> = {
   Agente: "Chatbot", Persona: "Chatbot", Conducta: "Chatbot", Mensajes: "Chatbot",
-  "Horarios y avisos": "Operación", Cobertura: "Operación", Tarifas: "Operación",
+  "Horarios y avisos": "Operación", Cobertura: "Operación", Tarifas: "Operación", Respaldos: "Operación",
   Capacidades: "Integraciones", "API key de modelos": "Integraciones", Correo: "Integraciones", Costos: "Costos",
 };
 async function selectSection(label: string) {
@@ -39,6 +49,135 @@ describe("Settings page story (SS-1..SS-5 / S6 DS-UI-COPY/STATES/TABLES)", () =>
     expect(settingsStories.PushPermission).toBeDefined();
     expect(settingsStories.PushFallback).toBeDefined();
     expect(settingsStories.PushFallback).toBeDefined();
+  });
+
+  it("publishes the complete backups state matrix stories", () => {
+    const expected = [
+      "Backups",
+      "BackupsUnconfigured",
+      "BackupsKeyWizard",
+      "BackupsKeyWizardGenerated",
+      "BackupsKeyWizardCustody",
+      "BackupsHistory",
+      "BackupsDownloadReauth",
+      "BackupsDownloadError",
+      "BackupsRotation",
+      "BackupsKeyLossGuidance",
+      "BackupsStale",
+      "BackupsUnavailable",
+      "BackupsGenerationFailed",
+      "BackupsPartial",
+      "BackupsError",
+      "BackupsDenied",
+      "BackupsLocked",
+      "BackupsLoading",
+    ];
+    const stories = settingsStories as Record<string, unknown>;
+    for (const name of expected) expect(stories[name], name).toBeDefined();
+  });
+
+  it("renders the backups story with the gateway status cards", () => {
+    renderSettings(<BackupsView />);
+    expect(screen.getByText("Operativo")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Historial de respaldos" })).toBeInTheDocument();
+  });
+
+  it("renders the backups unconfigured story with initial key setup guidance", () => {
+    renderSettings(<BackupsView status={backupsUnconfiguredStatus} />);
+    expect(screen.getByText("Sistema no configurado")).toBeInTheDocument();
+    expect(screen.getByText("Clave no configurada")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Configurar clave pública" })).toBeInTheDocument();
+    expect(screen.getByText("Aún no hay respaldos disponibles")).toBeInTheDocument();
+  });
+
+  it("renders the backups key wizard stories for generation and custody confirmation", async () => {
+    const generated = renderSettings(<BackupsView status={backupsUnconfiguredStatus} initialWizard={{ generated: true }} />);
+    const generatedDialog = generated.getByRole("dialog", { name: "Configurar clave pública" });
+    expect(await within(generatedDialog).findByLabelText("Clave pública generada")).toHaveTextContent(/^age1/);
+    expect(within(generatedDialog).getByRole("button", { name: "Descargar clave privada" })).toBeEnabled();
+    expect(within(generatedDialog).getByLabelText(/Confirmo que descargué y guardé la clave privada/i)).toBeDisabled();
+    generated.unmount();
+
+    const custody = renderSettings(
+      <BackupsView status={backupsUnconfiguredStatus} initialWizard={{ generated: true, downloaded: true, custodyConfirmed: true }} />,
+    );
+    const custodyDialog = custody.getByRole("dialog", { name: "Configurar clave pública" });
+    expect(await within(custodyDialog).findByLabelText("Clave pública generada")).toBeInTheDocument();
+    expect(within(custodyDialog).getByLabelText(/Confirmo que descargué y guardé la clave privada/i)).toBeChecked();
+    expect(within(custodyDialog).getByLabelText("Passphrase de respaldos")).toBeInTheDocument();
+  });
+
+  it("renders the backups history story newest-first with blocked and historical rows", () => {
+    renderSettings(<BackupsView status={backupsHistoryStatus} />);
+    const table = screen.getByRole("table");
+    const rows = within(table).getAllByRole("row");
+    expect(rows[1]).toHaveTextContent("respaldo-2026-11-12.sql.gz.age");
+    expect(rows[2]).toHaveTextContent("respaldo-2026-11-11.sql.gz.age");
+    expect(within(rows[2]).getByText("Archivo incompleto o expirado")).toBeInTheDocument();
+    expect(within(rows[3]).getByText("Histórico (gzip verificado)")).toBeInTheDocument();
+    expect(within(rows[4]).getByText("Verificado")).toBeInTheDocument();
+  });
+
+  it("renders the download reauth, download error and rotation dialogs from controlled props", () => {
+    const reauth = renderSettings(<BackupsView status={backupsStatus} initialDownload={{ backupId: "2" }} />);
+    const reauthDialog = reauth.getByRole("dialog", { name: "Descargar respaldo cifrado" });
+    expect(reauthDialog).toHaveTextContent("respaldo-2026-11-12.sql.gz.age");
+    expect(within(reauthDialog).getByText(/Descargarlo no es suficiente para recuperarlo/i)).toBeInTheDocument();
+    expect(within(reauthDialog).getByRole("button", { name: "Autorizar y descargar" })).toBeDisabled();
+    reauth.unmount();
+
+    const downloadError = renderSettings(
+      <BackupsView status={backupsStatus} initialDownload={{ backupId: "2", confirmed: true, error: "La autorización de descarga expiró o ya fue utilizada. Intenta nuevamente." }} />,
+    );
+    expect(within(downloadError.getByRole("dialog", { name: "Descargar respaldo cifrado" })).getByRole("alert")).toHaveTextContent(/autorización de descarga expiró/i);
+    downloadError.unmount();
+
+    const rotation = renderSettings(
+      <BackupsView status={backupsStatus} initialWizard={{ rotate: true, generated: true, downloaded: true, custodyConfirmed: true }} />,
+    );
+    const rotationDialog = rotation.getByRole("dialog", { name: "Reemplazar clave pública" });
+    expect(within(rotationDialog).getByText(/se invalidan las autorizaciones de descarga pendientes/i)).toBeInTheDocument();
+  });
+
+  it("renders the key loss guidance story expanded with recovery instructions", () => {
+    renderSettings(<BackupsView status={backupsStatus} initialGuideOpen />);
+    const guide = screen.getByText("Guía de recuperación local").closest("details") as HTMLElement;
+    expect(guide).toHaveAttribute("open");
+    expect(guide).toHaveTextContent(/Si pierdes la clave privada no podrás descifrar las descargas antiguas/i);
+    expect(guide).toHaveTextContent(/respaldos aún disponibles/i);
+    expect(guide).toHaveTextContent(/segunda copia en un lugar seguro separado/i);
+  });
+
+  it("renders every degraded backups state distinctly", () => {
+    const cases: Array<[Parameters<typeof BackupsView>[0], string]> = [
+      [{ status: backupsStaleStatus }, "Respaldo atrasado"],
+      [{ status: backupsUnavailableStatus }, "Información no disponible"],
+      [{ status: backupsGenerationFailedStatus }, "Fallo de generación"],
+      [{ status: backupsPartialStatus }, "Información parcial"],
+    ];
+    for (const [props, expected] of cases) {
+      const { unmount } = renderSettings(<BackupsView {...props} />);
+      expect(screen.getByText(expected)).toBeInTheDocument();
+      unmount();
+    }
+  });
+
+  it("renders the error, denied, locked and loading backups stories", () => {
+    const error = renderSettings(<BackupsView state="error" errorMessage={backupsErrorMessage} />);
+    expect(error.getByRole("alert")).toHaveTextContent(backupsErrorMessage);
+    error.unmount();
+
+    const denied = renderSettings(<BackupsView state="denied" />);
+    expect(denied.getByRole("alert")).toHaveTextContent(/exclusiva del propietario/i);
+    denied.unmount();
+
+    const locked = renderSettings(<BackupsView state="locked" />);
+    expect(locked.getByRole("heading", { name: "Acceso restringido al propietario" })).toBeInTheDocument();
+    expect(locked.getByLabelText("Passphrase de respaldos")).toBeInTheDocument();
+    locked.unmount();
+
+    const loading = renderSettings(<BackupsView state="loading" />);
+    expect(loading.getByText("Cargando respaldos")).toBeInTheDocument();
   });
 
   it("renders the Spanish page title 'Configuración'", () => {
