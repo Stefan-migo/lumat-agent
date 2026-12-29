@@ -1,3 +1,4 @@
+import re
 from datetime import date, datetime, time, timedelta, timezone
 
 import psycopg
@@ -1053,8 +1054,7 @@ def test_the_hours_a_preview_listed_are_not_listed_again(mock_openai_chat):
     )
 
     assert len(refined) == 1
-    # No numbered option line; a date label such as "01/01." must not false-positive.
-    assert not any(line.lstrip().startswith("1.") for line in refined[0].splitlines())
+    assert not re.search(r"(?:^|\n)\s*1\.\s", refined[0])
     assert "09:00" not in refined[0]
     assert "¿Cuál te acomoda?" in refined[0]
     with SessionLocal() as session:

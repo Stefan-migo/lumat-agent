@@ -1059,3 +1059,78 @@ export interface TechnicianAppointmentDetail {
   case: { id: number; conversation_id: number | null };
   quick_actions: Record<TechnicianVisitState, TechnicianQuickActionAvailability>;
 }
+
+/** Backups gateway status (`GET /panel/api/backups/status`). Same-origin
+ *  gateway contract; every field may be absent on partial/degraded responses. */
+export type BackupSystemState = 'healthy' | 'stale' | 'generation_failed' | 'unconfigured' | 'unavailable';
+export interface BackupAttemptInfo {
+  at: string | null;
+  status: 'ok' | 'failed' | string | null;
+  filename?: string | null;
+  stage?: string | null;
+  error?: string | null;
+}
+export interface BackupGenerationInfo {
+  last_success_at: string | null;
+  filename: string | null;
+  size_bytes: number | null;
+  age_seconds: number | null;
+  last_attempt: BackupAttemptInfo | string | null;
+}
+export interface BackupScheduleInfo {
+  backup_schedule: string | null;
+  backup_timezone: string | null;
+  restore_schedule: string | null;
+  restore_timezone: string | null;
+  retention_days: number | null;
+  next_run_at: string | null;
+}
+export interface BackupRestoreTestInfo {
+  last_success_at: string | null;
+  backup_filename: string | null;
+  scope: string | string[] | null;
+}
+export interface BackupStorageInfo {
+  available_backups: number | null;
+  total_bytes: number | null;
+  retention_days: number | null;
+}
+export interface BackupKeyInfo {
+  configured: boolean;
+  public_key: string | null;
+  fingerprint: string | null;
+  registered_at: string | null;
+  version: number | null;
+}
+export interface BackupEntry {
+  id: string;
+  filename: string;
+  created_at: string;
+  size_bytes: number;
+  format: string;
+  integrity: string | null;
+  restore_verified: boolean;
+  download_available: boolean;
+  blocked_reason: string | null;
+}
+export interface BackupsStatus {
+  generated_at?: string | null;
+  system_state?: BackupSystemState | string | null;
+  generation?: Partial<BackupGenerationInfo> | null;
+  schedule?: Partial<BackupScheduleInfo> | null;
+  restore_test?: Partial<BackupRestoreTestInfo> | null;
+  storage?: Partial<BackupStorageInfo> | null;
+  key?: Partial<BackupKeyInfo> | null;
+  backups?: BackupEntry[] | null;
+}
+export interface BackupKeyRegistration {
+  passphrase: string;
+  public_key: string;
+  confirm_custody: true;
+  rotate: boolean;
+}
+export interface BackupAuthorizeResponse {
+  ok: true;
+  expires_in: number;
+  filename: string;
+}
