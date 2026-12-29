@@ -1599,6 +1599,7 @@ def conduct_seal_line(stamp: Mapping[str, Any]) -> str | None:
 # refuses to run otherwise, and that refusal is the point — it caught `commitments`
 # (`commitments -> messages`) on 2026-11-18, when `--reset` broke on any database.
 _RESET_TABLES = (
+    "contextual_resolutions, notification_contexts, "
     "appointment_calendar_sync, appointment_history, appointments, assistant_artifacts, "
     "assistant_attachments, commitments, notification_attempts, notification_operations, "
     "panel_notifications, technician_availability, audit_log, conversation_events, "

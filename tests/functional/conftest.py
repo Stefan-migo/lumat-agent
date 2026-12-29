@@ -51,6 +51,7 @@ ADMIN_DB_URL = admin_database_url()
 
 # Tables truncated before each test (full set incl. users — panel accounts).
 TRUNCATE_TABLES = (
+    "notification_contexts, contextual_resolutions, "
     "appointment_history, appointments, technician_availability, technician_weekly_schedule, settings, panel_secrets, audit_log, kb_chunks, kb_documents, conversation_events, "
     "automation_installations, automation_rules, automation_executions, domain_events, "
     "cases, messages, conversations, customer_notes, users, customers, "
