@@ -295,9 +295,9 @@ deploy, SSH, acceso a producción, cambios en main, actualización de dependenci
 | U4 | Elegibilidad casos y conversaciones | S4 | writer (gentle-ai-worker) | **completada** (bloque 2) | `a09b242e3` |
 | U5 | Elegibilidad de técnicos, horarios y configuración | S4, S16 | writer (gentle-ai-worker) | **completada** (bloque 2) | `99d223f8c` |
 | U6 | Ciclo de vida del usuario (desactivación/eliminación) | S6, S15 | writer (gentle-ai-worker) | **completada** (bloque 2) | `97c929732` |
-| U7 | Puerta única de transiciones de conversación | S1 | por asignar | planificada, no autorizada | — |
-| U8 | Continuidad de conversación y atención humana | S2 | por asignar | planificada, no autorizada | — |
-| U9 | Política de clientes archivados | S3, S14 | por asignar | planificada, no autorizada | — |
+| U7 | Puerta única de transiciones de conversación | S1 | por asignar | bloque 3 autorizado (L11) | — |
+| U8 | Continuidad de conversación y atención humana | S2 | por asignar | bloque 3 autorizado (L11) | — |
+| U9 | Política de clientes archivados | S3, S14 | por asignar | bloque 3 autorizado (L11) | — |
 | U10 | Temporalidad de la agenda | S9, S19 | por asignar | planificada, no autorizada | — |
 | U11 | Idempotencia extendida | S10 | por asignar | planificada, no autorizada | — |
 | U12 | Endurecimiento del contrato de errores | S11, S18 | por asignar | planificada, no autorizada | — |
@@ -1168,3 +1168,58 @@ variable de entorno. Graphify: snapshot copiado `graphify-out/{graph.json,GRAPH_
 ADVISORIES; revisión nativa aprobada por unidad con correcciones acotadas. Advisories y B-09
 registrados en §Cierre del bloque 2. Sin U7+; sin producción, migraciones, dependencias nuevas ni
 cambios de MCP/frontend.
+
+**L11** — owner (2026-12-29, mensaje de esta sesión): confirmada la integración del bloque 2 en
+`main` (`5aa5e7eeb`); **autoriza la ejecución completa del BLOQUE 3**: estabilización de advisories
+A1–A10 del bloque 2 + U7 (transiciones de conversaciones, S1), U8 (continuidad y atención humana,
+S2), U9 (clientes archivados y recontacto, S3/S14/D-1), implementación, pruebas, verificaciones,
+correcciones, commits, publicación, PRs encadenadas (stacked-to-main), merge y limpieza. Modalidad
+autónoma por bloques; detenerse solo ante decisión de producto nueva, contradicción sustancial,
+riesgo sin resolución segura, operación fuera de alcance, consentimiento obligatorio del proveedor
+o bloqueo real sin alternativa segura. Autorizado: fetch, worktree ODD nuevo desde `origin/main`
+(feature `asistente-consistencia-f3-b3`, branch `odd/asistente-consistencia-f3-b3`, base mínima
+`5aa5e7eeb`), entorno aislado de pruebas, generar/actualizar el grafo del worktree si el snapshot
+está desactualizado, y operaciones remotas sobre `Stefan-migo/lumat-agent` (consultar, fetch,
+integrar `origin/main`, ramas de entrega, push, PRs, Actions/logs, corregir conflictos y fallos de
+CI del alcance, merges con requisitos cumplidos, eliminar ramas propias integradas). Sin tocar el
+worktree principal. Advisories de alta prioridad por impacto en D-2/autorización/concurrencia: A3
+(revalidación posterior en ruta de aprobación), A4 (usuario inexistente en `execute_tool`), A9
+(orden de locks en `delete_user` vs hilos/ejecuciones), A10 (streaming tras revocación); el resto
+(A1, A2, A5, A6, A7, A8) también se revisan y cada uno recibe disposición: corregido y verificado,
+ya resuelto, no reproducible con evidencia, riesgo residual documentado o bloqueado por dependencia
+real. Las correcciones sensibles de autorización/concurrencia van en unidades de revisión y commits
+independientes, sin mezclarse con U7–U9. B-09 sigue abierto como condicionante de evidencia
+productiva. Restricciones: sin U10–U13, sin producción/SSH/deploy/releases/tags, sin migraciones,
+sin dependencias nuevas no autorizadas, MCP read-only sin ampliar, frontend solo lo estrictamente
+necesario, `closed` y `cerrado` siguen coexistiendo, no duplicar reglas de negocio en adaptadores,
+no reabrir decisiones de producto aprobadas. Reglas funcionales (verbatim resumido): U7 única
+autoridad de dominio para transiciones de conversación, matriz explícita de transiciones legales,
+reconciliar todas las escrituras de estado (chatbot, panel, asistente, automatizaciones), conservar
+estados existentes, `BOT→CLOSED` conforme al diseño, limpiar `closed_at` al reabrir, coherencia
+estado/timestamps, rechazar asignaciones en conversaciones cerradas salvo reapertura explícita,
+auditar transiciones automáticas y manuales sin duplicar auditorías, preservar emergencias,
+distinguir estado de conversación/caso/cliente, sin máquina de estados genérica innecesaria. U8:
+una conversación abierta por cliente en el ámbito vigente con protección real de concurrencia
+(reutilizando serialización existente, sin migraciones), handoff humano con responsable elegible
+(U4), notificación efectiva al equipo correspondiente, trazabilidad, sin duplicar notificaciones
+ante reintentos, sin reasignar silenciosamente responsables válidos, sin perder solicitudes si no
+hay candidato elegible (comportamiento seguro existente, solicitud visible y recuperable), sin
+inventar distribución de carga/turnos; cierre de conversación: advertir casos abiertos reutilizando
+impacto de U3, no impedir el cierre ni cerrar casos, preservar compromisos. U9: decisión definitiva
+D-1 (recontacto de archivado: reconocer identidad, preservar historial, no duplicar cliente,
+mantenerlo archivado, no desarchivar automáticamente, conservar y procesar el mensaje, transferir a
+humano, notificar al equipo, no crear casos ni visitas automáticamente, reactivación solo explícita
+y autorizada; CONDICIÓN CRÍTICA: los filtros de exclusión de archivados no deben impedir la
+notificación, visibilidad ni atención del propio recontacto — verificar el flujo completo); retirar
+el auto-unarchive incompatible de F2 preservando compatibilidad F2; aplicar catálogo aprobado de
+operaciones permitidas/restringidas/bloqueadas; advertir compromisos antes de archivar reutilizando
+impacto de U3; filtrar automatizaciones/notificaciones/eventos temporales/seguimientos que no
+correspondan preservando comunicaciones autorizadas; no cancelar ni reasignar compromisos
+automáticamente; no eliminar histórico; distinguir recontacto legítimo, reactivación explícita,
+operación administrativa, automatización, atención humana y compromiso preexistente; sin duplicados
+por reintentos. Pruebas y verificación: TDD RED→GREEN→REFACTOR con efectos observables reales;
+tiers de AGENTS.md; una suite por worktree; timeouts originales; gate de frontend si se toca web/;
+verificación independiente y revisión nativa según riesgo real. Limpieza: preservar ficha y docs,
+eliminar ramas/worktrees propios integrados y archivos temporales propios, no borrar volúmenes
+persistentes ni `docker compose down -v`, contenedores aislados propios pueden detenerse, no
+modificar worktree principal ni trabajo ajeno.
