@@ -21,6 +21,7 @@ import { StatCard } from "../shared/StatCard";
 import { SettingsHoursEditor } from "./SettingsHoursEditor";
 import { SettingsTechnicians } from "./SettingsTechnicians";
 import { PanelSessions } from "./PanelSessions";
+import { BackupsPanel } from "./BackupsPanel";
 import { PageFrame } from "../shared/PageFrame";
 import { Markdown } from "../shared/Markdown";
 import { StateMessage } from "../shared/StateMessage";
@@ -54,7 +55,7 @@ const GROUPS = [
     { id: "agent", label: "Agente", icon: Bot }, { id: "persona", label: "Persona", icon: UserRound }, { id: "conduct", label: "Conducta", icon: SlidersHorizontal }, { id: "messages", label: "Mensajes", icon: MessageCircle },
   ] },
   { id: "operation", label: "Operación", sections: [
-    { id: "schedule", label: "Horarios y avisos", icon: Clock3 }, { id: "coverage", label: "Cobertura", icon: Globe }, { id: "tarifa", label: "Tarifas", icon: Receipt },
+    { id: "schedule", label: "Horarios y avisos", icon: Clock3 }, { id: "coverage", label: "Cobertura", icon: Globe }, { id: "tarifa", label: "Tarifas", icon: Receipt }, { id: "backups", label: "Respaldos", icon: Database },
   ] },
   { id: "integrations", label: "Integraciones", sections: [
     { id: "capabilities", label: "Capacidades", icon: Wrench }, { id: "model-api-key", label: "API key de modelos", icon: KeyRound }, { id: "email", label: "Correo", icon: Mail }, { id: "notifications", label: "Notificaciones", icon: Bell },
@@ -68,6 +69,7 @@ const SECTION_META: Record<string, { title: string; description: string }> = {
   persona: { title: "Persona", description: "Define quién es Max y cómo conversa con tus clientes." },
   conduct: { title: "Conducta", description: "Organiza los datos que solicita el bot y los mensajes de cada situación." },
   schedule: { title: "Horarios y avisos", description: "Configura la atención del equipo y la disponibilidad para visitas." },
+  backups: { title: "Respaldos", description: "Revisa el estado del respaldo operativo, la seguridad de tus descargas cifradas y la recuperación." },
 };
 const sectionGroup = (sectionId: string) => GROUPS.find(({ sections }) => sections.some(({ id }) => id === sectionId)) ?? GROUPS[0];
 const MESSAGE_TEMPLATES = [
@@ -301,7 +303,7 @@ const SECTION_DRAFT_KEYS: Record<string, DraftKey[]> = {
   agent: ["scope", "keywords", "emergencyProtocol"], persona: ["persona"],
   conduct: ["conduct", "captureQuestions", "replyTexts", "burstIdleSeconds"], messages: ["tone", "messages", "templates"],
   schedule: ["leadHours", "hours", "serviceDurations"], tarifa: ["tarifa"], coverage: ["coverage"],
-  costs: ["conversationLimit", "dailyLimit", "metaCost"], capabilities: [], "model-api-key": [], email: [],
+  costs: ["conversationLimit", "dailyLimit", "metaCost"], capabilities: [], "model-api-key": [], email: [], backups: [],
 };
 
 function stateMessage(state: SettingsState, errorDetail?: string | null) {
@@ -1143,6 +1145,7 @@ export function Settings({ data: controlledData, state: controlledState, onRetry
 
           </div>
         </Card> : null}
+        {active === "backups" ? <BackupsPanel /> : null}
         {active === "sessions" ? <PanelSessions /> : null}
         {active === "notifications" ? <><NotificationPreferencesPanel /><NotificationRecipientsSection role={role} /></> : null}
         {active === "email" ? <Card title="Correo" description="Configura el servidor SMTP que usa el sistema para enviar correos.">

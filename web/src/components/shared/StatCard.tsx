@@ -9,7 +9,7 @@ export interface StatMetric {
 
 interface SingleStatCardProps {
   label: string;
-  value: number;
+  value: ReactNode;
   context?: string;
   accent?: string;
 }
