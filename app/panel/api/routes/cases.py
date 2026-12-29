@@ -7,7 +7,7 @@ Thin JSON wrappers over `app/services/cases.py` + `app/services/notify.py`:
                            customer embedded per case (D8)
 - POST /cases/{id}/update -> {"ok", "case"} (AP-5 status + nullable
                            responsible + amount + priority, audited with the actor)
-- POST /cases/{id}/ack   -> {"ok", "case"} (EM-4 emergency ack, audited)
+- POST /cases/{id}/ack   -> {"ok", "acknowledged", "case"} (EM-4 atomic emergency ack)
 
 No new business logic; the mutation audits are the existing service calls
 (SH-5). The /update route deliberately passes the `responsible_id` "keep vs
@@ -366,8 +366,9 @@ def case_ack(
     session: Session = Depends(get_db),
     current: User = Depends(require_operator_json),
 ) -> dict:
-    """EM-4: acknowledge an emergency case from the panel (audited)."""
+    """EM-4: atomically acknowledge an emergency case from the panel (audited)."""
     case = _case_or_404(session, case_id)
-    acknowledge_case(session, case, actor=current.username)
+    acknowledged = acknowledge_case(session, case, actor=current.username)
+    session.refresh(case)
     session.commit()
-    return {"ok": True, "case": to_case_dict(case)}
+    return {"ok": True, "acknowledged": acknowledged, "case": to_case_dict(case)}

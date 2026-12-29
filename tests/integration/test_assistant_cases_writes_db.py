@@ -737,6 +737,50 @@ def test_cases_ack_guards_emergency_ack_raw_actor_and_audit(migrated_db):
         assert audits[0].after["channel"] == "panel"
 
 
+def test_cases_ack_rejects_closed_and_claims_legacy_customer_reply(migrated_db):
+    legacy_at = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    with SessionLocal() as session:
+        actor = _user(session, role="operador")
+        customer = _seed_customer(session)
+        closed = _seed_case(
+            session, customer=customer, status="cerrado", emergency=True
+        )
+        legacy = _seed_case(
+            session,
+            customer=customer,
+            status="escalado",
+            emergency=True,
+            acknowledged_at=legacy_at,
+            ack_by="customer_reply",
+        )
+        session.commit()
+
+        with pytest.raises(
+            ToolValidationError,
+            match="^only open emergency cases can be acknowledged$",
+        ):
+            _execute(session, "cases.ack", {"case_id": closed.id}, actor=actor)
+        assert session.get(Case, closed.id).acknowledged_at is None
+        assert _audits(session, "case.acknowledged", str(closed.id)) == []
+
+        result = _execute(session, "cases.ack", {"case_id": legacy.id}, actor=actor)
+        session.commit()
+        assert result["result"]["ack_by"] == actor.username
+        assert result["result"]["acknowledged_at"] != legacy_at.isoformat()
+        row = session.get(Case, legacy.id)
+        assert row.ack_by == actor.username
+        assert row.acknowledged_at > legacy_at
+        audits = _audits(session, "case.acknowledged", str(legacy.id))
+        assert len(audits) == 1
+        assert audits[0].actor == actor.username
+        assert audits[0].before == {
+            "acknowledged_at": legacy_at.isoformat(),
+            "ack_by": "customer_reply",
+        }
+        assert audits[0].after["ack_by"] == actor.username
+        assert audits[0].after["channel"] == "panel"
+
+
 def test_cases_start_evaluation_records_raw_actor_audits_recalculates_customer(migrated_db):
     with SessionLocal() as session:
         actor = _user(session, role="operador")

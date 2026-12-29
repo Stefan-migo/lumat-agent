@@ -4514,7 +4514,7 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         CaseGetArgs,
         False,
         _ack_case_tool,
-        "Acknowledge an emergency case: records acknowledged_at and the raw ack_by string, audits the actor and does not change status. Only unacknowledged emergency cases can be acknowledged.",
+        "Acknowledge an open emergency case pending team acknowledgement: records acknowledged_at and the raw ack_by string, audits the actor and does not change status. Only open emergency cases not yet acknowledged by the team (including legacy customer_reply placeholders) can be acknowledged.",
         tier="default",
         approval=ApprovalClass.APPROVED_WRITE,
         justification="Acknowledges an emergency case every operator can see.",
