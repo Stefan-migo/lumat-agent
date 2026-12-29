@@ -211,14 +211,37 @@ def cancellation_counts(session: Session, installation: AutomationInstallation) 
 
 
 def cancel_pending(session: Session, installation: AutomationInstallation) -> dict[str, int]:
-    counts = cancellation_counts(session, installation)
     operation_ids = select(AutomationExecution.operation_id).join(AutomationRule, AutomationRule.id == AutomationExecution.rule_id).where(
         AutomationRule.installation_id == installation.id, AutomationExecution.operation_id.is_not(None)
     )
-    session.execute(update(NotificationOperation).where(
-        NotificationOperation.id.in_(operation_ids), NotificationOperation.status.in_(("pending", "retryable"))
-    ).values(status="cancelled", error="Automation deactivated before sending"))
-    return counts
+    result = session.execute(
+        update(NotificationOperation)
+        .where(
+            NotificationOperation.id.in_(operation_ids),
+            NotificationOperation.status.in_(("pending", "retryable")),
+        )
+        .values(status="cancelled", error="Automation deactivated before sending")
+        .returning(NotificationOperation.id)
+    )
+    cancelled_ids = list(result.scalars())
+    in_flight = int(
+        session.scalar(
+            select(func.count())
+            .select_from(NotificationOperation)
+            .where(
+                NotificationOperation.id.in_(operation_ids),
+                NotificationOperation.status == "sending",
+            )
+        )
+        or 0
+    )
+    if cancelled_ids:
+        from app.services import contextual_contexts
+
+        contextual_contexts.cancel_pending_contexts_for_operations(
+            session, cancelled_ids, reason="Automation deactivated before sending"
+        )
+    return {"cancelled": len(cancelled_ids), "in_flight": in_flight}
 
 
 def set_enabled(session: Session, installation: AutomationInstallation, enabled: bool, *, actor: str) -> AutomationInstallation:
