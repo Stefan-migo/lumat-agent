@@ -1,6 +1,6 @@
 """Audience contracts for durable panel notification fan-out (S2-S6)."""
 
-from datetime import date, time
+from datetime import date, datetime, time, timezone
 
 import psycopg
 import pytest
@@ -67,6 +67,13 @@ def test_scheduling_booking_notifies_admin_and_assigned_technician():
     admin = _user("booked-visit-admin", UserRole.ADMIN)
     technician = _user("booked-visit-technician", UserRole.TECNICO)
     with SessionLocal() as session:
+        # F3 U5 (S4): the booked visit requires an active configured TECNICO.
+        scheduling.add_availability(
+            session,
+            technician_id=technician,
+            starts_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+            ends_at=datetime(2040, 1, 1, tzinfo=timezone.utc),
+        )
         customer = Customer(phone_e164="+56911110002")
         session.add(customer)
         session.flush()

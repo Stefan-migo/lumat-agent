@@ -577,6 +577,14 @@ def _seed_booking_scenario(session, *, with_offer: bool = True):
         hour=10, minute=0, second=0, microsecond=0
     )
     if with_offer:
+        # F3 U5 (S4): the prebuilt chat offer belongs to an active configured
+        # technician; an unconfigured technician has no bookable availability.
+        scheduling.add_availability(
+            session,
+            technician_id=technician.id,
+            starts_at=slot_start,
+            ends_at=slot_start + timedelta(hours=3),
+        )
         slot = {
             "technician_id": technician.id,
             "date": slot_start.date().isoformat(),

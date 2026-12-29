@@ -395,8 +395,10 @@ def test_catalog_default_messages_are_static_safe_strings():
     import re
 
     # 57 from U0 + the 4 case-write codes U1 added (P-13 vocabulary, P-07 amount,
-    # service text) + the U4 eligibility code (S4 INELIGIBLE_RESPONSIBLE).
-    assert len(list(ErrorCode)) == len(ERROR_SPECS) == 62
+    # service text) + the U4 eligibility code (S4 INELIGIBLE_RESPONSIBLE) + the
+    # 3 U5 technician codes (S4/S16: INELIGIBLE_TECHNICIAN, TECHNICIAN_NOT_CONFIGURED,
+    # TECHNICIAN_NOT_FOUND).
+    assert len(list(ErrorCode)) == len(ERROR_SPECS) == 65
     for code, spec in ERROR_SPECS.items():
         assert re.fullmatch(r"[a-z]+(?: [a-z]+)*", spec.default_message), (code, spec.default_message)
 

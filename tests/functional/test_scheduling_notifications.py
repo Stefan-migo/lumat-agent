@@ -1,9 +1,9 @@
-from datetime import date, time
+from datetime import date, datetime, time, timezone
 
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import Case, Customer, PanelNotification, User
+from app.models import Case, Customer, PanelNotification, User, UserRole
 from app.services import scheduling
 
 
@@ -14,12 +14,28 @@ def _appointment(session, admin_id, suffix):
     case = Case(customer_id=customer.id, service="calefont", status="open")
     session.add(case)
     session.flush()
+    # F3 U5 (S4): the admin remains the notification audience; the visit is
+    # assigned to an active configured TECNICO.
+    technician = User(
+        username=f"visits-event-tech-{suffix}",
+        password_hash="unused",
+        role=UserRole.TECNICO,
+        active=True,
+    )
+    session.add(technician)
+    session.flush()
+    scheduling.add_availability(
+        session,
+        technician_id=technician.id,
+        starts_at=datetime(2032, 1, 1, tzinfo=timezone.utc),
+        ends_at=datetime(2032, 2, 1, tzinfo=timezone.utc),
+    )
     return scheduling.book(
         session,
         service="calefont",
         customer_id=customer.id,
         case_id=case.id,
-        technician_id=admin_id,
+        technician_id=technician.id,
         local_date=date(2032, 1, 10 + suffix),
         local_time=time(10),
         timezone_name="America/Santiago",
@@ -39,7 +55,8 @@ def test_visit_producers_assign_each_stable_event(make_user):
         scheduling.close(session, no_show, outcome=scheduling.AppointmentStatus.NO_SHOW, actor="admin")
         scheduling.reschedule(
             session, rescheduled, local_date=date(2032, 1, 25), local_time=time(11),
-            timezone_name="America/Santiago", duration_minutes=60, technician_id=admin_id, actor="admin",
+            timezone_name="America/Santiago", duration_minutes=60,
+            technician_id=rescheduled.technician_id, actor="admin",
         )
         session.commit()
         event_by_title = {

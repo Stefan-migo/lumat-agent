@@ -266,9 +266,21 @@ def test_real_publishers_persist_message_case_and_appointment_transitions(migrat
         suffix = str(uuid4().int)[:10]
         phone = f"+56949{suffix[:6]}"
         admin = User(username=f"publisher-admin-{suffix}", password_hash="unused", role="admin")
-        technician = User(username=f"publisher-technician-{suffix}", password_hash="unused")
+        technician = User(
+            username=f"publisher-technician-{suffix}",
+            password_hash="unused",
+            role="tecnico",
+            active=True,
+        )
         session.add_all([admin, technician])
         session.flush()
+        # F3 U5 (S4): the visits require an active configured TECNICO.
+        scheduling.add_availability(
+            session,
+            technician_id=technician.id,
+            starts_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+            ends_at=datetime(2040, 1, 1, tzinfo=timezone.utc),
+        )
         persist_message(session, NormalizedMessage(
             wamid=f"wamid-publisher-{suffix}", phone_e164=phone, msg_type=MessageType.TEXT,
             text="publisher", media_url=None, payload={"id": f"wamid-publisher-{suffix}"},

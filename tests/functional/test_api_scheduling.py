@@ -17,6 +17,7 @@ from app.models import (
     TechnicianAvailability,
     TechnicianVisitState,
     User,
+    UserRole,
 )
 
 
@@ -30,6 +31,7 @@ def test_appointment_mutations_require_authentication(client):
 
 def test_operator_can_book_and_conflict_is_actionable(client, make_user):
     operator_id = make_user("oper", "oper-pass", role="operador")
+    technician_id = make_user("book-tech", "book-tech-pass", role="tecnico")
     with SessionLocal() as session:
         customer = Customer(phone_e164="+56912345678")
         session.add(customer)
@@ -39,25 +41,31 @@ def test_operator_can_book_and_conflict_is_actionable(client, make_user):
         session.flush()
         case = Case(conversation_id=conversation.id, customer_id=customer.id, service="calefont")
         session.add(case)
+        session.flush()
+        # F3 U5 (S4): only an active configured TECNICO is bookable; the operator
+        # actor is no longer a valid technician target.
+        session.add(TechnicianAvailability(
+            technician_id=technician_id,
+            starts_at=datetime(2026, 7, 15, 13, tzinfo=timezone.utc),
+            ends_at=datetime(2026, 7, 15, 17, tzinfo=timezone.utc),
+        ))
         session.commit()
         customer_id, case_id = customer.id, case.id
 
     login = client.post("/panel/api/login", json={"username": "oper", "password": "oper-pass"})
     assert login.status_code == 200
-    response = client.post(
+    body = {"service": "calefont", "customer_id": customer_id, "case_id": case_id,
+            "technician_id": technician_id, "local_date": "2026-07-15", "local_time": "10:00",
+            "timezone": "America/Santiago", "duration_minutes": 60}
+    ineligible = client.post(
         "/panel/api/appointments",
-        json={"service": "calefont", "customer_id": customer_id, "case_id": case_id,
-              "technician_id": operator_id, "local_date": "2026-07-15", "local_time": "10:00",
-              "timezone": "America/Santiago", "duration_minutes": 60},
+        json={**body, "technician_id": operator_id},
     )
-
-    assert response.status_code == 200
-    conflict = client.post(
-        "/panel/api/appointments",
-        json={"service": "calefont", "customer_id": customer_id, "case_id": case_id,
-              "technician_id": operator_id, "local_date": "2026-07-15", "local_time": "10:00",
-              "timezone": "America/Santiago", "duration_minutes": 60},
-    )
+    assert ineligible.status_code == 422
+    assert ineligible.json()["error"]["code"] == "INELIGIBLE_TECHNICIAN"
+    response = client.post("/panel/api/appointments", json=body)
+    assert response.status_code == 200, response.text
+    conflict = client.post("/panel/api/appointments", json=body)
     assert conflict.status_code == 409
     assert conflict.json()["detail"]["code"] == "appointment_conflict"
 
@@ -88,7 +96,8 @@ def test_operator_can_read_replace_and_validate_technician_schedule(client, make
 
 
 def test_operator_cannot_book_with_an_invalid_timezone(client, make_user):
-    operator_id = make_user("oper", "oper-pass", role="operador")
+    make_user("oper", "oper-pass", role="operador")
+    technician_id = make_user("tz-tech", "tz-tech-pass", role="tecnico")
     with SessionLocal() as session:
         customer = Customer(phone_e164="+56912345679")
         session.add(customer)
@@ -98,6 +107,12 @@ def test_operator_cannot_book_with_an_invalid_timezone(client, make_user):
         session.flush()
         case = Case(conversation_id=conversation.id, customer_id=customer.id, service="calefont")
         session.add(case)
+        session.flush()
+        session.add(TechnicianAvailability(
+            technician_id=technician_id,
+            starts_at=datetime(2026, 7, 15, 13, tzinfo=timezone.utc),
+            ends_at=datetime(2026, 7, 15, 17, tzinfo=timezone.utc),
+        ))
         session.commit()
         customer_id, case_id = customer.id, case.id
 
@@ -105,7 +120,7 @@ def test_operator_cannot_book_with_an_invalid_timezone(client, make_user):
     response = client.post(
         "/panel/api/appointments",
         json={"service": "calefont", "customer_id": customer_id, "case_id": case_id,
-              "technician_id": operator_id, "local_date": "2026-07-15", "local_time": "10:00",
+              "technician_id": technician_id, "local_date": "2026-07-15", "local_time": "10:00",
               "timezone": "Not/AZone", "duration_minutes": 60},
     )
 
@@ -262,10 +277,25 @@ def test_appointments_range_uses_dst_aware_local_bounds(client, make_user):
 
 
 def _appointment_detail_rows(session, *, with_conversation=True, summary="Conversation summary"):
-    technician = User(username="detail-tech", password_hash="unused")
+    technician = User(username="detail-tech", password_hash="unused", role=UserRole.TECNICO)
     customer = Customer(phone_e164="+56933333333", name="Detail Customer", address="Pasaje Dos 45", comuna="Ñuñoa")
     session.add_all([technician, customer])
     session.flush()
+    # F3 U5 (S4): reschedule validates an active configured technician; the block
+    # on the 16th preserves the conflict case and the wide future block the
+    # successful reschedule date, while the 18th remains explicitly unavailable.
+    session.add_all([
+        TechnicianAvailability(
+            technician_id=technician.id,
+            starts_at=datetime(2026, 7, 16, 0, tzinfo=timezone.utc),
+            ends_at=datetime(2026, 7, 17, 0, tzinfo=timezone.utc),
+        ),
+        TechnicianAvailability(
+            technician_id=technician.id,
+            starts_at=datetime(2034, 1, 1, tzinfo=timezone.utc),
+            ends_at=datetime(2036, 1, 1, tzinfo=timezone.utc),
+        ),
+    ])
     conversation = None
     if with_conversation:
         conversation = Conversation(
@@ -702,3 +732,438 @@ def test_reschedule_reports_conflict_and_unavailable_slots(client, make_user):
     unavailable = client.patch(url, json=_reschedule_body(technician_id, local_date="2026-07-18", local_time="10:00"))
     assert unavailable.status_code == 409
     assert unavailable.json()["detail"]["code"] == "technician_unavailable"
+
+
+# ---------------------------------------------------------------------------
+# F3 U5 (S4, S16/D-3) — technician eligibility and manual configuration exception
+# ---------------------------------------------------------------------------
+
+
+def _linked_booking_rows(phone="+56912340001"):
+    with SessionLocal() as session:
+        customer = Customer(phone_e164=phone)
+        session.add(customer)
+        session.flush()
+        conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
+        session.add(conversation)
+        session.flush()
+        case = Case(conversation_id=conversation.id, customer_id=customer.id, service="calefont")
+        session.add(case)
+        session.commit()
+        return customer.id, case.id
+
+
+def _booking_body(customer_id, case_id, technician_id, **overrides):
+    body = {
+        "service": "calefont",
+        "customer_id": customer_id,
+        "case_id": case_id,
+        "technician_id": technician_id,
+        "local_date": "2030-07-15",
+        "local_time": "10:00",
+        "timezone": "UTC",
+        "duration_minutes": 60,
+    }
+    body.update(overrides)
+    return body
+
+
+def _login_as(client, make_user, username, password, role):
+    user_id = make_user(username, password, role=role)
+    assert client.post("/panel/api/login", json={"username": username, "password": password}).status_code == 200
+    return user_id
+
+
+def _snapshot_booking_state():
+    with SessionLocal() as session:
+        return {
+            "appointments": session.query(Appointment).count(),
+            "booked_audits": session.query(AuditLog).filter_by(action="appointment.booked").count(),
+            "exception_audits": session.query(AuditLog).filter_by(
+                action="appointment.manual_configuration_exception"
+            ).count(),
+        }
+
+
+def test_booking_rejects_an_active_operator_as_technician(client, make_user):
+    operator_id = _login_as(client, make_user, "elig-oper", "elig-pass", "operador")
+    customer_id, case_id = _linked_booking_rows()
+
+    response = client.post(
+        "/panel/api/appointments",
+        json=_booking_body(customer_id, case_id, operator_id),
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "INELIGIBLE_TECHNICIAN"
+    assert _snapshot_booking_state() == {
+        "appointments": 0, "booked_audits": 0, "exception_audits": 0,
+    }
+
+
+def test_booking_rejects_an_unconfigured_technician_without_exception(client, make_user):
+    make_user("elig-oper", "elig-pass", role="operador")
+    technician_id = make_user("unconfigured-tech", "tech-pass", role="tecnico")
+    customer_id, case_id = _linked_booking_rows()
+    assert client.post("/panel/api/login", json={"username": "elig-oper", "password": "elig-pass"}).status_code == 200
+
+    response = client.post(
+        "/panel/api/appointments",
+        json=_booking_body(customer_id, case_id, technician_id),
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "TECHNICIAN_NOT_CONFIGURED"
+    assert _snapshot_booking_state() == {
+        "appointments": 0, "booked_audits": 0, "exception_audits": 0,
+    }
+
+
+def test_booking_accepts_a_configured_active_technician_normally(client, make_user):
+    make_user("elig-oper", "elig-pass", role="operador")
+    technician_id = make_user("configured-tech", "tech-pass", role="tecnico")
+    customer_id, case_id = _linked_booking_rows()
+    with SessionLocal() as session:
+        session.add(TechnicianAvailability(
+            technician_id=technician_id,
+            starts_at=datetime(2030, 7, 15, 9, tzinfo=timezone.utc),
+            ends_at=datetime(2030, 7, 15, 12, tzinfo=timezone.utc),
+        ))
+        session.commit()
+    assert client.post("/panel/api/login", json={"username": "elig-oper", "password": "elig-pass"}).status_code == 200
+
+    response = client.post(
+        "/panel/api/appointments",
+        json=_booking_body(customer_id, case_id, technician_id),
+    )
+
+    assert response.status_code == 200, response.text
+    assert _snapshot_booking_state()["exception_audits"] == 0
+
+
+def test_manual_configuration_exception_allows_unconfigured_technician_and_audits(client, make_user):
+    _login_as(client, make_user, "elig-admin", "elig-pass", "admin")
+    technician_id = make_user("exception-tech", "tech-pass", role="tecnico")
+    customer_id, case_id = _linked_booking_rows()
+
+    response = client.post(
+        "/panel/api/appointments",
+        json=_booking_body(
+            customer_id, case_id, technician_id,
+            allow_unconfigured_technician=True,
+            reason="técnico nuevo sin horario cargado",
+        ),
+    )
+
+    assert response.status_code == 200, response.text
+    appointment_id = response.json()["appointment"]["id"]
+    with SessionLocal() as session:
+        appointment = session.get(Appointment, appointment_id)
+        assert appointment.technician_id == technician_id
+        audit = session.query(AuditLog).filter_by(
+            action="appointment.manual_configuration_exception",
+            entity_id=str(appointment_id),
+        ).one()
+        assert audit.actor == "elig-admin"
+        assert audit.after["technician_id"] == technician_id
+        assert audit.after["appointment_id"] == appointment_id
+        assert audit.after["reason"] == "técnico nuevo sin horario cargado"
+
+
+def test_manual_configuration_exception_requires_a_non_empty_reason(client, make_user):
+    _login_as(client, make_user, "elig-admin", "elig-pass", "admin")
+    technician_id = make_user("exception-tech", "tech-pass", role="tecnico")
+    customer_id, case_id = _linked_booking_rows()
+
+    for reason in (None, "", "   "):
+        body = _booking_body(
+            customer_id, case_id, technician_id,
+            allow_unconfigured_technician=True,
+        )
+        if reason is not None:
+            body["reason"] = reason
+        response = client.post("/panel/api/appointments", json=body)
+        assert response.status_code == 422, response.text
+        assert response.json()["error"]["code"] == "INVALID_PAYLOAD"
+
+    assert _snapshot_booking_state() == {
+        "appointments": 0, "booked_audits": 0, "exception_audits": 0,
+    }
+
+
+def test_manual_configuration_exception_never_applies_to_inactive_technician(client, make_user):
+    _login_as(client, make_user, "elig-admin", "elig-pass", "admin")
+    technician_id = make_user("inactive-tech", "tech-pass", role="tecnico")
+    with SessionLocal() as session:
+        session.get(User, technician_id).active = False
+        session.commit()
+    customer_id, case_id = _linked_booking_rows()
+
+    response = client.post(
+        "/panel/api/appointments",
+        json=_booking_body(
+            customer_id, case_id, technician_id,
+            allow_unconfigured_technician=True,
+            reason="intento sobre desactivado",
+        ),
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "INELIGIBLE_TECHNICIAN"
+    assert _snapshot_booking_state() == {
+        "appointments": 0, "booked_audits": 0, "exception_audits": 0,
+    }
+
+
+def test_manual_configuration_exception_never_overrides_configured_unavailability(client, make_user):
+    _login_as(client, make_user, "elig-admin", "elig-pass", "admin")
+    technician_id = make_user("blocked-tech", "tech-pass", role="tecnico")
+    customer_id, case_id = _linked_booking_rows()
+    with SessionLocal() as session:
+        session.add(TechnicianAvailability(
+            technician_id=technician_id,
+            starts_at=datetime(2030, 7, 15, 9, tzinfo=timezone.utc),
+            ends_at=datetime(2030, 7, 15, 11, tzinfo=timezone.utc),
+        ))
+        session.commit()
+
+    response = client.post(
+        "/panel/api/appointments",
+        json=_booking_body(
+            customer_id, case_id, technician_id, local_time="12:00",
+            allow_unconfigured_technician=True,
+            reason="no debería saltarse el bloqueo",
+        ),
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "technician_unavailable"
+    assert _snapshot_booking_state()["exception_audits"] == 0
+    assert _snapshot_booking_state()["appointments"] == 0
+
+
+def test_manual_configuration_exception_never_ignores_overlaps(client, make_user):
+    _login_as(client, make_user, "elig-admin", "elig-pass", "admin")
+    technician_id = make_user("overlap-tech", "tech-pass", role="tecnico")
+    customer_id, case_id = _linked_booking_rows()
+    other_customer_id, other_case_id = _linked_booking_rows("+56912340002")
+    with SessionLocal() as session:
+        session.add(Appointment(
+            service="calefont", customer_id=other_customer_id, case_id=other_case_id,
+            technician_id=technician_id,
+            local_start=datetime(2030, 7, 15, 10), timezone="UTC",
+            starts_at=datetime(2030, 7, 15, 10, tzinfo=timezone.utc),
+            ends_at=datetime(2030, 7, 15, 11, tzinfo=timezone.utc),
+            duration_minutes=60,
+        ))
+        session.commit()
+
+    response = client.post(
+        "/panel/api/appointments",
+        json=_booking_body(
+            customer_id, case_id, technician_id,
+            allow_unconfigured_technician=True,
+            reason="no debería saltarse el solape",
+        ),
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "appointment_conflict"
+    assert _snapshot_booking_state()["appointments"] == 1
+    assert _snapshot_booking_state()["exception_audits"] == 0
+
+
+def test_reschedule_validates_configuration_and_audits_manual_exception(client, make_user):
+    _login_as(client, make_user, "elig-admin", "elig-pass", "admin")
+    technician_id = make_user("reschedule-tech", "tech-pass", role="tecnico")
+    customer_id, case_id = _linked_booking_rows()
+    with SessionLocal() as session:
+        appointment = Appointment(
+            service="calefont", customer_id=customer_id, case_id=case_id,
+            technician_id=technician_id,
+            local_start=datetime(2030, 7, 14, 10), timezone="UTC",
+            starts_at=datetime(2030, 7, 14, 10, tzinfo=timezone.utc),
+            ends_at=datetime(2030, 7, 14, 11, tzinfo=timezone.utc),
+            duration_minutes=60,
+        )
+        session.add(appointment)
+        session.commit()
+        appointment_id = appointment.id
+
+    refused = client.patch(
+        f"/panel/api/appointments/{appointment_id}",
+        json={
+            "local_date": "2030-07-15", "local_time": "10:00", "timezone": "UTC",
+            "duration_minutes": 60, "technician_id": technician_id,
+        },
+    )
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["error"]["code"] == "TECHNICIAN_NOT_CONFIGURED"
+    with SessionLocal() as session:
+        assert session.get(Appointment, appointment_id).local_start == datetime(2030, 7, 14, 10)
+        assert session.query(AuditLog).filter_by(
+            action="appointment.manual_configuration_exception"
+        ).count() == 0
+
+    accepted = client.patch(
+        f"/panel/api/appointments/{appointment_id}",
+        json={
+            "local_date": "2030-07-15", "local_time": "10:00", "timezone": "UTC",
+            "duration_minutes": 60, "technician_id": technician_id,
+            "allow_unconfigured_technician": True,
+            "reason": "reagenda excepcional",
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+    with SessionLocal() as session:
+        assert session.get(Appointment, appointment_id).local_start == datetime(2030, 7, 15, 10)
+        audit = session.query(AuditLog).filter_by(
+            action="appointment.manual_configuration_exception",
+            entity_id=str(appointment_id),
+        ).one()
+        assert audit.actor == "elig-admin"
+        assert audit.after["technician_id"] == technician_id
+        assert audit.after["reason"] == "reagenda excepcional"
+
+
+def test_reschedule_rejects_ineligible_technician(client, make_user):
+    _login_as(client, make_user, "elig-admin", "elig-pass", "admin")
+    operator_id = make_user("reschedule-oper-target", "oper-pass", role="operador")
+    technician_id = make_user("reschedule-valid-tech", "tech-pass", role="tecnico")
+    customer_id, case_id = _linked_booking_rows()
+    with SessionLocal() as session:
+        appointment = Appointment(
+            service="calefont", customer_id=customer_id, case_id=case_id,
+            technician_id=technician_id,
+            local_start=datetime(2030, 7, 14, 10), timezone="UTC",
+            starts_at=datetime(2030, 7, 14, 10, tzinfo=timezone.utc),
+            ends_at=datetime(2030, 7, 14, 11, tzinfo=timezone.utc),
+            duration_minutes=60,
+        )
+        session.add(appointment)
+        session.commit()
+        appointment_id = appointment.id
+
+    response = client.patch(
+        f"/panel/api/appointments/{appointment_id}",
+        json={
+            "local_date": "2030-07-15", "local_time": "10:00", "timezone": "UTC",
+            "duration_minutes": 60, "technician_id": operator_id,
+        },
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "INELIGIBLE_TECHNICIAN"
+    with SessionLocal() as session:
+        assert session.get(Appointment, appointment_id).technician_id == technician_id
+
+
+def test_availability_and_schedule_routes_validate_technician_identity(client, make_user):
+    operator_id = _login_as(client, make_user, "identity-oper", "identity-pass", "operador")
+    inactive_id = make_user("identity-inactive", "inactive-pass", role="tecnico")
+    with SessionLocal() as session:
+        session.get(User, inactive_id).active = False
+        session.commit()
+
+    params = {"starts_at": "2030-07-15T09:00:00+00:00", "ends_at": "2030-07-15T10:00:00+00:00"}
+    missing_availability = client.get("/panel/api/availability/999999", params=params)
+    assert missing_availability.status_code == 404
+    assert missing_availability.json()["error"]["code"] == "TECHNICIAN_NOT_FOUND"
+
+    for bad_id in (operator_id, inactive_id):
+        ineligible = client.get(f"/panel/api/availability/{bad_id}", params=params)
+        assert ineligible.status_code == 422
+        assert ineligible.json()["error"]["code"] == "INELIGIBLE_TECHNICIAN"
+
+        assert client.get(f"/panel/api/technicians/{bad_id}/schedule").status_code == 422
+        put = client.put(
+            f"/panel/api/technicians/{bad_id}/schedule",
+            json={"schedule": [{"weekday": 2, "opens_at": "09:00", "closes_at": "17:00"}]},
+        )
+        assert put.status_code == 422
+        assert put.json()["error"]["code"] == "INELIGIBLE_TECHNICIAN"
+
+    assert client.get("/panel/api/technicians/999999/schedule").status_code == 404
+    missing_schedule = client.put(
+        "/panel/api/technicians/999999/schedule",
+        json={"schedule": [{"weekday": 2, "opens_at": "09:00", "closes_at": "17:00"}]},
+    )
+    assert missing_schedule.status_code == 404
+    assert missing_schedule.json()["error"]["code"] == "TECHNICIAN_NOT_FOUND"
+
+
+def test_historical_visit_with_inactive_technician_is_readable_closable_and_cancellable(client, make_user):
+    _login_as(client, make_user, "history-oper", "history-pass", "operador")
+    technician_id = make_user("history-tech", "tech-pass", role="tecnico")
+    with SessionLocal() as session:
+        session.get(User, technician_id).active = False
+        session.commit()
+    customer_id, case_id = _linked_booking_rows()
+    with SessionLocal() as session:
+        closeable = Appointment(
+            service="calefont", customer_id=customer_id, case_id=case_id,
+            technician_id=technician_id,
+            local_start=datetime(2026, 1, 10, 10), timezone="UTC",
+            starts_at=datetime(2026, 1, 10, 10, tzinfo=timezone.utc),
+            ends_at=datetime(2026, 1, 10, 11, tzinfo=timezone.utc),
+            duration_minutes=60,
+        )
+        cancellable = Appointment(
+            service="calefont", customer_id=customer_id, case_id=case_id,
+            technician_id=technician_id,
+            local_start=datetime(2026, 1, 11, 10), timezone="UTC",
+            starts_at=datetime(2026, 1, 11, 10, tzinfo=timezone.utc),
+            ends_at=datetime(2026, 1, 11, 11, tzinfo=timezone.utc),
+            duration_minutes=60,
+        )
+        session.add_all([closeable, cancellable])
+        session.commit()
+        closeable_id, cancellable_id = closeable.id, cancellable.id
+
+    assert client.get(f"/panel/api/appointments/{closeable_id}").status_code == 200
+    assert client.post(
+        f"/panel/api/appointments/{closeable_id}/close",
+        json={"outcome": "completed"},
+    ).status_code == 200
+    assert client.post(
+        f"/panel/api/appointments/{cancellable_id}/cancel",
+        json={"reason": "histórica"},
+    ).status_code == 200
+    with SessionLocal() as session:
+        assert session.get(Appointment, closeable_id).status is AppointmentStatus.COMPLETED
+        assert session.get(Appointment, cancellable_id).status is AppointmentStatus.CANCELLED
+
+
+def test_operator_exception_is_allowed_and_legacy_availability_detail_is_preserved(client, make_user):
+    _login_as(client, make_user, "operator-exc", "exc-pass", "operador")
+    technician_id = make_user("operator-exc-tech", "tech-pass", role="tecnico")
+    customer_id, case_id = _linked_booking_rows()
+
+    response = client.post(
+        "/panel/api/appointments",
+        json=_booking_body(
+            customer_id, case_id, technician_id,
+            allow_unconfigured_technician=True,
+            reason="operador autorizado sin horario",
+        ),
+    )
+
+    assert response.status_code == 200, response.text
+    appointment_id = response.json()["appointment"]["id"]
+    with SessionLocal() as session:
+        audit = session.query(AuditLog).filter_by(
+            action="appointment.manual_configuration_exception",
+            entity_id=str(appointment_id),
+        ).one()
+        assert audit.actor == "operator-exc"
+        assert audit.after["reason"] == "operador autorizado sin horario"
+
+    legacy = client.get(
+        f"/panel/api/availability/{technician_id}",
+        params={
+            "starts_at": "2030-07-15T10:00:00+00:00",
+            "ends_at": "2030-07-15T09:00:00+00:00",
+        },
+    )
+    assert legacy.status_code == 400
+    assert legacy.json() == {"detail": "availability interval must be positive"}

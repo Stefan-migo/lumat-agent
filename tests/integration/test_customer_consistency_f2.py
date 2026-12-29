@@ -591,6 +591,13 @@ def test_chat_booking_on_closed_customer_does_not_leave_closed_with_booked_visit
             service="Visita técnica",
         )
         technician = _user(session, role="tecnico")
+        # F3 U5 (S4): the offered technician must be active and configured.
+        scheduling.add_availability(
+            session,
+            technician_id=technician.id,
+            starts_at=slot_start,
+            ends_at=slot_start + timedelta(hours=3),
+        )
         slot = {
             "technician_id": technician.id,
             "date": slot_start.date().isoformat(),
@@ -810,6 +817,12 @@ def test_concurrent_booking_then_manual_close_no_closed_with_booked_visit(migrat
         customer = _seed_customer(session, state=CustomerState.AGENDADO)
         case = _seed_case(session, customer=customer, status="cerrado")
         technician = _user(session, role="tecnico")
+        scheduling.add_availability(
+            session,
+            technician_id=technician.id,
+            starts_at=slot_start,
+            ends_at=slot_start + timedelta(hours=3),
+        )
         session.commit()
         customer_id, case_id, technician_id = customer.id, case.id, technician.id
 
@@ -858,6 +871,12 @@ def test_concurrent_manual_close_then_booking_no_closed_with_booked_visit(migrat
         customer = _seed_customer(session, state=CustomerState.AGENDADO)
         case = _seed_case(session, customer=customer, status="cerrado")
         technician = _user(session, role="tecnico")
+        scheduling.add_availability(
+            session,
+            technician_id=technician.id,
+            starts_at=slot_start,
+            ends_at=slot_start + timedelta(hours=3),
+        )
         session.commit()
         customer_id, case_id, technician_id = customer.id, case.id, technician.id
 
@@ -1074,6 +1093,12 @@ def test_concurrent_archive_then_work_creation_creates_no_work_on_archived_custo
             customer = _seed_customer(session, state=CustomerState.AGENDADO)
             case = _seed_case(session, customer=customer, status="cerrado")
             technician = _user(session, role="tecnico")
+            scheduling.add_availability(
+                session,
+                technician_id=technician.id,
+                starts_at=slot_start,
+                ends_at=slot_start + timedelta(hours=3),
+            )
         session.commit()
         customer_id = customer.id
         case_id = case.id if case is not None else None

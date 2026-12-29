@@ -20,6 +20,7 @@ from app.models import (
     NotificationOperation,
     NotificationTemplateVersion,
     User,
+    UserRole,
 )
 from app.services import notifications, notify, recipes, scheduling
 from app.services.automation import evaluate_event
@@ -69,10 +70,22 @@ def _reminder_appointment(session, *, starts_at, created_at, status=AppointmentS
 
 def _book(session, *, actor: str):
     suffix = str(uuid4().int)[:10]
-    technician = User(username=f"tech-{suffix}", password_hash="unused")
+    technician = User(
+        username=f"tech-{suffix}",
+        password_hash="unused",
+        role=UserRole.TECNICO,
+        active=True,
+    )
     customer = Customer(phone_e164=f"+56948{suffix[:6]}", name="Cliente Prueba")
     session.add_all([technician, customer])
     session.flush()
+    # F3 U5 (S4): the visit requires an active configured TECNICO.
+    scheduling.add_availability(
+        session,
+        technician_id=technician.id,
+        starts_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        ends_at=datetime(2040, 1, 1, tzinfo=timezone.utc),
+    )
     conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
     session.add(conversation)
     session.flush()

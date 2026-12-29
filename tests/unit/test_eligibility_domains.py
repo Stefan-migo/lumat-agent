@@ -1,7 +1,7 @@
 """F3 U4 (S4) eligibility domain contracts — DB-free unit tests.
 
 Pins the approved eligibility catalog (conversations: active ADMIN + OPERADOR;
-cases: active ADMIN + OPERADOR + TECNICO), the actor-permission boundary
+cases: active ADMIN + OPERADOR + TECNICO; technicians: active TECNICO), the actor-permission boundary
 (destination eligibility never widens actor permissions), the new
 INELIGIBLE_RESPONSIBLE catalog code and the assignable serializers.
 """
@@ -43,6 +43,7 @@ def test_assignable_roles_by_domain_matches_s4():
     assert users.ASSIGNABLE_ROLES_BY_DOMAIN == {
         "conversations": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
         "cases": frozenset({UserRole.ADMIN, UserRole.OPERADOR, UserRole.TECNICO}),
+        "technicians": frozenset({UserRole.TECNICO}),
     }
 
 

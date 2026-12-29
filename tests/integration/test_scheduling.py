@@ -1,20 +1,37 @@
 from datetime import date, datetime, time, timedelta, timezone
+import threading
+import time as time_module
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
 from app.db import SessionLocal
-from app.models import Appointment, AppointmentHistory, AppointmentStatus, AuditLog, AutomationRule, Case, Conversation, Customer, CustomerState, DomainEvent, TechnicianAvailability, User
+from app.models import Appointment, AppointmentHistory, AppointmentStatus, AuditLog, AutomationRule, Case, Conversation, Customer, CustomerState, DomainEvent, TechnicianAvailability, User, UserRole
 from app.chat import slot_window
 from app.chat.slot_window import SlotWindow
 from app.services import scheduling
 
 
-def _linked_rows(session, technician_id=1):
-    technician = User(username="technician", password_hash="test-password-hash")
+def _linked_rows(session, technician_id=1, *, with_availability=True):
+    # F3 U5 (S4): a visit technician is an active TECNICO, and by default it has
+    # configured availability so the pre-U5 booking coverage keeps booking the
+    # arbitrary dates it pins. Tests about explicit unavailability pass False.
+    technician = User(
+        username="technician",
+        password_hash="test-password-hash",
+        role=UserRole.TECNICO,
+        active=True,
+    )
     session.add(technician)
     session.flush()
+    if with_availability:
+        scheduling.add_availability(
+            session,
+            technician_id=technician.id,
+            starts_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+            ends_at=datetime(2040, 1, 1, tzinfo=timezone.utc),
+        )
     customer = Customer(phone_e164="+56912345678")
     session.add(customer)
     session.flush()
@@ -167,16 +184,18 @@ def test_booking_rejects_unlinked_case_and_overlapping_active_appointment():
 
 
 def test_booking_does_not_report_a_missing_technician_as_a_conflict():
+    # F3 U5 (S4): validate_technician rejects a missing technician before the
+    # write (404 TECHNICIAN_NOT_FOUND) instead of surfacing the old FK IntegrityError.
     with SessionLocal() as session:
         customer, case, _technician = _linked_rows(session)
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(scheduling.TechnicianNotFound) as raised:
             scheduling.book(
                 session, service="calefont", customer_id=customer.id, case_id=case.id,
                 technician_id=0, local_date=date(2026, 7, 15), local_time=time(10),
                 timezone_name="America/Santiago", duration_minutes=60, actor="oper",
             )
         assert not isinstance(raised.value, scheduling.AppointmentConflict)
-        assert isinstance(raised.value, IntegrityError)
+        assert session.query(Appointment).count() == 0
         assert session.execute(text("SELECT 1")).scalar_one() == 1
 
 
@@ -231,7 +250,7 @@ def test_close_rejects_an_outcome_that_is_not_a_visit_outcome():
 
 def test_configured_availability_rejects_outside_block():
     with SessionLocal() as session:
-        customer, case, technician = _linked_rows(session)
+        customer, case, technician = _linked_rows(session, with_availability=False)
         starts, ends = scheduling.local_interval(date(2026, 7, 15), time(10), "America/Santiago", 60)
         scheduling.add_availability(session, technician_id=technician.id, starts_at=starts, ends_at=ends)
         with pytest.raises(ValueError, match="not available"):
@@ -261,7 +280,7 @@ def test_configured_availability_rejects_outside_block():
 
 def test_open_slots_returns_only_bookable_slots_inside_availability():
     with SessionLocal() as session:
-        customer, case, technician = _linked_rows(session)
+        customer, case, technician = _linked_rows(session, with_availability=False)
         other_customer = Customer(phone_e164="+56900000002")
         session.add(other_customer)
         session.flush()
@@ -372,7 +391,7 @@ def test_reschedule_rejects_nonexistent_and_ambiguous_local_times(day, clock, er
 
 def test_reschedule_rejects_an_unavailable_technician_window():
     with SessionLocal() as session:
-        customer, case, technician = _linked_rows(session)
+        customer, case, technician = _linked_rows(session, with_availability=False)
         starts, ends = scheduling.local_interval(date(2026, 7, 15), time(10), "America/Santiago", 60)
         scheduling.add_availability(session, technician_id=technician.id, starts_at=starts, ends_at=ends)
         appointment = scheduling.book(
@@ -474,7 +493,7 @@ def test_open_slots_for_assignment_skips_the_busy_technician_and_never_mutates(m
             scheduling.add_availability(
                 session, technician_id=technician.id, starts_at=starts, ends_at=ends
             )
-        other, case, _ = _linked_rows(session)
+        other, case, _ = _linked_rows(session, with_availability=False)
         scheduling.book(
             session, service="test", customer_id=other.id, case_id=case.id,
             technician_id=lower.id, local_date=starts.date(), local_time=starts.time(),
@@ -544,7 +563,7 @@ def test_open_slots_for_assignment_prefers_the_technician_with_fewer_visits_that
     with SessionLocal() as session:
         lower = User(username="load-lower", password_hash="test", role="tecnico")
         higher = User(username="load-higher", password_hash="test", role="tecnico")
-        customer, case, _ = _linked_rows(session)
+        customer, case, _ = _linked_rows(session, with_availability=False)
         session.add_all([lower, higher])
         session.flush()
         monkeypatch.setattr(scheduling, "get_hours_timezone", lambda _session: "UTC")
@@ -732,7 +751,7 @@ def test_customer_aware_slot_search_preserves_default_and_adjacent_boundary():
     from app.services.settings import set_setting
 
     with SessionLocal() as session:
-        customer, case, previous_tech = _linked_rows(session)
+        customer, case, previous_tech = _linked_rows(session, with_availability=False)
         previous_tech.role = UserRole.TECNICO
         free_tech = User(username="customer-search-free", password_hash="test", role=UserRole.TECNICO)
         session.add(free_tech)
@@ -760,3 +779,430 @@ def test_customer_aware_slot_search_preserves_default_and_adjacent_boundary():
         assert scheduling.open_slots_for_assignment(session, customer_id=customer.id, **kwargs)[0][2] == time(10, 30)
         assert (session.query(Appointment).count(), session.query(AppointmentHistory).count()) == before
         assert previous.status.value == "booked" and previous.local_start.time() == time(9, 30)
+
+
+# ---------------------------------------------------------------------------
+# F3 U5 (S4, S16/D-3) — eligibility, configured availability, manual exception
+# and concurrency with deactivation / role changes.
+# ---------------------------------------------------------------------------
+
+
+def _eligible_rows(session, *, role=UserRole.TECNICO, active=True, configured=True, phone="+56912345678"):
+    suffix = f"{time_module.time_ns()}"
+    technician = User(
+        username=f"eligible-tech-{suffix}",
+        password_hash="test-password-hash",
+        role=role,
+        active=active,
+    )
+    session.add(technician)
+    session.flush()
+    if configured:
+        scheduling.add_availability(
+            session,
+            technician_id=technician.id,
+            starts_at=datetime(2030, 1, 1, tzinfo=timezone.utc),
+            ends_at=datetime(2033, 1, 1, tzinfo=timezone.utc),
+        )
+    customer = Customer(phone_e164=phone)
+    session.add(customer)
+    session.flush()
+    conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
+    session.add(conversation)
+    session.flush()
+    case = Case(conversation_id=conversation.id, customer_id=customer.id, service="calefont")
+    session.add(case)
+    session.flush()
+    return customer, case, technician
+
+
+def _admin_actor(session):
+    admin = User(
+        username=f"eligible-admin-{time_module.time_ns()}",
+        password_hash="test",
+        role=UserRole.ADMIN,
+        active=True,
+    )
+    session.add(admin)
+    session.flush()
+    return admin
+
+
+def test_book_manual_configuration_exception_audits_and_requires_reason():
+    with SessionLocal() as session:
+        customer, case, technician = _eligible_rows(session, configured=False)
+        admin = _admin_actor(session)
+
+        with pytest.raises(scheduling.ManualExceptionReasonRequired):
+            scheduling.book(
+                session, service="calefont", customer_id=customer.id, case_id=case.id,
+                technician_id=technician.id, local_date=date(2032, 1, 5), local_time=time(10),
+                timezone_name="UTC", duration_minutes=60, actor=admin.username,
+                allow_unconfigured_technician=True, actor_user=admin,
+            )
+
+        appointment = scheduling.book(
+            session, service="calefont", customer_id=customer.id, case_id=case.id,
+            technician_id=technician.id, local_date=date(2032, 1, 5), local_time=time(10),
+            timezone_name="UTC", duration_minutes=60, actor=admin.username,
+            allow_unconfigured_technician=True, reason="técnico sin horario", actor_user=admin,
+        )
+        session.flush()
+        audit = session.query(AuditLog).filter_by(
+            action="appointment.manual_configuration_exception",
+            entity_id=str(appointment.id),
+        ).one()
+        assert audit.actor == admin.username
+        assert audit.after["technician_id"] == technician.id
+        assert audit.after["appointment_id"] == appointment.id
+        assert audit.after["reason"] == "técnico sin horario"
+
+
+def test_manual_configuration_exception_is_never_available_to_chatbot_or_technician():
+    with SessionLocal() as session:
+        customer, case, technician = _eligible_rows(session, configured=False)
+        technician_actor = User(
+            username=f"actor-tech-{time_module.time_ns()}",
+            password_hash="test", role=UserRole.TECNICO, active=True,
+        )
+        session.add(technician_actor)
+        session.flush()
+
+        for actor, actor_user in [("assistant", None), (technician_actor.username, technician_actor)]:
+            with pytest.raises(scheduling.ManualExceptionNotAuthorized):
+                scheduling.book(
+                    session, service="calefont", customer_id=customer.id, case_id=case.id,
+                    technician_id=technician.id, local_date=date(2032, 1, 5), local_time=time(10),
+                    timezone_name="UTC", duration_minutes=60, actor=actor,
+                    allow_unconfigured_technician=True, reason="no permitido",
+                    actor_user=actor_user,
+                )
+        assert session.query(Appointment).count() == 0
+        assert session.query(AuditLog).filter_by(
+            action="appointment.manual_configuration_exception"
+        ).count() == 0
+
+
+def test_reschedule_manual_configuration_exception_audits_and_rejects_chatbot():
+    with SessionLocal() as session:
+        customer, case, technician = _eligible_rows(session, configured=False)
+        admin = _admin_actor(session)
+        appointment = Appointment(
+            service="calefont", customer_id=customer.id, case_id=case.id,
+            technician_id=technician.id,
+            local_start=datetime(2032, 1, 4, 10), timezone="UTC",
+            starts_at=datetime(2032, 1, 4, 10, tzinfo=timezone.utc),
+            ends_at=datetime(2032, 1, 4, 11, tzinfo=timezone.utc),
+            duration_minutes=60,
+        )
+        session.add(appointment)
+        session.flush()
+
+        with pytest.raises(scheduling.ManualExceptionNotAuthorized):
+            scheduling.reschedule(
+                session, appointment, local_date=date(2032, 1, 5), local_time=time(10),
+                timezone_name="UTC", duration_minutes=60, technician_id=technician.id,
+                actor="assistant", allow_unconfigured_technician=True, reason="chat",
+            )
+
+        scheduling.reschedule(
+            session, appointment, local_date=date(2032, 1, 5), local_time=time(10),
+            timezone_name="UTC", duration_minutes=60, technician_id=technician.id,
+            actor=admin.username, allow_unconfigured_technician=True,
+            reason="reagenda manual", actor_user=admin,
+        )
+        session.flush()
+        audit = session.query(AuditLog).filter_by(
+            action="appointment.manual_configuration_exception",
+            entity_id=str(appointment.id),
+        ).one()
+        assert audit.actor == admin.username
+        assert audit.after["technician_id"] == technician.id
+        assert audit.after["reason"] == "reagenda manual"
+
+
+def test_open_slots_for_assignment_only_offers_active_configured_technicians(monkeypatch):
+    with SessionLocal() as session:
+        now = datetime(2032, 1, 5, 8, tzinfo=timezone.utc)
+        start = datetime(2032, 1, 5, 9, tzinfo=timezone.utc)
+        end = start + timedelta(hours=3)
+        monkeypatch.setattr(scheduling, "get_hours_timezone", lambda _session: "UTC")
+        monkeypatch.setattr(scheduling, "get_hours_schedule", lambda _session: [])
+        session.add_all([
+            User(username="assignment-inactive", password_hash="x", role=UserRole.TECNICO, active=False),
+            User(username="assignment-unconfigured", password_hash="x", role=UserRole.TECNICO, active=True),
+            User(username="assignment-operator", password_hash="x", role=UserRole.OPERADOR, active=True),
+            User(username="assignment-configured", password_hash="x", role=UserRole.TECNICO, active=True),
+        ])
+        session.flush()
+        for username in ("assignment-inactive", "assignment-operator", "assignment-configured"):
+            technician = session.scalar(select(User).where(User.username == username))
+            scheduling.add_availability(
+                session, technician_id=technician.id, starts_at=start, ends_at=end,
+            )
+        configured = session.scalar(select(User).where(User.username == "assignment-configured"))
+
+        slots = scheduling.open_slots_for_assignment(session, now=now, days=1, lead_minutes=0)
+
+        assert slots
+        assert {technician_id for technician_id, _, _ in slots} == {configured.id}
+
+
+def _wait_for_pg_lock_wait(timeout=10.0):
+    deadline = time_module.monotonic() + timeout
+    while time_module.monotonic() < deadline:
+        with SessionLocal() as observer:
+            waiting = observer.execute(text(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            )).scalar_one()
+        if waiting:
+            return True
+        time_module.sleep(0.01)
+    return False
+
+
+def _locked_change_then_booking(*, change):
+    with SessionLocal() as setup:
+        customer, case, technician = _eligible_rows(setup)
+        customer_id, case_id, technician_id = customer.id, case.id, technician.id
+        setup.commit()
+
+    lock_held = threading.Event()
+    release = threading.Event()
+    errors = {}
+
+    def mutate():
+        with SessionLocal() as session:
+            row = session.scalar(
+                select(User).where(User.id == technician_id).with_for_update()
+            )
+            change(row)
+            session.flush()
+            lock_held.set()
+            assert release.wait(timeout=10)
+            session.commit()
+
+    booker_started = threading.Event()
+
+    def booker():
+        with SessionLocal() as session:
+            booker_started.set()
+            try:
+                scheduling.book(
+                    session, service="calefont", customer_id=customer_id, case_id=case_id,
+                    technician_id=technician_id, local_date=date(2032, 1, 5), local_time=time(10),
+                    timezone_name="UTC", duration_minutes=60, actor="admin",
+                )
+                session.commit()
+            except BaseException as exc:
+                errors["book"] = exc
+                session.rollback()
+
+    mutator = threading.Thread(target=mutate)
+    mutator.start()
+    assert lock_held.wait(timeout=10)
+    booker_thread = threading.Thread(target=booker)
+    booker_thread.start()
+    assert booker_started.wait(timeout=10)
+    assert _wait_for_pg_lock_wait(), "booking did not block on the technician row lock"
+    release.set()
+    mutator.join(timeout=15)
+    booker_thread.join(timeout=15)
+    assert not mutator.is_alive() and not booker_thread.is_alive()
+    assert isinstance(errors.get("book"), scheduling.IneligibleTechnician)
+    with SessionLocal() as reader:
+        assert reader.query(Appointment).count() == 0
+        assert reader.query(AuditLog).filter_by(action="appointment.booked").count() == 0
+        assert reader.query(AuditLog).filter_by(
+            action="appointment.manual_configuration_exception"
+        ).count() == 0
+
+
+def test_booking_races_concurrent_deactivation_and_persists_nothing():
+    _locked_change_then_booking(change=lambda row: setattr(row, "active", False))
+
+
+def test_booking_races_concurrent_role_change_and_persists_nothing():
+    _locked_change_then_booking(change=lambda row: setattr(row, "role", UserRole.OPERADOR))
+
+
+def _locked_change_then_reschedule(*, change):
+    with SessionLocal() as setup:
+        customer, case, technician = _eligible_rows(setup)
+        appointment = Appointment(
+            service="calefont", customer_id=customer.id, case_id=case.id,
+            technician_id=technician.id,
+            local_start=datetime(2032, 1, 4, 10), timezone="UTC",
+            starts_at=datetime(2032, 1, 4, 10, tzinfo=timezone.utc),
+            ends_at=datetime(2032, 1, 4, 11, tzinfo=timezone.utc),
+            duration_minutes=60,
+        )
+        setup.add(appointment)
+        setup.commit()
+        appointment_id, technician_id = appointment.id, technician.id
+
+    lock_held = threading.Event()
+    release = threading.Event()
+    errors = {}
+
+    def mutate():
+        with SessionLocal() as session:
+            row = session.scalar(
+                select(User).where(User.id == technician_id).with_for_update()
+            )
+            change(row)
+            session.flush()
+            lock_held.set()
+            assert release.wait(timeout=10)
+            session.commit()
+
+    started = threading.Event()
+
+    def reschedule():
+        with SessionLocal() as session:
+            appointment = session.get(Appointment, appointment_id)
+            started.set()
+            try:
+                scheduling.reschedule(
+                    session, appointment, local_date=date(2032, 1, 5), local_time=time(10),
+                    timezone_name="UTC", duration_minutes=60,
+                    technician_id=technician_id, actor="admin",
+                )
+                session.commit()
+            except BaseException as exc:
+                errors["reschedule"] = exc
+                session.rollback()
+
+    mutator = threading.Thread(target=mutate)
+    mutator.start()
+    assert lock_held.wait(timeout=10)
+    rescheduler = threading.Thread(target=reschedule)
+    rescheduler.start()
+    assert started.wait(timeout=10)
+    assert _wait_for_pg_lock_wait(), "reschedule did not block on the technician row lock"
+    release.set()
+    mutator.join(timeout=15)
+    rescheduler.join(timeout=15)
+    assert not mutator.is_alive() and not rescheduler.is_alive()
+    assert isinstance(errors.get("reschedule"), scheduling.IneligibleTechnician)
+    with SessionLocal() as reader:
+        appointment = reader.get(Appointment, appointment_id)
+        assert appointment.local_start == datetime(2032, 1, 4, 10)
+        assert appointment.technician_id == technician_id
+        assert reader.query(AuditLog).filter_by(action="appointment.rescheduled").count() == 0
+
+
+def test_reschedule_races_concurrent_deactivation_and_keeps_visit_unchanged():
+    _locked_change_then_reschedule(change=lambda row: setattr(row, "active", False))
+
+
+def test_reschedule_races_concurrent_role_change_and_keeps_visit_unchanged():
+    _locked_change_then_reschedule(change=lambda row: setattr(row, "role", UserRole.OPERADOR))
+
+
+def test_booking_and_deactivation_in_reverse_order_do_not_deadlock(monkeypatch):
+    with SessionLocal() as setup:
+        customer, case, technician = _eligible_rows(setup)
+        customer_id, case_id, technician_id = customer.id, case.id, technician.id
+        setup.commit()
+
+    original_record_audit = scheduling.record_audit
+    booking_locked = threading.Event()
+    release_booking = threading.Event()
+    errors = {}
+
+    def paused_record_audit(session, *, actor, action, **kwargs):
+        if action == "appointment.booked":
+            booking_locked.set()
+            assert release_booking.wait(timeout=10)
+        return original_record_audit(session, actor=actor, action=action, **kwargs)
+
+    monkeypatch.setattr(scheduling, "record_audit", paused_record_audit)
+
+    def booker():
+        with SessionLocal() as session:
+            try:
+                scheduling.book(
+                    session, service="calefont", customer_id=customer_id, case_id=case_id,
+                    technician_id=technician_id, local_date=date(2032, 1, 5), local_time=time(10),
+                    timezone_name="UTC", duration_minutes=60, actor="admin",
+                )
+                session.commit()
+            except BaseException as exc:
+                errors["book"] = exc
+                session.rollback()
+
+    def deactivate():
+        with SessionLocal() as session:
+            try:
+                row = session.scalar(
+                    select(User).where(User.id == technician_id).with_for_update()
+                )
+                row.active = False
+                session.commit()
+            except BaseException as exc:
+                errors["deactivate"] = exc
+                session.rollback()
+
+    booking_thread = threading.Thread(target=booker)
+    booking_thread.start()
+    assert booking_locked.wait(timeout=10)
+    deactivator = threading.Thread(target=deactivate)
+    deactivator.start()
+    assert _wait_for_pg_lock_wait(), "deactivation did not wait for the booking's User lock"
+    release_booking.set()
+    booking_thread.join(timeout=15)
+    deactivator.join(timeout=15)
+    assert not booking_thread.is_alive() and not deactivator.is_alive()
+    assert errors == {}
+    with SessionLocal() as reader:
+        assert reader.query(Appointment).count() == 1
+        assert reader.get(User, technician_id).active is False
+
+
+def test_book_idempotency_rejects_replayed_request_id_with_different_manual_exception():
+    """R4-001: the exception flag and motive are part of the request identity."""
+    from app.services.idempotency import RequestIdReusedError
+
+    with SessionLocal() as session:
+        customer, case, technician = _eligible_rows(session, configured=False)
+        admin = _admin_actor(session)
+        kwargs = dict(
+            service="calefont",
+            customer_id=customer.id,
+            case_id=case.id,
+            technician_id=technician.id,
+            local_date=date(2032, 1, 5),
+            local_time=time(10),
+            timezone_name="UTC",
+            duration_minutes=60,
+            actor=admin.username,
+            operation="appointments.book",
+            request_id="req-manual-exception-fixed",
+            actor_id=admin.id,
+            allow_unconfigured_technician=True,
+            actor_user=admin,
+        )
+        first = scheduling.book(session, reason="primer motivo", **kwargs)
+        session.commit()
+
+        with pytest.raises(RequestIdReusedError):
+            scheduling.book(session, reason="otro motivo", **kwargs)
+        session.rollback()
+
+        other_admin = _admin_actor(session)
+        with pytest.raises(RequestIdReusedError):
+            scheduling.book(
+                session,
+                reason="primer motivo",
+                **{**kwargs, "actor_user": other_admin},
+            )
+        session.rollback()
+
+        assert session.query(Appointment).count() == 1
+        exception_audits = session.query(AuditLog).filter_by(
+            action="appointment.manual_configuration_exception"
+        ).all()
+        assert [audit.after["reason"] for audit in exception_audits] == ["primer motivo"]
+        assert session.get(Appointment, first.id) is not None

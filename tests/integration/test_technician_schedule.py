@@ -66,3 +66,33 @@ def test_weekly_schedule_produces_assignment_slots_without_manual_blocks(monkeyp
 
         assert slots
         assert all(assigned_id == technician.id for assigned_id, _, _ in slots)
+
+
+def test_materialize_and_ensure_horizon_skip_ineligible_without_deleting_stored_rows():
+    with SessionLocal() as session:
+        technician = _technician(session)
+        set_setting(session, "hours.timezone", "UTC")
+        session.add(TechnicianWeeklySchedule(
+            technician_id=technician.id, weekday=2,
+            opens_at=time(9), closes_at=time(12),
+        ))
+        session.flush()
+        now = datetime(2030, 1, 1, 8, tzinfo=timezone.utc)
+        technician_schedule.materialize(session, technician.id, now, horizon_days=3)
+        stored = session.query(TechnicianAvailability).filter_by(technician_id=technician.id).count()
+        assert stored == 1
+
+        technician.active = False
+        session.flush()
+        technician_schedule.materialize(session, technician.id, now, horizon_days=10)
+        technician_schedule.ensure_horizon(session, now, horizon_days=10)
+        assert session.query(TechnicianAvailability).filter_by(technician_id=technician.id).count() == stored
+        assert session.query(TechnicianWeeklySchedule).filter_by(technician_id=technician.id).count() == 1
+
+        technician.active = True
+        technician.role = UserRole.OPERADOR
+        session.flush()
+        technician_schedule.materialize(session, technician.id, now, horizon_days=10)
+        technician_schedule.ensure_horizon(session, now, horizon_days=10)
+        assert session.query(TechnicianAvailability).filter_by(technician_id=technician.id).count() == stored
+        assert session.query(TechnicianWeeklySchedule).filter_by(technician_id=technician.id).count() == 1

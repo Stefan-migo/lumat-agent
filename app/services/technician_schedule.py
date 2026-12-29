@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.models import TechnicianAvailability, TechnicianWeeklySchedule
+from app.models import TechnicianAvailability, TechnicianWeeklySchedule, User, UserRole
 from app.services import scheduling
 from app.services.settings import get_hours_timezone
 
@@ -23,7 +23,17 @@ def _entries(session: Session, technician_id: int) -> list[TechnicianWeeklySched
     ).all()
 
 
+def _is_eligible_technician(session: Session, technician_id: int) -> bool:
+    user = session.scalar(
+        select(User)
+        .where(User.id == technician_id)
+        .execution_options(populate_existing=True)
+    )
+    return user is not None and user.active is True and user.role == UserRole.TECNICO
+
+
 def get_schedule(session: Session, technician_id: int) -> list[dict]:
+    scheduling.validate_technician(session, technician_id)
     return [
         {"weekday": row.weekday, "opens_at": row.opens_at, "closes_at": row.closes_at}
         for row in _entries(session, technician_id)
@@ -46,6 +56,7 @@ def _validate(entries: list[dict]) -> None:
 
 
 def set_schedule(session: Session, technician_id: int, entries: list[dict]) -> list[dict]:
+    scheduling.validate_technician(session, technician_id)
     _validate(entries)
     old = get_schedule(session, technician_id)
     now = datetime.now(timezone.utc)
@@ -90,6 +101,11 @@ def materialize(
         raise ValueError("now must be timezone-aware")
     if horizon_days <= 0:
         raise ValueError("horizon_days must be positive")
+    # Non-eligible technicians are excluded from effective availability without
+    # deleting any stored rows or schedule configuration (historical reads stay
+    # intact; the offer filter and booking validation exclude them).
+    if not _is_eligible_technician(session, technician_id):
+        return
     zone = get_hours_timezone(session)
     today = now.astimezone(ZoneInfo(zone)).date()
     entries = _entries(session, technician_id)
@@ -117,7 +133,10 @@ def materialize(
 
 def ensure_horizon(session: Session, now: datetime, horizon_days: int = 14) -> None:
     technician_ids = session.scalars(
-        select(TechnicianWeeklySchedule.technician_id).distinct()
+        select(TechnicianWeeklySchedule.technician_id)
+        .join(User, User.id == TechnicianWeeklySchedule.technician_id)
+        .where(User.active.is_(True), User.role == UserRole.TECNICO)
+        .distinct()
     ).all()
     for technician_id in technician_ids:
         materialize(session, technician_id, now, horizon_days)

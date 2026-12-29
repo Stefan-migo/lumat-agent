@@ -1,10 +1,21 @@
+from datetime import datetime, timezone
+
 from app.db import SessionLocal
 from app.models import Case, Conversation, Customer
+from app.services import scheduling
 
 
 def test_authenticated_calendar_sync_returns_status_and_retry_action(client, make_user):
-    technician_id = make_user("calendar-oper", "calendar-pass", role="operador")
+    make_user("calendar-oper", "calendar-pass", role="operador")
+    technician_id = make_user("calendar-tech", "calendar-tech-pass", role="tecnico")
     with SessionLocal() as session:
+        # F3 U5 (S4): the visit requires an active configured TECNICO.
+        scheduling.add_availability(
+            session,
+            technician_id=technician_id,
+            starts_at=datetime(2026, 7, 16, 0, tzinfo=timezone.utc),
+            ends_at=datetime(2026, 7, 17, 0, tzinfo=timezone.utc),
+        )
         customer = Customer(phone_e164="+56922223333")
         session.add(customer)
         session.flush()

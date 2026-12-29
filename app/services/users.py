@@ -127,6 +127,7 @@ def list_users(session: Session) -> list[User]:
 ASSIGNABLE_ROLES_BY_DOMAIN = {
     "conversations": frozenset({UserRole.ADMIN, UserRole.OPERADOR}),
     "cases": frozenset({UserRole.ADMIN, UserRole.OPERADOR, UserRole.TECNICO}),
+    "technicians": frozenset({UserRole.TECNICO}),
 }
 
 
@@ -136,7 +137,7 @@ def list_assignable_users(
     domain: str,
     actor: User | None,
     query: str | None = None,
-    limit: int = 20,
+    limit: int | None = 20,
 ) -> list[User]:
     """Active users eligible to be responsible for `domain`, respecting the actor.
 
@@ -149,7 +150,7 @@ def list_assignable_users(
     roles = ASSIGNABLE_ROLES_BY_DOMAIN[domain]
     statement = (
         select(User)
-        .options(load_only(User.id, User.username, User.name, User.role))
+        .options(load_only(User.id, User.username, User.name, User.role, User.active))
         .where(User.active.is_(True), User.role.in_(roles))
     )
     if domain == "conversations":
@@ -170,7 +171,9 @@ def list_assignable_users(
                 User.name.ilike(pattern, escape="\\"),
             )
         )
-    statement = statement.order_by(User.username.asc(), User.id.asc()).limit(limit)
+    statement = statement.order_by(User.username.asc(), User.id.asc())
+    if limit is not None:
+        statement = statement.limit(limit)
     return list(session.scalars(statement).all())
 
 

@@ -52,6 +52,13 @@ def _seed_conversation():
         technician = User(username="manage-technician", password_hash="test", role=UserRole.TECNICO)
         session.add_all([case, technician])
         session.flush()
+        # F3 U5 (S4): a bookable technician must be active and configured.
+        scheduling.add_availability(
+            session,
+            technician_id=technician.id,
+            starts_at=datetime.now(timezone.utc) - timedelta(days=1),
+            ends_at=datetime.now(timezone.utc) + timedelta(days=30),
+        )
         appointment = scheduling.book(
             session, service="Visita técnica", customer_id=customer.id, case_id=case.id,
             technician_id=technician.id, local_date=(datetime.now(timezone.utc) + timedelta(days=2)).date(),
@@ -169,6 +176,37 @@ def test_customer_reschedules_through_graph(mock_openai_chat, monkeypatch):
         ).count() == 1
 
 
+def test_reschedule_confirmation_after_technician_deactivation_does_not_fail(
+    mock_openai_chat, monkeypatch
+):
+    """F3 U5 (S4/S16): revoking the technician between offer and confirm is handled.
+
+    The confirmation revalidates eligibility (the chatbot never uses the manual
+    exception); the refusal must degrade into a fresh offer/handoff, never an
+    uncaught domain error, and the visit must stay untouched.
+    """
+    _classify_reschedule(monkeypatch)
+    conv_id, customer_id, appointment_id = _seed_conversation()
+    technician_id = _add_reschedule_availability()
+    offered = _invoke(
+        conv_id,
+        _add_message(conv_id, "quiero reagendar mi visita", "wamid.manage.race.ask"),
+    )
+    assert any("1." in reply and "horario" in reply.lower() for reply in offered)
+    with SessionLocal() as session:
+        original_start = session.get(Appointment, appointment_id).starts_at
+        technician = session.get(User, technician_id)
+        technician.active = False
+        session.commit()
+    replies = _invoke(conv_id, _add_message(conv_id, "1", "wamid.manage.race.select"))
+    assert replies
+    with SessionLocal() as session:
+        appointment = session.get(Appointment, appointment_id)
+        assert appointment.starts_at == original_start
+        assert appointment.technician_id == technician_id
+        assert session.query(AuditLog).filter_by(action="appointment.rescheduled").count() == 0
+
+
 def test_reschedule_filters_requested_day_and_formats_slots(mock_openai_chat, monkeypatch):
     from app.chat import slot_window
 
@@ -279,6 +317,14 @@ def _seed_reschedule_visit(day_offset, local_time):
         technician = User(username="manage-technician", password_hash="test", role=UserRole.TECNICO)
         session.add_all([case, technician])
         session.flush()
+        # F3 U5 (S4): configure the seeded visit technician for the seeded local day.
+        day_start = datetime.combine(local_day, time(0), tzinfo=zone)
+        scheduling.add_availability(
+            session,
+            technician_id=technician.id,
+            starts_at=day_start.astimezone(timezone.utc),
+            ends_at=(day_start + timedelta(days=1)).astimezone(timezone.utc),
+        )
         appointment = scheduling.book(
             session, service="Visita técnica", customer_id=customer.id, case_id=case.id,
             technician_id=technician.id, local_date=local_day, local_time=local_time,

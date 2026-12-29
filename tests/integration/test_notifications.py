@@ -84,6 +84,13 @@ def _booked_appointment(session, *, starts_at, created_at=None, status=Appointme
     customer = Customer(phone_e164=f"+569{suffix[:8]}", name=name)
     session.add_all([technician, customer])
     session.flush()
+    # F3 U5 (S4): reschedules against this appointment require configured availability.
+    scheduling.add_availability(
+        session,
+        technician_id=technician.id,
+        starts_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        ends_at=datetime(2040, 1, 1, tzinfo=timezone.utc),
+    )
     case = Case(customer_id=customer.id, status="open")
     session.add(case)
     session.flush()

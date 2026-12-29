@@ -44,6 +44,14 @@ def _user(session, *, role="operador") -> User:
     )
     session.add(user)
     session.flush()
+    if role == "tecnico":
+        # F3 U5 (S4): bookings validated against this user need configured availability.
+        scheduling.add_availability(
+            session,
+            technician_id=user.id,
+            starts_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+            ends_at=datetime(2040, 1, 1, tzinfo=timezone.utc),
+        )
     return user
 
 
