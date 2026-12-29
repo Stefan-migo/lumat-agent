@@ -291,10 +291,10 @@ deploy, SSH, acceso a producción, cambios en main, actualización de dependenci
 | U0 | Base del contrato programático de errores | S11, S18, S20, S22, S23 | inline (parent) | **completada** | `12a8b0ca5` |
 | U1 | Vocabulario oficial y contrato de monto | S13, S7 | inline (parent) | **completada** (L6) | `fa13c40d6` (tests), `b110727fc` (código) |
 | U2 | Clasificación IA campo a campo | S8 | inline (parent) | **completada** (L7) | `876c88722` (tests), `6b3d00a67` (código) |
-| U3 | Modelo de impacto compartido | S5 | por asignar | bloque 2 autorizado (L8) | — |
-| U4 | Elegibilidad casos y conversaciones | S4 | por asignar | bloque 2 autorizado (L8) | — |
-| U5 | Elegibilidad de técnicos, horarios y configuración | S4, S16 | por asignar | bloque 2 autorizado (L8) | — |
-| U6 | Ciclo de vida del usuario (desactivación/eliminación) | S6, S15 | por asignar | bloque 2 autorizado (L8) | — |
+| U3 | Modelo de impacto compartido | S5 | writer (gentle-ai-worker) | **completada** (bloque 2) | `3eaa80c0b` |
+| U4 | Elegibilidad casos y conversaciones | S4 | writer (gentle-ai-worker) | **completada** (bloque 2) | `a09b242e3` |
+| U5 | Elegibilidad de técnicos, horarios y configuración | S4, S16 | writer (gentle-ai-worker) | **completada** (bloque 2) | `99d223f8c` |
+| U6 | Ciclo de vida del usuario (desactivación/eliminación) | S6, S15 | writer (gentle-ai-worker) | **completada** (bloque 2) | `97c929732` |
 | U7 | Puerta única de transiciones de conversación | S1 | por asignar | planificada, no autorizada | — |
 | U8 | Continuidad de conversación y atención humana | S2 | por asignar | planificada, no autorizada | — |
 | U9 | Política de clientes archivados | S3, S14 | por asignar | planificada, no autorizada | — |
@@ -782,7 +782,7 @@ se añadió el camino del nodo end-to-end con claves omitidas.
   `ImpactEntityNotFound` 404; una sola SELECT agregada de seis conteos), `app/panel/api/routes/impact.py`
   (nuevo: `GET /panel/api/impact?entity=customer|user|conversation&id=…`), `app/panel/api/__init__.py`
   (registro del router), `tests/unit/test_impact.py` (7 tests), `tests/functional/test_api_impact.py`
-  (13 tests).
+  (14 tests).
 - **Contrato**: respuesta plana `{open_cases, future_visits, active_conversations,
   pending_commitments, pending_notifications, pending_automations}`; caso abierto =
   `case_is_open_expr`; visita futura = `BOOKED` con `starts_at >= now`; conversación activa =
@@ -911,10 +911,11 @@ excepción manual auditada.
   - Inicio de ejecución: relectura fresca (`populate_existing`) de `active`+rol y comparación con el
     rol registrado en el mensaje.
   - Despacho de herramientas: revalidación fresca de actor activo/rol/allowlist; efectos de escritura
-    con `User FOR UPDATE` en la transacción del efecto; `ActorAuthorizationRevoked` (subclase de
-    `ToolValidationError`).
-  - Aprobaciones: revalidación fresca antes de consumir y de ejecutar; lock `FOR UPDATE` sostenido
-    durante la ejecución; `resume_thread` revalida antes de reclamar.
+    serializados con la revocación mediante un lock asesor transaccional (`pg_advisory_xact_lock`
+    sobre el id del actor, nunca un lock de fila `User` — corrección R4-001 de la revisión nativa);
+    `ActorAuthorizationRevoked` (subclase de `ToolValidationError`).
+  - Aprobaciones: revalidación fresca antes de consumir y de ejecutar con el mismo lock asesor;
+    `resume_thread` revalida antes de reclamar.
   - Entrega/streaming: revalidación antes de emitir preview y antes de persistir/entregar el
     resultado final; tras revocación el mensaje queda fallido, se limpia el preview y no se emite
     respuesta del agente; se preservan auditoría y efectos ya confirmados.
@@ -942,6 +943,61 @@ excepción manual auditada.
   sesiones, último admin 200→409, `execute_tool` con actor inactivo ejecutando, conteo de catálogo
   65→66); GREEN: foco 91 passed, T1 `tests/unit` 3666 passed, T0 collect-only rc 0, bundle
   funcional/integracional 433 + 47 passed.
+
+### Cierre del bloque 2 (U3–U6)
+
+**Entrega**: U3–U6 implementadas, verificadas y mergeadas en `main` vía PRs encadenadas
+(stacked-to-main): #1031 (U3, `3eaa80c0b`), #1032 (U4, `a09b242e3`), #1033 (U5, `99d223f8c`),
+#1034 (U6, `97c929732`). Cada PR integró `origin/main` antes del merge (`strict:true`); el conflicto
+esperado en `tests/integration/test_chat_booking.py` (fix date-precision de #1027 vs el nuestro) se
+resolvió tomando la versión upstream (`import re` + `re.search`) conservando nuestros tests.
+CI por PR: `test`, `panel` y GitGuardian verdes; sin `--admin`, sin force push, sin desactivar
+protecciones.
+
+**Verificación independiente** (`gentle-ai-verify`): **PASS WITH ADVISORIES** — sin contradicciones
+bloqueantes con S4/S5/S6/S11/S15/S16/S18/S22; todo el comportamiento en runtime queda respaldado por
+la suite completa local y la de CI.
+
+**Revisión nativa** (`gentle-ai.review-integration/v2`, todas aprobadas y con autoridad quemada):
+
+| Unidad | Revisión aprobada | Corrección aplicada | Lineaje previo detenido |
+| --- | --- | --- | --- |
+| U3 | `review-98313e9b091fc334` | R3-001: filas simuladas enlazadas vía eventos/notificaciones excluidas (subconsultas de ids con filtro canónico) | — |
+| U4 | `review-a9a9ea038beeb892` | — (sin hallazgos) | — |
+| U5 | `review-b3ec645d4d020c3c` | R4-001: huella de idempotencia incluye `allow_unconfigured_technician`, motivo normalizado y `actor_user` | `review-6bfd8b3ad340c78b` (escalado: primer intento de corrección rechazado por el validador) |
+| U6 | `review-ae304bcf75aa1047` | R3-001/R4-001: serialización de D-2 con lock asesor transaccional compartido con `set_user_active`/`delete_user`, sin invertir el orden de locks `Customer → Case → User → Appointment` | `review-ea852af190f2fbb4` (escalado: primer enfoque sin locks regresó la serialización) |
+
+**Pruebas**: T0 gate rc 0 (7551 tests recogidos); T3 `pytest tests/` local sobre el árbol final del
+bloque rc 0 (21m16s, `TMPDIR=/tmp` para la caché de fastembed; sin el ajuste de `TMPDIR` la descarga
+del modelo queda colgada en este entorno sin red). Pines actualizados por decisión aprobada en cada
+commit de unidad (catálogo de códigos 61→62→65→66; proyecciones asignables; atribución de usuario
+eliminado; catálogo de conversaciones en proyecciones de asistente/MCP; fixtures de reserva con
+técnico activo configurado).
+
+**Advisories abiertas (no bloqueantes; trabajo posterior fuera de este bloque)**
+
+- A1 (U3) — eventos `DomainEvent` cuyo `payload` referencia al cliente/conversación por id pero cuya
+  entidad es un caso/visita/conversación simulada aún pueden colarse por la rama de `payload`.
+- A2 (U4) — `GET /panel/api/cases` y `GET /panel/api/clients/{id}` usan `list_assignable_users` con
+  su tope por defecto de 20; con >20 usuarios elegibles la proyección trunca (sí se corrigió
+  `limit=None` en `/panel/api/technicians`).
+- A3 (U6) — en la ruta de aprobación, la revalidación posterior a la ejecución no se repite antes de
+  persistir la respuesta del agente cuando el handler hizo I/O externo o commit intermedio.
+- A4 (U6) — `execute_tool` omite la revalidación si `session.get(User, owner_id)` devuelve `None`
+  (usuario borrado sin objeto en caché); el llamador directo podría ejecutar con `actor=None`.
+- A5 (U5) — `availability()` y `get_schedule()` usan `validate_technician` con `for_update=True`
+  (lock de fila `User` en endpoints de lectura; conviene `for_update=False`).
+- A6 (docs) — el conteo de tests y las menciones de locks en la evidencia de U3/U6 se corrigieron en
+  este cierre.
+- Además, de las revisiones nativas: `active: null` admitido en `PATCH`/`toggle-active` (A7);
+  duplicado de `test_execute_tool_write_keeps_case_then_user_lock_order_without_deadlock` por
+  definición repetida (A8); `delete_user` bloquea `User` antes de borrar hilos internos, posible
+  inversión con una ejecución de asistente que sostiene el hilo y luego necesita el `User` (A9);
+  ventana de preview en streaming tras revocación (A10). Todas quedan registradas para el bloque 3 o
+  una corrección posterior.
+
+**B-09**: sigue abierto como condicionante de evidencia productiva; este bloque solo aporta pruebas
+locales de serialización transaccional en un único Postgres, sin observación productiva.
 
 ---
 
@@ -1106,3 +1162,9 @@ variable de entorno. Graphify: snapshot copiado `graphify-out/{graph.json,GRAPH_
 (2026-12-15, previo a F1/F2); consultas: `update_case()` (app/services/cases.py:314),
 `record_audit()` (app/services/audit.py:18), `availability()` (app/services/scheduling.py:535),
 `logout()` (app/panel/api/routes/auth.py:148).
+
+**L10** — cierre del bloque 2 (2026-12-29): U3–U6 completadas, verificadas y mergeadas en `main`
+(#1031/#1032/#1033/#1034); suite completa local rc 0; verificación independiente PASS WITH
+ADVISORIES; revisión nativa aprobada por unidad con correcciones acotadas. Advisories y B-09
+registrados en §Cierre del bloque 2. Sin U7+; sin producción, migraciones, dependencias nuevas ni
+cambios de MCP/frontend.
