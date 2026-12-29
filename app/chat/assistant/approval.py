@@ -9,12 +9,29 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 
+class ToolValidationError(ValueError):
+    """The tool name, arguments, approval or actor authorization was unsafe."""
+
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = code
+
+
 class ApprovalDecisionError(ValueError):
     """The owner's project decision is missing or is not one this approval offers."""
 
 
 class ApprovalStaleError(ValueError):
     """The approval's trusted execution context no longer matches the current state."""
+
+
+class ActorAuthorizationRevoked(ToolValidationError):
+    """The actor's authorization changed after a run/approval started (F3 U6, D-2).
+
+    Raised at every sensitive boundary (run start, tool dispatch, approval
+    consumption, delivery) when the actor is no longer active or its role no
+    longer matches the authorization the run was started with.
+    """
 
 
 EXECUTION_CONTEXT_VERSION = 1
@@ -39,6 +56,48 @@ def approval_operation_id(approval: dict) -> str:
 
 def _role_value(role):
     return getattr(role, "value", role) if role is not None else None
+
+
+def revalidate_actor_authorization(session, actor, *, expected_role=None, for_update=False):
+    """Re-read the actor from current committed state and refuse if authorization changed.
+
+    ``for_update=True`` serializes the transaction with a concurrent deactivation or
+    role change through a transaction-scoped advisory lock keyed on the actor id
+    (R4-001: never a User row lock, which would invert the documented
+    Case -> User row-lock order and deadlock with assignment). A fake actor/session
+    used by DB-free unit tests (no ``active`` attribute, not a real SQLAlchemy
+    session, or no integer id) keeps its in-memory shape, while any real ``User`` row
+    is always re-read with ``populate_existing`` so a stale identity map cannot
+    authorize an effect after revocation.
+    """
+    if actor is None:
+        raise ActorAuthorizationRevoked("actor is not authorized")
+    if hasattr(actor, "active") and actor.active is not True:
+        raise ActorAuthorizationRevoked("actor is not authorized")
+    actor_role = _role_value(getattr(actor, "role", None))
+    if expected_role is not None and actor_role is not None and actor_role != expected_role:
+        raise ActorAuthorizationRevoked("actor authorization changed")
+    actor_id = getattr(actor, "id", None)
+    from sqlalchemy.orm import Session as _OrmSession
+
+    if session is not None and isinstance(session, _OrmSession) and isinstance(actor_id, int):
+        from sqlalchemy import select
+        from app.models import User
+
+        if for_update:
+            from app.services.users import lock_actor_authorization
+
+            lock_actor_authorization(session, actor_id)
+        fresh = session.scalar(
+            select(User).where(User.id == actor_id).execution_options(populate_existing=True)
+        )
+        if fresh is None or fresh.active is not True:
+            raise ActorAuthorizationRevoked("actor is not authorized")
+        fresh_role = _role_value(fresh.role)
+        if expected_role is not None and fresh_role != expected_role:
+            raise ActorAuthorizationRevoked("actor authorization changed")
+        return fresh
+    return actor
 
 
 def actor_binding(actor, role=None, *, actor_id=None, username=None) -> dict | None:

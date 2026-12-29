@@ -24,11 +24,14 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from app.models import AssistantAttachment, Customer, CustomerState, InternalChatThread, KbVisibility, MemoryVisibility, User, UserRole
 from app.chat.assistant.approval import (
     EXECUTION_CONTEXT_PROVIDERS,
+    ActorAuthorizationRevoked,
+    ToolValidationError,
     actor_binding,
     approval_operation_id,
     execution_context_inputs,
     execution_context_mismatch,
     issue_approval,
+    revalidate_actor_authorization,
     validate_execution,
 )
 from app.chat.assistant.budgets import PROJECT_READ_FILE_PAGE_LIMIT
@@ -69,14 +72,6 @@ MEMORY_READ_DIGEST_CONTENT_LIMIT = 500
 PERSONAL_MEMORY_READ_FIELDS = ("id", "tipo", "titulo", "contenido", "topic_key", "updated_at")
 # The customer id shape is a contract value the planner cannot derive from prose.
 _CUSTOMER_ENTITY_PATTERN = r"^(?:customer:\d+|\d+)$"
-
-
-class ToolValidationError(ValueError):
-    """The tool name, arguments, or approval was unsafe."""
-
-    def __init__(self, message, *, code=None):
-        super().__init__(message)
-        self.code = code
 
 
 class ToolExecutionError(RuntimeError):
@@ -5022,6 +5017,21 @@ def execute_tool(
     had_transaction = has_transaction_api and session.in_transaction()
     if owner_id is not None and callable(getattr(session, "get", None)):
         actor = session.get(User, owner_id)
+    # F3 U6 / D-2: authorization is revalidated fresh at the point of effect, not just
+    # at run start. The actor row is NOT locked here: the documented global lock order
+    # is Customer -> Case -> User -> Appointment (R4-001), so locking User before a
+    # handler that locks a case/conversation would deadlock with assignment paths.
+    if actor is not None:
+        actor = revalidate_actor_authorization(
+            session,
+            actor,
+            expected_role=role if not definition.read_only else None,
+            for_update=not definition.read_only,
+        )
+        if definition.read_only:
+            current_role = getattr(getattr(actor, "role", None), "value", getattr(actor, "role", None))
+            if isinstance(current_role, str) and not is_tool_allowed_for_role(name, current_role):
+                raise ActorAuthorizationRevoked("actor is not authorized")
     parsed_arguments = parsed.model_dump()
     replay = _recorded_retry_message_replay(
         session,

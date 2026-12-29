@@ -127,6 +127,8 @@ class ErrorCode(str, Enum):
     INELIGIBLE_TECHNICIAN = "INELIGIBLE_TECHNICIAN"
     TECHNICIAN_NOT_CONFIGURED = "TECHNICIAN_NOT_CONFIGURED"
     TECHNICIAN_NOT_FOUND = "TECHNICIAN_NOT_FOUND"
+    # User lifecycle (F3 U6: S6, S15/D-2)
+    USER_DELETE_BLOCKED = "USER_DELETE_BLOCKED"
     EMPTY_PROFILE_FIELD = "EMPTY_PROFILE_FIELD"
     DUPLICATE_RECIPIENT = "DUPLICATE_RECIPIENT"
 
@@ -257,6 +259,9 @@ ERROR_SPECS: dict[ErrorCode, ErrorSpec] = {
     ErrorCode.TECHNICIAN_NOT_FOUND: _spec(
         _C.NOT_FOUND, _R.AFTER_INPUT, "technician not found", 404
     ),
+    ErrorCode.USER_DELETE_BLOCKED: _spec(
+        _C.CONFLICT, _R.AFTER_INPUT, "user delete blocked", 409
+    ),
     ErrorCode.EMPTY_PROFILE_FIELD: _spec(_C.VALIDATION, _R.AFTER_INPUT, "empty profile field", 400),
     ErrorCode.DUPLICATE_RECIPIENT: _spec(_C.CONFLICT, _R.AFTER_INPUT, "duplicate recipient", 422),
     # Recipient validation (all mapped to HTTP 422 by the panel route)
@@ -346,13 +351,14 @@ class DomainError(Exception):
     code: ErrorCode = ErrorCode.INVALID_PAYLOAD
     http_status: int | None = None
 
-    def __init__(self, message: str | None = None) -> None:
+    def __init__(self, message: str | None = None, *, details: dict | None = None) -> None:
         if not isinstance(self.code, ErrorCode):
             raise TypeError("DomainError subclasses must declare an ErrorCode as `code`")
         spec = ERROR_SPECS[self.code]
         # `detail` carries the descriptive text (authored in code, like every legacy
         # `HTTPException.detail`); the `error` channel carries only the vetted default.
         self.message = message or spec.default_message
+        self.details = details
         super().__init__(self.message)
 
     @property
@@ -370,9 +376,9 @@ class CodedDomainError(DomainError):
     catalog with this class, which always carries the U0 `error` channel.
     """
 
-    def __init__(self, code: ErrorCode, message: str | None = None) -> None:
+    def __init__(self, code: ErrorCode, message: str | None = None, *, details: dict | None = None) -> None:
         self.code = code
-        super().__init__(message)
+        super().__init__(message, details=details)
 
 
 def _code_for_status(status_code: int) -> ErrorCode:
@@ -429,7 +435,10 @@ def _merge_error_channel(response, payload: dict):
 async def _domain_error_handler(request: Request, exc: DomainError):
     body = {"detail": exc.message}
     if not _is_protocol_path(request.url.path):
-        body["error"] = error_from_exception(exc)
+        payload = error_from_exception(exc)
+        if getattr(exc, "details", None) is not None:
+            payload = {**payload, "details": exc.details}
+        body["error"] = payload
     return JSONResponse(body, status_code=exc.status_code)
 
 

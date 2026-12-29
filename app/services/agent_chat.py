@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.db import release_transaction
 from app.chat.assistant.graph import run_assistant
 from app.chat.assistant.approval import (
+    ActorAuthorizationRevoked,
     ApprovalDecisionError,
     ApprovalStaleError,
     approval_operation_id,
@@ -25,12 +26,17 @@ from app.chat.assistant.approval import (
     execution_context_inputs,
     execution_context_mismatch,
     is_consumed_approval_replay,
+    revalidate_actor_authorization,
     validate_approval,
     validate_project_decision,
 )
 from app.chat.assistant.evidence import make_evidence
 from app.chat.assistant.nodes import execute
-from app.chat.assistant.tools.registry import BUSINESS_MEMORY_ROLES, ToolValidationError
+from app.chat.assistant.tools.registry import (
+    BUSINESS_MEMORY_ROLES,
+    ToolValidationError,
+    is_tool_allowed_for_role,
+)
 from app.chat.assistant import nodes as assistant_nodes
 from app.chat.assistant.attachments import prepare_attachment_context
 from app.chat.assistant.state import estimate_tokens, merge_assistant_state
@@ -520,6 +526,22 @@ def publish_live(session_factory, thread_id: int, run_id: str, *, stage=None, pr
         session.close()
 
 
+def _role_value(role):
+    return getattr(role, "value", role) if role is not None else None
+
+
+def _approval_expected_role(approval: dict, thread: InternalChatThread, fallback=None):
+    context = approval.get("execution_context") if isinstance(approval, dict) else None
+    actor = context.get("actor") if isinstance(context, dict) else None
+    role = actor.get("role") if isinstance(actor, dict) else None
+    if isinstance(role, str) and role:
+        return role
+    state_role = (thread.assistant_state or {}).get("actor_role") if thread is not None else None
+    if isinstance(state_role, str) and state_role:
+        return state_role
+    return fallback
+
+
 def _run_agent_turn_session(
     session: Session, thread: InternalChatThread, user: User, message: InternalChatMessage,
     attachment_ids: list[int], sdb_requested: bool | None,
@@ -527,6 +549,15 @@ def _run_agent_turn_session(
     run_id = message.assistant_metadata["run_id"]
     changes: list[tuple[str, str | None]] = []
     try:
+        actor_role = _role_value(user.role)
+        # The operator message records the role snapshot of the run; a role change
+        # between scheduling and start must stop the run instead of inheriting new
+        # or stale privileges (D-2).
+        message_role = getattr(message, "author", None)
+        expected_role = message_role if message_role in {"admin", "operador", "tecnico"} else actor_role
+        user = revalidate_actor_authorization(
+            session, user, expected_role=expected_role, for_update=False
+        )
         project_authorization = _thread_project_authorization(session, thread)
         preview: list[str] = []
         token_count = 0
@@ -538,6 +569,9 @@ def _run_agent_turn_session(
             token_count += 1
             now = time.monotonic()
             if token_count >= 40 or now - last_flush >= 0.25:
+                revalidate_actor_authorization(
+                    session, user, expected_role=expected_role, for_update=False
+                )
                 publish_live(_session_factory(), thread.id, run_id, preview="".join(preview))
                 token_count = 0
                 last_flush = now
@@ -568,6 +602,13 @@ def _run_agent_turn_session(
             compaction=compaction,
             project_authorization=project_authorization,
             on_stage=lambda stage: _publish_stage_or_stop(thread.id, run_id, stage),
+        )
+        # D-2: revalidate and serialize authorization immediately before delivering or
+        # persisting the run's result. The actor lock is a transaction-scoped advisory
+        # lock (never a User row lock): it serializes with deactivation/role change while
+        # keeping the documented Customer -> Case -> User -> Appointment row order (R4-001).
+        user = revalidate_actor_authorization(
+            session, user, expected_role=expected_role, for_update=True
         )
         # Derived before this transaction commits; `run_agent_turn` announces them after
         # its commit lands, so the sidebar never refetches a state older than the write.
@@ -631,6 +672,36 @@ def _run_agent_turn_session(
                 conversation_id=thread.id,
                 data=message_dict(response_message),
             )
+    except ActorAuthorizationRevoked:
+        # D-2: authorization changed mid-run. Stop without delivering a sensitive
+        # result; already-confirmed effects and audit rows are left untouched.
+        message.status = "failed"
+        message.error = "El agente no pudo procesar este mensaje. Reinténtalo."
+        message.completed_at = datetime.now(timezone.utc)
+        message.assistant_metadata = {
+            **(message.assistant_metadata or {}),
+            "run_id": run_id,
+            "authorization_revoked": True,
+        }
+        thread.assistant_state = merge_assistant_state(thread.assistant_state or {}, {
+            "stage": "failed",
+            "execution_status": "failed",
+            "live": {
+                "run_id": run_id, "stage": "failed", "status": "failed",
+                "preview": "", "reason": "authorization revoked", "updated_at": _now_iso(),
+            },
+            "recoverable": True,
+            "events": [{
+                "type": "error",
+                "thread_id": thread.id,
+                "run_id": run_id,
+                "sequence": 0,
+                "error": "authorization revoked",
+                "evidence": [],
+            }],
+        })
+        thread.active_run_id = run_id
+        _record_run_failed_audit(session, thread.id, run_id, "authorization revoked")
     except _StopRequested:
         message.status = "cancelled"
         message.error = "This assistant run was cancelled by the user."
@@ -702,6 +773,14 @@ def _publish_stage_or_stop(thread_id: int, run_id: str, stage: str) -> None:
     session = _session_factory()()
     try:
         thread = session.get(InternalChatThread, thread_id)
+        if thread is not None:
+            user = session.get(User, thread.user_id)
+            state_role = (thread.assistant_state or {}).get("actor_role")
+            if user is None or user.active is not True or (
+                isinstance(state_role, str)
+                and _role_value(user.role) != state_role
+            ):
+                raise ActorAuthorizationRevoked("actor is not authorized")
         stop = (thread.assistant_state or {}).get("stop_request") if thread else None
         if stop and stop.get("run_id") == run_id:
             raise _StopRequested
@@ -957,6 +1036,12 @@ def _run_approved_plan(session: Session, thread: InternalChatThread, user: User,
     pre-planner approval keeps the original single-node execution.
     """
     approval = (thread.assistant_state or {}).get("approval")
+    # Revalidate and serialize the actor before the approved plan executes; the lock is
+    # the transaction-scoped advisory actor lock (R4-001: no User row lock ahead of the
+    # handlers' Case/Conversation locks).
+    user = revalidate_actor_authorization(
+        session, user, expected_role=actor_role, for_update=True
+    )
     if plan.get("tool"):
         return run_assistant(
             thread_id=thread.id,
@@ -1124,6 +1209,19 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
             return replay_message
     if not validate_approval(plan, approval, token):
         return None
+    if not reject:
+        expected_role = _approval_expected_role(
+            approval, thread, fallback=_role_value(getattr(user, "role", None))
+        )
+        try:
+            user = revalidate_actor_authorization(
+                session, user, expected_role=expected_role, for_update=True
+            )
+        except ActorAuthorizationRevoked as exc:
+            raise ApprovalStaleError("actor authorization changed") from exc
+        context_tool = approval.get("tool") or plan.get("tool")
+        if context_tool and not is_tool_allowed_for_role(context_tool, expected_role):
+            raise ApprovalStaleError("actor is no longer authorized for this tool")
     binding = None
     consumed_context = None
     consumed_context_sha256 = None
@@ -1255,7 +1353,10 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
     if not claim_execution(session, thread):
         return None
     already_reported = len((thread.assistant_state or {}).get("tool_results") or [])
-    result = _run_approved_plan(session, thread, user, message, run_id, plan, actor_role)
+    try:
+        result = _run_approved_plan(session, thread, user, message, run_id, plan, actor_role)
+    except ActorAuthorizationRevoked as exc:
+        raise ApprovalStaleError("actor authorization changed") from exc
     status = _persist_resumed_result(thread, result, run_id)
     if status == "approval_pending":
         return _park_chain_on_next_approval(session, thread, message, result, run_id, reported=already_reported)
@@ -1488,7 +1589,18 @@ def reap_orphaned_runs(session_factory, *, limit: int = 50) -> int:
 def resume_thread(session: Session, thread: InternalChatThread, user: User) -> bool:
     """Resume a persisted execution after interruption, with an atomic claim."""
     state = thread.assistant_state or {}
-    if state.get("stage") != "executing" or not claim_execution(session, thread, active_run_id=thread.active_run_id):
+    if state.get("stage") != "executing":
+        return False
+    actor_role = getattr(user.role, "value", user.role)
+    approval = (thread.assistant_state or {}).get("approval") or {}
+    expected_role = _approval_expected_role(approval, thread, fallback=actor_role)
+    try:
+        user = revalidate_actor_authorization(
+            session, user, expected_role=expected_role, for_update=True
+        )
+    except ActorAuthorizationRevoked:
+        return False
+    if not claim_execution(session, thread, active_run_id=thread.active_run_id):
         return False
     run_id = thread.active_run_id
     if not run_id:
@@ -1502,10 +1614,12 @@ def resume_thread(session: Session, thread: InternalChatThread, user: User) -> b
     )
     if message is None:
         return False
-    actor_role = getattr(user.role, "value", user.role)
     thread.assistant_state = {**(thread.assistant_state or {}), "actor_role": actor_role}
     already_reported = len((thread.assistant_state or {}).get("tool_results") or [])
-    result = _run_approved_plan(session, thread, user, message, run_id, thread.current_plan or {}, actor_role)
+    try:
+        result = _run_approved_plan(session, thread, user, message, run_id, thread.current_plan or {}, actor_role)
+    except ActorAuthorizationRevoked:
+        return False
     status = _persist_resumed_result(thread, result, run_id)
     resumed_changes = sidebar_changes((result.get("tool_results") or [])[already_reported:], thread.proyecto)
     if status == "approval_pending":

@@ -4,6 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.errors import CodedDomainError, ErrorCode
 from app.models import User, UserRole
 from app.panel.api.deps import require_admin_json, require_operator_json, require_user_json
 from app.panel.api.serializers import to_admin_user_dict, to_technician_dict
@@ -32,6 +33,12 @@ class UserProfileBody(BaseModel):
     name: str | None = Field(default=None, max_length=200)
     phone: str | None = Field(default=None, max_length=30)
     position: str | None = Field(default=None, max_length=120)
+    active: bool | None = None
+
+
+class ToggleActiveBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    active: bool | None = None
 
 
 class SelfPasswordBody(BaseModel):
@@ -90,7 +97,35 @@ def update_user_profile(
 ) -> dict:
     user = _get_user(session, user_id)
     _guard_backup_owner(current, user)
-    changes = {field: getattr(body, field) for field in body.model_fields_set}
+    # `active` goes through the same domain lifecycle function as toggle-active.
+    if "active" in body.model_fields_set and body.active is not None:
+        if user.id == current.id:
+            raise HTTPException(status_code=403, detail="admins cannot toggle their own account")
+        before_active = to_admin_user_dict(user)
+        try:
+            user = users.set_user_active(session, user, body.active)
+        except users.LastActiveAdminProtected as exc:
+            session.rollback()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except LookupError as exc:
+            session.rollback()
+            raise HTTPException(status_code=404, detail="user not found") from exc
+        after_active = to_admin_user_dict(user)
+        if before_active["active"] != after_active["active"]:
+            record_audit(
+                session,
+                actor=current.username,
+                action="user.toggle_active",
+                entity="user",
+                entity_id=str(user.id),
+                before=before_active,
+                after=after_active,
+            )
+    changes = {
+        field: getattr(body, field)
+        for field in body.model_fields_set
+        if field != "active"
+    }
     for field, value in changes.items():
         if value is not None:
             value = value.strip()
@@ -244,6 +279,7 @@ def create_user(
 @router.post("/users/{user_id}/toggle-active")
 def toggle_active(
     user_id: int,
+    body: ToggleActiveBody | None = None,
     session: Session = Depends(get_db),
     current: User = Depends(require_admin_json),
 ) -> dict:
@@ -252,7 +288,15 @@ def toggle_active(
     if user.id == current.id:
         raise HTTPException(status_code=403, detail="admins cannot toggle their own account")
     before = to_admin_user_dict(user)
-    users.set_user_active(session, user, not user.active)
+    requested = None if body is None else body.active
+    try:
+        user = users.set_user_active(session, user, requested)
+    except users.LastActiveAdminProtected as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LookupError as exc:
+        session.rollback()
+        raise HTTPException(status_code=404, detail="user not found") from exc
     safe_user = to_admin_user_dict(user)
     record_audit(
         session,
@@ -277,8 +321,6 @@ def delete_user_route(
     _guard_backup_owner(current, user)
     if user.id == current.id:
         raise HTTPException(status_code=403, detail="admins cannot delete their own account")
-    if user.role == UserRole.ADMIN and user.active and users.active_admin_count(session) <= 1:
-        raise HTTPException(status_code=409, detail="cannot delete the last active admin")
     before = to_admin_user_dict(user)
     record_audit(
         session,
@@ -291,14 +333,25 @@ def delete_user_route(
     try:
         users.delete_user(session, user)
         session.commit()
-    except users.UserDeleteBlocked as exc:
+    except users.LastActiveAdminProtected as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except users.UserDeleteBlocked as exc:
+        session.rollback()
+        raise CodedDomainError(
+            ErrorCode.USER_DELETE_BLOCKED,
+            str(exc),
+            details={"references": exc.references},
+        ) from exc
+    except LookupError as exc:
+        session.rollback()
+        raise HTTPException(status_code=404, detail="user not found") from exc
     except IntegrityError as exc:
         session.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail="user is referenced by other records; deactivate instead",
+        raise CodedDomainError(
+            ErrorCode.USER_DELETE_BLOCKED,
+            "user is referenced by other records; deactivate instead",
+            details={"references": []},
         ) from exc
     return {"ok": True}
 

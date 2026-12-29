@@ -881,6 +881,68 @@ excepción manual auditada.
   focales 671 passed, T1 `tests/unit` 3663 passed, `tests/integration/test_chat_manage.py` completo
   verde tras la corrección.
 
+### Evidencia de verificación U6 (2026-12-29)
+
+**Alcance**: S6 (P-06) + S15 (D-2) + S4 (actor) + S5 (impacto como advertencia leída por el panel).
+
+- **Catálogo de referencias implementado** (analizado contra `app/models.py`; sin migraciones):
+  - **Operativas (bloquean borrado)**: casos abiertos (`case_is_open_expr`; los cerrados también
+    bloquean por atribución), cualquier `appointments.technician_id`, conversaciones no cerradas y
+    cerradas por atribución, `notification_operations.user_id`, `messages.author_id`,
+    `projects.owner_id`/`project_aliases.owner_id`/`memories.owner_id`, `settings.updated_by`/
+    `panel_secrets.updated_by`, `project_files.owner_id`. `DELETE /panel/api/users/{id}` responde
+    409 `USER_DELETE_BLOCKED` con la lista de referencias (`error.details.references`, aditivo;
+    `detail` legacy preservado) donde antes devolvía 200 y nuleaba columnas.
+  - **Históricas**: nunca se nulean columnas de atribución (se eliminó el nuleado de 11 columnas);
+    las filas históricas conservan responsable/técnico/autor legibles.
+  - **Auxiliares (se borran sólo si no hay bloqueos)**: `panel_sessions`, `mcp_connections` y
+    credenciales/códigos/eventos asociados, `notification_preferences`, `push_subscriptions`,
+    notificaciones de panel propias, hilos internos propios, disponibilidad y horario semanal del
+    técnico.
+- **Ciclo de vida**: `set_user_active(session, user, active: bool | None)` explícito o flip
+  compatible; `POST /panel/api/users/{id}/toggle-active` acepta cuerpo `{active: bool}` opcional y
+  `PATCH /panel/api/users/{id}` acepta `active` explícito; auditoría `user.toggle_active`. Último
+  admin activo protegido en el dominio (`LastActiveAdminProtected`) para desactivar y eliminar.
+  Al desactivar se revocan las sesiones de panel del usuario (`panel_sessions.revoke_all`); MCP
+  queda denegado por `resolve_access`/`_usable_connection` sin cambios de catálogo (21 tools
+  read-only); `restore_panel_user` también rechaza usuarios bloqueados.
+- **D-2 — revalidación en el punto de efecto/entrega** (`app/chat/assistant/approval.py`,
+  `tools/registry.py`, `app/services/agent_chat.py`):
+  - Inicio de ejecución: relectura fresca (`populate_existing`) de `active`+rol y comparación con el
+    rol registrado en el mensaje.
+  - Despacho de herramientas: revalidación fresca de actor activo/rol/allowlist; efectos de escritura
+    con `User FOR UPDATE` en la transacción del efecto; `ActorAuthorizationRevoked` (subclase de
+    `ToolValidationError`).
+  - Aprobaciones: revalidación fresca antes de consumir y de ejecutar; lock `FOR UPDATE` sostenido
+    durante la ejecución; `resume_thread` revalida antes de reclamar.
+  - Entrega/streaming: revalidación antes de emitir preview y antes de persistir/entregar el
+    resultado final; tras revocación el mensaje queda fallido, se limpia el preview y no se emite
+    respuesta del agente; se preservan auditoría y efectos ya confirmados.
+  - `execute_tool` rechaza actor inactivo o con rol no habilitado; cambios de rol que reducen
+    privilegios se tratan igual que la desactivación.
+- **Concurrencia** (`tests/integration/test_user_deletion.py`, sesiones independientes +
+  `threading.Event`): desactivación vs ejecución en curso (sin resultado sensible ni efecto sensible
+  pendiente), desactivación vs ejecución de herramienta (serialización por `FOR UPDATE`), downgrade
+  de rol vs aprobación, borrado vs asignación de caso y borrado vs desactivación (sin efecto parcial
+  ni deadlock bajo el orden de locks documentado). Orden de locks: admins activos ordenados → User
+  objetivo → recursos operativos.
+- **B-09 sigue abierto como condicionante**: las pruebas locales demuestran serialización
+  transaccional y carreras de servicio en un único Postgres; no prueban ejecuciones reales en curso
+  en producción, latencia de proveedor, multi-proceso ni correlación por logs. No se añadió
+  infraestructura durable de "en curso" (D-2 no la exige). Se registra como pendiente de evidencia
+  productiva.
+- **Archivos**: `app/services/users.py`, `app/services/agent_chat.py`,
+  `app/chat/assistant/{approval.py,tools/registry.py}`, `app/panel/api/routes/users.py`,
+  `app/panel/deps.py`, `app/errors.py`; tests nuevo `tests/unit/test_user_lifecycle.py`, ampliados
+  `test_error_contract_u0.py`, `test_api_users.py`, `test_user_deletion.py`.
+- **Pines actualizados por S6/S15**: catálogo de códigos 65→66 (`USER_DELETE_BLOCKED`); `PATCH
+  /users/{id}` con `active` deja de ser 422; `DELETE` con referencias pasa a 409; el nuleado de
+  atribución reemplazado por bloqueo + atribución intacta + borrado sólo de auxiliares.
+- **TDD**: RED observado (DELETE 200→409, PATCH `active` 422→200, toggle explícito sin revocar
+  sesiones, último admin 200→409, `execute_tool` con actor inactivo ejecutando, conteo de catálogo
+  65→66); GREEN: foco 91 passed, T1 `tests/unit` 3666 passed, T0 collect-only rc 0, bundle
+  funcional/integracional 433 + 47 passed.
+
 ---
 
 ## Log

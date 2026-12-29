@@ -1,7 +1,8 @@
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import AuditLog, User, UserRole
+from app.models import AuditLog, Case, Customer, PanelSession, Project, User, UserRole
+from app.services import panel_sessions
 from app.services.users import verify_password
 
 
@@ -168,6 +169,88 @@ def test_toggle_audits_result_and_rejects_missing_or_self(client, make_user):
         assert audits[0].after["active"] is False
 
 
+def test_toggle_active_explicit_body_deactivates_revokes_sessions_and_audits(client, make_user):
+    _admin(client, make_user)
+    target_id = make_user("explicit-toggle", "password1", role="operador")
+    with SessionLocal() as session:
+        panel_sessions.issue(session, target_id, "device-a")
+        panel_sessions.issue_browser_session(session, target_id, "browser")
+        session.commit()
+
+    disabled = client.post(
+        f"/panel/api/users/{target_id}/toggle-active", json={"active": False}
+    )
+    assert disabled.status_code == 200
+    assert disabled.json()["user"]["active"] is False
+    with SessionLocal() as session:
+        rows = list(session.scalars(select(PanelSession).where(PanelSession.user_id == target_id)))
+        assert rows and all(row.revoked_at is not None for row in rows)
+        audit = session.scalar(
+            select(AuditLog).where(AuditLog.action == "user.toggle_active").order_by(AuditLog.id.desc())
+        )
+        assert audit.actor == "users-admin"
+        assert audit.before["active"] is True
+        assert audit.after["active"] is False
+
+    # Explicit activate sets the requested value instead of flipping.
+    assert client.post(f"/panel/api/users/{target_id}/toggle-active", json={"active": True}).json()["user"]["active"] is True
+    assert client.post(f"/panel/api/users/{target_id}/toggle-active", json={"active": True}).json()["user"]["active"] is True
+    assert client.post(f"/panel/api/users/{target_id}/toggle-active", json={"extra": 1}).status_code == 422
+
+
+def test_patch_active_deactivates_revokes_sessions_and_audits(client, make_user):
+    _admin(client, make_user)
+    target_id = make_user("patch-active", "password1", role="operador")
+    with SessionLocal() as session:
+        panel_sessions.issue(session, target_id, "device-a")
+        session.commit()
+
+    response = client.patch(f"/panel/api/users/{target_id}", json={"active": False})
+    assert response.status_code == 200, response.text
+    assert response.json()["user"]["active"] is False
+    with SessionLocal() as session:
+        assert session.get(User, target_id).active is False
+        assert all(
+            row.revoked_at is not None
+            for row in session.scalars(select(PanelSession).where(PanelSession.user_id == target_id))
+        )
+        audit = session.scalar(select(AuditLog).where(AuditLog.action == "user.toggle_active"))
+        assert audit.actor == "users-admin"
+        assert audit.before["active"] is True
+        assert audit.after["active"] is False
+
+    # Reactivation through PATCH is explicit and auditable.
+    reactivated = client.patch(f"/panel/api/users/{target_id}", json={"active": True})
+    assert reactivated.status_code == 200
+    assert reactivated.json()["user"]["active"] is True
+
+    # An admin cannot deactivate their own account through PATCH either.
+    admin_id = make_user("patch-self-admin", "password1", role="admin")
+    client.post("/panel/api/logout")
+    login = client.post("/panel/api/login", json={"username": "patch-self-admin", "password": "password1"})
+    assert login.status_code == 200
+    assert client.patch(f"/panel/api/users/{admin_id}", json={"active": False}).status_code == 403
+
+
+def test_last_active_admin_cannot_be_deactivated_via_toggle_or_patch(client, make_user, monkeypatch):
+    from app.services import users as user_service
+
+    _admin(client, make_user)
+    second_id = make_user("last-deactivate-target", "password1", role="admin")
+    monkeypatch.setattr(user_service, "active_admin_count", lambda _session: 1)
+
+    toggled = client.post(
+        f"/panel/api/users/{second_id}/toggle-active", json={"active": False}
+    )
+    assert toggled.status_code == 409
+    assert toggled.json() == {"detail": "cannot deactivate the last active admin"}
+    patched = client.patch(f"/panel/api/users/{second_id}", json={"active": False})
+    assert patched.status_code == 409
+    assert patched.json() == {"detail": "cannot deactivate the last active admin"}
+    with SessionLocal() as session:
+        assert session.get(User, second_id).active is True
+
+
 def test_reset_password_audits_and_rejects_short_missing_or_self(client, make_user):
     admin_id = _admin(client, make_user)
     target_id = make_user("reset-target", "old-pass", role="tecnico")
@@ -201,8 +284,8 @@ def test_user_profile_ficha_mutations_and_audit(client, make_user):
         assert response.status_code == 200, response.text
         assert response.json()["user"][field] == (value.lower() if field == "email" else value)
     assert client.patch(f"/panel/api/users/{target_id}", json={"name": None}).json()["user"]["name"] is None
-    for forbidden in ("role", "active"):
-        assert client.patch(f"/panel/api/users/{target_id}", json={forbidden: "admin"}).status_code == 422
+    assert client.patch(f"/panel/api/users/{target_id}", json={"role": "admin"}).status_code == 422
+    assert client.patch(f"/panel/api/users/{target_id}", json={"active": "admin"}).status_code == 422
     duplicate_id = make_user("profile-duplicate", "initial-pass")
     assert client.patch(f"/panel/api/users/{duplicate_id}", json={"email": "upper@EXAMPLE.com"}).status_code == 409
 
@@ -305,7 +388,6 @@ def test_new_user_admin_routes_denied_for_each_non_admin(client, make_user):
 
 def test_delete_user_guards_references_and_audits(client, make_user, monkeypatch):
     from app.services import users as user_service
-    from app.models import Project
 
     admin_id = _admin(client, make_user)
     assert client.delete("/panel/api/users/999999").status_code == 404
@@ -319,9 +401,12 @@ def test_delete_user_guards_references_and_audits(client, make_user, monkeypatch
 
     last_admin_id = make_user("last-admin", "password1", role="admin")
     monkeypatch.setattr(user_service, "active_admin_count", lambda _session: 1)
-    assert client.delete(f"/panel/api/users/{last_admin_id}").status_code == 409
+    response = client.delete(f"/panel/api/users/{last_admin_id}")
+    assert response.status_code == 409
+    assert response.json() == {"detail": "cannot delete the last active admin"}
     monkeypatch.undo()
-    # A referenced user is dereferenced, not blocked: the project survives, its owner goes null.
+
+    # A referenced user is blocked (409 USER_DELETE_BLOCKED) and keeps its attribution.
     with SessionLocal() as session:
         another_admin = User(username="second-admin", password_hash="unused", role="admin", active=True)
         target = User(username="referenced-user", password_hash="unused", role="operador", active=True)
@@ -331,11 +416,19 @@ def test_delete_user_guards_references_and_audits(client, make_user, monkeypatch
         session.commit()
         another_admin_id, target_id = another_admin.id, target.id
 
-    assert client.delete(f"/panel/api/users/{target_id}").status_code == 200
+    blocked = client.delete(f"/panel/api/users/{target_id}")
+    assert blocked.status_code == 409
+    body = blocked.json()
+    assert isinstance(body["detail"], str)
+    assert "projects" in body["detail"]
+    assert body["error"]["code"] == "USER_DELETE_BLOCKED"
+    assert body["error"]["category"] == "conflict"
+    references = body["error"]["details"]["references"]
+    assert any(entry["reference"] == "projects" for entry in references)
     with SessionLocal() as session:
-        assert session.get(User, target_id) is None
+        assert session.get(User, target_id) is not None
         project = session.scalar(select(Project).where(Project.slug == "referenced-user-project"))
-        assert project.owner_id is None
+        assert project.owner_id == target_id
 
     assert client.delete(f"/panel/api/users/{another_admin_id}").status_code == 200
     with SessionLocal() as session:
@@ -343,6 +436,29 @@ def test_delete_user_guards_references_and_audits(client, make_user, monkeypatch
         audit = session.scalar(select(AuditLog).where(AuditLog.action == "user.delete", AuditLog.entity_id == str(another_admin_id)))
         assert audit is not None
         assert audit.actor == "users-admin"
+
+
+def test_delete_user_with_open_case_returns_409_user_delete_blocked_and_keeps_responsible(client, make_user):
+    _admin(client, make_user)
+    target_id = make_user("case-owner", "password1", role="operador")
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56977770000", name="Cliente caso")
+        session.add(customer)
+        session.flush()
+        case = Case(customer_id=customer.id, service="x", status="abierto", responsible_id=target_id)
+        session.add(case)
+        session.commit()
+        case_id = case.id
+
+    response = client.delete(f"/panel/api/users/{target_id}")
+    assert response.status_code == 409
+    body = response.json()
+    assert body["error"]["code"] == "USER_DELETE_BLOCKED"
+    assert "cases" in body["detail"]
+    assert {"reference": "cases", "kind": "operational", "count": 1, "open": 1} in body["error"]["details"]["references"]
+    with SessionLocal() as session:
+        assert session.get(User, target_id) is not None
+        assert session.get(Case, case_id).responsible_id == target_id
 
 
 def test_delete_route_is_denied_to_non_admin_and_unauthenticated(client, make_user):
