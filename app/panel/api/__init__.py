@@ -31,6 +31,7 @@ def build_api_router() -> APIRouter:
         notification_recipients,
         cases,
         clients,
+        impact,
         conversations,
         dashboard,
         analytics,
@@ -60,6 +61,7 @@ def build_api_router() -> APIRouter:
     router.include_router(notification_recipients.router)
     router.include_router(dashboard.router)
     router.include_router(clients.router)
+    router.include_router(impact.router)
     router.include_router(conversations.router)
     router.include_router(cases.router)
     router.include_router(kb.router)
