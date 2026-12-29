@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.errors import CodedDomainError, ErrorCode
 from app.models import AppointmentStatus, Case, Conversation, Customer, User
 from app.panel.api.deps import require_operator_json
 from app.panel.api.serializers import (
@@ -33,6 +34,8 @@ class AppointmentBody(BaseModel):
     duration_minutes: int = Field(gt=0)
     request_id: str | None = Field(default=None, min_length=1, max_length=128)
     confirm_new_cycle: bool = False
+    allow_unconfigured_technician: bool = False
+    reason: str | None = None
 
     @field_validator("request_id")
     @classmethod
@@ -119,6 +122,8 @@ class RescheduleBody(BaseModel):
     timezone: str
     duration_minutes: int = Field(gt=0)
     technician_id: int
+    allow_unconfigured_technician: bool = False
+    reason: str | None = None
 
 
 class TechnicianScheduleEntry(BaseModel):
@@ -190,10 +195,24 @@ def bulk_close_appointments(body: BulkCloseBody, session: Session = Depends(get_
     return {"closed": closed, "failed": len(results) - closed, "results": results}
 
 
+def _technician_identity_error(exc: Exception) -> CodedDomainError:
+    if isinstance(exc, scheduling.TechnicianNotFound):
+        return CodedDomainError(ErrorCode.TECHNICIAN_NOT_FOUND, str(exc))
+    return CodedDomainError(ErrorCode.INELIGIBLE_TECHNICIAN, str(exc))
+
+
+def _manual_exception_error(exc: Exception) -> CodedDomainError:
+    if isinstance(exc, scheduling.ManualExceptionNotAuthorized):
+        return CodedDomainError(ErrorCode.FORBIDDEN, str(exc))
+    return CodedDomainError(ErrorCode.INVALID_PAYLOAD, str(exc))
+
+
 @router.get("/availability/{technician_id}")
 def technician_availability(technician_id: int, starts_at: datetime, ends_at: datetime, session: Session = Depends(get_db), current: User = Depends(require_operator_json)) -> dict:
     try:
         available = scheduling.availability(session, technician_id, starts_at, ends_at)
+    except (scheduling.TechnicianNotFound, scheduling.IneligibleTechnician) as exc:
+        raise _technician_identity_error(exc) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"technician_id": technician_id, "starts_at": starts_at.isoformat(), "ends_at": ends_at.isoformat(), "available": available}
@@ -201,7 +220,11 @@ def technician_availability(technician_id: int, starts_at: datetime, ends_at: da
 
 @router.get("/technicians/{technician_id}/schedule")
 def get_technician_schedule(technician_id: int, session: Session = Depends(get_db), current: User = Depends(require_operator_json)) -> dict:
-    entries = technician_schedule.get_schedule(session, technician_id)
+    try:
+        scheduling.validate_technician(session, technician_id)
+        entries = technician_schedule.get_schedule(session, technician_id)
+    except (scheduling.TechnicianNotFound, scheduling.IneligibleTechnician) as exc:
+        raise _technician_identity_error(exc) from exc
     return {"technician_id": technician_id, "schedule": [
         {**entry, "opens_at": entry["opens_at"].isoformat(), "closes_at": entry["closes_at"].isoformat()}
         for entry in entries
@@ -211,9 +234,12 @@ def get_technician_schedule(technician_id: int, session: Session = Depends(get_d
 @router.put("/technicians/{technician_id}/schedule")
 def put_technician_schedule(technician_id: int, body: TechnicianScheduleBody, session: Session = Depends(get_db), current: User = Depends(require_operator_json)) -> dict:
     try:
+        scheduling.validate_technician(session, technician_id)
         entries = technician_schedule.set_schedule(
             session, technician_id, [entry.model_dump() for entry in body.schedule]
         )
+    except (scheduling.TechnicianNotFound, scheduling.IneligibleTechnician) as exc:
+        raise _technician_identity_error(exc) from exc
     except technician_schedule.InvalidSchedule as exc:
         raise HTTPException(status_code=400, detail={"code": "invalid_schedule", "message": str(exc)}) from exc
     session.commit()
@@ -242,7 +268,16 @@ def create_appointment(body: AppointmentBody, session: Session = Depends(get_db)
             operation=operation,
             request_id=body.request_id,
             confirm_new_cycle=body.confirm_new_cycle,
+            allow_unconfigured_technician=body.allow_unconfigured_technician,
+            reason=body.reason,
+            actor_user=current,
         )
+    except (scheduling.TechnicianNotFound, scheduling.IneligibleTechnician) as exc:
+        raise _technician_identity_error(exc) from exc
+    except scheduling.TechnicianNotConfigured as exc:
+        raise CodedDomainError(ErrorCode.TECHNICIAN_NOT_CONFIGURED, str(exc)) from exc
+    except (scheduling.ManualExceptionReasonRequired, scheduling.ManualExceptionNotAuthorized) as exc:
+        raise _manual_exception_error(exc) from exc
     except customers.CustomerArchivedError as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail=_archived_detail(operation)) from exc
@@ -319,7 +354,25 @@ def reschedule_appointment(appointment_id: int, body: RescheduleBody, session: S
     if appointment is None:
         raise HTTPException(status_code=404, detail="appointment not found")
     try:
-        scheduling.reschedule(session, appointment, local_date=body.local_date, local_time=body.local_time, timezone_name=body.timezone, duration_minutes=body.duration_minutes, technician_id=body.technician_id, actor=current.username)
+        scheduling.reschedule(
+            session,
+            appointment,
+            local_date=body.local_date,
+            local_time=body.local_time,
+            timezone_name=body.timezone,
+            duration_minutes=body.duration_minutes,
+            technician_id=body.technician_id,
+            actor=current.username,
+            allow_unconfigured_technician=body.allow_unconfigured_technician,
+            reason=body.reason,
+            actor_user=current,
+        )
+    except (scheduling.TechnicianNotFound, scheduling.IneligibleTechnician) as exc:
+        raise _technician_identity_error(exc) from exc
+    except scheduling.TechnicianNotConfigured as exc:
+        raise CodedDomainError(ErrorCode.TECHNICIAN_NOT_CONFIGURED, str(exc)) from exc
+    except (scheduling.ManualExceptionReasonRequired, scheduling.ManualExceptionNotAuthorized) as exc:
+        raise _manual_exception_error(exc) from exc
     except scheduling.Unavailable as exc:
         raise HTTPException(status_code=409, detail={"code": "technician_unavailable", "message": str(exc)}) from exc
     except scheduling.AppointmentConflict as exc:

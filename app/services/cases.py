@@ -163,14 +163,20 @@ def validate_case_responsible(session: Session, responsible_id, *, actor=None) -
     if responsible_id is None:
         return None
     if isinstance(responsible_id, bool) or not isinstance(responsible_id, int) or responsible_id <= 0:
-        raise CaseValidationError("responsible_id must be a positive integer")
+        raise CaseValidationError(
+            "responsible_id must be a positive integer",
+            code=ErrorCode.INELIGIBLE_RESPONSIBLE,
+        )
     from app.services import users
 
     user = users.eligible_responsible_user(
         session, domain="cases", user_id=responsible_id, actor=actor
     )
     if user is None:
-        raise CaseValidationError("responsible user is not eligible for cases")
+        raise CaseValidationError(
+            "responsible user is not eligible for cases",
+            code=ErrorCode.INELIGIBLE_RESPONSIBLE,
+        )
     return responsible_id
 
 
@@ -266,10 +272,10 @@ def current_case_responsible(session: Session, responsible_id, *, actor=None):
     caller's transaction commits, so a deactivation or role change cannot interleave
     between validation and the case write.
 
-    Callers must already hold the case lock, and the customer lock when the write
-    recalculates customer state. Global lock order is Customer -> Case -> User: this is
-    consistent with `merge_customers` (Customer before Case) and `delete_user` (Case bulk
-    updates before the User row delete at flush), and no path locks User before Case.
+    Callers must already hold the customer lock (and the case lock once the case
+    exists). Global lock order is Customer -> Case -> User: this is consistent with
+    `merge_customers` (Customer before Case) and `delete_user` (Case bulk updates before
+    the User row delete at flush), and no path locks User before Case.
     """
     if responsible_id is None:
         return None
@@ -529,6 +535,11 @@ def create_manual_case(
     customer = customers.lock_customer(session, customer_id)
     if customer is None:
         raise CaseValidationError("customer not found")
+    if responsible_id is not None:
+        # Reuse the same User FOR UPDATE lock the update path takes, after the
+        # customer lock (Customer -> User) so a concurrent deactivation cannot
+        # interleave between validation and the case insert.
+        current_case_responsible(session, responsible_id, actor=effective_actor)
     authorization = None
     if new_cycle is not None:
         authorization = customers.authorize_closed_customer_work(
@@ -1036,6 +1047,7 @@ def update_case(
         or peeked_status in CLOSING_CASE_STATUSES
         or target_status in CLOSING_CASE_STATUSES
     )
+    responsible_change = responsible_id is not _UNSET
     preliminary_reopening = (
         status is not None
         and peeked_status in CLOSING_CASE_STATUSES
@@ -1057,6 +1069,17 @@ def update_case(
             locked_case = lock_case(session, case.id)
         if locked_case is not None:
             case = locked_case
+    elif responsible_change and not _already_locked:
+        # Responsible-only panel update: lock Case before User (Customer is not
+        # involved because the customer row is not written).
+        locked_case = lock_case(session, case.id)
+        if locked_case is not None:
+            case = locked_case
+    if responsible_change:
+        # Validate and lock the target User FOR UPDATE before any write or
+        # confirmation side effect; current_case_responsible refreshes the row
+        # from committed data so a concurrent deactivation/role change is seen.
+        current_case_responsible(session, responsible_id, actor=None)
 
     old_status = case.status
     target_status = status if status is not None else case.status

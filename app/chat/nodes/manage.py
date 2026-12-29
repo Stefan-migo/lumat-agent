@@ -396,7 +396,16 @@ def manage(state: ConversationState) -> dict:
                     duration_minutes=appointment.duration_minutes,
                     technician_id=int(slot["technician_id"]), actor="assistant",
                 )
-            except (scheduling.AppointmentConflict, scheduling.Unavailable):
+            except (
+                scheduling.AppointmentConflict,
+                scheduling.Unavailable,
+                scheduling.TechnicianNotFound,
+                scheduling.IneligibleTechnician,
+                scheduling.TechnicianNotConfigured,
+            ):
+                # F3 U5 (S4/S16): eligibility/configuration is revalidated at
+                # confirmation; the chatbot never uses the manual exception, so
+                # a revoked technician degrades into a fresh offer/handoff.
                 return _new_reschedule_offer(session, state, appointment, now, texts)
             _persist_offer(session, state, None)
             return {

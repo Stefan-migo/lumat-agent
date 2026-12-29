@@ -28,16 +28,20 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.errors import CodedDomainError, ErrorCode
 from app.models import Customer, User
 from app.panel.api.deps import require_operator_json
-from app.panel.api.serializers import to_case_dict, to_customer_dict, to_user_dict
+from app.panel.api.serializers import (
+    to_assignable_user_dict,
+    to_case_dict,
+    to_customer_dict,
+)
 from app.panel.deps import get_db
 from app.services import cases as cases_service
 from app.services import customers as customers_service
+from app.services import users as users_service
 from app.services.notify import acknowledge_case
 
 router = APIRouter(tags=["panel-api-cases"])
@@ -93,6 +97,7 @@ _CASE_FIELD_ERROR_CODES = frozenset({
     ErrorCode.INVALID_CASE_PRIORITY,
     ErrorCode.INVALID_AMOUNT,
     ErrorCode.INVALID_SERVICE,
+    ErrorCode.INELIGIBLE_RESPONSIBLE,
 })
 
 
@@ -185,15 +190,17 @@ def cases_list(
     session: Session = Depends(get_db),
     current: User = Depends(require_operator_json),
 ) -> dict:
-    """Open cases (escalated first) with customer embedded + users (D8)."""
+    """Open cases (escalated first) with customer embedded + assignable users."""
     rows = cases_service.list_open_cases(session)  # list[tuple[Case, Customer]]
-    users = session.scalars(select(User).order_by(User.username)).all()
+    assignable = users_service.list_assignable_users(
+        session, domain="cases", actor=current
+    )
     return {
         "cases": [
             {**to_case_dict(case), "customer": to_customer_dict(customer)}
             for case, customer in rows
         ],
-        "users": [to_user_dict(u) for u in users],
+        "users": [to_assignable_user_dict(u) for u in assignable],
     }
 
 

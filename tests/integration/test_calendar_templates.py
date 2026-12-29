@@ -1,18 +1,30 @@
-from datetime import date, time
+from datetime import date, datetime, time, timezone
 
 import pytest
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import Appointment, AppointmentCalendarSync, AppointmentStatus, Case, Conversation, Customer, User
+from app.models import Appointment, AppointmentCalendarSync, AppointmentStatus, Case, Conversation, Customer, User, UserRole
 from app.services import calendar, scheduling, templates
 
 
 def _appointment(session):
-    technician = User(username="calendar-tech", password_hash="test-password-hash")
+    technician = User(
+        username="calendar-tech",
+        password_hash="test-password-hash",
+        role=UserRole.TECNICO,
+        active=True,
+    )
     customer = Customer(phone_e164="+56911112222", name="Ana")
     session.add_all([technician, customer])
     session.flush()
+    # F3 U5 (S4): the visit requires an active configured TECNICO.
+    scheduling.add_availability(
+        session,
+        technician_id=technician.id,
+        starts_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        ends_at=datetime(2040, 1, 1, tzinfo=timezone.utc),
+    )
     conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
     session.add(conversation)
     session.flush()

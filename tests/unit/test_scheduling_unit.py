@@ -75,7 +75,10 @@ def test_open_slots_defaults_the_step_to_the_grid_and_respects_limit(monkeypatch
     """S1: the default step is the 30-minute grid, no longer the service duration."""
     class EmptySession:
         def scalar(self, statement):
-            return None
+            # F3 U5: zero availability rows is no longer "always available"; a
+            # truthy availability/config row models a configured technician whose
+            # block covers the slot, while the appointments overlap query is empty.
+            return None if "FROM appointments" in str(statement) else 1
 
     monkeypatch.setattr("app.services.scheduling.datetime", _FixedDateTime)
     start = datetime(2026, 4, 1, 1, tzinfo=timezone.utc)
@@ -89,7 +92,7 @@ def test_open_slots_defaults_the_step_to_the_grid_and_respects_limit(monkeypatch
 def test_open_slots_skips_ambiguous_local_time(monkeypatch):
     class EmptySession:
         def scalar(self, statement):
-            return None
+            return None if "FROM appointments" in str(statement) else 1
 
     monkeypatch.setattr("app.services.scheduling.datetime", _FixedDateTime)
     assert open_slots(
@@ -103,7 +106,7 @@ def test_open_slots_skips_ambiguous_local_time(monkeypatch):
 def test_open_slots_steps_across_dst_gap_without_emitting_missing_local_time(monkeypatch):
     class EmptySession:
         def scalar(self, statement):
-            return None
+            return None if "FROM appointments" in str(statement) else 1
 
     monkeypatch.setattr("app.services.scheduling.datetime", _FixedDateTime)
     slots = open_slots(
@@ -130,7 +133,8 @@ class _NowAtNoonish(datetime):
 
 class _EmptySession:
     def scalar(self, statement):
-        return None
+        # F3 U5: a configured technician available for the requested interval.
+        return None if "FROM appointments" in str(statement) else 1
 
 
 def test_open_slots_aligns_candidates_to_the_half_hour_grid(monkeypatch):

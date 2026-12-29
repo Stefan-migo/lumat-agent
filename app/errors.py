@@ -121,6 +121,12 @@ class ErrorCode(str, Enum):
     INVALID_CASE_PRIORITY = "INVALID_CASE_PRIORITY"
     INVALID_AMOUNT = "INVALID_AMOUNT"
     INVALID_SERVICE = "INVALID_SERVICE"
+    # Responsible eligibility (F3 U4: S4 cases/conversations)
+    INELIGIBLE_RESPONSIBLE = "INELIGIBLE_RESPONSIBLE"
+    # Technician eligibility and schedule configuration (F3 U5: S4, S16/D-3)
+    INELIGIBLE_TECHNICIAN = "INELIGIBLE_TECHNICIAN"
+    TECHNICIAN_NOT_CONFIGURED = "TECHNICIAN_NOT_CONFIGURED"
+    TECHNICIAN_NOT_FOUND = "TECHNICIAN_NOT_FOUND"
     EMPTY_PROFILE_FIELD = "EMPTY_PROFILE_FIELD"
     DUPLICATE_RECIPIENT = "DUPLICATE_RECIPIENT"
 
@@ -239,6 +245,18 @@ ERROR_SPECS: dict[ErrorCode, ErrorSpec] = {
     ),
     ErrorCode.INVALID_AMOUNT: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid amount", 422),
     ErrorCode.INVALID_SERVICE: _spec(_C.VALIDATION, _R.AFTER_INPUT, "invalid service", 422),
+    ErrorCode.INELIGIBLE_RESPONSIBLE: _spec(
+        _C.VALIDATION, _R.AFTER_INPUT, "ineligible responsible", 422
+    ),
+    ErrorCode.INELIGIBLE_TECHNICIAN: _spec(
+        _C.VALIDATION, _R.AFTER_INPUT, "ineligible technician", 422
+    ),
+    ErrorCode.TECHNICIAN_NOT_CONFIGURED: _spec(
+        _C.VALIDATION, _R.AFTER_INPUT, "technician not configured", 422
+    ),
+    ErrorCode.TECHNICIAN_NOT_FOUND: _spec(
+        _C.NOT_FOUND, _R.AFTER_INPUT, "technician not found", 404
+    ),
     ErrorCode.EMPTY_PROFILE_FIELD: _spec(_C.VALIDATION, _R.AFTER_INPUT, "empty profile field", 400),
     ErrorCode.DUPLICATE_RECIPIENT: _spec(_C.CONFLICT, _R.AFTER_INPUT, "duplicate recipient", 422),
     # Recipient validation (all mapped to HTTP 422 by the panel route)

@@ -1,7 +1,7 @@
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import AuditLog, User
+from app.models import AuditLog, User, UserRole
 from app.services.users import verify_password
 
 
@@ -85,7 +85,9 @@ def test_technician_list_is_operator_readable_minimal_and_ordered(client, make_u
     assert response.status_code == 200
     technicians = response.json()["technicians"]
     assert [row["username"] for row in technicians] == ["bravo-tech", "zulu-tech"]
-    assert all(set(row) == {"id", "username"} for row in technicians)
+    # F3 U5 (S4, §G.3): /technicians stays a minimal projection with additive role/active.
+    assert all(set(row) == {"id", "username", "role", "active"} for row in technicians)
+    assert all(row["role"] == "tecnico" and row["active"] is True for row in technicians)
 
     client.post("/panel/api/logout")
     _login(client, make_user, "technician-picker-technician", "password1", "tecnico")
@@ -350,3 +352,49 @@ def test_delete_route_is_denied_to_non_admin_and_unauthenticated(client, make_us
         client.post("/panel/api/logout")
         _login(client, make_user, f"delete-{role}", "role-pass", role)
         assert client.delete(f"/panel/api/users/{target_id}").status_code == 403
+
+
+def test_technician_list_excludes_inactive_and_exposes_role_and_active(client, make_user):
+    _login(client, make_user, "tech-list-oper", "password1", "operador")
+    active_id = make_user("active-tech", "password1", role="tecnico")
+    inactive_id = make_user("inactive-tech", "password1", role="tecnico")
+    make_user("not-a-tech", "password1", role="operador")
+    with SessionLocal() as session:
+        session.get(User, inactive_id).active = False
+        session.commit()
+
+    response = client.get("/panel/api/technicians")
+
+    assert response.status_code == 200
+    technicians = response.json()["technicians"]
+    assert [row["username"] for row in technicians] == ["active-tech"]
+    assert technicians[0] == {
+        "id": active_id,
+        "username": "active-tech",
+        "role": "tecnico",
+        "active": True,
+    }
+
+
+def test_technician_list_is_not_truncated_by_the_assignable_search_limit(client, make_user):
+    _login(client, make_user, "tech-page-oper", "password1", "operador")
+    with SessionLocal() as session:
+        session.add_all([
+            User(
+                username=f"page-tech-{index:02d}",
+                password_hash="unused",
+                role=UserRole.TECNICO,
+                active=True,
+            )
+            for index in range(21)
+        ])
+        session.commit()
+
+    response = client.get("/panel/api/technicians")
+
+    assert response.status_code == 200
+    technicians = response.json()["technicians"]
+    assert len(technicians) == 21
+    assert [row["username"] for row in technicians] == sorted(
+        row["username"] for row in technicians
+    )

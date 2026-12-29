@@ -66,6 +66,13 @@ def _technician(session):
     technician = User(username=f"freq-tech-{suffix}", password_hash="x", role=UserRole.TECNICO)
     session.add(technician)
     session.flush()
+    # F3 U5 (S4): booked visits require configured availability.
+    scheduling.add_availability(
+        session,
+        technician_id=technician.id,
+        starts_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        ends_at=datetime(2040, 1, 1, tzinfo=timezone.utc),
+    )
     return technician
 
 

@@ -209,9 +209,10 @@ def test_eligible_responsible_user_rejects_bad_inputs_and_enforces_conversation_
     assert users.eligible_responsible_user(
         operator_session, domain="conversations", user_id=7, actor=admin
     ) is operator
+    # S4/U4: conversations admit active admins as eligible destinations.
     assert users.eligible_responsible_user(
         _FakeSession(admin), domain="conversations", user_id=1, actor=admin
-    ) is None
+    ) is admin
 
 
 def test_set_case_priority_moves_the_audited_contract_into_the_domain():

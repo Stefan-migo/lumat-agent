@@ -185,7 +185,12 @@ def test_validate_assignment_requires_an_active_operator_target():
     other_admin = _user(9, UserRole.ADMIN, active=True)
     session = _FakeSession(admin, inactive_operator, technician, other_admin)
 
-    for target_id in (inactive_operator.id, technician.id, other_admin.id, 999999):
+    # S4/U4: an active admin is now an eligible conversations destination.
+    assert conversations.validate_assignment(
+        session, actor=admin, responsible_id=other_admin.id, current_responsible_id=None
+    ) is other_admin
+
+    for target_id in (inactive_operator.id, technician.id, 999999):
         with pytest.raises(
             conversations.ConversationValidationError,
             match="^assignment target must be an active operator$",

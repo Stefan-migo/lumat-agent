@@ -239,6 +239,34 @@ def to_user_dict(user: User) -> dict:
     return {"id": user.id, "username": user.username}
 
 
+def to_technician_dict(user: User) -> dict:
+    """Active technician projection: minimal identity plus role/active (F3 U5).
+
+    `to_user_dict` keeps its exact {id, username} shape; the additive role/active
+    fields live on this dedicated serializer for the /technicians projection.
+    """
+    return {
+        "id": user.id,
+        "username": user.username,
+        "role": user.role.value,
+        "active": user.active,
+    }
+
+
+def to_assignable_user_dict(user: User) -> dict:
+    """User row -> assignable projection {id, username, name, role} (S4/U4).
+
+    Distinct from `to_user_dict` so existing case/agenda consumers keep their
+    exact shape. Eligibility/filtering is owned by `users.list_assignable_users`.
+    """
+    return {
+        "id": user.id,
+        "username": user.username,
+        "name": user.name,
+        "role": user.role.value,
+    }
+
+
 def to_admin_user_dict(user: User) -> dict:
     """User row -> the allow-listed shape for administrative user management."""
     return {

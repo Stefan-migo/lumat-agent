@@ -598,7 +598,13 @@ def booking(state: ConversationState) -> dict:
                 duration_minutes=duration, actor="assistant",
                 operation="chat.booking", new_cycle=new_cycle,
             )
-        except (scheduling.Unavailable, scheduling.AppointmentConflict):
+        except (
+            scheduling.Unavailable,
+            scheduling.AppointmentConflict,
+            scheduling.TechnicianNotFound,
+            scheduling.IneligibleTechnician,
+            scheduling.TechnicianNotConfigured,
+        ):
             _persist_offer(session, state, None)
             return _new_offer(session, state, now, texts)
         _persist_offer(session, state, None)

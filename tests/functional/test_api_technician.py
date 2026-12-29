@@ -49,6 +49,13 @@ def _appointment(technician_id, phone, day, summary, *, emergency=False, priorit
         session.add(conversation); session.flush()
         case = Case(conversation_id=conversation.id, customer_id=customer.id, service="calefont", summary=summary, status="open", emergency=emergency, priority=priority)
         session.add(case); session.flush()
+        # F3 U5 (S4): only an active configured technician can receive a new visit.
+        scheduling.add_availability(
+            session,
+            technician_id=technician_id,
+            starts_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+            ends_at=datetime(2040, 1, 1, tzinfo=timezone.utc),
+        )
         appointment = scheduling.book(session, service="calefont", customer_id=customer.id, case_id=case.id, technician_id=technician_id, local_date=day, local_time=local_time, timezone_name="America/Santiago", duration_minutes=60, actor="oper")
         session.commit()
         return appointment.id

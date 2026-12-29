@@ -5,12 +5,13 @@ from __future__ import annotations
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.chat.slot_window import SlotWindow
-from app.models import Appointment, AppointmentCalendarSync, AppointmentHistory, AppointmentStatus, Case, Customer, TechnicianAvailability, User, UserRole
+from app.errors import ErrorCode
+from app.models import Appointment, AppointmentCalendarSync, AppointmentHistory, AppointmentStatus, Case, Customer, TechnicianAvailability, TechnicianWeeklySchedule, User, UserRole
 from app.services.audit import record_audit
 from app.services.calendar import ICSProvider, synchronize as synchronize_calendar
 from app.services.events import publish_event
@@ -67,6 +68,132 @@ class InvalidRange(ValueError):
     pass
 
 
+class TechnicianNotFound(LookupError):
+    code = ErrorCode.TECHNICIAN_NOT_FOUND
+
+
+class IneligibleTechnician(ValueError):
+    code = ErrorCode.INELIGIBLE_TECHNICIAN
+
+
+class TechnicianNotConfigured(ValueError):
+    code = ErrorCode.TECHNICIAN_NOT_CONFIGURED
+
+
+class ManualExceptionReasonRequired(ValueError):
+    code = ErrorCode.INVALID_PAYLOAD
+
+
+class ManualExceptionNotAuthorized(ValueError):
+    code = ErrorCode.FORBIDDEN
+
+
+def validate_technician(session: Session, technician_id: int, *, for_update: bool = True) -> User:
+    """Return the active technician eligible for visits and schedule, with a User lock.
+
+    Reuses the shared eligibility catalog (`domain="technicians"` -> TECNICO only)
+    and distinguishes a missing target (404) from an existing but inactive or
+    wrong-role user (422). `for_update=True` locks and refreshes the User row so a
+    concurrent deactivation or role change cannot interleave with the assignment.
+    """
+    from app.services import users as users_service
+
+    user = users_service.eligible_responsible_user(
+        session,
+        domain="technicians",
+        user_id=technician_id,
+        for_update=for_update,
+    )
+    if user is not None:
+        return user
+    if isinstance(technician_id, bool) or not isinstance(technician_id, int) or technician_id <= 0:
+        raise TechnicianNotFound("technician not found")
+    existing = session.scalar(
+        select(User)
+        .where(User.id == technician_id)
+        .execution_options(populate_existing=True)
+    )
+    if existing is None:
+        raise TechnicianNotFound("technician not found")
+    raise IneligibleTechnician("technician is not an active technician")
+
+
+def _technician_has_configuration(session: Session, technician_id: int) -> bool:
+    """True when the technician has any availability or weekly schedule config.
+
+    Zero rows is no longer "always available" (P-04): an unconfigured technician has
+    no effective availability, while any configured row (including an explicit
+    `available=False` block) makes the technician configured and therefore not
+    eligible for the manual configuration exception.
+    """
+    if session.scalar(
+        select(TechnicianAvailability.id)
+        .where(TechnicianAvailability.technician_id == technician_id)
+        .limit(1)
+    ) is not None:
+        return True
+    return session.scalar(
+        select(TechnicianWeeklySchedule.id)
+        .where(TechnicianWeeklySchedule.technician_id == technician_id)
+        .limit(1)
+    ) is not None
+
+
+def _interval_available(
+    session: Session, technician_id: int, starts_at: datetime, ends_at: datetime
+) -> bool:
+    return session.scalar(
+        select(TechnicianAvailability.id).where(
+            TechnicianAvailability.technician_id == technician_id,
+            TechnicianAvailability.available.is_(True),
+            TechnicianAvailability.starts_at <= starts_at,
+            TechnicianAvailability.ends_at >= ends_at,
+        )
+    ) is not None
+
+
+def _validate_manual_exception(
+    session: Session,
+    *,
+    allow_unconfigured_technician: bool,
+    reason: str | None,
+    actor: str,
+    actor_user: User | None,
+) -> str | None:
+    """Validate the D-3 manual exception signal and actor, returning the reason.
+
+    Only an active ADMIN or OPERADOR may request it; the chatbot ("assistant") and
+    any technician actor are refused. The reason is mandatory and non-empty.
+    """
+    if not allow_unconfigured_technician:
+        return None
+    if actor == "assistant":
+        raise ManualExceptionNotAuthorized(
+            "manual configuration exception is not available to the chatbot"
+        )
+    from app.services import users as users_service
+
+    if actor_user is not None:
+        actor_record = actor_user
+    elif isinstance(actor, str) and actor:
+        actor_record = users_service.get_user_by_username(session, actor)
+    else:
+        actor_record = None
+    if (
+        actor_record is None
+        or actor_record.active is not True
+        or actor_record.role not in (UserRole.ADMIN, UserRole.OPERADOR)
+    ):
+        raise ManualExceptionNotAuthorized(
+            "manual configuration exception requires an active admin or operator"
+        )
+    if reason is None or not isinstance(reason, str) or not reason.strip():
+        raise ManualExceptionReasonRequired(
+            "a non-empty reason is required for the manual configuration exception"
+        )
+    return reason.strip()
+
+
 def _zone(name: str) -> ZoneInfo:
     try:
         return ZoneInfo(name)
@@ -97,15 +224,18 @@ def _history(session: Session, appointment: Appointment, *, actor: str, action: 
     session.add(AppointmentHistory(appointment_id=appointment.id, actor=actor, action=action, from_status=previous, to_status=appointment.status, details=details))
 
 
-def _validate_slot(session: Session, *, customer_id: int, technician_id: int, local_date: date, local_time: time, timezone_name: str, duration_minutes: int, exclude_appointment_id: int | None = None) -> tuple[datetime, datetime]:
+def _validate_slot(session: Session, *, customer_id: int, technician_id: int, local_date: date, local_time: time, timezone_name: str, duration_minutes: int, exclude_appointment_id: int | None = None, allow_unconfigured_technician: bool = False) -> tuple[datetime, datetime]:
     starts, ends = local_interval(local_date, local_time, timezone_name, duration_minutes)
-    _validate_interval(session, customer_id=customer_id, technician_id=technician_id, starts=starts, ends=ends, exclude_appointment_id=exclude_appointment_id)
+    _validate_interval(session, customer_id=customer_id, technician_id=technician_id, starts=starts, ends=ends, exclude_appointment_id=exclude_appointment_id, allow_unconfigured_technician=allow_unconfigured_technician)
     return starts, ends
 
 
-def _validate_interval(session: Session, *, customer_id: int | None, technician_id: int, starts: datetime, ends: datetime, exclude_appointment_id: int | None = None) -> None:
-    configured = session.scalar(select(TechnicianAvailability.id).where(TechnicianAvailability.technician_id == technician_id)) is not None
-    if configured and not availability(session, technician_id, starts, ends):
+def _validate_interval(session: Session, *, customer_id: int | None, technician_id: int, starts: datetime, ends: datetime, exclude_appointment_id: int | None = None, allow_unconfigured_technician: bool = False) -> None:
+    configured = _technician_has_configuration(session, technician_id)
+    if not configured:
+        if not allow_unconfigured_technician:
+            raise TechnicianNotConfigured("technician has no configured availability")
+    elif not _interval_available(session, technician_id, starts, ends):
         raise Unavailable("technician is not available for the requested interval")
     overlap = Appointment.technician_id == technician_id
     if customer_id is not None:
@@ -202,7 +332,7 @@ def open_slots(
             if validated_start != starts:
                 continue
             _validate_interval(session, customer_id=customer_id, technician_id=technician_id, starts=validated_start, ends=validated_end)
-        except (NonexistentLocalTime, AmbiguousLocalTime, Unavailable, AppointmentConflict):
+        except (NonexistentLocalTime, AmbiguousLocalTime, Unavailable, AppointmentConflict, TechnicianNotConfigured):
             continue
         slots.append((local_date, local_time))
         if len(slots) == limit:
@@ -358,7 +488,20 @@ def open_slots_for_assignment(
         window_end = max(window_end, requested_end.astimezone(timezone.utc))
     candidates: dict[tuple[date, time], set[int]] = {}
     technicians = session.scalars(
-        select(User).where(User.role == UserRole.TECNICO).order_by(User.id)
+        select(User).where(
+            User.role == UserRole.TECNICO,
+            User.active.is_(True),
+            exists(
+                select(TechnicianAvailability.id).where(
+                    TechnicianAvailability.technician_id == User.id
+                )
+            )
+            | exists(
+                select(TechnicianWeeklySchedule.id).where(
+                    TechnicianWeeklySchedule.technician_id == User.id
+                )
+            ),
+        ).order_by(User.id)
     ).all()
     for technician in technicians:
         blocks = session.scalars(
@@ -431,6 +574,9 @@ def book(
     confirm_new_cycle: bool = False,
     new_cycle=None,
     request_meta: dict | None = None,
+    allow_unconfigured_technician: bool = False,
+    reason: str | None = None,
+    actor_user: User | None = None,
 ) -> Appointment:
     from app.services import cases as cases_service
     from app.services import customers as customers_service
@@ -447,6 +593,13 @@ def book(
         new_cycle.actor if new_cycle is not None else "system"
     )
     actor_key = actor_id if actor_id is not None else effective_actor
+    manual_exception_reason = _validate_manual_exception(
+        session,
+        allow_unconfigured_technician=allow_unconfigured_technician,
+        reason=reason,
+        actor=effective_actor,
+        actor_user=actor_user,
+    )
     base_args = {
         "service": service,
         "customer_id": customer_id,
@@ -457,6 +610,16 @@ def book(
         "timezone_name": timezone_name,
         "duration_minutes": duration_minutes,
     }
+    if allow_unconfigured_technician or manual_exception_reason is not None:
+        # R4-001: the manual exception mode and its motive are part of the request
+        # identity; a replay with different exception input must be rejected
+        # instead of silently discarding the changed reason. Requests without the
+        # exception keep the historical digest unchanged.
+        base_args["allow_unconfigured_technician"] = allow_unconfigured_technician
+        base_args["reason"] = manual_exception_reason
+        base_args["actor_user_id"] = (
+            actor_user.id if actor_user is not None else None
+        )
     success_digest = idempotency.success_args_digest({
         **base_args, "confirm_new_cycle": confirm_new_cycle,
     })
@@ -522,7 +685,22 @@ def book(
             customer=customer,
         )
 
-    starts, ends = _validate_slot(session, customer_id=customer_id, technician_id=technician_id, local_date=local_date, local_time=local_time, timezone_name=timezone_name, duration_minutes=duration_minutes)
+    validate_technician(session, technician_id)
+    manual_exception_used = False
+    if not _technician_has_configuration(session, technician_id):
+        if manual_exception_reason is None:
+            raise TechnicianNotConfigured("technician has no configured availability")
+        manual_exception_used = True
+    starts, ends = _validate_slot(
+        session,
+        customer_id=customer_id,
+        technician_id=technician_id,
+        local_date=local_date,
+        local_time=local_time,
+        timezone_name=timezone_name,
+        duration_minutes=duration_minutes,
+        allow_unconfigured_technician=manual_exception_used,
+    )
     appointment = Appointment(service=service, customer_id=customer_id, case_id=case_id, technician_id=technician_id, local_start=datetime.combine(local_date, local_time), timezone=timezone_name, starts_at=starts, ends_at=ends, duration_minutes=duration_minutes)
     session.add(appointment)
     try:
@@ -547,6 +725,20 @@ def book(
             args_digest=success_digest,
         )
     record_audit(session, actor=effective_actor, action="appointment.booked", entity="appointment", entity_id=str(appointment.id), after=audit_after)
+    if manual_exception_used:
+        record_audit(
+            session,
+            actor=effective_actor,
+            action="appointment.manual_configuration_exception",
+            entity="appointment",
+            entity_id=str(appointment.id),
+            after={
+                "actor": effective_actor,
+                "technician_id": technician_id,
+                "appointment_id": appointment.id,
+                "reason": manual_exception_reason,
+            },
+        )
     dedupe_key = f"appointment:{appointment.id}:booked"
     # ponytail: only the chat node books as "assistant" (it confirms in-channel); every
     # other caller is the panel. Revisit if a third booking origin appears.
@@ -643,10 +835,33 @@ def close(session: Session, appointment: Appointment, *, outcome: AppointmentSta
     return appointment
 
 
-def reschedule(session: Session, appointment: Appointment, *, local_date: date, local_time: time, timezone_name: str, duration_minutes: int, technician_id: int, actor: str) -> Appointment:
+def reschedule(session: Session, appointment: Appointment, *, local_date: date, local_time: time, timezone_name: str, duration_minutes: int, technician_id: int, actor: str, allow_unconfigured_technician: bool = False, reason: str | None = None, actor_user: User | None = None) -> Appointment:
     if appointment.status is not AppointmentStatus.BOOKED:
         raise ValueError("only booked appointments can be rescheduled")
-    starts, ends = _validate_slot(session, customer_id=appointment.customer_id, technician_id=technician_id, local_date=local_date, local_time=local_time, timezone_name=timezone_name, duration_minutes=duration_minutes, exclude_appointment_id=appointment.id)
+    manual_exception_reason = _validate_manual_exception(
+        session,
+        allow_unconfigured_technician=allow_unconfigured_technician,
+        reason=reason,
+        actor=actor,
+        actor_user=actor_user,
+    )
+    validate_technician(session, technician_id)
+    manual_exception_used = False
+    if not _technician_has_configuration(session, technician_id):
+        if manual_exception_reason is None:
+            raise TechnicianNotConfigured("technician has no configured availability")
+        manual_exception_used = True
+    starts, ends = _validate_slot(
+        session,
+        customer_id=appointment.customer_id,
+        technician_id=technician_id,
+        local_date=local_date,
+        local_time=local_time,
+        timezone_name=timezone_name,
+        duration_minutes=duration_minutes,
+        exclude_appointment_id=appointment.id,
+        allow_unconfigured_technician=manual_exception_used,
+    )
     previous = appointment.status
     previous_starts_at = appointment.starts_at
     from_start = appointment.local_start.isoformat()
@@ -667,6 +882,20 @@ def reschedule(session: Session, appointment: Appointment, *, local_date: date, 
     details = {"from_start": from_start, "to_start": appointment.local_start.isoformat(), "from_technician_id": from_technician_id, "to_technician_id": technician_id}
     _history(session, appointment, actor=actor, action="rescheduled", previous=previous, details=details)
     record_audit(session, actor=actor, action="appointment.rescheduled", entity="appointment", entity_id=str(appointment.id), after=details)
+    if manual_exception_used:
+        record_audit(
+            session,
+            actor=actor,
+            action="appointment.manual_configuration_exception",
+            entity="appointment",
+            entity_id=str(appointment.id),
+            after={
+                "actor": actor,
+                "technician_id": technician_id,
+                "appointment_id": appointment.id,
+                "reason": manual_exception_reason,
+            },
+        )
     _sync_existing_calendar(session, appointment, actor=actor)
     customer = session.get(Customer, appointment.customer_id)
     dedupe_key = f"appointment:{appointment.id}:rescheduled:{appointment.starts_at.isoformat()}"
@@ -696,9 +925,10 @@ def reschedule(session: Session, appointment: Appointment, *, local_date: date, 
 
 
 def availability(session: Session, technician_id: int, starts_at: datetime, ends_at: datetime) -> bool:
+    validate_technician(session, technician_id)
     if ends_at <= starts_at:
         raise ValueError("availability interval must be positive")
-    return session.scalar(select(TechnicianAvailability.id).where(TechnicianAvailability.technician_id == technician_id, TechnicianAvailability.available.is_(True), TechnicianAvailability.starts_at <= starts_at, TechnicianAvailability.ends_at >= ends_at)) is not None
+    return _interval_available(session, technician_id, starts_at, ends_at)
 
 
 def add_availability(session: Session, *, technician_id: int, starts_at: datetime, ends_at: datetime, available: bool = True) -> TechnicianAvailability:

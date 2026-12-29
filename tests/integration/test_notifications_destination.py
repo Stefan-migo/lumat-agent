@@ -7,7 +7,7 @@ it -- they either called `create_operation` directly or fabricated the field in 
 tests go through the emitters the product actually runs.
 """
 
-from datetime import date, time
+from datetime import date, datetime, time, timezone
 
 import psycopg
 import pytest
@@ -44,6 +44,14 @@ def _technician(username: str = "destination-tech") -> int:
     with SessionLocal() as session:
         user = User(username=username, password_hash="unused", role=UserRole.TECNICO)
         session.add(user)
+        session.flush()
+        # F3 U5 (S4): the visit requires an active configured TECNICO.
+        scheduling.add_availability(
+            session,
+            technician_id=user.id,
+            starts_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+            ends_at=datetime(2040, 1, 1, tzinfo=timezone.utc),
+        )
         session.commit()
         return user.id
 

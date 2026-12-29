@@ -99,10 +99,17 @@ def test_s1_book_origin_is_assistant_only_for_assistant_actor(migrated_db):
     with SessionLocal() as session:
         for actor, expected in [("assistant", "assistant"), ("admin", "panel"), ("oper", "panel")]:
             s = uuid4().hex[:8]
-            tech = User(username=f"b-{s}", password_hash="x")
+            tech = User(username=f"b-{s}", password_hash="x", role=UserRole.TECNICO, active=True)
             cust = Customer(phone_e164=f"+5698{s[:7]}", name="X")
             session.add_all([tech, cust])
             session.flush()
+            # F3 U5 (S4): the booking origin probe needs an active configured TECNICO.
+            scheduling.add_availability(
+                session,
+                technician_id=tech.id,
+                starts_at=datetime(2026, 8, 20, 0, tzinfo=timezone.utc),
+                ends_at=datetime(2026, 8, 21, 0, tzinfo=timezone.utc),
+            )
             conv = Conversation(customer_id=cust.id, wa_phone=cust.phone_e164)
             session.add(conv)
             session.flush()

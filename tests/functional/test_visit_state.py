@@ -1,4 +1,4 @@
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 
 import pytest
 
@@ -30,6 +30,13 @@ def _booked(technician_id: int) -> int:
         case = Case(conversation_id=conversation.id, customer_id=customer.id, service="calefont", summary="s", status="open")
         session.add(case)
         session.flush()
+        # F3 U5 (S4): the technician must be active and configured to book.
+        scheduling.add_availability(
+            session,
+            technician_id=technician_id,
+            starts_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+            ends_at=datetime(2040, 1, 1, tzinfo=timezone.utc),
+        )
         appointment = scheduling.book(
             session, service="calefont", customer_id=customer.id, case_id=case.id,
             technician_id=technician_id, local_date=date(2026, 5, 4), local_time=time(10),
