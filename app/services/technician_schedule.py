@@ -33,7 +33,7 @@ def _is_eligible_technician(session: Session, technician_id: int) -> bool:
 
 
 def get_schedule(session: Session, technician_id: int) -> list[dict]:
-    scheduling.validate_technician(session, technician_id)
+    scheduling.validate_technician(session, technician_id, for_update=False)
     return [
         {"weekday": row.weekday, "opens_at": row.opens_at, "closes_at": row.closes_at}
         for row in _entries(session, technician_id)

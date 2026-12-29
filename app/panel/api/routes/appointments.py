@@ -221,7 +221,7 @@ def technician_availability(technician_id: int, starts_at: datetime, ends_at: da
 @router.get("/technicians/{technician_id}/schedule")
 def get_technician_schedule(technician_id: int, session: Session = Depends(get_db), current: User = Depends(require_operator_json)) -> dict:
     try:
-        scheduling.validate_technician(session, technician_id)
+        scheduling.validate_technician(session, technician_id, for_update=False)
         entries = technician_schedule.get_schedule(session, technician_id)
     except (scheduling.TechnicianNotFound, scheduling.IneligibleTechnician) as exc:
         raise _technician_identity_error(exc) from exc
