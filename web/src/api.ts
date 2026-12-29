@@ -138,6 +138,22 @@ export function postJson<T>(path: string, body?: unknown): Promise<T> {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 }
+import type { BackupAuthorizeResponse, BackupKeyInfo, BackupKeyRegistration, BackupsStatus } from './types';
+
+/** Backups gateway client (S4/S7/S11/S12): same-origin endpoints under
+ *  `/panel/api/backups`, routed to the independent gateway. Passphrases travel
+ *  only to these gateway endpoints and are never logged or persisted client-side. */
+export const getBackupsStatus = () => apiFetch<BackupsStatus>('/panel/api/backups/status');
+export const unlockBackupsSession = (passphrase: string) =>
+  postJson<void>('/panel/api/backups/session', { passphrase });
+export const registerBackupPublicKey = (body: BackupKeyRegistration) =>
+  postJson<Partial<BackupKeyInfo>>('/panel/api/backups/key', body);
+export const authorizeBackupDownload = (id: string, passphrase: string) =>
+  postJson<BackupAuthorizeResponse>(`/panel/api/backups/${encodeURIComponent(id)}/authorize`, { passphrase });
+/** Direct same-origin download URL; used with navigation/anchor streaming, never
+ *  fetched into a browser Blob (`apiFetchBlob` is deliberately not used here). */
+export const backupDownloadUrl = (id: string) => `/panel/api/backups/${encodeURIComponent(id)}/download`;
+
 export interface ModelApiKeyStatus { configured: boolean; source: 'env' | 'panel' | 'none'; masked: string; }
 export interface ModelApiKeyResponse { ok: true; model_api_key: ModelApiKeyStatus; }
 export interface SaveModelApiKeyResponse extends ModelApiKeyResponse { validation: 'valid' | 'no_balance'; }
