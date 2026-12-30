@@ -368,7 +368,11 @@ def case_ack(
 ) -> dict:
     """EM-4: atomically acknowledge an emergency case from the panel (audited)."""
     case = _case_or_404(session, case_id)
-    acknowledged = acknowledge_case(session, case, actor=current.username)
+    try:
+        acknowledged = acknowledge_case(session, case, actor=current.username)
+    except cases_service.CaseValidationError as exc:
+        session.rollback()
+        raise CodedDomainError(exc.code, str(exc)) from exc
     session.refresh(case)
     session.commit()
     return {"ok": True, "acknowledged": acknowledged, "case": to_case_dict(case)}

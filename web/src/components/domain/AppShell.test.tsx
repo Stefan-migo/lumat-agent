@@ -1273,7 +1273,8 @@ describe('AppShell — emergency acknowledgement gate across entry points', () =
       expect(window.location.pathname).toBe('/panel/app/conversations/44');
 
       await user.click(screen.getByRole('button', { name: 'Detalles del cliente' }));
-      expect(screen.getByText(`Emergencia reconocida por Stefan · ${localTime(ackedAt)}`)).toBeInTheDocument();
+      expect(screen.getAllByText(`Emergencia reconocida por Stefan · ${localTime(ackedAt)}`).length).toBeGreaterThan(0);
+      expect(document.querySelector(".conversation-thread__ack-note")).not.toBeNull();
     } finally {
       vi.unstubAllGlobals();
       vi.restoreAllMocks();
