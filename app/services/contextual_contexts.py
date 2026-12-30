@@ -41,6 +41,7 @@ from app.models import (
 from app.services import vigencias
 from app.services.vigencia_catalog import (
     CATALOG_REVISION,
+    VigenciaSpec,
     get_spec,
     settings_key_for,
     to_timedelta,
@@ -320,6 +321,35 @@ def _snapshot_entries(snapshot: dict | None) -> dict[str, dict]:
     }
 
 
+def frozen_policy_spec(
+    snapshot: dict | None,
+    entry: dict | None,
+    spec: VigenciaSpec | None,
+) -> tuple[VigenciaSpec | None, str | None]:
+    """Return the catalog spec that governs one frozen snapshot entry.
+
+    The policy frozen at claim time is authoritative: a catalog revision
+    deployed while the operation is still pending must never reinterpret it
+    with the live catalog semantics. Returns ``(spec, None)`` only when the
+    snapshot revision and the entry's frozen anchor, cap and unit still match
+    the live catalog; otherwise it returns ``(None, reason)`` so the caller
+    fails closed instead of silently recomputing a different window.
+    """
+    if not isinstance(snapshot, dict) or not isinstance(entry, dict) or spec is None:
+        return None, "missing_snapshot_entry"
+    if snapshot.get("catalog_revision") != CATALOG_REVISION:
+        return None, "catalog_revision_mismatch"
+    if entry.get("catalog_revision") != CATALOG_REVISION:
+        return None, "catalog_revision_mismatch"
+    if (
+        entry.get("anchor") != spec.anchor
+        or entry.get("cap") != spec.cap
+        or entry.get("unit") != spec.unit
+    ):
+        return None, "snapshot_semantics_mismatch"
+    return spec, None
+
+
 def compute_expires_at(
     context: NotificationContext,
     spec,
@@ -377,6 +407,13 @@ def activate_contexts_for_operation(
             context.state = "cancelled"
             context.invalidated_at = accepted_at
             context.invalidation_reason = "missing_snapshot_entry"
+            activated.append(context)
+            continue
+        spec, mismatch = frozen_policy_spec(operation.policy_snapshot, entry, spec)
+        if spec is None:
+            context.state = "cancelled"
+            context.invalidated_at = accepted_at
+            context.invalidation_reason = mismatch or "snapshot_semantics_mismatch"
             activated.append(context)
             continue
         try:

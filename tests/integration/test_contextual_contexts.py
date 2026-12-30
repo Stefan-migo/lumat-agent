@@ -2042,3 +2042,92 @@ def test_cancel_pending_contexts_batch_handles_large_operation_lists(migrated_db
         )
         session.commit()
     assert result == 0
+
+
+def _pending_operation_for_activation(session, *, t0: datetime, key: str, phone: str):
+    _customer, _conv, _case, technician, appointment = _make_visit(
+        session,
+        starts_at=t0 + timedelta(minutes=30),
+        phone_e164=phone,
+        technician_username=f"ctx-tech-{key}",
+    )
+    visit_state.mark(
+        session,
+        appointment,
+        state=TechnicianVisitState.EN_ROUTE,
+        actor=technician.username,
+        now=t0,
+    )
+    operation = _visit_operation(
+        session, appointment, TechnicianVisitState.EN_ROUTE, key
+    )
+    operation.attempts = 1
+    contextual_contexts.snapshot_policy_for_claim(session, operation, t0)
+    return operation
+
+
+@pytest.mark.parametrize("level", ["snapshot", "entry"])
+def test_activation_fails_closed_on_catalog_revision_mismatch(migrated_db, level):
+    """A policy frozen under another catalog revision must never be reinterpreted."""
+    _enable_flag()
+    t0 = datetime.now(timezone.utc).replace(microsecond=0)
+    with SessionLocal() as session:
+        operation = _pending_operation_for_activation(
+            session, t0=t0, key=f"revision-{level}", phone="+56910001021"
+        )
+        snapshot = dict(operation.policy_snapshot)
+        if level == "snapshot":
+            snapshot["catalog_revision"] = "vigencias.v0"
+        else:
+            entries = [dict(entry) for entry in snapshot["entries"]]
+            entries[0]["catalog_revision"] = "vigencias.v0"
+            snapshot["entries"] = entries
+        operation.policy_snapshot = snapshot
+        session.commit()
+        op_id = operation.id
+
+    accepted_at = t0 + timedelta(minutes=5)
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, op_id)
+        contextual_contexts.activate_contexts_for_operation(
+            session, operation, accepted_at=accepted_at
+        )
+        session.commit()
+
+    ctx = _contexts(op_id)[0]
+    assert ctx.state == "cancelled"
+    assert ctx.invalidation_reason == "catalog_revision_mismatch"
+    assert ctx.activated_at is None
+    assert ctx.expires_at is None
+    assert ctx.invalidated_at == accepted_at
+
+
+def test_activation_fails_closed_when_snapshot_semantics_disagree_with_catalog(migrated_db):
+    """Frozen anchor, cap and unit must match the catalog that governs activation."""
+    _enable_flag()
+    t0 = datetime.now(timezone.utc).replace(microsecond=0)
+    with SessionLocal() as session:
+        operation = _pending_operation_for_activation(
+            session, t0=t0, key="semantics", phone="+56910001022"
+        )
+        snapshot = dict(operation.policy_snapshot)
+        entries = [dict(entry) for entry in snapshot["entries"]]
+        entries[0]["anchor"] = "acceptance"
+        snapshot["entries"] = entries
+        operation.policy_snapshot = snapshot
+        session.commit()
+        op_id = operation.id
+
+    accepted_at = t0 + timedelta(minutes=5)
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, op_id)
+        contextual_contexts.activate_contexts_for_operation(
+            session, operation, accepted_at=accepted_at
+        )
+        session.commit()
+
+    ctx = _contexts(op_id)[0]
+    assert ctx.state == "cancelled"
+    assert ctx.invalidation_reason == "snapshot_semantics_mismatch"
+    assert ctx.activated_at is None
+    assert ctx.expires_at is None
