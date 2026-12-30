@@ -134,6 +134,15 @@ def _evaluate_context(
             "reason_code": "policy_snapshot_missing",
             "context": context,
         }
+    spec, mismatch = contextual_contexts.frozen_policy_spec(
+        operation.policy_snapshot, entry, spec
+    )
+    if spec is None:
+        return {
+            "kind": "policy_unavailable",
+            "reason_code": mismatch or "snapshot_semantics_mismatch",
+            "context": context,
+        }
     try:
         value = validate_vigencia_value(spec, entry.get("value"))
     except ValueError:
