@@ -463,6 +463,16 @@ def to_today_case_dict(case: Case, customer_name: str | None) -> dict:
     }
 
 
+def to_pending_emergency_dict(case: Case) -> dict:
+    return {
+        "id": case.id,
+        "summary": case.summary,
+        "service": case.service,
+        "escalated_at": _iso(case.escalated_at),
+        "created_at": _iso(case.created_at),
+    }
+
+
 def to_automation_rule_dict(rule: AutomationRule) -> dict:
     return {
         "id": rule.id,

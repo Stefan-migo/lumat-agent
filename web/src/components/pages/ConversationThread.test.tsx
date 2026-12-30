@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ConversationThread } from './ConversationThread';
-import type { Conversation, Message } from '../../types';
+import type { Conversation, ConversationThread as ThreadData, Message, PendingEmergency } from '../../types';
 
 const migratedConversation = (id: number, state: Conversation['state'] = 'human', lastMessageAt = '2026-08-20T08:15:00-04:00'): Conversation => ({ id, customer_id: 1, wa_phone: null, state, responsible_id: null, version: 1, latest_inbound_at: lastMessageAt, reply_window_open: true, delivery_summary: { failed: 0, pending: 0, sending: 0, sent: 0, unknown: 0 }, summary: null, last_message_at: lastMessageAt, created_at: lastMessageAt, closed_at: null });
 const conversations = [migratedConversation(101, 'bot'), migratedConversation(102, 'closed', '2026-08-02T08:15:00-04:00'), migratedConversation(103), migratedConversation(105, 'human', '2026-08-10T14:30:00-04:00')];
@@ -965,5 +965,284 @@ describe('retry projection (F1/U6)', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+
+describe('mandatory emergency acknowledgement gate', () => {
+  const pendingEmergency = (overrides: Partial<PendingEmergency> = {}): PendingEmergency => ({
+    id: 22,
+    summary: 'Fuga de gas en la cocina',
+    service: 'Gasfitería',
+    escalated_at: '2026-09-27T17:00:00Z',
+    created_at: '2026-09-27T16:50:00Z',
+    ...overrides,
+  });
+  const emergencyConversation = (overrides: Partial<Conversation> = {}): Conversation => ({
+    ...thread.conversation,
+    customer: { id: 4, name: 'María González', phone_e164: '+5694' },
+    case: { id: 22, service: 'Gasfitería', priority: 'high', status: 'open', emergency: true, summary: 'Fuga de gas en la cocina', acknowledged_at: null, closed_at: null, ack_by: null },
+    case_id: 22,
+    emergency: true,
+    acknowledged_at: null,
+    ...overrides,
+  });
+  const pendingThread = (pending: PendingEmergency[] = [pendingEmergency()], overrides: Partial<ThreadData> = {}): ThreadData => ({
+    conversation: emergencyConversation(),
+    messages: thread.messages,
+    messages_total: thread.messages.length,
+    pending_emergencies: pending,
+    content_locked: true,
+    ...overrides,
+  });
+  const localTime = (iso: string) => new Intl.DateTimeFormat('es-CL', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(iso));
+
+  it('renders only the acknowledgement dialog while a pending emergency exists', () => {
+    render(<ConversationThread data={pendingThread()} state="ready" interactive onBack={vi.fn()} />);
+    const dialog = screen.getByRole('dialog', { name: 'Emergencia pendiente de atención' });
+
+    expect(within(dialog).getByText('Cliente')).toBeInTheDocument();
+    expect(within(dialog).getByText('María González')).toBeInTheDocument();
+    expect(within(dialog).getByText('Motivo')).toBeInTheDocument();
+    expect(within(dialog).getByText('Fuga de gas en la cocina')).toBeInTheDocument();
+    expect(within(dialog).getByText('Tiempo transcurrido')).toBeInTheDocument();
+    expect(within(dialog).getByText(/^Hace /)).toBeInTheDocument();
+    expect(within(dialog).getByText('Para continuar, debes confirmar que asumirás la atención de esta emergencia.')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Volver' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Reconocer emergencia' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Cerrar' })).toBeInTheDocument();
+
+    expect(screen.queryByText('Hola')).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Mensajes de la conversación' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'María González' })).not.toBeInTheDocument();
+  });
+
+  it('shows the readable elapsed time from the escalation timestamp', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-27T17:15:00Z'));
+    try {
+      render(<ConversationThread data={pendingThread([pendingEmergency({ escalated_at: '2026-09-27T17:00:00Z' })])} state="ready" interactive onBack={vi.fn()} />);
+      const dialog = screen.getByRole('dialog', { name: 'Emergencia pendiente de atención' });
+      expect(within(dialog).getByText('Hace 15 min')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('renders no conversation content while the acknowledgement state is still loading', async () => {
+    let resolveResponse: (response: Response) => void = () => {};
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise<Response>((resolve) => { resolveResponse = resolve; }));
+    render(<ConversationThread conversationId={9} interactive />);
+
+    expect(screen.getByText('Cargando conversación')).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Mensajes de la conversación' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(screen.queryByText('Hola')).not.toBeInTheDocument();
+
+    await act(async () => { resolveResponse(new Response(JSON.stringify(pendingThread()), { status: 200 })); });
+    const dialog = await screen.findByRole('dialog', { name: 'Emergencia pendiente de atención' });
+    expect(dialog).toBeInTheDocument();
+    expect(screen.queryByText('Hola')).not.toBeInTheDocument();
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+  });
+
+  it('returns to the safe state from Volver without acknowledging', async () => {
+    const onBack = vi.fn();
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const user = userEvent.setup();
+    render(<ConversationThread data={pendingThread()} state="ready" interactive onBack={onBack} />);
+
+    await user.click(within(screen.getByRole('dialog', { name: 'Emergencia pendiente de atención' })).getByRole('button', { name: 'Volver' }));
+
+    expect(onBack).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('dialog', { name: 'Emergencia pendiente de atención' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Hola')).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/ack'))).toHaveLength(0);
+  });
+
+  it('returns to the safe state from the close control without acknowledging', async () => {
+    const onBack = vi.fn();
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const user = userEvent.setup();
+    render(<ConversationThread data={pendingThread()} state="ready" interactive onBack={onBack} />);
+
+    await user.click(within(screen.getByRole('dialog', { name: 'Emergencia pendiente de atención' })).getByRole('button', { name: 'Cerrar' }));
+
+    expect(onBack).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('dialog', { name: 'Emergencia pendiente de atención' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Hola')).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/ack'))).toHaveLength(0);
+  });
+
+  it('returns to the safe state from Escape without acknowledging', () => {
+    const onBack = vi.fn();
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    render(<ConversationThread data={pendingThread()} state="ready" interactive onBack={onBack} />);
+    const dialog = screen.getByRole('dialog', { name: 'Emergencia pendiente de atención' });
+
+    const prevented = fireEvent(dialog, new Event('cancel', { cancelable: true }));
+
+    expect(prevented).toBe(false);
+    expect(onBack).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('dialog', { name: 'Emergencia pendiente de atención' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Hola')).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/ack'))).toHaveLength(0);
+  });
+
+  it('acknowledges, refreshes the detail and queue, unlocks the conversation and shows the persistent indicator', async () => {
+    const ackedAt = '2026-09-27T17:32:00Z';
+    let acknowledged = false;
+    let threadGets = 0;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/panel/api/cases/22/ack') {
+        acknowledged = true;
+        return new Response(JSON.stringify({ ok: true, acknowledged: true, case: { id: 22, acknowledged_at: ackedAt, ack_by: 'Stefan', emergency: true } }), { status: 200 });
+      }
+      threadGets += 1;
+      if (!acknowledged) {
+        return new Response(JSON.stringify(pendingThread([pendingEmergency()], { messages: [], messages_total: 0, content_locked: true })), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        conversation: emergencyConversation({
+          acknowledged_at: ackedAt,
+          case: { id: 22, service: 'Gasfitería', priority: 'high', status: 'open', emergency: true, summary: 'Fuga de gas en la cocina', acknowledged_at: ackedAt, closed_at: null, ack_by: 'Stefan' },
+        }),
+        messages: thread.messages,
+        messages_total: thread.messages.length,
+        pending_emergencies: [],
+        content_locked: false,
+      }), { status: 200 });
+    });
+    const onMutate = vi.fn();
+    const user = userEvent.setup();
+    render(<ConversationThread conversationId={9} interactive onMutate={onMutate} />);
+
+    const dialog = await screen.findByRole('dialog', { name: 'Emergencia pendiente de atención' });
+    await user.click(within(dialog).getByRole('button', { name: 'Reconocer emergencia' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Emergencia pendiente de atención' })).not.toBeInTheDocument());
+    expect(await screen.findByText('Hola')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: /respuesta/i })).toBeEnabled();
+    expect(onMutate).toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledWith('/panel/api/cases/22/ack', expect.objectContaining({ method: 'POST' }));
+    await waitFor(() => expect(threadGets).toBeGreaterThanOrEqual(2));
+
+    await user.click(screen.getByRole('button', { name: 'Detalles del cliente' }));
+    expect(screen.getByText(`Emergencia reconocida por Stefan · ${localTime(ackedAt)}`)).toBeInTheDocument();
+    expect(screen.queryByText('Pendiente')).not.toBeInTheDocument();
+  });
+
+  it('keeps the emergency pending on failure, shows an inline alert and retries', async () => {
+    const ackedAt = '2026-09-27T17:32:00Z';
+    let attempts = 0;
+    let acknowledged = false;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/panel/api/cases/22/ack') {
+        attempts += 1;
+        if (attempts === 1) return new Response(JSON.stringify({ detail: 'No pudimos registrar el reconocimiento' }), { status: 500 });
+        acknowledged = true;
+        return new Response(JSON.stringify({ ok: true, acknowledged: true, case: { id: 22, acknowledged_at: ackedAt, ack_by: 'Stefan' } }), { status: 200 });
+      }
+      if (!acknowledged) return new Response(JSON.stringify(pendingThread([pendingEmergency()], { messages: [], messages_total: 0 })), { status: 200 });
+      return new Response(JSON.stringify({
+        conversation: emergencyConversation({ acknowledged_at: ackedAt, case: { id: 22, service: 'Gasfitería', priority: 'high', status: 'open', emergency: true, summary: 'Fuga de gas en la cocina', acknowledged_at: ackedAt, closed_at: null, ack_by: 'Stefan' } }),
+        messages: thread.messages,
+        messages_total: thread.messages.length,
+        pending_emergencies: [],
+        content_locked: false,
+      }), { status: 200 });
+    });
+    const user = userEvent.setup();
+    render(<ConversationThread conversationId={9} interactive />);
+
+    const dialog = await screen.findByRole('dialog', { name: 'Emergencia pendiente de atención' });
+    await user.click(within(dialog).getByRole('button', { name: 'Reconocer emergencia' }));
+
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent('No pudimos registrar el reconocimiento');
+    expect(screen.getByRole('dialog', { name: 'Emergencia pendiente de atención' })).toBeInTheDocument();
+    expect(screen.queryByText('Hola')).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Mensajes de la conversación' })).not.toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Reconocer emergencia' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Emergencia pendiente de atención' })).not.toBeInTheDocument());
+    expect(await screen.findByText('Hola')).toBeInTheDocument();
+    expect(attempts).toBe(2);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url) === '/panel/api/cases/22/ack')).toHaveLength(2);
+  });
+
+  it('acknowledges multiple pending emergencies one case per action', async () => {
+    const first = pendingEmergency({ id: 22, summary: 'Fuga de gas en la cocina' });
+    const second = pendingEmergency({ id: 23, summary: 'Corte de energía', escalated_at: '2026-09-27T17:05:00Z' });
+    const acked = new Set<number>();
+    const posted: number[] = [];
+    const ackedAt = '2026-09-27T17:32:00Z';
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.startsWith('/panel/api/cases/') && url.endsWith('/ack')) {
+        const id = Number(url.split('/')[4]);
+        posted.push(id);
+        acked.add(id);
+        return new Response(JSON.stringify({ ok: true, acknowledged: true, case: { id, acknowledged_at: ackedAt, ack_by: 'Stefan' } }), { status: 200 });
+      }
+      const remaining = [first, second].filter((item) => !acked.has(item.id));
+      if (remaining.length > 0) {
+        return new Response(JSON.stringify({
+          conversation: emergencyConversation(),
+          messages: [],
+          messages_total: 0,
+          pending_emergencies: remaining,
+          content_locked: true,
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        conversation: emergencyConversation({ acknowledged_at: ackedAt, case: { id: 23, service: 'Gasfitería', priority: 'high', status: 'open', emergency: true, summary: 'Corte de energía', acknowledged_at: ackedAt, closed_at: null, ack_by: 'Stefan' } }),
+        messages: thread.messages,
+        messages_total: thread.messages.length,
+        pending_emergencies: [],
+        content_locked: false,
+      }), { status: 200 });
+    });
+    const user = userEvent.setup();
+    render(<ConversationThread conversationId={9} interactive />);
+
+    let dialog = await screen.findByRole('dialog', { name: 'Emergencia pendiente de atención' });
+    expect(within(dialog).getByText('Fuga de gas en la cocina')).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Reconocer emergencia' }));
+
+    await waitFor(() => expect(screen.getByRole('dialog', { name: 'Emergencia pendiente de atención' })).toHaveTextContent('Corte de energía'));
+    dialog = screen.getByRole('dialog', { name: 'Emergencia pendiente de atención' });
+    expect(screen.queryByText('Hola')).not.toBeInTheDocument();
+    expect(posted).toEqual([22]);
+
+    await user.click(within(dialog).getByRole('button', { name: 'Reconocer emergencia' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Emergencia pendiente de atención' })).not.toBeInTheDocument());
+    expect(await screen.findByText('Hola')).toBeInTheDocument();
+    expect(posted).toEqual([22, 23]);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/ack'))).toHaveLength(2);
+  });
+
+  it('shows the persistent acknowledged indicator from controlled data instead of Pendiente', async () => {
+    const ackedAt = '2026-09-27T17:32:00Z';
+    const user = userEvent.setup();
+    render(<ConversationThread
+      data={{
+        conversation: emergencyConversation({
+          acknowledged_at: ackedAt,
+          case: { id: 22, service: 'Gasfitería', priority: 'high', status: 'open', emergency: true, summary: 'Fuga de gas en la cocina', acknowledged_at: ackedAt, closed_at: null, ack_by: 'Stefan' },
+        }),
+        messages: thread.messages,
+        messages_total: thread.messages.length,
+        pending_emergencies: [],
+      }}
+      state="ready"
+    />);
+
+    await user.click(screen.getByRole('button', { name: 'Detalles del cliente' }));
+    expect(screen.getByText(`Emergencia reconocida por Stefan · ${localTime(ackedAt)}`)).toBeInTheDocument();
+    expect(screen.queryByText('Pendiente')).not.toBeInTheDocument();
   });
 });

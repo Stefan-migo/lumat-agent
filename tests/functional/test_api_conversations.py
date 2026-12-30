@@ -353,6 +353,262 @@ def test_conversation_detail_uses_same_selected_case_and_captured_data(client, m
     assert row["captured_data"] == {"size": "large"}
 
 
+def test_conversation_detail_locks_content_and_orders_pending_emergencies(
+    client, make_user
+):
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56966660001", name="Multi Emergencia")
+        session.add(customer)
+        session.flush()
+        conversation = Conversation(
+            customer_id=customer.id, wa_phone=customer.phone_e164, captured_data={"ok": True}
+        )
+        session.add(conversation)
+        session.flush()
+        session.add(
+            Message(
+                conversation_id=conversation.id,
+                direction=MessageDirection.INBOUND,
+                msg_type=MessageType.TEXT,
+                text="socorro",
+            )
+        )
+        older = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+        later = datetime(2026, 1, 1, 11, tzinfo=timezone.utc)
+        pending_late = Case(
+            conversation_id=conversation.id,
+            customer_id=customer.id,
+            status="abierto",
+            emergency=True,
+            summary="Gas",
+            service="calefont",
+            escalated_at=later,
+            created_at=older,
+        )
+        pending_early = Case(
+            conversation_id=conversation.id,
+            customer_id=customer.id,
+            status="pendiente",
+            emergency=True,
+            summary="Incendio",
+            service="caldera",
+            escalated_at=older,
+            created_at=older,
+        )
+        pending_no_time = Case(
+            conversation_id=conversation.id,
+            customer_id=customer.id,
+            status=None,
+            emergency=True,
+            summary="Humo",
+            service="calefont",
+            escalated_at=None,
+            created_at=later,
+        )
+        session.add_all(
+            [
+                pending_late,
+                pending_early,
+                pending_no_time,
+                Case(
+                    conversation_id=conversation.id,
+                    customer_id=customer.id,
+                    status="abierto",
+                    emergency=True,
+                    escalated_at=older,
+                    acknowledged_at=older,
+                    ack_by="oper",
+                ),
+                Case(
+                    conversation_id=conversation.id,
+                    customer_id=customer.id,
+                    status="cerrado",
+                    emergency=True,
+                    escalated_at=older,
+                ),
+                Case(
+                    conversation_id=conversation.id,
+                    customer_id=customer.id,
+                    status="escalado",
+                    emergency=False,
+                    escalated_at=older,
+                ),
+            ]
+        )
+        session.commit()
+        conversation_id = conversation.id
+        expected_ids = [pending_early.id, pending_late.id, pending_no_time.id]
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    response = client.get(f"/panel/api/conversations/{conversation_id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["content_locked"] is True
+    assert body["messages"] == []
+    assert body["messages_total"] == 0
+    assert [item["id"] for item in body["pending_emergencies"]] == expected_ids
+    assert all(
+        set(item) == {"id", "summary", "service", "escalated_at", "created_at"}
+        for item in body["pending_emergencies"]
+    )
+    assert body["pending_emergencies"][0]["summary"] == "Incendio"
+    assert body["pending_emergencies"][1]["service"] == "calefont"
+    assert body["pending_emergencies"][2]["escalated_at"] is None
+
+
+def test_multiple_pending_emergencies_require_separate_acknowledgements(
+    client, make_user
+):
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56966660002", name="Dos Emergencias")
+        session.add(customer)
+        session.flush()
+        conversation = Conversation(customer_id=customer.id, wa_phone=customer.phone_e164)
+        session.add(conversation)
+        session.flush()
+        session.add(
+            Message(
+                conversation_id=conversation.id,
+                direction=MessageDirection.INBOUND,
+                msg_type=MessageType.TEXT,
+                text="ayuda",
+            )
+        )
+        first = Case(
+            conversation_id=conversation.id,
+            customer_id=customer.id,
+            status="abierto",
+            emergency=True,
+            summary="Primera",
+        )
+        second = Case(
+            conversation_id=conversation.id,
+            customer_id=customer.id,
+            status="abierto",
+            emergency=True,
+            summary="Segunda",
+        )
+        session.add_all([first, second])
+        session.commit()
+        conversation_id = conversation.id
+        first_id, second_id = first.id, second.id
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    one = client.post(f"/panel/api/cases/{first_id}/ack")
+    assert one.status_code == 200 and one.json()["acknowledged"] is True
+    detail = client.get(f"/panel/api/conversations/{conversation_id}").json()
+    assert detail["content_locked"] is True
+    assert detail["messages"] == []
+    assert [item["id"] for item in detail["pending_emergencies"]] == [second_id]
+
+    two = client.post(f"/panel/api/cases/{second_id}/ack")
+    assert two.status_code == 200 and two.json()["acknowledged"] is True
+    unlocked = client.get(f"/panel/api/conversations/{conversation_id}").json()
+    assert unlocked["content_locked"] is False
+    assert unlocked["pending_emergencies"] == []
+    assert unlocked["messages_total"] == 1
+    assert [message["text"] for message in unlocked["messages"]] == ["ayuda"]
+
+
+def test_conversation_emergency_queue_filter_and_count_require_pending_emergency(
+    client, make_user
+):
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56966660003", name="Cola Urgencias")
+        session.add(customer)
+        session.flush()
+        pending_conv = Conversation(
+            customer_id=customer.id, wa_phone=customer.phone_e164, last_message_at=now
+        )
+        closed_conv = Conversation(
+            customer_id=customer.id, wa_phone=customer.phone_e164, last_message_at=now
+        )
+        handoff_conv = Conversation(
+            customer_id=customer.id, wa_phone=customer.phone_e164, last_message_at=now
+        )
+        legacy_conv = Conversation(
+            customer_id=customer.id, wa_phone=customer.phone_e164, last_message_at=now
+        )
+        ranked_conv = Conversation(
+            customer_id=customer.id, wa_phone=customer.phone_e164, last_message_at=now
+        )
+        session.add_all(
+            [pending_conv, closed_conv, handoff_conv, legacy_conv, ranked_conv]
+        )
+        session.flush()
+        session.add_all(
+            [
+                Case(
+                    conversation_id=pending_conv.id,
+                    customer_id=customer.id,
+                    status="abierto",
+                    emergency=True,
+                ),
+                Case(
+                    conversation_id=closed_conv.id,
+                    customer_id=customer.id,
+                    status="cerrado",
+                    emergency=True,
+                ),
+                Case(
+                    conversation_id=handoff_conv.id,
+                    customer_id=customer.id,
+                    status="escalado",
+                    emergency=False,
+                    escalated_at=now,
+                ),
+                Case(
+                    conversation_id=legacy_conv.id,
+                    customer_id=customer.id,
+                    status="abierto",
+                    emergency=True,
+                    acknowledged_at=now,
+                    ack_by="customer_reply",
+                ),
+                Case(
+                    conversation_id=ranked_conv.id,
+                    customer_id=customer.id,
+                    status="cerrado",
+                    emergency=True,
+                    created_at=now,
+                ),
+                Case(
+                    conversation_id=ranked_conv.id,
+                    customer_id=customer.id,
+                    status="abierto",
+                    emergency=True,
+                    created_at=now - timedelta(hours=1),
+                ),
+            ]
+        )
+        session.commit()
+        pending_conv_id = pending_conv.id
+        ranked_conv_id = ranked_conv.id
+        ranked_case_id = session.scalar(
+            select(Case.id).where(
+                Case.conversation_id == ranked_conv.id, Case.status == "abierto"
+            )
+        )
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    response = client.get("/panel/api/conversations?emergency=true")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert {row["id"] for row in body["items"]} == {pending_conv_id, ranked_conv_id}
+    assert body["counts"]["emergency"] == 2
+    ranked = next(row for row in body["items"] if row["id"] == ranked_conv_id)
+    assert ranked["case_id"] == ranked_case_id
+    assert ranked["case"]["status"] == "abierto"
+    all_rows = client.get("/panel/api/conversations").json()
+    assert all_rows["counts"]["emergency"] == 2
+
+
 def test_conversation_returns_metadata_and_messages_chronological(client, make_user):
     _, conversation_id = _seed_conversation()
     make_user("oper", "oper-pass", role="operador")
@@ -362,7 +618,15 @@ def test_conversation_returns_metadata_and_messages_chronological(client, make_u
 
     assert resp.status_code == 200
     body = resp.json()
-    assert set(body.keys()) == {"conversation", "messages", "messages_total"}
+    assert set(body.keys()) == {
+        "conversation",
+        "messages",
+        "messages_total",
+        "pending_emergencies",
+        "content_locked",
+    }
+    assert body["pending_emergencies"] == []
+    assert body["content_locked"] is False
     # conversation metadata: snake_case service keys, ISO-8601, no ORM leak
     conversation = body["conversation"]
     assert conversation["id"] == conversation_id
