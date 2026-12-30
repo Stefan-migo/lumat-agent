@@ -156,6 +156,80 @@ def test_case_guards_return_the_domain_messages():
     cases.assert_case_evaluation_startable(open_case)
 
 
+def test_pending_emergency_and_team_acknowledgeable_rules():
+    pending = SimpleNamespace(
+        status="abierto", emergency=True, acknowledged_at=None, ack_by=None
+    )
+    assert cases.is_pending_emergency(pending) is True
+    assert cases.case_acknowledgeable_by_team(pending) is True
+    cases.assert_case_acknowledgeable(pending)
+
+    legacy = SimpleNamespace(
+        status="pendiente",
+        emergency=True,
+        acknowledged_at="2025-01-01T00:00:00+00:00",
+        ack_by="customer_reply",
+    )
+    assert cases.CUSTOMER_REPLY_ACTOR == "customer_reply"
+    assert cases.is_pending_emergency(legacy) is False
+    assert cases.case_acknowledgeable_by_team(legacy) is True
+    cases.assert_case_acknowledgeable(legacy)
+
+    team_acked = SimpleNamespace(
+        status="abierto",
+        emergency=True,
+        acknowledged_at="2025-01-01T00:00:00+00:00",
+        ack_by="oper",
+    )
+    assert cases.is_pending_emergency(team_acked) is False
+    assert cases.case_acknowledgeable_by_team(team_acked) is False
+    with pytest.raises(cases.CaseValidationError, match="^case is already acknowledged$"):
+        cases.assert_case_acknowledgeable(team_acked)
+
+    closed_pending = SimpleNamespace(
+        status="cerrado", emergency=True, acknowledged_at=None, ack_by=None
+    )
+    assert cases.is_pending_emergency(closed_pending) is False
+    assert cases.case_acknowledgeable_by_team(closed_pending) is False
+    with pytest.raises(
+        cases.CaseValidationError,
+        match="^only open emergency cases can be acknowledged$",
+    ):
+        cases.assert_case_acknowledgeable(closed_pending)
+
+    closed_legacy = SimpleNamespace(
+        status="cancelado",
+        emergency=True,
+        acknowledged_at="2025-01-01T00:00:00+00:00",
+        ack_by="customer_reply",
+    )
+    assert cases.case_acknowledgeable_by_team(closed_legacy) is False
+    with pytest.raises(
+        cases.CaseValidationError,
+        match="^only open emergency cases can be acknowledged$",
+    ):
+        cases.assert_case_acknowledgeable(closed_legacy)
+
+    non_emergency = SimpleNamespace(
+        status="abierto", emergency=False, acknowledged_at=None, ack_by=None
+    )
+    assert cases.is_pending_emergency(non_emergency) is False
+    assert cases.case_acknowledgeable_by_team(non_emergency) is False
+
+
+def test_pending_emergency_expressions_accept_an_aliased_case():
+    from sqlalchemy import select
+    from sqlalchemy.orm import aliased
+
+    from app.models import Case
+
+    alias = aliased(Case)
+    sql = str(select(alias.id).where(cases.pending_emergency_expr(alias)))
+    assert "cases_1.emergency IS true" in sql
+    assert "cases_1.acknowledged_at IS NULL" in sql
+    assert "cases_1.status IS NULL" in sql
+
+
 class _FakeSession:
     def __init__(self, user=None):
         self.user = user
@@ -409,6 +483,7 @@ def test_case_write_descriptions_explain_d3_and_d7_distinctions():
 
     ack = registry.get_tool("cases.ack").description.lower()
     assert "emergency" in ack
+    assert "open" in ack
     assert "ack_by" in ack
     assert "does not change status" in ack
 
