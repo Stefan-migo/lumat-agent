@@ -715,6 +715,7 @@ def persist_message(session, normalized: NormalizedMessage) -> bool:
         caption=normalized.caption,
         status=MessageStatus.RECEIVED,
         payload=normalized.payload,
+        received_at=datetime.now(timezone.utc),
     )
     stmt = stmt.on_conflict_do_nothing(
         index_elements=[Message.wamid],
@@ -926,6 +927,31 @@ def _emergency_text(message: Message) -> str:
     return message.text or ""
 
 
+def _observe_contextual(session, message: Message) -> None:
+    """Observation-mode contextual resolver hook (never breaks existing flow).
+
+    The feature-flag read and the observation both run inside a SAVEPOINT, so
+    a real database failure in either step (a server-side SQL error while
+    reading settings, or a unique-constraint violation on the observation
+    insert) rolls back only to the savepoint and never leaves the main
+    transaction aborted. With the flag off the savepoint is released without
+    writing any contextual row.
+    """
+    try:
+        from app.services import contextual_resolver, vigencias
+
+        with session.begin_nested():
+            if not vigencias.read_contextual_engine_flag(session):
+                return
+            contextual_resolver.observe_inbound_message(
+                session, message, flag_enabled=True
+            )
+    except Exception:
+        logger.exception(
+            "contextual observation failed for message %s", getattr(message, "id", None)
+        )
+
+
 def process_turn(session, messages: list[Message]) -> None:
     """Process one conversational turn: the customer's burst, then the reply.
 
@@ -975,6 +1001,7 @@ def process_turn(session, messages: list[Message]) -> None:
             # HH-5: persisted, never retried by the bot. Only the messages whose
             # media resolved are consumed; failed media stays received for retry.
             for message in participants:
+                _observe_contextual(session, message)
                 message.status = MessageStatus.PROCESSED
             return
     for message in participants:
@@ -985,6 +1012,7 @@ def process_turn(session, messages: list[Message]) -> None:
             record_customer_receipt_if_ack(
                 session, message.conversation_id, message.text
             )
+        _observe_contextual(session, message)
     # Persist-then-process (WH-4): the receipt above writes an audit row, and every graph
     # node opens its own session. Leaving that write uncommitted deadlocks the first
     # turn in which the brain touches the same case/audit state — and it does: `capture`
