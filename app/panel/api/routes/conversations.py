@@ -26,7 +26,12 @@ from app.errors import CodedDomainError, ErrorCode
 from app.models import Case, Conversation, ConversationState, Customer, DeliveryStatus, Message, MessageDirection, User
 from app.config import get_settings
 from app.panel.api.deps import require_operator_json
-from app.panel.api.serializers import to_active_conversation_dict, to_conversation_dict, to_message_dict
+from app.panel.api.serializers import (
+    to_active_conversation_dict,
+    to_conversation_dict,
+    to_message_dict,
+    to_pending_emergency_dict,
+)
 from app.panel.deps import get_db
 from app.services.conversations import (
     RetryRejectedError,
@@ -43,7 +48,11 @@ from app.services.conversations import (
 )
 from app.services.send import deliver_message, deliver_retry_message
 from app.webhook.ingest import _safe_filename
-from app.services.cases import case_is_open_expr, not_simulated_expr
+from app.services.cases import (
+    case_is_open_expr,
+    not_simulated_expr,
+    pending_emergency_expr,
+)
 router = APIRouter(tags=["panel-api-conversations"])
 
 _INLINE_MEDIA_TYPES = {
@@ -117,6 +126,29 @@ def _retry_projection(session: Session, conversation: Conversation, message: Mes
     )
 
 
+def _redacted_locked_conversation(payload: dict) -> dict:
+    """Keep only what the mandatory acknowledgement gate needs (R1-001).
+
+    Before the team acknowledges a pending emergency, the detail endpoint must not
+    expose conversational content or captured data; the gate only renders the
+    customer name and the pending-emergency motive (served by
+    `pending_emergencies`). The payload keeps its keys with restricted values so
+    existing consumers stay type-compatible.
+    """
+    customer = payload.get("customer")
+    return {
+        **payload,
+        "summary": None,
+        "captured_data": None,
+        "wa_phone": None,
+        "customer": (
+            {"id": customer.get("id"), "name": customer.get("name")}
+            if isinstance(customer, dict)
+            else None
+        ),
+    }
+
+
 def _conversation_payload(session: Session, conversation: Conversation) -> dict:
     window = reply_window(session, conversation)
     delivery_summary = {status.value: 0 for status in DeliveryStatus}
@@ -141,10 +173,10 @@ def _conversation_payload(session: Session, conversation: Conversation) -> dict:
 
 def _ranked_case_ids():
     priority = sql_case(
-        (and_(Case.emergency.is_(True), Case.acknowledged_at.is_(None)), 0),
+        (pending_emergency_expr(Case), 0),
         (
             and_(
-                case_is_open_expr(),
+                case_is_open_expr(Case),
                 Case.acknowledged_at.is_(None),
             ),
             1,
@@ -182,14 +214,14 @@ def _queue_base(
 ):
     ranked = _ranked_case_ids()
     selected_case = aliased(Case)
+    pending_emergency = pending_emergency_expr(selected_case)
     query = (
         select(
             Conversation,
             Customer,
             selected_case,
             selected_case.id.label("selected_case_id"),
-            selected_case.emergency.label("selected_case_emergency"),
-            selected_case.acknowledged_at.label("selected_case_acknowledged_at"),
+            pending_emergency.label("selected_case_pending_emergency"),
         )
         .join(Customer, Customer.id == Conversation.customer_id)
         .outerjoin(
@@ -206,7 +238,7 @@ def _queue_base(
     if exclude_closed:
         filters.append(Conversation.state != ConversationState.CLOSED)
     if emergency:
-        filters.extend((selected_case.emergency.is_(True), selected_case.acknowledged_at.is_(None)))
+        filters.append(pending_emergency)
     if has_case:
         filters.append(selected_case.id.is_not(None))
     if responsible_id is not None:
@@ -223,7 +255,7 @@ def _queue_counts(session: Session, base) -> dict[str, int]:
         select(
             func.count().filter(filtered.c.state != ConversationState.CLOSED).label("all"),
             func.count().filter(filtered.c.state == ConversationState.HUMAN).label("human"),
-            func.count().filter(filtered.c.state != ConversationState.CLOSED, filtered.c.selected_case_emergency.is_(True), filtered.c.selected_case_acknowledged_at.is_(None)).label("emergency"),
+            func.count().filter(filtered.c.selected_case_pending_emergency.is_(True)).label("emergency"),
             func.count().filter(filtered.c.state != ConversationState.CLOSED, filtered.c.selected_case_id.is_not(None)).label("case"),
             func.count().filter(filtered.c.state == ConversationState.CLOSED).label("closed"),
         ).select_from(filtered)
@@ -258,7 +290,7 @@ def _queue_response(
     ).all()
     items = [
         to_conversation_dict(conversation, customer=customer, case=case)
-        for conversation, customer, case, _, _, _ in rows
+        for conversation, customer, case, _, _ in rows
     ]
     return {
         "items": items,
@@ -486,27 +518,50 @@ def conversation_thread(
 ) -> dict:
     """Conversation metadata + chronological messages (media as URL links)."""
     conversation = _conversation_or_404(session, conversation_id)
-    messages_query = select(Message).where(Message.conversation_id == conversation_id)
-    messages_total = session.scalar(
-        select(func.count(Message.id)).where(Message.conversation_id == conversation_id)
-    )
-    if messages_limit is not None and messages_limit > 0:
-        messages = list(
-            session.scalars(
-                messages_query.order_by(Message.created_at.desc(), Message.id.desc())
-                .limit(messages_limit)
+    pending_cases = list(
+        session.scalars(
+            select(Case)
+            .where(
+                Case.conversation_id == conversation_id,
+                pending_emergency_expr(),
             )
+            .order_by(Case.escalated_at.asc().nulls_last(), Case.id.asc())
         )
-        messages.reverse()
+    )
+    if pending_cases:
+        content_locked = True
+        messages = []
+        messages_total = 0
     else:
-        messages = list(
-            session.scalars(messages_query.order_by(Message.created_at, Message.id))
+        content_locked = False
+        messages_query = select(Message).where(Message.conversation_id == conversation_id)
+        messages_total = session.scalar(
+            select(func.count(Message.id)).where(Message.conversation_id == conversation_id)
         )
+        if messages_limit is not None and messages_limit > 0:
+            messages = list(
+                session.scalars(
+                    messages_query.order_by(Message.created_at.desc(), Message.id.desc())
+                    .limit(messages_limit)
+                )
+            )
+            messages.reverse()
+        else:
+            messages = list(
+                session.scalars(messages_query.order_by(Message.created_at, Message.id))
+            )
+    conversation_payload = _conversation_payload(session, conversation)
+    if pending_cases:
+        conversation_payload = _redacted_locked_conversation(conversation_payload)
     return {
-        "conversation": _conversation_payload(session, conversation),
+        "conversation": conversation_payload,
         "messages": [
             to_message_dict(m, retry=_retry_projection(session, conversation, m))
             for m in messages
         ],
         "messages_total": messages_total,
+        "pending_emergencies": [
+            to_pending_emergency_dict(case) for case in pending_cases
+        ],
+        "content_locked": content_locked,
     }

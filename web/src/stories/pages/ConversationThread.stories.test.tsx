@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ConversationThread } from "../../components/pages/ConversationThread";
-import { ConversationThreadAudioView, ConversationThreadBubbles, ConversationThreadClosedWindowView, ConversationThreadRetryOutcomeView, ConversationThreadRetryView, ConversationThreadView, ConversationThreadWithManyMessagesView, InteractiveConversationThreadView } from "./ConversationThread.stories";
+import { ConversationThreadAcknowledgedView, ConversationThreadAudioView, ConversationThreadBubbles, ConversationThreadClosedWindowView, ConversationThreadEmergencyGateView, ConversationThreadRetryOutcomeView, ConversationThreadRetryView, ConversationThreadView, ConversationThreadWithManyMessagesView, InteractiveConversationThreadView } from "./ConversationThread.stories";
 import { conversations, messages } from "./_shared/mockData/conversations";
 
 afterEach(() => { vi.restoreAllMocks(); });
@@ -71,6 +71,24 @@ describe("ConversationThread", () => {
     expect(screen.getByRole("button", { name: "Enviar plantilla" })).toBeInTheDocument();
     expect(screen.queryByRole("textbox", { name: /respuesta/i })).not.toBeInTheDocument();
     expect(screen.getByRole("status", { name: /fuera de la ventana de 24 horas/i })).toBeInTheDocument();
+  });
+
+  it("renders the emergency gate story as the blocking dialog without thread content", () => {
+    render(<ConversationThreadEmergencyGateView />);
+    const dialog = screen.getByRole("dialog", { name: "Emergencia pendiente de atención" });
+    expect(within(dialog).getByText("Marcela Fuentes")).toBeInTheDocument();
+    expect(within(dialog).getByText("Fuga de gas en la cocina")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Reconocer emergencia" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Mensajes de la conversación" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  });
+
+  it("renders the acknowledged emergency story with the persistent indicator", async () => {
+    const user = userEvent.setup();
+    render(<ConversationThreadAcknowledgedView />);
+    expect(screen.queryByRole("dialog", { name: "Emergencia pendiente de atención" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Detalles del cliente" }));
+    expect(screen.getAllByText(/^Emergencia reconocida por Stefan · \d{2}:\d{2}$/).length).toBeGreaterThan(0);
   });
 
   it("renders the interactive story inspector content", async () => {

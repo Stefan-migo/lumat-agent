@@ -24,6 +24,7 @@ const MOCK_TODAY: DashboardToday = {
   urgent_cases: [
     { id: 31, customer_id: 12, conversation_id: 44, customer_name: "Rosa", service: "calefont", summary: "Fuga de agua en el calefont", emergency: true, escalated_at: "2026-09-09T13:00:00Z" },
   ],
+  urgent_cases_total: 1,
 };
 
 const MOCK_TREND: DashboardTrendBucket[] = [

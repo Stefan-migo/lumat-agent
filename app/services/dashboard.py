@@ -29,7 +29,7 @@ from app.panel.api.serializers import (
     to_today_case_dict,
     to_today_conversation_dict,
 )
-from app.services.cases import case_is_open_expr
+from app.services.cases import pending_emergency_expr
 
 MAX_PERIOD = timedelta(days=31)
 
@@ -116,20 +116,23 @@ def today_projection(session, timezone_name: str) -> dict:
     urgent = session.execute(
         select(Case, Customer.name)
         .join(Customer, Customer.id == Case.customer_id)
-        .where(
-            case_is_open_expr(),
-            Case.acknowledged_at.is_(None),
-            (Case.escalated_at.is_not(None) | (Case.emergency.is_(True))),
-        )
+        .where(pending_emergency_expr())
         .order_by(Case.escalated_at.is_(None), Case.escalated_at.desc(), Case.id)
         .limit(20)
     ).all()
+    urgent_total = session.scalar(
+        select(func.count())
+        .select_from(Case)
+        .join(Customer, Customer.id == Case.customer_id)
+        .where(pending_emergency_expr())
+    )
     return {
         "tz": timezone_name,
         "local_date": local_date.isoformat(),
         "appointments_today": [to_today_appointment_dict(row, customer_name) for row, customer_name in appointments],
         "unanswered_conversations": [to_today_conversation_dict(row, customer_name, last_message_at) for row, customer_name, last_message_at in unanswered],
         "urgent_cases": [to_today_case_dict(row, customer_name) for row, customer_name in urgent],
+        "urgent_cases_total": int(urgent_total or 0),
     }
 
 

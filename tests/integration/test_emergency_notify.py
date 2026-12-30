@@ -20,8 +20,10 @@ Part 2 (graph): full-graph strong hit fires the notification automatically.
 """
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email import message_from_string
+from threading import Barrier
 from typing import Callable
 
 import httpx
@@ -117,15 +119,14 @@ def _failing_smtp(*args, **kwargs):
 
 def _seed_case(**overrides) -> tuple[int, int, int]:
     """Seed customer + conversation + emergency case; returns (case, customer, conv)."""
+    values = {"status": "escalado", "emergency": True, **overrides}
     with SessionLocal() as session:
         customer = get_or_create_customer(session, "+56912345678")
         conv = get_or_create_conversation(session, customer, "+56912345678")
         case = Case(
             conversation_id=conv.id,
             customer_id=customer.id,
-            status="escalado",
-            emergency=True,
-            **overrides,
+            **values,
         )
         session.add(case)
         session.commit()
@@ -444,31 +445,70 @@ def test_is_ack_message_false(text):
     assert notify.is_ack_message(text) is False
 
 
-def test_acknowledge_records_ack_on_case():
+def test_customer_receipt_records_audit_without_acknowledging_case():
     case_id, _, conv_id = _seed_case()
     with SessionLocal() as session:
-        acked = notify.acknowledge_emergency_if_ack(session, conv_id, "ok gracias")
+        recorded = notify.record_customer_receipt_if_ack(
+            session, conv_id, "ok gracias"
+        )
         session.commit()
-        assert acked is True
+        assert recorded is True
         case = session.get(Case, case_id)
-        assert case.acknowledged_at is not None
-        assert case.ack_by == "customer_reply"
+        assert case.acknowledged_at is None
+        assert case.ack_by is None
 
-    ack_audit = [a for a in _audit_rows() if a.action == "case.acknowledged"]
-    assert len(ack_audit) == 1
-    assert ack_audit[0].entity == "case"
-    assert ack_audit[0].after["ack_by"] == "customer_reply"
-    assert ack_audit[0].after["keyword"] == "ok gracias"
+    assert [a for a in _audit_rows() if a.action == "case.acknowledged"] == []
+    receipts = [a for a in _audit_rows() if a.action == "case.customer_receipt"]
+    assert len(receipts) == 1
+    receipt = receipts[0]
+    assert receipt.actor == "system"
+    assert receipt.entity == "case"
+    assert receipt.entity_id == str(case_id)
+    assert receipt.after == {
+        "conversation_id": conv_id,
+        "pending_case_ids": [case_id],
+        "source": "customer_reply",
+        "ack_words": True,
+    }
+    assert "ok gracias" not in str(receipt.after)
 
 
-def test_ack_ignored_when_already_acknowledged():
+def test_customer_receipt_audits_recent_pending_case_and_all_pending_ids():
+    case_id, customer_id, conv_id = _seed_case()
+    with SessionLocal() as session:
+        second = Case(
+            conversation_id=conv_id,
+            customer_id=customer_id,
+            status="abierto",
+            emergency=True,
+        )
+        session.add(second)
+        session.flush()
+        second_id = second.id
+        session.commit()
+
+    with SessionLocal() as session:
+        assert notify.record_customer_receipt_if_ack(session, conv_id, "listo") is True
+        session.commit()
+
+    receipt = [a for a in _audit_rows() if a.action == "case.customer_receipt"][0]
+    assert receipt.entity_id == str(second_id)
+    assert receipt.after["pending_case_ids"] == [second_id, case_id]
+    with SessionLocal() as session:
+        assert session.get(Case, case_id).acknowledged_at is None
+        assert session.get(Case, second_id).acknowledged_at is None
+
+
+def test_customer_receipt_ignored_when_already_acknowledged():
     case_id, _, conv_id = _seed_case(
         acknowledged_at=datetime.now(timezone.utc), ack_by="panel"
     )
     with SessionLocal() as session:
-        assert notify.acknowledge_emergency_if_ack(session, conv_id, "ok") is False
+        assert (
+            notify.record_customer_receipt_if_ack(session, conv_id, "ok") is False
+        )
         session.commit()
-    assert len([a for a in _audit_rows() if a.action == "case.acknowledged"]) == 0
+    assert len([a for a in _audit_rows() if a.action == "case.customer_receipt"]) == 0
 
 
 def test_emergency_failure_preserves_existing_ack_and_audits_durable_attempt(
@@ -501,19 +541,21 @@ def test_emergency_failure_preserves_existing_ack_and_audits_durable_attempt(
         }
 
 
-def test_ack_ignored_without_emergency_case():
+def test_customer_receipt_ignored_without_emergency_case():
     with SessionLocal() as session:
         customer = get_or_create_customer(session, "+56912345678")
         conv = get_or_create_conversation(session, customer, "+56912345678")
         session.commit()
         conv_id = conv.id
     with SessionLocal() as session:
-        assert notify.acknowledge_emergency_if_ack(session, conv_id, "ok") is False
+        assert (
+            notify.record_customer_receipt_if_ack(session, conv_id, "ok") is False
+        )
         session.commit()
-    assert len([a for a in _audit_rows() if a.action == "case.acknowledged"]) == 0
+    assert len([a for a in _audit_rows() if a.action == "case.customer_receipt"]) == 0
 
 
-def test_ack_does_not_select_manual_emergency_case():
+def test_customer_receipt_does_not_select_manual_emergency_case():
     with SessionLocal() as session:
         customer = get_or_create_customer(session, "+56912345678")
         conv = get_or_create_conversation(session, customer, "+56912345678")
@@ -528,13 +570,15 @@ def test_ack_does_not_select_manual_emergency_case():
         )
         session.commit()
 
-        assert notify.acknowledge_emergency_if_ack(session, conv.id, "ok") is False
+        assert (
+            notify.record_customer_receipt_if_ack(session, conv.id, "ok") is False
+        )
 
-    assert len([a for a in _audit_rows() if a.action == "case.acknowledged"]) == 0
+    assert len([a for a in _audit_rows() if a.action == "case.customer_receipt"]) == 0
 
 
-def test_ack_hooked_in_ingest_process_message(mock_meta_send):
-    """The ack check lives in the webhook ingest flow (process_message)."""
+def test_customer_receipt_hooked_in_ingest_process_message(mock_meta_send):
+    """The customer receipt check runs in webhook ingest without acknowledging."""
     case_id, _, conv_id = _seed_case()
     with SessionLocal() as session:
         session.get(Conversation, conv_id).captured_data = {"_pending": "name"}
@@ -557,9 +601,147 @@ def test_ack_hooked_in_ingest_process_message(mock_meta_send):
         ingest.process_message(session, message)
         session.commit()
         case = session.get(Case, case_id)
-        assert case.acknowledged_at is not None
-        assert case.ack_by == "customer_reply"
-    assert len([a for a in _audit_rows() if a.action == "case.acknowledged"]) == 1
+        assert case.acknowledged_at is None
+        assert case.ack_by is None
+    assert [a for a in _audit_rows() if a.action == "case.acknowledged"] == []
+    assert len([a for a in _audit_rows() if a.action == "case.customer_receipt"]) == 1
+
+
+def test_operator_acknowledge_persists_identity_time_and_stops_reminders(monkeypatch):
+    _configure_owner_email("reminders@example.com")
+    sent_emails: list = []
+    monkeypatch.setattr("app.services.notify.smtplib.SMTP", _capturing_smtp(sent_emails))
+    old = datetime.now(timezone.utc) - timedelta(minutes=20)
+    case_id, _, _ = _seed_case(notified_at=old)
+
+    with SessionLocal() as session:
+        case = session.get(Case, case_id)
+        assert notify.acknowledge_case(session, case, actor="oper") is True
+        session.commit()
+        acknowledged_at = case.acknowledged_at
+        assert acknowledged_at is not None
+        assert case.ack_by == "oper"
+
+    with SessionLocal() as session:
+        assert notify.send_pending_emergency_reminders(session) == 0
+        session.commit()
+
+    assert sent_emails == []
+    with SessionLocal() as session:
+        row = session.get(Case, case_id)
+        assert row.ack_by == "oper"
+        assert row.acknowledged_at == acknowledged_at
+        assert row.reminder_count == 0
+    audits = [a for a in _audit_rows() if a.action == "case.acknowledged"]
+    assert len(audits) == 1
+    assert audits[0].actor == "oper"
+    assert audits[0].after["ack_by"] == "oper"
+    assert audits[0].after["channel"] == "panel"
+
+
+def test_legacy_customer_reply_row_can_be_claimed_by_team_but_closed_cannot():
+    legacy_at = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    legacy_case_id, customer_id, conv_id = _seed_case(
+        acknowledged_at=legacy_at, ack_by="customer_reply"
+    )
+    closed_id, _, _ = _seed_case()
+    with SessionLocal() as session:
+        row = session.get(Case, closed_id)
+        row.status = "cerrado"
+        session.commit()
+
+    with SessionLocal() as session:
+        legacy = session.get(Case, legacy_case_id)
+        assert notify.acknowledge_case(session, legacy, actor="oper") is True
+        session.commit()
+        assert legacy.ack_by == "oper"
+        assert legacy.acknowledged_at > legacy_at
+
+    with SessionLocal() as session:
+        closed = session.get(Case, closed_id)
+        assert notify.acknowledge_case(session, closed, actor="oper") is False
+        session.commit()
+        assert closed.acknowledged_at is None
+        assert closed.ack_by is None
+
+    audits = [a for a in _audit_rows() if a.action == "case.acknowledged"]
+    assert len(audits) == 1
+    assert audits[0].entity_id == str(legacy_case_id)
+    assert audits[0].actor == "oper"
+
+
+def test_concurrent_acknowledge_case_first_wins_and_second_sees_updated_state():
+    case_id, _, _ = _seed_case()
+    barrier = Barrier(2)
+
+    def attempt(actor: str):
+        with SessionLocal() as session:
+            case = session.get(Case, case_id)
+            barrier.wait()
+            won = notify.acknowledge_case(session, case, actor=actor)
+            session.commit()
+            return actor, won, case.ack_by, case.acknowledged_at
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(attempt, ("oper-one", "oper-two")))
+
+    winners = [result for result in results if result[1]]
+    assert len(winners) == 1
+    winner_actor, _, _, winner_at = winners[0]
+    assert winner_at is not None
+    assert all(result[2] == winner_actor for result in results)
+    assert all(result[3] == winner_at for result in results)
+    with SessionLocal() as session:
+        row = session.get(Case, case_id)
+        assert row.ack_by == winner_actor
+        assert row.acknowledged_at == winner_at
+        audits = session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "case.acknowledged",
+                AuditLog.entity_id == str(case_id),
+            )
+        ).all()
+        assert len(audits) == 1
+        assert audits[0].actor == winner_actor
+
+
+def test_customer_receipt_does_not_stop_reminders(monkeypatch):
+    _configure_owner_email("reminders@example.com")
+    sent_emails: list = []
+    monkeypatch.setattr("app.services.notify.smtplib.SMTP", _capturing_smtp(sent_emails))
+    old = datetime.now(timezone.utc) - timedelta(minutes=20)
+    case_id, _, conv_id = _seed_case(notified_at=old)
+
+    with SessionLocal() as session:
+        assert notify.record_customer_receipt_if_ack(session, conv_id, "recibido") is True
+        session.commit()
+    with SessionLocal() as session:
+        assert notify.send_pending_emergency_reminders(session) == 1
+        session.commit()
+
+    assert len(sent_emails) == 1
+    with SessionLocal() as session:
+        row = session.get(Case, case_id)
+        assert row.acknowledged_at is None
+        assert row.ack_by is None
+        assert row.reminder_count == 1
+
+
+@pytest.mark.parametrize("status", ["cerrado", "finalizado", "cancelado"])
+def test_closed_unacknowledged_case_gets_no_reminder(monkeypatch, status):
+    _configure_owner_email("reminders@example.com")
+    sent_emails: list = []
+    monkeypatch.setattr("app.services.notify.smtplib.SMTP", _capturing_smtp(sent_emails))
+    old = datetime.now(timezone.utc) - timedelta(minutes=20)
+    case_id, _, _ = _seed_case(status=status, notified_at=old)
+
+    with SessionLocal() as session:
+        assert notify.send_pending_emergency_reminders(session) == 0
+        session.commit()
+
+    assert sent_emails == []
+    with SessionLocal() as session:
+        assert session.get(Case, case_id).reminder_count == 0
 
 
 # ---------------------------------------------------------------------------

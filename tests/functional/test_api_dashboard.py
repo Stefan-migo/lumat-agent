@@ -361,10 +361,18 @@ def test_today_projection_uses_local_bounds_and_operational_predicates(client, m
     response = client.get("/panel/api/dashboard/today?timezone=America/Santiago")
     assert response.status_code == 200
     body = response.json()
-    assert set(body) == {"tz", "local_date", "appointments_today", "unanswered_conversations", "urgent_cases"}
+    assert set(body) == {
+        "tz",
+        "local_date",
+        "appointments_today",
+        "unanswered_conversations",
+        "urgent_cases",
+        "urgent_cases_total",
+    }
     assert body["tz"] == "America/Santiago"
     assert body["unanswered_conversations"][0]["customer_name"] == "Hoy Cliente"
     assert body["urgent_cases"][0]["summary"] == "No enciende"
+    assert body["urgent_cases_total"] == 1
     assert body["appointments_today"][0]["service"] == "visita"
 
 
@@ -397,6 +405,7 @@ def test_today_excludes_cancelled_and_replied_rows_and_caps_each_projection(clie
     assert len(body["appointments_today"]) == 20
     assert len(body["unanswered_conversations"]) == 20
     assert len(body["urgent_cases"]) == 20
+    assert body["urgent_cases_total"] == 21
     assert all(row["customer_name"] != "Cliente 0" for row in body["unanswered_conversations"])
 
 
@@ -446,6 +455,100 @@ def test_today_urgent_cases_expose_the_navigation_targets(client, make_user):
     assert by_summary["Gotea"]["customer_id"] == conversation_customer_id
     assert by_summary["No calienta"]["conversation_id"] is None
     assert by_summary["No calienta"]["customer_id"] == manual_customer_id
+
+
+def test_today_urgent_cases_report_real_total_for_25_open_emergencies(client, make_user):
+    make_user("oper", "oper-pass", role="operador")
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56977770025", name="Urgencias Masivas")
+        session.add(customer)
+        session.flush()
+        conversation = Conversation(
+            customer_id=customer.id, wa_phone=customer.phone_e164, state=ConversationState.HUMAN
+        )
+        session.add(conversation)
+        session.flush()
+        for index in range(25):
+            session.add(
+                Case(
+                    conversation_id=conversation.id,
+                    customer_id=customer.id,
+                    service="calefont",
+                    summary=f"Urgencia {index}",
+                    status="abierto",
+                    emergency=True,
+                    escalated_at=now - timedelta(minutes=index),
+                    created_at=now - timedelta(minutes=index),
+                )
+            )
+        session.commit()
+    _login(client)
+
+    body = client.get("/panel/api/dashboard/today?timezone=America/Santiago").json()
+
+    assert body["urgent_cases_total"] == 25
+    assert len(body["urgent_cases"]) == 20
+    assert all(row["emergency"] is True for row in body["urgent_cases"])
+
+
+def test_today_urgent_cases_exclude_closed_cancelled_acked_and_human_handoffs(client, make_user):
+    make_user("oper", "oper-pass", role="operador")
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56977770026", name="No Urgente")
+        session.add(customer)
+        session.flush()
+        conversation = Conversation(
+            customer_id=customer.id, wa_phone=customer.phone_e164, state=ConversationState.HUMAN
+        )
+        session.add(conversation)
+        session.flush()
+        session.add_all(
+            [
+                Case(
+                    conversation_id=conversation.id,
+                    customer_id=customer.id,
+                    service="calefont",
+                    status="cerrado",
+                    emergency=True,
+                    escalated_at=now,
+                ),
+                Case(
+                    conversation_id=conversation.id,
+                    customer_id=customer.id,
+                    service="calefont",
+                    status="cancelado",
+                    emergency=True,
+                    escalated_at=now,
+                ),
+                Case(
+                    conversation_id=conversation.id,
+                    customer_id=customer.id,
+                    service="calefont",
+                    status="abierto",
+                    emergency=True,
+                    acknowledged_at=now,
+                    ack_by="oper",
+                    escalated_at=now,
+                ),
+                Case(
+                    conversation_id=conversation.id,
+                    customer_id=customer.id,
+                    service="calefont",
+                    status="escalado",
+                    emergency=False,
+                    escalated_at=now,
+                ),
+            ]
+        )
+        session.commit()
+    _login(client)
+
+    body = client.get("/panel/api/dashboard/today?timezone=America/Santiago").json()
+
+    assert body["urgent_cases"] == []
+    assert body["urgent_cases_total"] == 0
 
 
 def test_today_rejects_non_dashboard_roles():

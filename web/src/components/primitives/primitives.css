@@ -1082,6 +1082,19 @@
 .dialog:has(.client-ficha__history-dialog) .dialog__body { min-height: 0; overflow-y: auto; overflow-x: hidden; }
 .dialog__message { margin: 0 0 var(--space-3); }
 .dialog__actions { display: flex; gap: var(--space-2); justify-content: flex-end; }
+/* Mandatory emergency acknowledgement gate: compact read-only facts above the actions. */
+.emergency-gate__facts { display: grid; gap: var(--space-2); margin: 0 0 var(--space-4); }
+.emergency-gate__facts > div { display: grid; gap: var(--space-1); }
+.emergency-gate__facts dt { color: var(--corp-fg-muted); font-size: var(--text-xs); font-weight: var(--weight-semibold); }
+.emergency-gate__facts dd { margin: 0; color: var(--corp-fg); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.emergency-gate__actions { flex-wrap: wrap; margin-top: var(--space-4); }
+.conversation-thread__ack-note { display: flex; align-items: center; gap: var(--space-2); margin: 0; padding: var(--space-2) var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle); color: var(--corp-fg-muted); font-size: var(--text-xs); }
+.conversation-thread__ack-note > svg { flex: 0 0 auto; width: 1rem; height: 1rem; }
+.client-ficha__messages-gate { display: grid; justify-items: start; gap: var(--space-3); }
+@media (max-width: 40rem) {
+  .emergency-gate__actions { flex-direction: column-reverse; }
+  .emergency-gate__actions .btn { width: 100%; min-height: 44px; }
+}
 .spinner {
   display: inline-flex;
   align-items: center;

@@ -10,10 +10,11 @@ never blocked by a notification failure (EM-3 "reply regardless").
 
 The WhatsApp template is the only business-initiated channel Meta allows
 outside a 24h customer-service window — the owner is exactly that case
-(design D9). The ack + reminder escalation live here too (T4.3.2):
-`acknowledge_emergency_if_ack` records the customer reply-keyword ack from
-the webhook ingest flow, and `send_pending_emergency_reminders` is the
-sweep that escalates unacked emergencies after 15 minutes (max 2 reminders).
+(design D9). The receipt + reminder escalation live here too (T4.3.2):
+`record_customer_receipt_if_ack` records a customer reply-keyword receipt as
+audit evidence from the webhook ingest flow without acknowledging the case,
+and `send_pending_emergency_reminders` is the sweep that escalates unacked
+open emergencies after 15 minutes (max 2 reminders).
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from email.message import EmailMessage
 from email.utils import formataddr
 
 import httpx
-from sqlalchemy import event, select
+from sqlalchemy import event, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -474,50 +475,52 @@ def is_ack_message(text: str) -> bool:
 
     "ok" / "listo" / "recibido" / "gracias" — case- and punctuation-
     insensitive, combinations count ("ok gracias"). A reply carrying any other
-    word ("ok pero no funciona") is NOT an ack: the emergency conversation
-    continues. Only combined with an unacked emergency case does it record an
-    ack (see acknowledge_emergency_if_ack).
+    word ("ok pero no funciona") is not a receipt keyword: the emergency
+    conversation continues. Never acknowledges the case (see
+    record_customer_receipt_if_ack).
     """
     words = [w.strip(_ACK_PUNCTUATION) for w in text.lower().split()]
     return bool(words) and all(w in ACK_WORDS for w in words)
 
 
-def acknowledge_emergency_if_ack(session: Session, conversation_id: int, text: str) -> bool:
-    """Record the customer reply-keyword ack on the emergency case (T4.3.2).
+def record_customer_receipt_if_ack(
+    session: Session, conversation_id: int, text: str
+) -> bool:
+    """Record a customer ack-keyword as receipt evidence, never as acknowledgement.
 
     Deterministic hook called from the webhook ingest flow BEFORE the graph
-    runs (minimal hook; the panel ack button lands in T5.3 on the same case
-    columns). No-op unless the message is a pure ack keyword AND the
-    conversation has an unacknowledged emergency case. Audited (SH-5).
-    Returns True when an ack was recorded.
+    runs. No-op (False) unless the message is a pure ack keyword and the
+    conversation has pending emergency cases (open + emergency + no team ack).
+    Audited as `case.customer_receipt` without storing the message text and
+    without writing `acknowledged_at`/`ack_by`. Returns True when recorded.
     """
     if not is_ack_message(text):
         return False
-    case = session.scalar(
-        select(Case)
-        .where(
-            Case.conversation_id == conversation_id,
-            Case.emergency.is_(True),
-            Case.acknowledged_at.is_(None),
+    from app.services.cases import pending_emergency_expr
+
+    pending_cases = list(
+        session.scalars(
+            select(Case)
+            .where(
+                Case.conversation_id == conversation_id,
+                pending_emergency_expr(),
+            )
+            .order_by(Case.id.desc())
         )
-        .order_by(Case.id.desc())
-        .limit(1)
     )
-    if case is None:
+    if not pending_cases:
         return False
-    case.acknowledged_at = datetime.now(timezone.utc)
-    case.ack_by = "customer_reply"
     record_audit(
         session,
         actor="system",
-        action="case.acknowledged",
+        action="case.customer_receipt",
         entity="case",
-        entity_id=str(case.id),
-        before={"acknowledged_at": None},
+        entity_id=str(pending_cases[0].id),
         after={
-            "acknowledged_at": case.acknowledged_at.isoformat(),
-            "ack_by": case.ack_by,
-            "keyword": text,
+            "conversation_id": conversation_id,
+            "pending_case_ids": [case.id for case in pending_cases],
+            "source": "customer_reply",
+            "ack_words": True,
         },
     )
     session.flush()
@@ -525,49 +528,85 @@ def acknowledge_emergency_if_ack(session: Session, conversation_id: int, text: s
 
 
 def acknowledge_case(session: Session, case: Case, actor: str) -> bool:
-    """EM-4: record the ack on an emergency case (panel button, T5.3).
+    """EM-4: atomically claim the first team acknowledgement on an emergency.
 
-    Same mechanism as the reply-keyword ack (`acknowledge_emergency_if_ack`):
-    acknowledged_at + ack_by on the case, audited with action
-    `case.acknowledged`. No-op (False) when the case is not an unacknowledged
-    emergency. The caller commits.
+    Validates the actor, rejects cases not acknowledgeable by the team (closed,
+    non-emergency, or already acknowledged by a team member), and performs one
+    conditional UPDATE so concurrent callers keep the first identity/timestamp.
+    A legacy `ack_by='customer_reply'` row may be claimed and overwritten with
+    the team identity. Audited with action `case.acknowledged` only by the
+    winner. Refreshes `case` so callers expose the current persisted state.
+    The caller commits.
     """
-    if not case.emergency or case.acknowledged_at is not None:
-        return False
-    from app.services.cases import validate_actor_identifier
+    from app.services.cases import (
+        CUSTOMER_REPLY_ACTOR,
+        case_acknowledgeable_by_team,
+        case_is_open_expr,
+        validate_actor_identifier,
+    )
 
     actor = validate_actor_identifier(actor)
-    case.acknowledged_at = datetime.now(timezone.utc)
-    case.ack_by = actor
+    if not case_acknowledgeable_by_team(case):
+        session.refresh(case)
+        return False
+    before = {
+        "acknowledged_at": (
+            case.acknowledged_at.isoformat() if case.acknowledged_at else None
+        )
+    }
+    if case.ack_by is not None:
+        before["ack_by"] = case.ack_by
+    now = datetime.now(timezone.utc)
+    result = session.execute(
+        update(Case)
+        .where(
+            Case.id == case.id,
+            Case.emergency.is_(True),
+            case_is_open_expr(),
+            or_(
+                Case.acknowledged_at.is_(None),
+                Case.ack_by == CUSTOMER_REPLY_ACTOR,
+            ),
+        )
+        .values(acknowledged_at=now, ack_by=actor)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 0:
+        session.refresh(case)
+        return False
     record_audit(
         session,
         actor=actor,
         action="case.acknowledged",
         entity="case",
         entity_id=str(case.id),
-        before={"acknowledged_at": None},
+        before=before,
         after={
-            "acknowledged_at": case.acknowledged_at.isoformat(),
-            "ack_by": case.ack_by,
+            "acknowledged_at": now.isoformat(),
+            "ack_by": actor,
             "channel": "panel",
         },
     )
     session.flush()
+    session.refresh(case)
     return True
 
 
 def send_pending_emergency_reminders(session: Session) -> int:
-    """Reminder emails for unacked emergencies: notified >15 min, max 2 (T4.3.2).
+    """Reminder emails for unacked open emergencies: notified >15 min, max 2.
 
-    Finds cases with a delivered notification (notified_at set), not
-    acknowledged, older than REMINDER_DELAY_MINUTES, with fewer than
+    Finds open emergency cases with a delivered notification (notified_at set),
+    not acknowledged, older than REMINDER_DELAY_MINUTES, with fewer than
     MAX_REMINDERS reminders already sent; sends one reminder email each and
     increments reminder_count. Every reminder is audited (SH-5). Returns the
     number of reminders sent. Deterministic with seeded timestamps (UTC).
     """
+    from app.services.cases import case_is_open_expr
+
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=REMINDER_DELAY_MINUTES)
     cases = session.scalars(
         select(Case).where(
+            case_is_open_expr(),
             Case.emergency.is_(True),
             Case.notified_at.is_not(None),
             Case.acknowledged_at.is_(None),

@@ -3,7 +3,7 @@ import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStor
 import { ArrowLeft, Bot, CheckCheck, CircleCheck, Clock, Copy, Info, Lock, Paperclip, SendHorizonal, ShieldAlert, UserRound, UserRoundPlus, WifiOff, Mic, Square, X } from "lucide-react";
 import { ApiError, acknowledgeCase, apiErrorMessage, changeConversationState, getConversation, listActiveConversations, listConversations, listConversationTemplates, retryMessage, sendMedia, sendMessage, sendTemplateMessage } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
-import type { ConversationTemplate, ConversationThread as ThreadData, Message } from "../../types";
+import type { ConversationTemplate, ConversationThread as ThreadData, Message, PendingEmergency } from "../../types";
 import { Avatar } from "../primitives/Avatar";
 import { Badge } from "../primitives/Badge";
 import { Button } from "../primitives/Button";
@@ -17,6 +17,7 @@ import { EmptyState } from "../shared/EmptyState";
 import { PageFrame } from "../shared/PageFrame";
 import { StateMessage } from "../shared/StateMessage";
 import { Markdown } from "../shared/Markdown";
+import { EmergencyGateDialog, acknowledgementIndicator } from "./EmergencyGateDialog";
 import { MessageAudio } from "../shared/MessageAudio";
 import { CollapsibleMessages } from "../shared/CollapsibleMessages";
 import { caseStatusLabel, caseStatusTone, conversationLabel } from "../shared/toneMaps";
@@ -42,7 +43,7 @@ function useMediaMatch(query: string) {
 /** The customer record is a route, not a client-side view: it keeps its full-page navigation. */
 const openClientRecord = (customerId: number) => { window.location.href = pathForRoute({ view: "clients", clientId: customerId }); };
 
-export interface ConversationThreadProps { conversationId?: number; data?: ThreadData | null; state?: AsyncDataState | "stale"; customerName?: (id: number) => string; refreshKey?: number; onMutate?: () => void; onBack?: () => void; interactive?: boolean; }
+export interface ConversationThreadProps { conversationId?: number; data?: ThreadData | null; state?: AsyncDataState | "stale"; customerName?: (id: number) => string; refreshKey?: number; onMutate?: () => void; onBack?: () => void; onLeave?: () => void; interactive?: boolean; }
 export function NoReplyNote() { return <StateMessage tone="info" role="status" title="Canal automático" detail="Este es un canal automático — no respondas a este mensaje (HH-5)." />; }
 function messageAuthor(message: Message, customerId: number, customerName?: (id: number) => string) {
   return message.direction === "inbound"
@@ -280,6 +281,11 @@ function ConversationContext({ conversation }: { conversation: NonNullable<Threa
   const phone = customer?.phone_e164 ?? conversation.wa_phone ?? null;
   const caseStatus = conversation.case_status ?? caseData?.status ?? null;
   const casePriority = conversation.case_priority ?? caseData?.priority ?? null;
+  const emergencyAcknowledgedAt = conversation.acknowledged_at ?? caseData?.acknowledged_at ?? null;
+  const emergencyAckBy = caseData?.ack_by ?? conversation.ack_by ?? null;
+  const isEmergency = Boolean(caseData?.emergency ?? conversation.emergency);
+  const ackIndicator = isEmergency ? acknowledgementIndicator(emergencyAcknowledgedAt, emergencyAckBy) : null;
+  const acknowledgementLabel = ackIndicator ?? "Pendiente";
   const captured = conversation.captured_data ?? {};
   const capturedRows = capturedEntries(captured);
   // The capture flow can leave location unanswered while the customer's ficha already knows it.
@@ -304,12 +310,12 @@ function ConversationContext({ conversation }: { conversation: NonNullable<Threa
         <p className="conversation-context__case-title">{caseData.service}</p>
         <div className="conversation-context__badges">{caseStatus ? <Badge tone={caseStatusTone(caseStatus)}>{caseStatusLabel(caseStatus)}</Badge> : null}{casePriority ? <Badge tone={priorityTone(casePriority)}>{priorityLabel(casePriority)}</Badge> : null}</div>
         {caseData.summary ? <div className="conversation-context__case-summary"><Markdown content={caseData.summary} /></div> : null}
-        <dl><div className="ai-agent-grammar__detail"><dt>Emergencia</dt><dd>{conversation.emergency ? "Sí" : "No"}</dd></div><div className="ai-agent-grammar__detail"><dt>Reconocimiento</dt><dd>{conversation.acknowledged_at ? "Reconocida" : "Pendiente"}</dd></div></dl>
+        <dl><div className="ai-agent-grammar__detail"><dt>Emergencia</dt><dd>{conversation.emergency ? "Sí" : "No"}</dd></div><div className="ai-agent-grammar__detail"><dt>Reconocimiento</dt><dd>{acknowledgementLabel}</dd></div></dl>
       </section> : null}
       {capturedRows.length > 0 || profileRows.length > 0 ? <details open><summary>Datos capturados</summary><dl>{capturedRows.map(([key, value]) => <div className="ai-agent-grammar__detail" key={key}><dt>{capturedLabel(key)}</dt><dd>{displayCapturedValue(value)}</dd></div>)}{profileRows.map(([label, value]) => <div className="ai-agent-grammar__detail" key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl></details> : null}
   </aside>;
 }
-export function ConversationThread({ conversationId, data: controlledData, state: controlledState, customerName, refreshKey = 0, onMutate, onBack, interactive = false }: ConversationThreadProps) {
+export function ConversationThread({ conversationId, data: controlledData, state: controlledState, customerName, refreshKey = 0, onMutate, onBack, onLeave, interactive = false }: ConversationThreadProps) {
   const [text, setText] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [caption, setCaption] = useState("");
@@ -333,6 +339,11 @@ export function ConversationThread({ conversationId, data: controlledData, state
   const [detailOpen, setDetailOpen] = useState(false);
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   const [templateFeedback, setTemplateFeedback] = useState<string | null>(null);
+  const [ackBusy, setAckBusy] = useState(false);
+  const [ackError, setAckError] = useState<string | null>(null);
+  const [ackedCaseIds, setAckedCaseIds] = useState<number[]>([]);
+  const [gateDismissed, setGateDismissed] = useState(false);
+  const ackInFlightRef = useRef(false);
   // Tier gates for the header band and its single overflow menu (S9). The CSS handles the layout;
   // these decide which actions live inside the menu at each tier.
   const wideThread = useMediaMatch(WIDE_QUERY);
@@ -345,6 +356,14 @@ export function ConversationThread({ conversationId, data: controlledData, state
   const state = controlledState ?? (controlledData !== undefined ? "ready" : fetched.state);
   const conversation = data?.conversation;
   const messages = data?.messages ?? [];
+  const pendingEmergencies = (data?.pending_emergencies ?? []).filter((item) => !ackedCaseIds.includes(item.id));
+  const gateEmergency = pendingEmergencies[0] ?? null;
+  const gateOpen = gateEmergency !== null && !gateDismissed;
+  const loading = state === "loading";
+  const showContent = !loading && !gateOpen && !gateDismissed;
+  const contextualAckNote = conversation && (conversation.case?.emergency ?? conversation.emergency)
+    ? acknowledgementIndicator(conversation.acknowledged_at ?? conversation.case?.acknowledged_at, conversation.case?.ack_by ?? conversation.ack_by)
+    : null;
   const { scrollRef, onScroll } = useStickToBottom<HTMLElement>(
     conversation?.id ?? conversationId, messages.length, messages.at(-1)?.id, liveActivity.length,
   );
@@ -490,11 +509,34 @@ export function ConversationThread({ conversationId, data: controlledData, state
   const loadTitle = loadError instanceof ApiError && loadError.status === 401 ? "Sesión requerida" : loadError instanceof ApiError && loadError.status === 403 ? "No tienes permiso para ver este panel" : "No pudimos cargar la conversación";
   const displayName = conversation ? (conversation.customer?.name ?? customerName?.(conversation.customer_id) ?? `Cliente #${conversation.customer_id}`) : undefined;
   const phone = conversation?.customer?.phone_e164 ?? conversation?.wa_phone ?? null;
+  const leaveEmergencyGate = () => {
+    setGateDismissed(true);
+    if (onBack) { onBack(); return; }
+    onLeave?.();
+  };
+  const acknowledgeEmergency = async (emergency: PendingEmergency) => {
+    if (ackBusy || ackInFlightRef.current) return;
+    ackInFlightRef.current = true;
+    setAckBusy(true);
+    setAckError(null);
+    try {
+      const result = await acknowledgeCase(emergency.id);
+      if (result?.acknowledged !== false) setAckedCaseIds((current) => current.includes(emergency.id) ? current : [...current, emergency.id]);
+      onMutate?.();
+      refresh();
+      if (result?.acknowledged === false && !result.case?.acknowledged_at) setAckError("No pudimos reconocer la emergencia. Reintenta.");
+    } catch (error) {
+      setAckError(apiErrorMessage(error, "No pudimos reconocer la emergencia."));
+    } finally {
+      ackInFlightRef.current = false;
+      setAckBusy(false);
+    }
+  };
   // Opening another conversation is a fresh start: the details collapse again instead of staying
   // open from the previous customer, and a pending template dialog/feedback never carries over.
-  useEffect(() => { setDetailOpen(false); setTemplatePickerOpen(false); setTemplateFeedback(null); setRetryFeedback(null); setMutationError(null); }, [conversationId]);
+  useEffect(() => { setDetailOpen(false); setTemplatePickerOpen(false); setTemplateFeedback(null); setRetryFeedback(null); setMutationError(null); setAckBusy(false); setAckError(null); setAckedCaseIds([]); setGateDismissed(false); ackInFlightRef.current = false; }, [conversationId]);
   return <PageFrame className="conversations-page conversation-thread-page" title="" state={state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando conversación" /> : state === "error" ? <><StateMessage tone="danger" role="alert" title={loadTitle} /><Button variant="secondary" onClick={refresh}>Reintentar</Button></> : state === "stale" ? <StateMessage tone="warning" role="status" title="Datos posiblemente desactualizados" detail="Mostramos la información disponible." /> : null}>
-      <header className="conversation-thread__header">
+      {showContent ? <header className="conversation-thread__header">
         {onBack ? <Button variant="tertiary" className="conversation-thread__back" aria-label="Volver a conversaciones" onClick={onBack}><ArrowLeft aria-hidden="true" /></Button> : null}
         {conversation ? <Avatar className="conversation-thread__hero-avatar" name={displayName ?? "Conversación"} /> : null}
         <div className="conversation-thread__heading">
@@ -516,9 +558,10 @@ export function ConversationThread({ conversationId, data: controlledData, state
           <Button className="conversation-thread__client" variant="secondary" aria-label="Cliente" onClick={() => openClientRecord(conversation.customer_id)}><UserRound aria-hidden="true" /><span>Cliente</span></Button>
           {overflowMenu}
         </div> : null}
-      </header>
-        {connection !== "connected" ? <p className="conversations-offline" role="status"><Icon icon={WifiOff} aria-hidden="true" /><strong>{connection === "reconnecting" ? "Reconectando la conexión en tiempo real." : "Sin conexión en tiempo real."}</strong><span>El histórico guardado sigue disponible.</span></p> : null}
-       {state === "loading" ? null : !data || messages.length === 0 ? <EmptyState title="No hay registros" description="Esta conversación no tiene mensajes para mostrar." /> : <div className="conversation-workspace">
+      </header> : null}
+        {showContent && conversation && contextualAckNote ? <p className="conversation-thread__ack-note" role="status"><ShieldAlert aria-hidden="true" />{contextualAckNote}</p> : null}
+      {showContent && connection !== "connected" ? <p className="conversations-offline" role="status"><Icon icon={WifiOff} aria-hidden="true" /><strong>{connection === "reconnecting" ? "Reconectando la conexión en tiempo real." : "Sin conexión en tiempo real."}</strong><span>El histórico guardado sigue disponible.</span></p> : null}
+       {!showContent ? null : !data || messages.length === 0 ? <EmptyState title="No hay registros" description="Esta conversación no tiene mensajes para mostrar." /> : <div className="conversation-workspace">
          <main className="ai-agent-grammar__main" aria-label="Conversación">
          <div className="conversation-thread__thread">
            <CollapsibleMessages total={data.messages_total ?? messages.length} expanded={messagesExpanded} onToggle={toggleMessages}>
@@ -577,7 +620,16 @@ export function ConversationThread({ conversationId, data: controlledData, state
                <ConversationContext conversation={conversation} />
              </div> : null}
            </> : null}</div>}
-      {interactive && conversation && infoOpen ? <Dialog open onClose={() => setInfoOpen(false)} title="Información del chat" variant="sheet"><ConversationContext conversation={conversation} /></Dialog> : null}
-      {interactive && conversation && conversation.state === "human" && (!windowOpen || templatePickerOpen) ? <TemplatePicker conversationId={conversation.id} open={templatePickerOpen} onClose={() => setTemplatePickerOpen(false)} onSent={(templateName) => { setTemplatePickerOpen(false); setTemplateFeedback(`Plantilla enviada: ${templateName}.`); onMutate?.(); refresh(); }} /> : null}
+      {gateDismissed ? <StateMessage tone="info" role="status" title="Emergencia pendiente" detail="Vuelve a la cola de conversaciones para continuar." /> : null}
+      {gateOpen && gateEmergency ? <EmergencyGateDialog
+        customerName={displayName}
+        emergency={gateEmergency}
+        busy={ackBusy}
+        error={ackError}
+        onLeave={leaveEmergencyGate}
+        onAcknowledge={() => void acknowledgeEmergency(gateEmergency)}
+      /> : null}
+      {showContent && interactive && conversation && infoOpen ? <Dialog open onClose={() => setInfoOpen(false)} title="Información del chat" variant="sheet"><ConversationContext conversation={conversation} /></Dialog> : null}
+      {showContent && interactive && conversation && conversation.state === "human" && (!windowOpen || templatePickerOpen) ? <TemplatePicker conversationId={conversation.id} open={templatePickerOpen} onClose={() => setTemplatePickerOpen(false)} onSent={(templateName) => { setTemplatePickerOpen(false); setTemplateFeedback(`Plantilla enviada: ${templateName}.`); onMutate?.(); refresh(); }} /> : null}
     </PageFrame>;
 }
