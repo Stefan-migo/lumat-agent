@@ -22,6 +22,7 @@ export function Dialog({ open, onClose, title, children, closeLabel = "Cerrar", 
   const dialogRef = useRef<HTMLDialogElement>(null);
   const ignoreCloseRef = useRef(false);
   const titleId = useId();
+  const descriptionId = useId();
   const supportsModal =
     typeof HTMLDialogElement !== "undefined" &&
     typeof HTMLDialogElement.prototype.showModal === "function";
@@ -43,6 +44,7 @@ export function Dialog({ open, onClose, title, children, closeLabel = "Cerrar", 
         open={!supportsModal && open ? true : undefined}
         aria-modal="true"
         aria-labelledby={titleId}
+        aria-describedby={description ? descriptionId : undefined}
         className={["dialog", size === "wide" ? "dialog--wide" : "", variant === "sheet" ? "dialog--sheet" : ""].filter(Boolean).join(" ")}
         onCancel={(event) => {
           event.preventDefault();
@@ -62,7 +64,7 @@ export function Dialog({ open, onClose, title, children, closeLabel = "Cerrar", 
             {icon ? <span className="dialog__icon"><Icon icon={icon} /></span> : null}
             <div>
               <h2 id={titleId} className="dialog__title">{title}</h2>
-              {description ? <p className="dialog__description">{description}</p> : null}
+              {description ? <p id={descriptionId} className="dialog__description">{description}</p> : null}
             </div>
           </div>
           <button

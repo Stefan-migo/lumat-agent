@@ -42,7 +42,7 @@ The dashboard MUST retain bounded trend and drill-down behavior and MUST render 
 - THEN zero-valued buckets and an explicit empty state appear
 ### Requirement: AD-HOY-1 — Operational HOY Projection
 
-One authenticated endpoint MUST return bounded projections for today’s appointments, active unanswered conversations, and open urgent cases. Unanswered MUST mean at least one inbound message and no outbound message after the latest inbound. Urgent MUST mean `escalated_at` is set or `emergency` is true, AND the case is still open: its status is NULL or is not one of `closed`, `cerrado`, `finalizado`, or `cancelado`.
+One authenticated endpoint MUST return bounded projections for today’s appointments, active unanswered conversations, and open urgent cases. Unanswered MUST mean at least one inbound message and no outbound message after the latest inbound. Urgent MUST mean the case is a real emergency (`emergency` is true), is still open — its status is NULL or is not one of `closed`, `cerrado`, `finalizado`, or `cancelado` — and has not been acknowledged by the team (`acknowledged_at` is NULL). A normal human handoff that only sets `escalated_at` is not urgent, and a historical `ack_by='customer_reply'` row remains non-pending. The projection MUST return at most twenty urgent rows and MUST report the real unbounded total in `urgent_cases_total`.
 
 #### Scenario: Three projections (pytest)
 - GIVEN an authenticated admin or operador
@@ -60,9 +60,14 @@ One authenticated endpoint MUST return bounded projections for today’s appoint
 - THEN each collection is empty and each section shows a truthful empty state
 
 #### Scenario: A reactivated case is urgent again (pytest)
-- GIVEN a case was closed and is reactivated with an open status and `escalated_at` set
+- GIVEN a closed emergency case is reactivated with an open status and no team acknowledgement
 - WHEN the HOY endpoint is requested
 - THEN the reactivated case appears in the urgent cases projection
+
+#### Scenario: Urgent total is not truncated (pytest)
+- GIVEN more than twenty open pending emergency cases
+- WHEN the HOY endpoint is requested
+- THEN `urgent_cases` is bounded to twenty rows and `urgent_cases_total` reports the real total
 
 ### Requirement: AD-HOY-2 — Failure and Authentication States
 

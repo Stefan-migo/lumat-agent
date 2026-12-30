@@ -469,6 +469,8 @@ export interface DashboardToday {
   appointments_today: Array<{ id: number; service: string; customer_name: string | null; local_start: string; starts_at: string; ends_at: string }>;
   unanswered_conversations: Array<{ id: number; customer_name: string | null; last_message_at: string | null; state: string }>;
   urgent_cases: Array<{ id: number; customer_id: number; conversation_id: number | null; customer_name: string | null; service: string | null; summary: string | null; emergency: boolean; escalated_at: string | null }>;
+  /** Real pending-emergency count, not truncated by the card row limit. */
+  urgent_cases_total: number;
 }
 
 export interface DashboardPeriod { start: string; end: string; timezone: string; }
@@ -545,6 +547,7 @@ export interface Conversation {
   case_id?: number | null;
   emergency?: boolean;
   acknowledged_at?: string | null;
+  ack_by?: string | null;
   case_status?: string | null;
   case_priority?: string | null;
   captured_data?: Record<string, unknown> | null;
@@ -559,6 +562,7 @@ export interface CaseSummary {
   emergency: boolean;
   summary: string | null;
   acknowledged_at: string | null;
+  ack_by?: string | null;
   closed_at: string | null;
 }
 
@@ -627,10 +631,27 @@ export interface Message {
 export type ConversationState = 'bot' | 'human' | 'closed';
 export type DeliveryStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'unknown';
 
+export interface PendingEmergency {
+  id: number;
+  summary: string | null;
+  service: string | null;
+  escalated_at: string | null;
+  created_at: string | null;
+}
+
 export interface ConversationThread {
   conversation: Conversation;
   messages: Message[];
   messages_total: number;
+  /** Pending emergencies that block conversation content until explicitly acknowledged. */
+  pending_emergencies?: PendingEmergency[];
+  content_locked?: boolean;
+}
+
+export interface AcknowledgeCaseResponse {
+  ok: boolean;
+  acknowledged: boolean;
+  case: Case;
 }
 
 /** One approved WhatsApp template the operator may send from a conversation.
