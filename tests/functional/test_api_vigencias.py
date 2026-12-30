@@ -18,7 +18,7 @@ RESET = "/panel/api/settings/vigencias/reset"
 VERSION_SCOPE = "vigencias.appointment_confirmation"
 
 
-def _login(client, username: str = "adm", password: str = "adm-pass") -> None:
+def _login(client, username: str, password: str) -> None:
     resp = client.post(
         "/panel/api/login",
         json={"username": username, "password": password},
@@ -30,7 +30,7 @@ def _login(client, username: str = "adm", password: str = "adm-pass") -> None:
 @pytest.fixture
 def admin(client, make_user):
     make_user("adm", "adm-pass", role="admin")
-    _login(client)
+    _login(client, "adm", "adm-pass")
     return client
 
 
