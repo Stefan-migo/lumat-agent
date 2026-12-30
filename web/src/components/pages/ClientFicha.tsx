@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Archive, ArrowLeftRight, BriefcaseBusiness, CalendarDays, CalendarX, CircleAlert, Clock3, Copy, Check, ChevronDown, ChevronRight, FileText, Home, Mail, MapPin, MessageSquare, NotebookPen, Pencil, Phone, ShieldCheck, Smartphone, Thermometer, UserRound, Trash2, X, Bot, ArrowDownLeft, ArrowUpRight } from "lucide-react";
-import { addClientNote, ApiError, apiFetch, archiveCase, archiveCustomer, cancelAppointment, changeClientState, closeAppointment, createClientEquipment, confirmClientEquipment, deleteClientNote, fetchClients, getConversation, listClientEquipment, listLinkedEquipmentMentions, linkClientEquipment, mergeClient, postJson, previewClientMerge, requestId, resolveMemoryRelation, unarchiveCase, unarchiveCustomer, updateCaseAmount, updateClientEquipment, updateClientNote, updateCustomerConsent, updateCustomerProfile, type CustomerEquipmentUpdate } from "../../api";
+import { acknowledgeCase as acknowledgeEmergencyCase, addClientNote, ApiError, apiFetch, archiveCase, archiveCustomer, cancelAppointment, changeClientState, closeAppointment, createClientEquipment, confirmClientEquipment, deleteClientNote, fetchClients, getConversation, listClientEquipment, listLinkedEquipmentMentions, linkClientEquipment, mergeClient, postJson, previewClientMerge, requestId, resolveMemoryRelation, unarchiveCase, unarchiveCustomer, updateCaseAmount, updateClientEquipment, updateClientNote, updateCustomerConsent, updateCustomerProfile, type CustomerEquipmentUpdate } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
 import type { Appointment, ClientFichaResponse, ClientMergePreview, Customer, CustomerEquipment, CustomerProfileUpdateRequest, CustomerState, Memory, MemoryRelation, MemoryRelationKind, MemoriesResponse, PendingMemoryRelationsResponse } from "../../types";
 import { ClientMemories } from "../domain/ClientMemories";
@@ -24,6 +24,7 @@ import { DataTable, type Column } from "../shared/DataTable";
 import { EmptyState } from "../shared/EmptyState";
 import { PageFrame } from "../shared/PageFrame";
 import { StateMessage } from "../shared/StateMessage";
+import { EmergencyGateDialog } from "./EmergencyGateDialog";
 import { Markdown } from "../shared/Markdown";
 import { ConversationSummary, parseSummary, withoutClientIdentity } from "../shared/ConversationSummary";
 import { capturedDifferenceRows, capturedUpdatePayload, type CapturedDifferenceRow } from "../shared/capturedFields";
@@ -343,6 +344,9 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [visitMutation, setVisitMutation] = useState(false);
   const [visitFeedback, setVisitFeedback] = useState<Feedback | null>(null);
   const [selectedConversationId, setSelectedConversationId] = useState<number | null>(null);
+  const [previewGateDismissed, setPreviewGateDismissed] = useState(false);
+  const [previewGateBusy, setPreviewGateBusy] = useState(false);
+  const [previewGateError, setPreviewGateError] = useState<string | null>(null);
   // S10 — the `Casos anteriores` card lists the previous cases directly, archived ones included,
   // instead of hiding rows behind a toggle the reference does not draw. The ficha therefore asks
   // for them on every read, so a tab switch never changes what the page has loaded.
@@ -384,6 +388,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     activeConversationId !== null,
     activeConversationId ?? 0,
   );
+  useEffect(() => { setPreviewGateDismissed(false); setPreviewGateError(null); setPreviewGateBusy(false); }, [activeConversationId]);
 
   if (!data) {
     return <PageFrame className="client-ficha-page" title="Ficha de cliente" subtitle="Datos, memoria y actividad del cliente" state={stateMessage(state)}><EmptyState title="Cargando ficha" /></PageFrame>;
@@ -413,6 +418,23 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   // last `MESSAGE_PREVIEW` messages, so the first shown turn is offset by the thread length.
   const conversationMessages = conversationThread.data?.messages ?? [];
   const conversationTotal = conversationThread.data?.messages_total ?? 0;
+  const previewPendingEmergencies = conversationThread.data?.pending_emergencies ?? [];
+  const previewGateEmergency = previewPendingEmergencies[0] ?? null;
+  const previewGateOpen = previewGateEmergency !== null && !previewGateDismissed;
+  const acknowledgePreviewEmergency = async () => {
+    if (!previewGateEmergency || previewGateBusy) return;
+    setPreviewGateBusy(true);
+    setPreviewGateError(null);
+    try {
+      const result = await acknowledgeEmergencyCase(previewGateEmergency.id);
+      if (result?.acknowledged === false && !result.case?.acknowledged_at) setPreviewGateError("No pudimos reconocer la emergencia. Reintenta.");
+      await conversationThread.retry();
+    } catch (error) {
+      setPreviewGateError(error instanceof Error ? error.message : "No pudimos reconocer la emergencia.");
+    } finally {
+      setPreviewGateBusy(false);
+    }
+  };
   const messageTurns = new Map<number, number>();
   conversationMessages.forEach((message, index) => messageTurns.set(message.id, conversationTotal - conversationMessages.length + index + 1));
   const retryCalendar = async (appointmentId: number) => {
@@ -1551,7 +1573,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
         </Card></section>
         <section aria-label="Mensajes" className="client-ficha__history-block"><Card title={`Mensajes de la conversación #${activeConversationId ?? "—"}`} description="Historial de mensajes del hilo seleccionado.">
           {history.conversations.length > 1 ? <div className="client-ficha__messages-toolbar"><Select label="Conversación" value={activeConversationId === null ? "" : String(activeConversationId)} options={history.conversations.map((row) => ({ value: String(row.id), label: `#${row.id} · ${conversationLabel(row.state)}${row.summary ? ` · ${plainSummary(withoutClientIdentity(row.summary))}` : ""}` }))} onChange={(event) => setSelectedConversationId(Number(event.target.value))} /></div> : null}
-          {conversationMessages.length ? <>
+          {previewGateEmergency ? (previewGateDismissed ? <div className="client-ficha__messages-gate"><StateMessage tone="warning" role="status" title="Emergencia pendiente de atención" detail="Reconoce la emergencia para ver los mensajes de esta conversación." /><Button variant="secondary" onClick={() => setPreviewGateDismissed(false)}>Reconocer emergencia</Button></div> : <EmptyState title="Mensajes bloqueados" description="Reconoce la emergencia pendiente para ver el contenido de esta conversación." />) : conversationMessages.length ? <>
             <div className={surfaceClass(conversationMessages.length)}><div className="table-card__desktop client-ficha__messages-table"><DataTable columns={messageColumns} rows={conversationMessages} rowKey={(row) => String(row.id)} /></div></div>
             <ul className="table-cards table-cards--mobile client-ficha__message-cards" aria-label="Lista de mensajes">
               {conversationMessages.map((row) => <li className="table-card__item client-ficha__message-card" key={row.id}>
@@ -1561,12 +1583,20 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
               </li>)}
             </ul>
           </> : <EmptyState title="No hay mensajes" />}
-          {conversationMessages.length ? <footer className="table-footer"><span className="table-footer__count">Mostrando {conversationMessages.length} mensaje{conversationMessages.length === 1 ? "" : "s"}{conversationTotal > conversationMessages.length ? ` de ${conversationTotal}` : ""}</span></footer> : null}
+          {!previewGateEmergency && conversationMessages.length ? <footer className="table-footer"><span className="table-footer__count">Mostrando {conversationMessages.length} mensaje{conversationMessages.length === 1 ? "" : "s"}{conversationTotal > conversationMessages.length ? ` de ${conversationTotal}` : ""}</span></footer> : null}
         </Card></section>
       </div> : null}
         </>}
       </Tabs>
       {customerDialogs}
+      {previewGateOpen && previewGateEmergency ? <EmergencyGateDialog
+        customerName={customer.name ?? customer.phone_e164 ?? null}
+        emergency={previewGateEmergency}
+        busy={previewGateBusy}
+        error={previewGateError}
+        onLeave={() => setPreviewGateDismissed(true)}
+        onAcknowledge={() => void acknowledgePreviewEmergency()}
+      /> : null}
       <Dialog open={visitCancelTarget !== null} onClose={() => { if (!visitMutation) setVisitCancelTarget(null); }} title="Cancelar visita" icon={CalendarX} description="Indica el motivo de la cancelación de esta visita.">
         {visitCancelTarget ? <div className="client-ficha-dialog">
           <div className="client-ficha-dialog__context"><Avatar name={customer.name ?? customer.phone_e164 ?? "Cliente"} /><div><strong>{customer.name ?? customer.phone_e164 ?? "Cliente"}</strong><span>{formatIdentityDate(visitCancelTarget.starts_at)} · {TIME_FORMAT.format(new Date(visitCancelTarget.starts_at))}</span></div></div>

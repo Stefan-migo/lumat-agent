@@ -199,7 +199,7 @@ describe('production conversations list', () => {
     await user.click(await screen.findByRole('button', { name: /página anterior/i }));
     for (const [name, query] of [
       [/atención humana/i, 'state=human&limit=10&offset=0'],
-      [/emergencias/i, 'exclude_closed=true&emergency=true&limit=10&offset=0'],
+      [/emergencias/i, 'emergency=true&limit=10&offset=0'],
       [/con caso/i, 'exclude_closed=true&has_case=true&limit=10&offset=0'],
       [/cerradas/i, 'state=closed&limit=10&offset=0'],
     ] as const) {

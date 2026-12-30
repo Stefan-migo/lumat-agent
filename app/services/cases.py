@@ -34,6 +34,7 @@ from app.services.audit import record_audit
 from app.services.events import publish_event
 
 CLOSING_CASE_STATUSES = frozenset({"closed", "cerrado", "finalizado", "cancelado"})
+CUSTOMER_REPLY_ACTOR = "customer_reply"
 # Canonical vocabulary consumed by the assistant's case writes (D1). The panel and
 # historical rows are not constrained by these sets: reads still return legacy values.
 CASE_STATUS_VALUES = frozenset({
@@ -156,6 +157,8 @@ def validate_actor_identifier(value) -> str:
         raise CaseValidationError(
             f"actor identifier must not exceed {ACTOR_IDENTIFIER_MAX_LENGTH} characters"
         )
+    if value == CUSTOMER_REPLY_ACTOR:
+        raise CaseValidationError("actor identifier is reserved for customer receipts")
     return value
 
 
@@ -310,7 +313,14 @@ def assert_case_unarchivable(case: Case) -> Case:
 def assert_case_acknowledgeable(case: Case) -> Case:
     if not case.emergency:
         raise CaseValidationError("only emergency cases can be acknowledged")
-    if case.acknowledged_at is not None:
+    if (
+        case.acknowledged_at is not None
+        and getattr(case, "ack_by", None) != CUSTOMER_REPLY_ACTOR
+    ):
+        raise CaseValidationError("case is already acknowledged")
+    if not case_is_open(case):
+        raise CaseValidationError("only open emergency cases can be acknowledged")
+    if not case_acknowledgeable_by_team(case):
         raise CaseValidationError("case is already acknowledged")
     return case
 
@@ -348,13 +358,43 @@ def not_simulated_expr(model):
     return model.simulated.is_(False)
 
 
-def case_is_open_expr():
+def case_is_open_expr(entity=Case):
     """Canonical predicate for an open case, including NULL-status cases."""
-    return or_(Case.status.is_(None), Case.status.not_in(CLOSING_CASE_STATUSES))
+    return or_(
+        entity.status.is_(None), entity.status.not_in(CLOSING_CASE_STATUSES)
+    )
 
 
 def case_is_open(case: Case) -> bool:
     return case.status is None or case.status not in CLOSING_CASE_STATUSES
+
+
+def pending_emergency_expr(entity=Case):
+    """Canonical predicate for an open emergency without team acknowledgement."""
+    return (
+        entity.emergency.is_(True)
+        & case_is_open_expr(entity)
+        & entity.acknowledged_at.is_(None)
+    )
+
+
+def is_pending_emergency(case: Case) -> bool:
+    return bool(
+        case.emergency
+        and case_is_open(case)
+        and case.acknowledged_at is None
+    )
+
+
+def case_acknowledgeable_by_team(case: Case) -> bool:
+    return bool(
+        case.emergency
+        and case_is_open(case)
+        and (
+            case.acknowledged_at is None
+            or getattr(case, "ack_by", None) == CUSTOMER_REPLY_ACTOR
+        )
+    )
 
 
 def set_case_status(case: Case, status: str | None) -> None:

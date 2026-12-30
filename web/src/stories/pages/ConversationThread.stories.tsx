@@ -6,6 +6,7 @@ import { ConversationThread, NoReplyNote } from "../../components/pages/Conversa
 import type { Conversation, Message } from "../../types";
 import { PageFrame } from "./_shared/PageFrame";
 import { conversations, messages } from "./_shared/mockData/conversations";
+import { acknowledgedEmergencyThread, pendingEmergencyThread } from "./_shared/mockData/emergencies";
 import { clients } from "./_shared/mockData/clients";
 
 const conversation = conversations[0];
@@ -28,6 +29,12 @@ export function ConversationThreadView({ state = "ready" }: { state?: Conversati
 }
 export function InteractiveConversationThreadView() {
   return <ConversationThread data={{ conversation: interactiveConversation, messages, messages_total: messages.length }} state="ready" customerName={customerName} interactive />;
+}
+export function ConversationThreadEmergencyGateView() {
+  return <ConversationThread data={pendingEmergencyThread} state="ready" customerName={customerName} interactive onBack={() => undefined} />;
+}
+export function ConversationThreadAcknowledgedView() {
+  return <ConversationThread data={acknowledgedEmergencyThread} state="ready" customerName={customerName} interactive />;
 }
 export function ConversationThreadClosedWindowView() {
   const closedWindowConversation = { ...interactiveConversation, state: "human", reply_window_open: false };
@@ -240,7 +247,7 @@ export function ConversationThreadRetryOutcomeView({ outcome }: { outcome: Conve
   return <RetryOutcomeHarness outcome={outcome} />;
 }
 
-const meta = { title: "pages/ConversationThread", parameters: { layout: "fullscreen" }, excludeStories: ["ConversationThreadView", "InteractiveConversationThreadView", "ConversationThreadWithManyMessagesView", "ConversationThreadAudioView", "ConversationThreadBubbles", "NoReplyNote", "ConversationThreadClosedWindowView", "ConversationThreadRetryView", "ConversationThreadRetryOutcomeView"] } satisfies Meta;
+const meta = { title: "pages/ConversationThread", parameters: { layout: "fullscreen" }, excludeStories: ["ConversationThreadView", "InteractiveConversationThreadView", "ConversationThreadEmergencyGateView", "ConversationThreadAcknowledgedView", "ConversationThreadWithManyMessagesView", "ConversationThreadAudioView", "ConversationThreadBubbles", "NoReplyNote", "ConversationThreadClosedWindowView", "ConversationThreadRetryView", "ConversationThreadRetryOutcomeView"] } satisfies Meta;
 export default meta;
 type Story = StoryObj<typeof meta>;
 export const Default: Story = { render: () => <ConversationThreadView /> };
@@ -269,3 +276,8 @@ const triggerRetry = async ({ canvasElement }: { canvasElement: HTMLElement }) =
 export const RetryConflict409: Story = { render: () => <ConversationThreadRetryOutcomeView outcome="conflict_409" />, play: triggerRetry };
 export const RetryRejection422: Story = { render: () => <ConversationThreadRetryOutcomeView outcome="rejection_422" />, play: triggerRetry };
 export const RetryServerError502: Story = { render: () => <ConversationThreadRetryOutcomeView outcome="server_error_502" />, play: triggerRetry };
+
+export const EmergencyGateDesktop: Story = { render: () => <ConversationThreadEmergencyGateView />, parameters: { viewport: { width: 1280, height: 900 } } };
+export const EmergencyGateMobile: Story = { render: () => <ConversationThreadEmergencyGateView />, parameters: { viewport: { width: 390, height: 844 } } };
+export const AcknowledgedDesktop: Story = { render: () => <ConversationThreadAcknowledgedView />, parameters: { viewport: { width: 1280, height: 900 } } };
+export const AcknowledgedMobile: Story = { render: () => <ConversationThreadAcknowledgedView />, parameters: { viewport: { width: 390, height: 844 } } };
