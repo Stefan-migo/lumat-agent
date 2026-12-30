@@ -72,15 +72,15 @@ def revalidate_actor_authorization(session, actor, *, expected_role=None, for_up
     """
     if actor is None:
         raise ActorAuthorizationRevoked("actor is not authorized")
-    if hasattr(actor, "active") and actor.active is not True:
-        raise ActorAuthorizationRevoked("actor is not authorized")
-    actor_role = _role_value(getattr(actor, "role", None))
-    if expected_role is not None and actor_role is not None and actor_role != expected_role:
-        raise ActorAuthorizationRevoked("actor authorization changed")
     actor_id = getattr(actor, "id", None)
     from sqlalchemy.orm import Session as _OrmSession
 
-    if session is not None and isinstance(session, _OrmSession) and isinstance(actor_id, int):
+    if (
+        session is not None
+        and isinstance(session, _OrmSession)
+        and isinstance(actor_id, int)
+        and not isinstance(actor_id, bool)
+    ):
         from sqlalchemy import select
         from app.models import User
 
@@ -97,6 +97,11 @@ def revalidate_actor_authorization(session, actor, *, expected_role=None, for_up
         if expected_role is not None and fresh_role != expected_role:
             raise ActorAuthorizationRevoked("actor authorization changed")
         return fresh
+    if hasattr(actor, "active") and actor.active is not True:
+        raise ActorAuthorizationRevoked("actor is not authorized")
+    actor_role = _role_value(getattr(actor, "role", None))
+    if expected_role is not None and actor_role is not None and actor_role != expected_role:
+        raise ActorAuthorizationRevoked("actor authorization changed")
     return actor
 
 
