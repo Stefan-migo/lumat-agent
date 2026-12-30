@@ -22,4 +22,8 @@ secret:
     - 'tests/integration/test_emergency_notify.py'
     - 'tests/integration/test_cost_guardrails.py'
     - 'tests/integration/test_h4_notifications.py'
+    # The vigencias admin API fixtures: the login helper passes the throwaway
+    # `adm-pass` placeholder to a `password` parameter, the same shape already
+    # excluded above. Added 2026-12-30 with the F1-E1 slice 1 test file.
+    - 'tests/functional/test_api_vigencias.py'
     - 'web/src/components/pages/SettingsEmail.test.tsx'
