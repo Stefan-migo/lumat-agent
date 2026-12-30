@@ -53,7 +53,8 @@ describe("ISSUES-F3 mandatory gate contract (S2/S3)", () => {
     render(<ConversationThread conversationId={9} interactive />);
     const dialog = await screen.findByRole("dialog", { name: "Emergencia pendiente de atención" });
     await userEvent.setup().click(within(dialog).getByRole("button", { name: "Reconocer emergencia" }));
-    expect(await screen.findByText("Emergencia reconocida por Stefan · 14:32")).toBeInTheDocument();
+    const expectedTime = new Intl.DateTimeFormat("es-CL", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date("2026-09-27T17:32:00Z"));
+    expect(await screen.findByText(`Emergencia reconocida por Stefan · ${expectedTime}`)).toBeInTheDocument();
     expect(await screen.findByText("SECRETO")).toBeInTheDocument();
     expect(screen.queryByRole("dialog", { name: "Emergencia pendiente de atención" })).toBeNull();
   });
