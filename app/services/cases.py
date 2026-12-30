@@ -157,6 +157,8 @@ def validate_actor_identifier(value) -> str:
         raise CaseValidationError(
             f"actor identifier must not exceed {ACTOR_IDENTIFIER_MAX_LENGTH} characters"
         )
+    if value == CUSTOMER_REPLY_ACTOR:
+        raise CaseValidationError("actor identifier is reserved for customer receipts")
     return value
 
 

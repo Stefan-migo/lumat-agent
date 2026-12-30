@@ -126,6 +126,29 @@ def _retry_projection(session: Session, conversation: Conversation, message: Mes
     )
 
 
+def _redacted_locked_conversation(payload: dict) -> dict:
+    """Keep only what the mandatory acknowledgement gate needs (R1-001).
+
+    Before the team acknowledges a pending emergency, the detail endpoint must not
+    expose conversational content or captured data; the gate only renders the
+    customer name and the pending-emergency motive (served by
+    `pending_emergencies`). The payload keeps its keys with restricted values so
+    existing consumers stay type-compatible.
+    """
+    customer = payload.get("customer")
+    return {
+        **payload,
+        "summary": None,
+        "captured_data": None,
+        "wa_phone": None,
+        "customer": (
+            {"id": customer.get("id"), "name": customer.get("name")}
+            if isinstance(customer, dict)
+            else None
+        ),
+    }
+
+
 def _conversation_payload(session: Session, conversation: Conversation) -> dict:
     window = reply_window(session, conversation)
     delivery_summary = {status.value: 0 for status in DeliveryStatus}
@@ -232,7 +255,7 @@ def _queue_counts(session: Session, base) -> dict[str, int]:
         select(
             func.count().filter(filtered.c.state != ConversationState.CLOSED).label("all"),
             func.count().filter(filtered.c.state == ConversationState.HUMAN).label("human"),
-            func.count().filter(filtered.c.state != ConversationState.CLOSED, filtered.c.selected_case_pending_emergency.is_(True)).label("emergency"),
+            func.count().filter(filtered.c.selected_case_pending_emergency.is_(True)).label("emergency"),
             func.count().filter(filtered.c.state != ConversationState.CLOSED, filtered.c.selected_case_id.is_not(None)).label("case"),
             func.count().filter(filtered.c.state == ConversationState.CLOSED).label("closed"),
         ).select_from(filtered)
@@ -527,8 +550,11 @@ def conversation_thread(
             messages = list(
                 session.scalars(messages_query.order_by(Message.created_at, Message.id))
             )
+    conversation_payload = _conversation_payload(session, conversation)
+    if pending_cases:
+        conversation_payload = _redacted_locked_conversation(conversation_payload)
     return {
-        "conversation": _conversation_payload(session, conversation),
+        "conversation": conversation_payload,
         "messages": [
             to_message_dict(m, retry=_retry_projection(session, conversation, m))
             for m in messages

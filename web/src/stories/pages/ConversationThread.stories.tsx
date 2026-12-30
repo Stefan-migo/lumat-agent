@@ -277,16 +277,7 @@ export const RetryConflict409: Story = { render: () => <ConversationThreadRetryO
 export const RetryRejection422: Story = { render: () => <ConversationThreadRetryOutcomeView outcome="rejection_422" />, play: triggerRetry };
 export const RetryServerError502: Story = { render: () => <ConversationThreadRetryOutcomeView outcome="server_error_502" />, play: triggerRetry };
 
-const openDesktopDetails = async ({ canvasElement }: { canvasElement: HTMLElement }) => {
-  const user = userEvent.setup();
-  await user.click(await within(canvasElement).findByRole("button", { name: "Detalles del cliente" }));
-};
-const openMobileChatInfo = async ({ canvasElement }: { canvasElement: HTMLElement }) => {
-  const user = userEvent.setup();
-  await user.click(await within(canvasElement).findByRole("button", { name: "Acciones de la conversación" }));
-  await user.click(await within(canvasElement).findByRole("menuitem", { name: "Información del chat" }));
-};
 export const EmergencyGateDesktop: Story = { render: () => <ConversationThreadEmergencyGateView />, parameters: { viewport: { width: 1280, height: 900 } } };
 export const EmergencyGateMobile: Story = { render: () => <ConversationThreadEmergencyGateView />, parameters: { viewport: { width: 390, height: 844 } } };
-export const AcknowledgedDesktop: Story = { render: () => <ConversationThreadAcknowledgedView />, parameters: { viewport: { width: 1280, height: 900 } }, play: openDesktopDetails };
-export const AcknowledgedMobile: Story = { render: () => <ConversationThreadAcknowledgedView />, parameters: { viewport: { width: 390, height: 844 } }, play: openMobileChatInfo };
+export const AcknowledgedDesktop: Story = { render: () => <ConversationThreadAcknowledgedView />, parameters: { viewport: { width: 1280, height: 900 } } };
+export const AcknowledgedMobile: Story = { render: () => <ConversationThreadAcknowledgedView />, parameters: { viewport: { width: 390, height: 844 } } };

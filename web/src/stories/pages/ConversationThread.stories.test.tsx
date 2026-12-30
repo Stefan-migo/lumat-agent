@@ -88,7 +88,7 @@ describe("ConversationThread", () => {
     render(<ConversationThreadAcknowledgedView />);
     expect(screen.queryByRole("dialog", { name: "Emergencia pendiente de atención" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Detalles del cliente" }));
-    expect(screen.getByText(/^Emergencia reconocida por Stefan · \d{2}:\d{2}$/)).toBeInTheDocument();
+    expect(screen.getAllByText(/^Emergencia reconocida por Stefan · \d{2}:\d{2}$/).length).toBeGreaterThan(0);
   });
 
   it("renders the interactive story inspector content", async () => {

@@ -1130,7 +1130,8 @@ describe('mandatory emergency acknowledgement gate', () => {
     await waitFor(() => expect(threadGets).toBeGreaterThanOrEqual(2));
 
     await user.click(screen.getByRole('button', { name: 'Detalles del cliente' }));
-    expect(screen.getByText(`Emergencia reconocida por Stefan · ${localTime(ackedAt)}`)).toBeInTheDocument();
+    expect(screen.getAllByText(`Emergencia reconocida por Stefan · ${localTime(ackedAt)}`).length).toBeGreaterThan(0);
+      expect(document.querySelector(".conversation-thread__ack-note")).not.toBeNull();
     expect(screen.queryByText('Pendiente')).not.toBeInTheDocument();
   });
 
@@ -1242,7 +1243,8 @@ describe('mandatory emergency acknowledgement gate', () => {
     />);
 
     await user.click(screen.getByRole('button', { name: 'Detalles del cliente' }));
-    expect(screen.getByText(`Emergencia reconocida por Stefan · ${localTime(ackedAt)}`)).toBeInTheDocument();
+    expect(screen.getAllByText(`Emergencia reconocida por Stefan · ${localTime(ackedAt)}`).length).toBeGreaterThan(0);
+      expect(document.querySelector(".conversation-thread__ack-note")).not.toBeNull();
     expect(screen.queryByText('Pendiente')).not.toBeInTheDocument();
   });
 });

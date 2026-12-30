@@ -17,6 +17,7 @@ import { EmptyState } from "../shared/EmptyState";
 import { PageFrame } from "../shared/PageFrame";
 import { StateMessage } from "../shared/StateMessage";
 import { Markdown } from "../shared/Markdown";
+import { EmergencyGateDialog, acknowledgementIndicator } from "./EmergencyGateDialog";
 import { MessageAudio } from "../shared/MessageAudio";
 import { CollapsibleMessages } from "../shared/CollapsibleMessages";
 import { caseStatusLabel, caseStatusTone, conversationLabel } from "../shared/toneMaps";
@@ -265,26 +266,6 @@ function TemplatePicker({ conversationId, open, onClose, onSent }: { conversatio
 }
 /** Day separator label, e.g. "9 de octubre de 2026", the shape the mockup uses above each day. */
 const formatDay = (isoDay: string) => new Intl.DateTimeFormat("es-CL", { dateStyle: "long" }).format(new Date(`${isoDay}T12:00:00`));
-/** Readable Spanish elapsed label for the mandatory emergency acknowledgement gate. */
-function formatElapsed(value: string | null | undefined, now = Date.now()): string {
-  if (!value) return "—";
-  const then = new Date(value).getTime();
-  if (!Number.isFinite(then)) return "—";
-  const minutes = Math.floor(Math.max(0, now - then) / 60_000);
-  if (minutes < 1) return "Hace menos de 1 min";
-  if (minutes < 60) return `Hace ${minutes} min`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `Hace ${hours} h`;
-  return `Hace ${Math.floor(hours / 24)} d`;
-}
-/** Local Chilean HH:MM for the persistent acknowledgement indicator. */
-function formatAcknowledgementTime(value: string): string {
-  try {
-    return new Intl.DateTimeFormat("es-CL", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(value));
-  } catch {
-    return value;
-  }
-}
 // The state chip carries the full label while the split pane can host it and this compact one
 // when it cannot — the chip shortens before the customer name truncates (S9b).
 const SHORT_STATE_LABELS: Record<string, string> = { bot: "Agente", human: "Humana", closed: "Cerrada" };
@@ -303,9 +284,8 @@ function ConversationContext({ conversation }: { conversation: NonNullable<Threa
   const emergencyAcknowledgedAt = conversation.acknowledged_at ?? caseData?.acknowledged_at ?? null;
   const emergencyAckBy = caseData?.ack_by ?? conversation.ack_by ?? null;
   const isEmergency = Boolean(caseData?.emergency ?? conversation.emergency);
-  const acknowledgementLabel = isEmergency && emergencyAcknowledgedAt
-    ? `Emergencia reconocida por ${emergencyAckBy ?? "el equipo"} · ${formatAcknowledgementTime(emergencyAcknowledgedAt)}`
-    : "Pendiente";
+  const ackIndicator = isEmergency ? acknowledgementIndicator(emergencyAcknowledgedAt, emergencyAckBy) : null;
+  const acknowledgementLabel = ackIndicator ?? "Pendiente";
   const captured = conversation.captured_data ?? {};
   const capturedRows = capturedEntries(captured);
   // The capture flow can leave location unanswered while the customer's ficha already knows it.
@@ -381,6 +361,9 @@ export function ConversationThread({ conversationId, data: controlledData, state
   const gateOpen = gateEmergency !== null && !gateDismissed;
   const loading = state === "loading";
   const showContent = !loading && !gateOpen && !gateDismissed;
+  const contextualAckNote = conversation && (conversation.case?.emergency ?? conversation.emergency)
+    ? acknowledgementIndicator(conversation.acknowledged_at ?? conversation.case?.acknowledged_at, conversation.case?.ack_by ?? conversation.ack_by)
+    : null;
   const { scrollRef, onScroll } = useStickToBottom<HTMLElement>(
     conversation?.id ?? conversationId, messages.length, messages.at(-1)?.id, liveActivity.length,
   );
@@ -537,10 +520,11 @@ export function ConversationThread({ conversationId, data: controlledData, state
     setAckBusy(true);
     setAckError(null);
     try {
-      await acknowledgeCase(emergency.id);
-      setAckedCaseIds((current) => current.includes(emergency.id) ? current : [...current, emergency.id]);
+      const result = await acknowledgeCase(emergency.id);
+      if (result?.acknowledged !== false) setAckedCaseIds((current) => current.includes(emergency.id) ? current : [...current, emergency.id]);
       onMutate?.();
       refresh();
+      if (result?.acknowledged === false && !result.case?.acknowledged_at) setAckError("No pudimos reconocer la emergencia. Reintenta.");
     } catch (error) {
       setAckError(apiErrorMessage(error, "No pudimos reconocer la emergencia."));
     } finally {
@@ -575,7 +559,8 @@ export function ConversationThread({ conversationId, data: controlledData, state
           {overflowMenu}
         </div> : null}
       </header> : null}
-        {showContent && connection !== "connected" ? <p className="conversations-offline" role="status"><Icon icon={WifiOff} aria-hidden="true" /><strong>{connection === "reconnecting" ? "Reconectando la conexión en tiempo real." : "Sin conexión en tiempo real."}</strong><span>El histórico guardado sigue disponible.</span></p> : null}
+        {showContent && conversation && contextualAckNote ? <p className="conversation-thread__ack-note" role="status"><ShieldAlert aria-hidden="true" />{contextualAckNote}</p> : null}
+      {showContent && connection !== "connected" ? <p className="conversations-offline" role="status"><Icon icon={WifiOff} aria-hidden="true" /><strong>{connection === "reconnecting" ? "Reconectando la conexión en tiempo real." : "Sin conexión en tiempo real."}</strong><span>El histórico guardado sigue disponible.</span></p> : null}
        {!showContent ? null : !data || messages.length === 0 ? <EmptyState title="No hay registros" description="Esta conversación no tiene mensajes para mostrar." /> : <div className="conversation-workspace">
          <main className="ai-agent-grammar__main" aria-label="Conversación">
          <div className="conversation-thread__thread">
@@ -636,24 +621,14 @@ export function ConversationThread({ conversationId, data: controlledData, state
              </div> : null}
            </> : null}</div>}
       {gateDismissed ? <StateMessage tone="info" role="status" title="Emergencia pendiente" detail="Vuelve a la cola de conversaciones para continuar." /> : null}
-      {gateOpen && gateEmergency ? <Dialog
-        open
-        onClose={leaveEmergencyGate}
-        title="Emergencia pendiente de atención"
-        icon={ShieldAlert}
-        description="Para continuar, debes confirmar que asumirás la atención de esta emergencia."
-      >
-        <dl className="emergency-gate__facts">
-          <div><dt>Cliente</dt><dd>{displayName ?? "Cliente"}</dd></div>
-          <div><dt>Motivo</dt><dd>{gateEmergency.summary ?? gateEmergency.service ?? "Emergencia"}</dd></div>
-          <div><dt>Tiempo transcurrido</dt><dd>{formatElapsed(gateEmergency.escalated_at ?? gateEmergency.created_at)}</dd></div>
-        </dl>
-        {ackError ? <StateMessage tone="danger" role="alert" title="No pudimos reconocer la emergencia" detail={ackError} /> : null}
-        <div className="dialog__actions emergency-gate__actions">
-          <Button variant="secondary" onClick={leaveEmergencyGate} disabled={ackBusy}>Volver</Button>
-          <Button variant="danger" onClick={() => void acknowledgeEmergency(gateEmergency)} disabled={ackBusy}>{ackBusy ? "Reconociendo…" : "Reconocer emergencia"}</Button>
-        </div>
-      </Dialog> : null}
+      {gateOpen && gateEmergency ? <EmergencyGateDialog
+        customerName={displayName}
+        emergency={gateEmergency}
+        busy={ackBusy}
+        error={ackError}
+        onLeave={leaveEmergencyGate}
+        onAcknowledge={() => void acknowledgeEmergency(gateEmergency)}
+      /> : null}
       {showContent && interactive && conversation && infoOpen ? <Dialog open onClose={() => setInfoOpen(false)} title="Información del chat" variant="sheet"><ConversationContext conversation={conversation} /></Dialog> : null}
       {showContent && interactive && conversation && conversation.state === "human" && (!windowOpen || templatePickerOpen) ? <TemplatePicker conversationId={conversation.id} open={templatePickerOpen} onClose={() => setTemplatePickerOpen(false)} onSent={(templateName) => { setTemplatePickerOpen(false); setTemplateFeedback(`Plantilla enviada: ${templateName}.`); onMutate?.(); refresh(); }} /> : null}
     </PageFrame>;

@@ -347,10 +347,18 @@ def test_conversation_detail_uses_same_selected_case_and_captured_data(client, m
     response = client.get(f"/panel/api/conversations/{conversation_id}")
 
     assert response.status_code == 200
-    row = response.json()["conversation"]
+    body = response.json()
+    row = body["conversation"]
     assert row["case_id"] == selected_id
     assert row["case"]["id"] == selected_id
-    assert row["captured_data"] == {"size": "large"}
+    # R1-001: while the emergency stays pending the detail is locked and the
+    # captured data is withheld; it returns once the team acknowledges.
+    assert body["content_locked"] is True
+    assert row["captured_data"] is None
+    assert client.post(f"/panel/api/cases/{selected_id}/ack").status_code == 200
+    unlocked = client.get(f"/panel/api/conversations/{conversation_id}").json()
+    assert unlocked["content_locked"] is False
+    assert unlocked["conversation"]["captured_data"] == {"size": "large"}
 
 
 def test_conversation_detail_locks_content_and_orders_pending_emergencies(
@@ -1000,9 +1008,13 @@ def test_conversation_queue_filters_and_counts_are_tab_independent(client, make_
     case_response = client.get("/panel/api/conversations?exclude_closed=true&has_case=true")
     closed_response = client.get("/panel/api/conversations?state=closed")
 
-    assert all_response.json()["counts"] == {"all": 3, "human": 1, "emergency": 1, "case": 3, "closed": 1}
+    assert all_response.json()["counts"] == {"all": 3, "human": 1, "emergency": 2, "case": 3, "closed": 1}
     assert {row["id"] for row in all_response.json()["items"]} == set(expected) - {expected[2]}
     assert [row["id"] for row in emergency_response.json()["items"]] == [expected[0]]
+    # The emergency count and the Emergencias queue include a pending emergency even
+    # when its conversation is closed (S5 dashboard/counter parity).
+    emergency_any_state = client.get("/panel/api/conversations?emergency=true")
+    assert {row["id"] for row in emergency_any_state.json()["items"]} == {expected[0], expected[2]}
     assert {row["id"] for row in case_response.json()["items"]} == {expected[0], expected[1], expected[3]}
     assert [row["id"] for row in closed_response.json()["items"]] == [expected[2]]
 
