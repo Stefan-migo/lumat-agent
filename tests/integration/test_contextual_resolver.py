@@ -1790,3 +1790,35 @@ def test_process_turn_reads_feature_flag_once(monkeypatch):
         )
         assert row is not None
         assert row.decision == "context_resolved"
+
+
+def test_resolution_fails_closed_on_catalog_revision_mismatch():
+    """A snapshot frozen under another catalog revision is never reinterpreted."""
+    world = _active_en_route_context()
+    with SessionLocal() as session:
+        operation = session.get(NotificationOperation, world["op_id"])
+        snapshot = dict(operation.policy_snapshot)
+        snapshot["catalog_revision"] = "vigencias.v0"
+        operation.policy_snapshot = snapshot
+        session.commit()
+    received_at = world["t0"] + timedelta(minutes=10)
+    with SessionLocal() as session:
+        msg = _message(
+            session,
+            conversation_id=world["conversation_id"],
+            wamid="wamid.rev.mismatch",
+            text="ok, vamos",
+            payload={
+                "id": "wamid.rev.mismatch",
+                "type": "text",
+                "text": {"body": "ok, vamos"},
+                "context": {"id": world["wamid"]},
+            },
+            received_at=received_at,
+        )
+        session.commit()
+        msg_id = msg.id
+    row = _observe(msg_id, now=datetime.now(timezone.utc))
+    assert row.decision == "policy_unavailable"
+    assert row.reason_code == "catalog_revision_mismatch"
+    assert row.matched_context_id is None
