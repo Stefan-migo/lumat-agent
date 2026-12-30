@@ -29,7 +29,7 @@ export interface ConversationsListProps { data?: ConversationsResponse | null; s
 
 const priority = (conversation: Conversation) => conversation.emergency && !conversation.acknowledged_at ? 0 : conversation.state === "human" ? 1 : conversation.state === "closed" ? 3 : 2;
 const tabFilters = (tab: QueueTab) => ({
-  ...(tab === "human" ? { state: "human" as const } : tab === "closed" ? { state: "closed" as const } : { exclude_closed: true }),
+  ...(tab === "human" ? { state: "human" as const } : tab === "closed" ? { state: "closed" as const } : tab === "emergency" ? {} : { exclude_closed: true }),
   ...(tab === "emergency" ? { emergency: true } : {}),
   ...(tab === "case" ? { has_case: true } : {}),
 });

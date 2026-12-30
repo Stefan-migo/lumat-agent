@@ -246,7 +246,7 @@ export function AppShell({ user, onLogout, inspector }: AppShellProps) {
             </section> : null}
             {conversationId !== null ? <div className="conversations-inbox__thread">
               <ConversationThread key={conversationId} interactive conversationId={conversationId} refreshKey={conversationRefresh}
-                onMutate={refreshConversations} onBack={splitInbox ? undefined : backToQueue} />
+                onMutate={refreshConversations} onBack={splitInbox ? undefined : backToQueue} onLeave={backToQueue} />
             </div> : splitInbox ? <div className="conversations-inbox__placeholder">
               <h2>Selecciona una conversación</h2>
               <p>Abre un chat de la lista para revisar sus mensajes y continuar la atención.</p>

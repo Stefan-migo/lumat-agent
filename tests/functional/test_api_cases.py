@@ -40,6 +40,7 @@ from app.models import (  # noqa: E402
     UserRole,
 )
 from app.services import cases as cases_service  # noqa: E402
+from app.services import notify  # noqa: E402
 from app.services import users as users_service  # noqa: E402
 from app.services.cases import create_handoff_case  # noqa: E402
 
@@ -581,8 +582,9 @@ def test_case_ack_emergency_records_ack_and_audits(client, make_user):
 
     assert resp.status_code == 200
     body = resp.json()
-    assert set(body.keys()) == {"ok", "case"}
+    assert set(body.keys()) == {"ok", "acknowledged", "case"}
     assert body["ok"] is True
+    assert body["acknowledged"] is True
     assert body["case"]["id"] == case_id
     assert body["case"]["acknowledged_at"] is not None
     assert body["case"]["ack_by"] == "oper"
@@ -607,13 +609,212 @@ def test_case_ack_non_emergency_is_noop(client, make_user):
     resp = client.post(f"/panel/api/cases/{case_id}/ack", follow_redirects=False)
 
     assert resp.status_code == 200
-    assert resp.json()["case"]["acknowledged_at"] is None
-    assert resp.json()["case"]["ack_by"] is None
+    body = resp.json()
+    assert body["acknowledged"] is False
+    assert body["case"]["acknowledged_at"] is None
+    assert body["case"]["ack_by"] is None
     with SessionLocal() as session:
         audit = session.scalar(
             select(AuditLog).where(AuditLog.action == "case.acknowledged")
         )
     assert audit is None, "non-emergency ack must not be audited"
+
+
+@pytest.mark.parametrize(
+    "role,username,password",
+    [("admin", "boss", "boss-pass"), ("operador", "oper", "oper-pass")],
+)
+def test_case_ack_by_admin_and_operador_clears_indicators_and_unlocks_content(
+    client, make_user, role, username, password
+):
+    case_id = _seed_case(emergency=True, status="escalado")
+    conversation_id = _case_row(case_id).conversation_id
+    make_user(username, password, role=role)
+    _login(client, username, password)
+
+    response = client.post(f"/panel/api/cases/{case_id}/ack", follow_redirects=False)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["acknowledged"] is True
+    assert body["case"]["ack_by"] == username
+    assert body["case"]["acknowledged_at"] is not None
+    row = _case_row(case_id)
+    assert row.ack_by == username
+    assert row.acknowledged_at is not None
+    dashboard = client.get("/panel/api/dashboard/today?timezone=America/Santiago").json()
+    assert dashboard["urgent_cases_total"] == 0
+    assert all(item["id"] != case_id for item in dashboard["urgent_cases"])
+    listing = client.get("/panel/api/conversations").json()
+    assert listing["counts"]["emergency"] == 0
+    detail = client.get(f"/panel/api/conversations/{conversation_id}").json()
+    assert detail["pending_emergencies"] == []
+    assert detail["content_locked"] is False
+
+
+def test_case_ack_requires_operator_role(client, make_user):
+    case_id = _seed_case(emergency=True, status="escalado")
+    make_user("tech", "tech-pass", role="tecnico")
+    _login(client, "tech", "tech-pass")
+
+    response = client.post(f"/panel/api/cases/{case_id}/ack", follow_redirects=False)
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "panel role required"}
+    row = _case_row(case_id)
+    assert row.acknowledged_at is None
+    assert row.ack_by is None
+    with SessionLocal() as session:
+        assert session.scalar(
+            select(AuditLog).where(AuditLog.action == "case.acknowledged")
+        ) is None
+
+
+def test_case_ack_duplicate_keeps_first_identity_and_time(client, make_user):
+    case_id = _seed_case(emergency=True, status="escalado")
+    make_user("oper", "oper-pass", role="operador")
+    make_user("boss", "boss-pass", role="admin")
+    _login(client)
+    first = client.post(f"/panel/api/cases/{case_id}/ack", follow_redirects=False)
+    assert first.status_code == 200
+    first_case = first.json()["case"]
+    assert first.json()["acknowledged"] is True
+    assert first_case["ack_by"] == "oper"
+    first_ack_at = first_case["acknowledged_at"]
+    assert first_ack_at is not None
+
+    client.post("/panel/api/logout")
+    _login(client, "boss", "boss-pass")
+    second = client.post(f"/panel/api/cases/{case_id}/ack", follow_redirects=False)
+
+    assert second.status_code == 200
+    second_body = second.json()
+    assert second_body["acknowledged"] is False
+    assert second_body["case"]["ack_by"] == "oper"
+    assert second_body["case"]["acknowledged_at"] == first_ack_at
+    row = _case_row(case_id)
+    assert row.ack_by == "oper"
+    assert row.acknowledged_at.isoformat() == first_ack_at
+    with SessionLocal() as session:
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "case.acknowledged")
+        ).all()
+    assert len(audits) == 1
+    assert audits[0].actor == "oper"
+
+
+@pytest.mark.parametrize("status", ["cerrado", "finalizado", "cancelado"])
+def test_case_ack_closed_or_cancelled_is_noop_and_never_urgent(
+    client, make_user, status
+):
+    case_id = _seed_case(
+        emergency=True, status=status, escalated_at=datetime.now(timezone.utc)
+    )
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    before = client.get("/panel/api/dashboard/today?timezone=America/Santiago").json()
+    assert before["urgent_cases_total"] == 0
+    response = client.post(f"/panel/api/cases/{case_id}/ack", follow_redirects=False)
+
+    assert response.status_code == 200
+    assert response.json()["acknowledged"] is False
+    assert response.json()["case"]["acknowledged_at"] is None
+    assert response.json()["case"]["ack_by"] is None
+    after = client.get("/panel/api/dashboard/today?timezone=America/Santiago").json()
+    assert after["urgent_cases_total"] == 0
+    assert after["urgent_cases"] == []
+    with SessionLocal() as session:
+        assert session.scalar(
+            select(AuditLog).where(AuditLog.action == "case.acknowledged")
+        ) is None
+
+
+def test_legacy_customer_reply_emergency_is_not_pending_but_team_can_claim(
+    client, make_user
+):
+    case_id = _seed_case(emergency=True, status="escalado")
+    legacy_ack_at = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    with SessionLocal() as session:
+        row = session.get(Case, case_id)
+        row.acknowledged_at = legacy_ack_at
+        row.ack_by = "customer_reply"
+        session.commit()
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    dashboard = client.get("/panel/api/dashboard/today?timezone=America/Santiago").json()
+    assert dashboard["urgent_cases_total"] == 0
+    listing = client.get("/panel/api/conversations").json()
+    assert listing["counts"]["emergency"] == 0
+    conversation_id = _case_row(case_id).conversation_id
+    detail = client.get(f"/panel/api/conversations/{conversation_id}").json()
+    assert detail["pending_emergencies"] == []
+    assert detail["content_locked"] is False
+
+    claimed = client.post(f"/panel/api/cases/{case_id}/ack", follow_redirects=False)
+
+    assert claimed.status_code == 200
+    assert claimed.json()["acknowledged"] is True
+    assert claimed.json()["case"]["ack_by"] == "oper"
+    assert claimed.json()["case"]["acknowledged_at"] != legacy_ack_at.isoformat()
+    row = _case_row(case_id)
+    assert row.ack_by == "oper"
+    assert row.acknowledged_at > legacy_ack_at
+    with SessionLocal() as session:
+        audit = session.scalar(
+            select(AuditLog).where(AuditLog.action == "case.acknowledged")
+        )
+    assert audit is not None
+    assert audit.actor == "oper"
+
+
+def test_customer_reply_receipt_keeps_emergency_pending_and_audits_without_content(
+    client, make_user
+):
+    case_id = _seed_case(emergency=True, status="escalado")
+    conversation_id = _case_row(case_id).conversation_id
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    with SessionLocal() as session:
+        recorded = notify.record_customer_receipt_if_ack(
+            session, conversation_id, "ok gracias"
+        )
+        session.commit()
+
+    assert recorded is True
+    row = _case_row(case_id)
+    assert row.acknowledged_at is None
+    assert row.ack_by is None
+    dashboard = client.get("/panel/api/dashboard/today?timezone=America/Santiago").json()
+    assert dashboard["urgent_cases_total"] == 1
+    assert [item["id"] for item in dashboard["urgent_cases"]] == [case_id]
+    listing = client.get("/panel/api/conversations").json()
+    assert listing["counts"]["emergency"] == 1
+    emergency_rows = client.get("/panel/api/conversations?emergency=true").json()
+    assert [row["id"] for row in emergency_rows["items"]] == [conversation_id]
+    detail = client.get(f"/panel/api/conversations/{conversation_id}").json()
+    assert detail["content_locked"] is True
+    assert detail["messages"] == []
+    assert detail["messages_total"] == 0
+    assert [item["id"] for item in detail["pending_emergencies"]] == [case_id]
+    with SessionLocal() as session:
+        audits = session.scalars(
+            select(AuditLog).where(AuditLog.action == "case.customer_receipt")
+        ).all()
+    assert len(audits) == 1
+    audit = audits[0]
+    assert audit.actor == "system"
+    assert audit.entity == "case"
+    assert audit.entity_id == str(case_id)
+    assert audit.after == {
+        "conversation_id": conversation_id,
+        "pending_case_ids": [case_id],
+        "source": "customer_reply",
+        "ack_words": True,
+    }
+    assert "ok gracias" not in str(audit.after)
 
 
 def test_case_ack_missing_404_json(client, make_user):

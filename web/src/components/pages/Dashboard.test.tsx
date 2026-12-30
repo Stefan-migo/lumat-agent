@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -32,6 +32,7 @@ const data = {
     appointments_today: [{ id: 4, service: "visita", customer_name: "Ana", local_start: "2026-09-09T10:00:00.000000", starts_at: "2026-09-09T13:00:00Z", ends_at: "2026-09-09T14:00:00Z" }],
     unanswered_conversations: [{ id: 5, customer_name: "Pedro", last_message_at: "2026-09-09T12:00:00Z", state: "BOT" }],
     urgent_cases: [{ id: 6, customer_id: 9, conversation_id: 77, customer_name: "Lucía", service: "calefont", summary: "No enciende", emergency: true, escalated_at: "2026-09-09T11:00:00Z" }],
+    urgent_cases_total: 1,
   },
 };
 
@@ -113,7 +114,7 @@ describe("Dashboard operational surface", () => {
   });
 
   it("shows empty HOY metric counts in the card body without count chips", () => {
-    const today = { ...data.today, unanswered_conversations: [], urgent_cases: [] };
+    const today = { ...data.today, unanswered_conversations: [], urgent_cases: [], urgent_cases_total: 0 };
     render(<Dashboard data={{ ...data, today }} state="ready" />);
     for (const [title, message] of [["Sin respuesta", "No hay conversaciones pendientes"], ["Urgentes", "No hay casos urgentes"]]) {
       const card = screen.getByRole("heading", { level: 3, name: title }).closest(".dashboard__card-ops");
@@ -143,6 +144,7 @@ describe("Dashboard operational surface", () => {
       ...data.today,
       unanswered_conversations: Array.from({ length: 5 }, (_, index) => ({ id: index, customer_name: `Customer ${index}`, last_message_at: "2026-09-09T12:00:00Z", state: "BOT" })),
       urgent_cases: Array.from({ length: 4 }, (_, index) => ({ id: index, customer_id: index, conversation_id: null, customer_name: `Case ${index}`, service: "calefont", summary: "Urgent", emergency: true, escalated_at: "2026-09-09T11:00:00Z" })),
+      urgent_cases_total: 4,
     };
     const { container } = render(<Dashboard data={{ ...data, today }} state="ready" />);
 
@@ -165,6 +167,41 @@ describe("Dashboard operational surface", () => {
     expect(onNavigate).toHaveBeenNthCalledWith(1, "agenda");
     expect(onNavigate).toHaveBeenNthCalledWith(2, "conversations");
     expect(onNavigate).toHaveBeenNthCalledWith(3, "cases");
+  });
+
+  it("uses the real urgent total with at most three rows and opens the Emergencias queue", () => {
+    const onNavigate = vi.fn();
+    const onOpenRoute = vi.fn();
+    const today = {
+      ...data.today,
+      urgent_cases_total: 25,
+      urgent_cases: Array.from({ length: 5 }, (_, index) => ({
+        id: index + 1,
+        customer_id: index + 10,
+        conversation_id: index + 100,
+        customer_name: `Caso ${index + 1}`,
+        service: "calefont",
+        summary: "Urgencia real",
+        emergency: true,
+        escalated_at: "2026-09-09T11:00:00Z",
+      })),
+    };
+    render(<Dashboard data={{ ...data, today }} state="ready" onNavigate={onNavigate} onOpenRoute={onOpenRoute} />);
+    const card = screen.getByRole("heading", { level: 3, name: "Urgentes" }).closest(".dashboard__card-ops") as HTMLElement;
+
+    expect(card.querySelector(".dashboard__metric-value")).toHaveTextContent("25");
+    expect(card.querySelectorAll(".dashboard__list > li")).toHaveLength(3);
+
+    fireEvent.click(within(card).getByRole("button", { name: "Ver emergencias" }));
+    expect(onOpenRoute).toHaveBeenCalledWith({ view: "conversations", conversationTab: "emergency" });
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the urgent rows length when the total field is absent", () => {
+    const { urgent_cases_total: _omitted, ...today } = data.today;
+    render(<Dashboard data={{ ...data, today: today as typeof data.today }} state="ready" />);
+    const card = screen.getByRole("heading", { level: 3, name: "Urgentes" }).closest(".dashboard__card-ops") as HTMLElement;
+    expect(card.querySelector(".dashboard__metric-value")).toHaveTextContent("1");
   });
 
   it("opens the real target for each urgent case row", () => {
@@ -242,7 +279,7 @@ describe("Dashboard operational surface", () => {
     render(<Dashboard data={data} state="ready" onNavigate={onNavigate} />);
     fireEvent.click(screen.getByRole("button", { name: "Ver agenda" }));
     fireEvent.click(screen.getByRole("button", { name: "Ver conversaciones" }));
-    fireEvent.click(screen.getByRole("button", { name: "Ver casos" }));
+    fireEvent.click(screen.getByRole("button", { name: "Ver emergencias" }));
     expect(onNavigate).toHaveBeenNthCalledWith(1, "agenda");
     expect(onNavigate).toHaveBeenNthCalledWith(2, "conversations");
     expect(onNavigate).toHaveBeenNthCalledWith(3, "cases");

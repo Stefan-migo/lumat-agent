@@ -105,7 +105,7 @@ export interface DashboardProps {
 
 export type DashboardState = AsyncDataState | "stale" | "partial-error" | "fatal-error";
 type DashboardData = Kpis & { today?: DashboardToday; todayError?: boolean; trendError?: boolean };
-const emptyToday: DashboardToday = { tz: "", local_date: "", appointments_today: [], unanswered_conversations: [], urgent_cases: [] };
+const emptyToday: DashboardToday = { tz: "", local_date: "", appointments_today: [], unanswered_conversations: [], urgent_cases: [], urgent_cases_total: 0 };
 
 function stateMessage(state: DashboardState, retry: () => void) {
   if (state === "loading") return <StateMessage tone="info" role="status" spinner title="Cargando indicadores" />;
@@ -148,6 +148,11 @@ export function Dashboard({ data: controlledData, state: controlledState, onRetr
       ? { view: "conversations", conversationId: row.conversation_id }
       : { view: "clients", clientId: row.customer_id, clientTab: "cases" });
   };
+  const openEmergencyQueue = () => {
+    if (onOpenRoute) return onOpenRoute({ view: "conversations", conversationTab: "emergency" });
+    navigate("cases");
+  };
+  const urgentTotal = today.urgent_cases_total ?? today.urgent_cases.length;
   const cards = ["Conversaciones", "Clientes", "Agenda", "Configuración"] as const;
   const viewFor = { Conversaciones: "conversations", Clientes: "clients", Agenda: "agenda", Configuración: "settings" } as const;
   const iconFor: Record<(typeof cards)[number], IconName> = { Conversaciones: "message", Clientes: "users", Agenda: "calendar", Configuración: "settings" };
@@ -162,7 +167,7 @@ export function Dashboard({ data: controlledData, state: controlledState, onRetr
   const rangeLabel = data?.window_start && rangeEnd ? `${shortDate(data.window_start)} – ${shortDate(rangeEnd)} ${rangeEndYear}` : "";
   const motivos = data?.motivos ?? [];
 
-  const opsCard = (title: string, icon: IconName, tone: "primary" | "info" | "danger", count: number, action: string, view: PanelView, body: ReactNode, showCount = true) => (
+  const opsCard = (title: string, icon: IconName, tone: "primary" | "info" | "danger", count: number, action: string, view: PanelView, body: ReactNode, showCount = true, onAction?: () => void) => (
     <div className={`dashboard__card-ops dashboard__card-ops--${tone}`}>
       <div className="dashboard__card-ops__head">
         <span className="dashboard__card-ops__icon"><Icon icon={ICONS[icon]} size="sm" /></span>
@@ -170,7 +175,7 @@ export function Dashboard({ data: controlledData, state: controlledState, onRetr
         {showCount && count > 0 ? <span className={`dashboard__card-ops__count${count > 0 ? " dashboard__card-ops__count--active" : ""}`}>{count}</span> : null}
       </div>
       {body}
-      <button className="dashboard__card-ops__link" type="button" onClick={() => navigate(view)}>{action}<Icon icon={ICONS.arrow} size="sm" /></button>
+      <button className="dashboard__card-ops__link" type="button" onClick={onAction ?? (() => navigate(view))}>{action}<Icon icon={ICONS.arrow} size="sm" /></button>
     </div>
   );
 
@@ -200,8 +205,8 @@ export function Dashboard({ data: controlledData, state: controlledState, onRetr
                 <small>{row.state}</small>
               </button></li>
             )) : <li className="dashboard__empty"><Icon icon={ICONS.inbox} size="sm" /><span>No hay conversaciones pendientes</span></li>}</ul></div>, false)}
-          {opsCard("Urgentes", "alert", "danger", today.urgent_cases.length, "Ver casos", "cases",
-            <div className="dashboard__metric-content"><strong className="dashboard__metric-value">{today.urgent_cases.length}</strong><ul className="dashboard__list">{today.urgent_cases.length ? today.urgent_cases.slice(0, 3).map((row) => (
+          {opsCard("Urgentes", "alert", "danger", urgentTotal, "Ver emergencias", "cases",
+            <div className="dashboard__metric-content"><strong className="dashboard__metric-value">{urgentTotal}</strong><ul className="dashboard__list">{today.urgent_cases.length ? today.urgent_cases.slice(0, 3).map((row) => (
               <li key={row.id}><button className="dashboard__row dashboard__row--urgent" type="button" onClick={() => openUrgentCase(row)} aria-label={row.customer_name ?? "Caso urgente"}>
                 <span className="dashboard__row__head">
                   <strong>{row.customer_name ?? "Sin nombre"}</strong>
@@ -209,7 +214,7 @@ export function Dashboard({ data: controlledData, state: controlledState, onRetr
                 </span>
                 <small className="dashboard__row__summary">{row.summary ?? row.service ?? "Caso urgente"}</small>
               </button></li>
-            )) : <li className="dashboard__empty"><Icon icon={ICONS.alert} size="sm" /><span>No hay casos urgentes</span></li>}</ul></div>, false)}
+            )) : <li className="dashboard__empty"><Icon icon={ICONS.alert} size="sm" /><span>No hay casos urgentes</span></li>}</ul></div>, false, openEmergencyQueue)}
         </div>
       </section>
       <section className="dashboard__section" aria-label="Navegación operativa">

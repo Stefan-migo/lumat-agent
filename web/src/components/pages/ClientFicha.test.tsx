@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { ApiError, apiFetch, addClientNote, archiveCase, cancelAppointment, changeClientState, closeAppointment, deleteClientNote, postJson, resolveMemoryRelation, unarchiveCase, updateCaseAmount, updateCustomerProfile, updateCustomerConsent, archiveCustomer, unarchiveCustomer, createClientEquipment, updateClientEquipment, updateClientNote, listClientEquipment, confirmClientEquipment, linkClientEquipment, listLinkedEquipmentMentions, fetchClients, getConversation, previewClientMerge, mergeClient } from "../../api";
+import { acknowledgeCase as acknowledgeEmergencyCase, ApiError, apiFetch, addClientNote, archiveCase, cancelAppointment, changeClientState, closeAppointment, deleteClientNote, postJson, resolveMemoryRelation, unarchiveCase, updateCaseAmount, updateCustomerProfile, updateCustomerConsent, archiveCustomer, unarchiveCustomer, createClientEquipment, updateClientEquipment, updateClientNote, listClientEquipment, confirmClientEquipment, linkClientEquipment, listLinkedEquipmentMentions, fetchClients, getConversation, previewClientMerge, mergeClient } from "../../api";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { ClientFicha } from "./ClientFicha";
@@ -10,7 +10,7 @@ import type { ClientFichaResponse, ConversationThread, Memory } from "../../type
 
 vi.mock("../../api", async () => {
   const actual = await vi.importActual<typeof import("../../api")>("../../api");
-  return { ...actual, apiFetch: vi.fn(), addClientNote: vi.fn(), archiveCase: vi.fn(), cancelAppointment: vi.fn(), changeClientState: vi.fn(), closeAppointment: vi.fn(), deleteClientNote: vi.fn(), postJson: vi.fn(), resolveMemoryRelation: vi.fn(), unarchiveCase: vi.fn(), updateCaseAmount: vi.fn(), updateCustomerProfile: vi.fn(), updateCustomerConsent: vi.fn(), archiveCustomer: vi.fn(), unarchiveCustomer: vi.fn(), createClientEquipment: vi.fn(), updateClientEquipment: vi.fn(), updateClientNote: vi.fn(), listClientEquipment: vi.fn(), confirmClientEquipment: vi.fn(), linkClientEquipment: vi.fn(), listLinkedEquipmentMentions: vi.fn(), fetchClients: vi.fn(), getConversation: vi.fn(), previewClientMerge: vi.fn(), mergeClient: vi.fn() };
+  return { ...actual, acknowledgeCase: vi.fn(), apiFetch: vi.fn(), addClientNote: vi.fn(), archiveCase: vi.fn(), cancelAppointment: vi.fn(), changeClientState: vi.fn(), closeAppointment: vi.fn(), deleteClientNote: vi.fn(), postJson: vi.fn(), resolveMemoryRelation: vi.fn(), unarchiveCase: vi.fn(), updateCaseAmount: vi.fn(), updateCustomerProfile: vi.fn(), updateCustomerConsent: vi.fn(), archiveCustomer: vi.fn(), unarchiveCustomer: vi.fn(), createClientEquipment: vi.fn(), updateClientEquipment: vi.fn(), updateClientNote: vi.fn(), listClientEquipment: vi.fn(), confirmClientEquipment: vi.fn(), linkClientEquipment: vi.fn(), listLinkedEquipmentMentions: vi.fn(), fetchClients: vi.fn(), getConversation: vi.fn(), previewClientMerge: vi.fn(), mergeClient: vi.fn() };
 });
 
 // The Mensajes card loads the selected conversation thread through `getConversation`.
@@ -2566,5 +2566,38 @@ describe("ClientFicha tabs against the reference", () => {
       control.focus();
       expect(document.activeElement).toBe(control);
     }
+  });
+});
+
+describe("ISSUES-F3 emergency gate on the Mensajes preview (S2)", () => {
+  it("shows the mandatory dialog and hides the preview when pending_emergencies is non-empty", async () => {
+    vi.mocked(getConversation).mockResolvedValue({
+      conversation: ficha.history.conversations[0],
+      messages: [],
+      messages_total: 0,
+      content_locked: true,
+      pending_emergencies: [{ id: 2, summary: "Fuga de gas", service: "Gasfitería", escalated_at: "2026-09-27T17:00:00Z", created_at: "2026-09-27T16:50:00Z" }],
+    } as unknown as ConversationThread);
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} initialTab="conversations" />);
+    expect(await screen.findByRole("dialog", { name: "Emergencia pendiente de atención" })).toBeInTheDocument();
+    expect(screen.queryByText("No hay mensajes")).toBeNull();
+  });
+
+  it("dismissing the gate keeps the preview locked without acknowledging", async () => {
+    vi.mocked(acknowledgeEmergencyCase).mockResolvedValue({ ok: true, acknowledged: true, case: {} } as never);
+    vi.mocked(getConversation).mockResolvedValue({
+      conversation: ficha.history.conversations[0],
+      messages: [],
+      messages_total: 0,
+      content_locked: true,
+      pending_emergencies: [{ id: 2, summary: "Fuga de gas", service: "Gasfitería", escalated_at: null, created_at: null }],
+    } as unknown as ConversationThread);
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} initialTab="conversations" />);
+    const dialog = await screen.findByRole("dialog", { name: "Emergencia pendiente de atención" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Volver" }));
+    expect(screen.queryByRole("dialog", { name: "Emergencia pendiente de atención" })).toBeNull();
+    expect(acknowledgeEmergencyCase).not.toHaveBeenCalled();
+    expect(screen.getByText("Reconoce la emergencia para ver los mensajes de esta conversación.")).toBeInTheDocument();
+    expect(screen.queryByText("No hay mensajes")).toBeNull();
   });
 });
