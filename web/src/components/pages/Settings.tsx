@@ -28,6 +28,7 @@ import { StateMessage } from "../shared/StateMessage";
 import { useToast } from "../primitives/Toast";
 import { SettingsVersionHistory } from "../domain/SettingsVersionHistory";
 import { NotificationRecipientsSection } from "../domain/NotificationRecipientsSection";
+import { CostHistoryCard } from "../domain/CostHistoryCard";
 import { allNotificationPreferences, NOTIFICATION_CATEGORIES } from "../../notifications/labels";
 import "./Settings.css";
 
@@ -1099,13 +1100,14 @@ export function Settings({ data: controlledData, state: controlledState, onRetry
           <p className="settings-operation__notice"><Info aria-hidden="true" />Fuera de esta lista, el asistente coordina la visita con un asesor.</p>
         </Card> : null}
         {active === "costs" ? <div className="settings-costs">
-            <Card title="Gasto actual" description="Resumen del consumo en el periodo actual." headerAction={snapshot ? <Badge tone="neutral"><CalendarDays aria-hidden="true" />{formatShortDate(snapshot.date)}</Badge> : undefined}>
+            <Card title="Gasto actual" description="Resumen del consumo del día que se usa para controlar los límites de gasto." headerAction={snapshot ? <Badge tone="neutral"><CalendarDays aria-hidden="true" />{formatShortDate(snapshot.date)}</Badge> : undefined}>
               {snapshot ? <StatCard metrics={[
                 { label: "Gasto diario", value: `USD ${snapshot.daily_spend.toFixed(4)}`, context: snapshot.conversation_percent !== null ? `Conversación: ${snapshot.conversation_percent}% de USD ${snapshot.conversation_limit.toFixed(2)}` : undefined },
                 { label: "Límite diario", value: `USD ${snapshot.daily_limit.toFixed(2)}` },
                 { label: "Del límite utilizado", value: `${snapshot.daily_percent.toFixed(1)}%` },
               ]} /> : null}
             </Card>
+            <CostHistoryCard />
             <div className="settings-costs__pair">
               <Card title="Límites de gasto" icon={Coins} description="Controla el gasto por conversación y por día.">
                 <div className="settings-costs__limits">

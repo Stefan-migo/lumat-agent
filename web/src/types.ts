@@ -1164,3 +1164,59 @@ export interface BackupAuthorizeResponse {
   expires_in: number;
   filename: string;
 }
+
+/** `GET /panel/api/costs/history` — estimated spend history (S7-S13). */
+export type CostHistoryRange = "day" | "week" | "month" | "year" | "custom";
+export type CostHistoryBucket = "hour" | "day" | "week" | "month";
+
+export interface CostHistoryPoint {
+  start: string;
+  chatbot_usd: number;
+  assistant_usd: number;
+  other_usd: number;
+  llm_usd: number;
+  meta_usd: number;
+  total_usd: number;
+  unknown_events: number;
+}
+
+export interface CostHistoryTotals {
+  chatbot_usd: number;
+  assistant_usd: number;
+  other_usd: number;
+  llm_usd: number;
+  meta_usd: number;
+  total_usd: number;
+  unknown_events: number;
+}
+
+export interface CostHistoryResponse {
+  range: CostHistoryRange;
+  timezone: string;
+  from: string;
+  to: string;
+  bucket: CostHistoryBucket;
+  series: CostHistoryPoint[];
+  totals: CostHistoryTotals;
+  previous: {
+    from: string;
+    to: string;
+    total_usd: number;
+    delta_percent: number | null;
+    available: boolean;
+  };
+  lifetime: {
+    total_usd: number;
+    llm_usd: number;
+    meta_usd: number;
+    first_recorded_date: string | null;
+  };
+  tokens: { prompt: number; completion: number; partial: boolean };
+  coverage: {
+    history_start: string | null;
+    partial: boolean;
+    unknown_rate_events: number;
+    reconstructed_events: number;
+    includes_legacy: boolean;
+  };
+}

@@ -22,7 +22,7 @@ export interface AsyncDataOptions {
   keepData?: boolean;
 }
 
-export function useAsyncData<T>(fetcher: () => Promise<T>, enabled = true, refreshKey = 0, options: AsyncDataOptions = {}): AsyncData<T> {
+export function useAsyncData<T>(fetcher: () => Promise<T>, enabled = true, refreshKey: string | number = 0, options: AsyncDataOptions = {}): AsyncData<T> {
   const [data, setData] = useState<T | null>(null);
   const [state, setState] = useState<AsyncDataState>("loading");
   const [attempt, setAttempt] = useState(0);
