@@ -395,7 +395,7 @@ def client_ficha(
         "users": [
             to_assignable_user_dict(u)
             for u in users_service.list_assignable_users(
-                session, domain="cases", actor=current
+                session, domain="cases", actor=current, limit=None
             )
         ],
     }

@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -35,10 +35,24 @@ class UserProfileBody(BaseModel):
     position: str | None = Field(default=None, max_length=120)
     active: bool | None = None
 
+    @field_validator("active")
+    @classmethod
+    def _reject_null_active(cls, value: bool | None) -> bool | None:
+        if value is None:
+            raise ValueError("active must be a boolean")
+        return value
+
 
 class ToggleActiveBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     active: bool | None = None
+
+    @field_validator("active")
+    @classmethod
+    def _reject_null_active(cls, value: bool | None) -> bool | None:
+        if value is None:
+            raise ValueError("active must be a boolean")
+        return value
 
 
 class SelfPasswordBody(BaseModel):
