@@ -193,7 +193,7 @@ def cases_list(
     """Open cases (escalated first) with customer embedded + assignable users."""
     rows = cases_service.list_open_cases(session)  # list[tuple[Case, Customer]]
     assignable = users_service.list_assignable_users(
-        session, domain="cases", actor=current
+        session, domain="cases", actor=current, limit=None
     )
     return {
         "cases": [

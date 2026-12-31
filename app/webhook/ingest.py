@@ -39,6 +39,7 @@ from app.db import session_scope
 from app.models import (
     Conversation,
     ConversationState,
+    Customer,
     DeliveryStatus,
     ConversationEvent,
     Message,
@@ -51,7 +52,11 @@ from app.models import (
 )
 from app.services.emergency import classify_emergency, compile_keywords
 from app.services.settings import get_burst_idle_seconds, get_emergency_keywords
-from app.services.customers import get_or_create_customer, normalize_phone_e164
+from app.services.customers import (
+    get_or_create_customer,
+    normalize_phone_e164,
+    record_archived_recontact,
+)
 from app.services.events import publish_event
 from app.services.notify import record_customer_receipt_if_ack, send_pending_emergency_reminders
 from app.services.notifications import activate_fallback_for_operation, emit_operational_alert
@@ -952,6 +957,43 @@ def _observe_contextual(session, message: Message) -> None:
         )
 
 
+def _handle_archived_recontact(
+    session,
+    conversation: Conversation,
+    customer: Customer,
+    messages: list[Message],
+    participants: list[Message],
+) -> None:
+    """D-1 archived recontact: keep the archive, transfer to a human, no bot work.
+
+    Media is prepared before this runs (WH-4), so an archived recontact that
+    carries an attachment reaches the team whole; only the messages whose media
+    resolved are consumed, and a failed download stays `received` for the sweep.
+    Runs once per recontact event: a conversation already in HUMAN (from this or
+    another handoff) only stores the message; the audit is deduped per
+    conversation, and a genuinely new conversation gets its own handoff and
+    notice. No case, no visit and no bot reply are created.
+    """
+    latest = (participants or messages or [None])[-1]
+    record_archived_recontact(
+        session,
+        customer,
+        conversation_id=conversation.id,
+        message_id=latest.id if latest is not None else None,
+    )
+    if conversation.state == ConversationState.BOT:
+        from app.services.conversations import handoff_to_human
+
+        handoff_to_human(
+            session,
+            conversation.id,
+            reason="archived_recontact",
+            actor="rule",
+        )
+    for message in participants:
+        message.status = MessageStatus.PROCESSED
+
+
 def process_turn(session, messages: list[Message]) -> None:
     """Process one conversational turn: the customer's burst, then the reply.
 
@@ -978,9 +1020,19 @@ def process_turn(session, messages: list[Message]) -> None:
     """
     if not messages:
         return
+    # Media is resolved first for every turn (WH-4), including the archived
+    # recontact path: a message whose download failed does not take part in the
+    # turn and stays `received` for the sweep.
     participants = [message for message in messages if _prepare_media(session, message)]
     conversation_id = messages[-1].conversation_id
     conversation = session.get(Conversation, conversation_id)
+    if conversation is not None:
+        customer = session.get(Customer, conversation.customer_id)
+        if customer is not None and customer.archived_at is not None:
+            _handle_archived_recontact(
+                session, conversation, customer, messages, participants
+            )
+            return
     if conversation is not None and conversation.state in {
         ConversationState.HUMAN,
         ConversationState.CLOSED,

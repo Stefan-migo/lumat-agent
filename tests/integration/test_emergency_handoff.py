@@ -20,7 +20,8 @@ from sqlalchemy import select
 
 from app.chat.graph import run_conversation
 from app.chat.nodes.capture import capture
-from app.chat.state import ConversationState, get_or_create_conversation, set_conversation_state
+from app.chat.state import ConversationState, get_or_create_conversation
+from app.services.conversations import apply_transition
 from app.db import SessionLocal
 from app.models import (
     Case,
@@ -91,9 +92,8 @@ def _turn(conv_id: int, text: str, wamid: str) -> list[str]:
 def _return_to_bot(conv_id: int) -> None:
     """What the panel does when the operator hands the conversation back."""
     with SessionLocal() as session:
-        conversation = session.get(Conversation, conv_id)
-        set_conversation_state(
-            session, conversation, ConvState.BOT, cause="panel:test", actor="operator"
+        apply_transition(
+            session, conv_id, ConvState.BOT, cause="panel:test", actor="operator"
         )
         session.commit()
 

@@ -46,6 +46,27 @@ def request_lock_key(
     return f"panel-op:{actor_id}:{operation}:{request_id}"
 
 
+def conversation_creation_lock_key(*, customer_id: int | str) -> str:
+    """Stable advisory-lock key for one customer's open conversation invariant."""
+    return f"conversation-create:{customer_id}"
+
+
+def acquire_conversation_creation_lock(
+    session: Session, *, customer_id: int | str
+) -> str:
+    """Serialize open-conversation lookup/creation for one customer.
+
+    Transaction-scoped, like `acquire_panel_operation_lock`: it is acquired before
+    the open-conversation SELECT so concurrent inbound messages, retries or
+    repeated deliveries for the same customer collapse into one open row.
+    """
+    key = conversation_creation_lock_key(customer_id=customer_id)
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": key}
+    )
+    return key
+
+
 def acquire_panel_operation_lock(
     session: Session,
     *,

@@ -731,9 +731,10 @@ def test_failed_chat_booking_on_closed_customer_does_not_reopen_work_or_audit(
         assert _audits(reader, "appointment.booked") == []
 
 
-def test_inbound_contact_auto_unarchives_archived_closed_customer_without_reopening(
+def test_inbound_contact_keeps_archived_closed_customer_without_auto_unarchive(
     migrated_db,
 ):
+    """F3 U9 / D-1: inbound identity resolution preserves the archive and history."""
     archived_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
     with SessionLocal() as session:
         customer = _seed_customer(
@@ -749,9 +750,64 @@ def test_inbound_contact_auto_unarchives_archived_closed_customer_without_reopen
 
     with SessionLocal() as reader:
         customer = reader.get(Customer, customer_id)
-        assert customer.archived_at is None
+        assert customer.archived_at == archived_at
         assert customer.state is CustomerState.FINALIZADO
-        assert len(_audits(reader, "customer.auto_unarchived", customer_id)) == 1
+        assert _audits(reader, "customer.auto_unarchived", customer_id) == []
         assert _audits(reader, "customer.state_change", customer_id) == []
         assert _audits(reader, "customer.state_derived", customer_id) == []
         assert _cases(reader, customer_id) == []
+        assert reader.scalar(func.count(Customer.id)) == 1
+
+
+def test_followup_skips_archived_customers_idle_and_overdue_commitments(
+    migrated_db, monkeypatch
+):
+    """F3 U9 / S3: follow-up sweeps never reach or record archived customers."""
+    from app.models import Commitment, ConversationEvent
+    from app.services import followup
+    from app.services.settings import set_setting
+
+    now = datetime.now(timezone.utc)
+    sent = []
+    monkeypatch.setattr(
+        "app.services.followup.notify.send_template",
+        lambda *args, **kwargs: sent.append((args, kwargs)) or "wamid.test",
+    )
+    with SessionLocal() as session:
+        customer = _seed_customer(
+            session, archived_at=now - timedelta(days=1)
+        )
+        conversation = _seed_conversation(session, customer=customer)
+        session.add(Message(
+            conversation_id=conversation.id,
+            direction=MessageDirection.INBOUND,
+            msg_type=MessageType.TEXT,
+            text="Consulta pendiente",
+            status=MessageStatus.PROCESSED,
+            created_at=now - timedelta(hours=30),
+        ))
+        session.add(Commitment(
+            conversation_id=conversation.id,
+            customer_id=customer.id,
+            promise_text="Le confirmo",
+            actor="operador",
+            due_at=now - timedelta(days=2),
+            status="pendiente",
+        ))
+        set_setting(session, "followup.idle_enabled", True)
+        set_setting(session, "followup.idle_template_name", "idle_followup")
+        conversation_id = conversation.id
+        session.commit()
+
+    with SessionLocal() as session:
+        assert followup.detect_pending(session, now=now) == []
+        assert followup.sweep_followup(session, now=now) == 0
+        session.commit()
+
+    assert sent == []
+    with SessionLocal() as reader:
+        assert reader.scalar(
+            select(func.count(ConversationEvent.id)).where(
+                ConversationEvent.conversation_id == conversation_id
+            )
+        ) == 0

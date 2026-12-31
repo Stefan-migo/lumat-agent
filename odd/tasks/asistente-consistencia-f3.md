@@ -295,9 +295,9 @@ deploy, SSH, acceso a producción, cambios en main, actualización de dependenci
 | U4 | Elegibilidad casos y conversaciones | S4 | writer (gentle-ai-worker) | **completada** (bloque 2) | `a09b242e3` |
 | U5 | Elegibilidad de técnicos, horarios y configuración | S4, S16 | writer (gentle-ai-worker) | **completada** (bloque 2) | `99d223f8c` |
 | U6 | Ciclo de vida del usuario (desactivación/eliminación) | S6, S15 | writer (gentle-ai-worker) | **completada** (bloque 2) | `97c929732` |
-| U7 | Puerta única de transiciones de conversación | S1 | por asignar | planificada, no autorizada | — |
-| U8 | Continuidad de conversación y atención humana | S2 | por asignar | planificada, no autorizada | — |
-| U9 | Política de clientes archivados | S3, S14 | por asignar | planificada, no autorizada | — |
+| U7 | Puerta única de transiciones de conversación | S1 | writer (gentle-ai-worker) | **completada** | `6ce6e30a4` / merge `11b0e5fa5` (#1053) |
+| U8 | Continuidad de conversación y atención humana | S2 | writer (gentle-ai-worker) | **completada** | `f4b8aaca0` / merge `a150b12a4` (#1054) |
+| U9 | Política de clientes archivados | S3, S14 | writer (gentle-ai-worker) + correcciones parent | **completada** | `ec2ec6f29` / merge `18f4b81ef` (#1055) |
 | U10 | Temporalidad de la agenda | S9, S19 | por asignar | planificada, no autorizada | — |
 | U11 | Idempotencia extendida | S10 | por asignar | planificada, no autorizada | — |
 | U12 | Endurecimiento del contrato de errores | S11, S18 | por asignar | planificada, no autorizada | — |
@@ -999,6 +999,108 @@ técnico activo configurado).
 **B-09**: sigue abierto como condicionante de evidencia productiva; este bloque solo aporta pruebas
 locales de serialización transaccional en un único Postgres, sin observación productiva.
 
+### Cierre del bloque 3 (S1, S2, U7–U9)
+
+**Entrega**: las cinco slices del bloque 3 más la documentación quedaron mergeadas en `main` por PRs
+encadenadas (stacked-to-main), cada una integrada sobre el `origin/main` vigente antes del merge. El
+frente F1-E1 movió `main` durante la publicación (PRs #1047 y #1048); no hubo solapamiento de
+archivos con las slices y la CI se re-corrió sobre el árbol combinado en cada caso.
+
+| Slice | PR | Merge en `main` | Contenido |
+| --- | --- | --- | --- |
+| S1 | #1046 | `1a06be13c` | Advisories A3/A4/A9/A10 (D-2: revalidación post-handler, actor ausente fail-closed, orden de locks, ventana de streaming) |
+| S2 | #1052 | `2fe55c5d9` | Advisories A1/A2/A5/A7 (eventos payload-only, `limit=None` en proyecciones, locks de lectura, `active:null` → 422) |
+| U7 | #1053 | `11b0e5fa5` | Puerta única de transiciones de conversación (S1) |
+| U8 | #1054 | `a150b12a4` | Continuidad de una conversación abierta, handoff humano y aviso de cierre (S2, S5) |
+| U9 | #1055 | `18f4b81ef` | Política de clientes archivados, D-1, filtros y correcciones de la revisión detenida (S3, S14, S5) |
+| docs | #1056 (este PR) | — | L11 + L12 + este cierre |
+
+CI por PR: `test`, `panel` y GitGuardian verdes; sin `--admin`, sin force push, sin desactivar
+protecciones ni mergear con checks pendientes o fallidos. `main` local intacto: todo el trabajo
+corrió en el worktree `lumat-agent-odd-asistente-consistencia-f3-b3` y el de revisión
+`lumat-agent-odd-f3-b3-review`.
+
+**Fronteras de slice (work-unit-commits)**: la cadena del bloque 3 suma ~5.5k líneas autoradas en 6
+commits, por encima del slice de ~400 líneas; la entrega se partió en las 6 PRs de la tabla (una por
+unidad de revisión), cada una con su commit convencional y sus pruebas dentro de la misma unidad.
+
+**Verificación independiente** (`gentle-ai-verify`, sobre `fe86fdf13`): S1 PASS · S2 PASS WITH
+ADVISORIES · S3 PASS · S5 PASS WITH ADVISORIES · S14 PASS · S22 PASS WITH ADVISORIES · S23 PASS WITH
+ADVISORIES. Sin bloqueantes; veredicto «block 3 is ready to merge». Advisories registradas abajo.
+
+**Revisión nativa** (`gentle-ai.review-integration/v2`):
+
+| Unidad | Lineaje | Resultado | Corrección aplicada |
+| --- | --- | --- | --- |
+| S1 | `review-cb2d4d5c0fc94c8b` | aprobada + quemada | — (3 advisories) |
+| S2 | `review-6987b7ac77df963f` | aprobada + quemada | — (sin hallazgos) |
+| U7 | `review-6d5ef33ea0edf31a` | aprobada + quemada | R3-001/R4-001: instancia ORM obsoleta; handoff sobre CLOSED |
+| U8 | `review-83dd1c8396c2a29c` | aprobada + quemada | R3-001: confirmación de cierre ligada a `conversationId` |
+| U9 (candidato original) | `review-5f4df624bbca1520` | **stop terminal** (`native_stop_required`, `unknown_causality`) — preservado intacto | — |
+| U9 (candidato corregido) | `review-674c288e97235d4b` | **aprobada + quemada** | — (2 advisories no bloqueantes) |
+
+Sobre el stop de U9: la escalada `unknown_causality` recayó sobre `R3-001` (la rama de recontacto
+archivado devolvía antes de `_prepare_media` mientras marcaba los mensajes como procesados). La
+causalidad se resolvió con evidencia reproducible: en la base `3271788c0` `process_turn` preparaba
+medios incondicionalmente al inicio; el commit de U9 introdujo el `return` temprano antes de
+`_prepare_media`, así que la regresión era introducida por el candidato.
+`R4-normalize-recipient-exception` (CRITICAL, lente resilience) se corroboró por lectura del refuter,
+pero su premisa —que `normalize_phone_e164` levante `ValueError`— no se reproduce: la función es
+total para `str` (devuelve `""` sin dígitos). Se cerró con una guarda explícita (se ignoran
+destinatarios no telefónicos como emails en `resolve_customer_phone`) y una prueba que demuestra que
+un email o un teléfono malformado no lanzan ni resuelven a un cliente ajeno. Ningún recibo ni lineaje
+anterior fue alterado, y no se usó repair de mantenimiento.
+
+Hallazgos corregidos en U9 antes de la revisión nueva (`R1-001`/`R3-002`/`R3-001`/`R3-003`/`R4`):
+resolución canónica de referencias a través de `merged_into_customer_id` (helper `canonical_customer`
+compartido con `get_or_create_customer`; cadenas rotas o ids inexistentes → `None` sin excepción),
+preparación de medios antes del handoff archivado, guarda de identidad/cancelación del diálogo de
+archivo en `ClientFicha.tsx` (patrón de U8) y resolución en bloque de `allowed_transitions` en el
+listado de clientes (sin N+1; medido: 7 sentencias para 1 fila y 13 para 4 antes del arreglo, iguales
+después).
+
+**Pruebas**: `bash scripts/test.sh quick` rc 0 (T0 gate + T1 unit); `bash scripts/test.sh shape
+origin/main` exit 3 (`app/panel/api/serializers.py` es shape surface → `full` obligatorio);
+`pytest tests/ -q` completo rc 0 sobre el árbol final (`fe86fdf13`; el `-q` duplicado suprime la línea
+de resumen, la evidencia es el rc); suites focalizadas del bloque 101 + 167 verdes; gate web
+`npm ci` → `npm run build` (`tsc -b`) → `npm test` → 135 archivos / 1903 tests passed.
+
+**Disposiciones de advisories del bloque 2 (A1–A10)**
+
+- **A1** — corregido en S2: los eventos payload-only excluyen los `entity_types` hijos.
+- **A2** — corregido en S2: `limit=None` en `/panel/api/cases` y `/panel/api/clients/{id}`.
+- **A3** — corregido en S1: revalidación posterior al handler en la ruta de aprobación.
+- **A4** — corregido en S1: `execute_tool` fail-closed sin fila de actor; fixtures de
+  `test_assistant_harness_guardrails` con usuario real.
+- **A5** — corregido en S2: `availability()` y `get_schedule()` con `for_update=False`.
+- **A6** — ya correcto: conteos y menciones de locks corregidos en el cierre del bloque 2.
+- **A7** — corregido en S2: `active:null` explícito → 422.
+- **A8** — no reproducible: no hay definición duplicada del test en el árbol.
+- **A9** — corregido en S1: orden de locks asesor/hilo (`User`) en approve/resume y su contraparte
+  en `delete_user`.
+- **A10** — corregido en S1: revalidación de entrega/streaming tras revocación.
+
+**Advisories abiertas del bloque 3 (no bloqueantes; trabajo posterior)**
+
+- B3-1 (S2, verificación independiente) — `notify_admins` incluye administradores inactivos: con un
+  equipo cuyo único admin esté inactivo, el aviso queda en una audiencia que nadie activo lee (la
+  conversación igual queda en `HUMAN` con auditoría).
+- B3-2 (S5, verificación independiente) — el canal asistente de `customers.archive` no consulta ni
+  muestra el impacto antes de aprobar; panel y HTTP sí cumplen S5.
+- B3-3 (U9, `R3-001`) — la deduplicación de `customer.recontact_on_archived` es SELECT + INSERT no
+  atómico: dos turnos concurrentes de la misma conversación pueden insertar dos auditorías.
+- B3-4 (U9, `R4-001`) — el fallback del diálogo de archivo muestra ceros literales para los campos de
+  impacto que el panel no conoce localmente cuando la consulta está pendiente o falla.
+- Slice S1 (`review-cb2d4d5c0fc94c8b`): R3-001 revalidación de `publish_live` con `for_update=False`
+  (ventana READ COMMITTED antes de escribir el hilo); R3-002 el test de sincronización approve/delete
+  lee `message.status` tras commit (posible `ObjectDeletedError` no determinista); R4-001 doble
+  lectura de `User` en `_authorize_thread_owner`.
+- Slice U8 (`review-83dd1c8396c2a29c`): R4-001 cierre fail-closed si falla la consulta de impacto;
+  R4-002 snapshot/version obsoleto al confirmar el cierre.
+
+**B-09**: sigue abierto como condicionante de evidencia productiva; el bloque 3 aporta pruebas
+locales sobre un único Postgres aislado, sin observación productiva.
+
 ---
 
 ## Log
@@ -1168,3 +1270,83 @@ variable de entorno. Graphify: snapshot copiado `graphify-out/{graph.json,GRAPH_
 ADVISORIES; revisión nativa aprobada por unidad con correcciones acotadas. Advisories y B-09
 registrados en §Cierre del bloque 2. Sin U7+; sin producción, migraciones, dependencias nuevas ni
 cambios de MCP/frontend.
+
+**L11** — owner (2026-12-29, mensaje de esta sesión): confirmada la integración del bloque 2 en
+`main` (`5aa5e7eeb`); **autoriza la ejecución completa del BLOQUE 3**: estabilización de advisories
+A1–A10 del bloque 2 + U7 (transiciones de conversaciones, S1), U8 (continuidad y atención humana,
+S2), U9 (clientes archivados y recontacto, S3/S14/D-1), implementación, pruebas, verificaciones,
+correcciones, commits, publicación, PRs encadenadas (stacked-to-main), merge y limpieza. Modalidad
+autónoma por bloques; detenerse solo ante decisión de producto nueva, contradicción sustancial,
+riesgo sin resolución segura, operación fuera de alcance, consentimiento obligatorio del proveedor
+o bloqueo real sin alternativa segura. Autorizado: fetch, worktree ODD nuevo desde `origin/main`
+(feature `asistente-consistencia-f3-b3`, branch `odd/asistente-consistencia-f3-b3`, base mínima
+`5aa5e7eeb`), entorno aislado de pruebas, generar/actualizar el grafo del worktree si el snapshot
+está desactualizado, y operaciones remotas sobre `Stefan-migo/lumat-agent` (consultar, fetch,
+integrar `origin/main`, ramas de entrega, push, PRs, Actions/logs, corregir conflictos y fallos de
+CI del alcance, merges con requisitos cumplidos, eliminar ramas propias integradas). Sin tocar el
+worktree principal. Advisories de alta prioridad por impacto en D-2/autorización/concurrencia: A3
+(revalidación posterior en ruta de aprobación), A4 (usuario inexistente en `execute_tool`), A9
+(orden de locks en `delete_user` vs hilos/ejecuciones), A10 (streaming tras revocación); el resto
+(A1, A2, A5, A6, A7, A8) también se revisan y cada uno recibe disposición: corregido y verificado,
+ya resuelto, no reproducible con evidencia, riesgo residual documentado o bloqueado por dependencia
+real. Las correcciones sensibles de autorización/concurrencia van en unidades de revisión y commits
+independientes, sin mezclarse con U7–U9. B-09 sigue abierto como condicionante de evidencia
+productiva. Restricciones: sin U10–U13, sin producción/SSH/deploy/releases/tags, sin migraciones,
+sin dependencias nuevas no autorizadas, MCP read-only sin ampliar, frontend solo lo estrictamente
+necesario, `closed` y `cerrado` siguen coexistiendo, no duplicar reglas de negocio en adaptadores,
+no reabrir decisiones de producto aprobadas. Reglas funcionales (verbatim resumido): U7 única
+autoridad de dominio para transiciones de conversación, matriz explícita de transiciones legales,
+reconciliar todas las escrituras de estado (chatbot, panel, asistente, automatizaciones), conservar
+estados existentes, `BOT→CLOSED` conforme al diseño, limpiar `closed_at` al reabrir, coherencia
+estado/timestamps, rechazar asignaciones en conversaciones cerradas salvo reapertura explícita,
+auditar transiciones automáticas y manuales sin duplicar auditorías, preservar emergencias,
+distinguir estado de conversación/caso/cliente, sin máquina de estados genérica innecesaria. U8:
+una conversación abierta por cliente en el ámbito vigente con protección real de concurrencia
+(reutilizando serialización existente, sin migraciones), handoff humano con responsable elegible
+(U4), notificación efectiva al equipo correspondiente, trazabilidad, sin duplicar notificaciones
+ante reintentos, sin reasignar silenciosamente responsables válidos, sin perder solicitudes si no
+hay candidato elegible (comportamiento seguro existente, solicitud visible y recuperable), sin
+inventar distribución de carga/turnos; cierre de conversación: advertir casos abiertos reutilizando
+impacto de U3, no impedir el cierre ni cerrar casos, preservar compromisos. U9: decisión definitiva
+D-1 (recontacto de archivado: reconocer identidad, preservar historial, no duplicar cliente,
+mantenerlo archivado, no desarchivar automáticamente, conservar y procesar el mensaje, transferir a
+humano, notificar al equipo, no crear casos ni visitas automáticamente, reactivación solo explícita
+y autorizada; CONDICIÓN CRÍTICA: los filtros de exclusión de archivados no deben impedir la
+notificación, visibilidad ni atención del propio recontacto — verificar el flujo completo); retirar
+el auto-unarchive incompatible de F2 preservando compatibilidad F2; aplicar catálogo aprobado de
+operaciones permitidas/restringidas/bloqueadas; advertir compromisos antes de archivar reutilizando
+impacto de U3; filtrar automatizaciones/notificaciones/eventos temporales/seguimientos que no
+correspondan preservando comunicaciones autorizadas; no cancelar ni reasignar compromisos
+automáticamente; no eliminar histórico; distinguir recontacto legítimo, reactivación explícita,
+operación administrativa, automatización, atención humana y compromiso preexistente; sin duplicados
+por reintentos. Pruebas y verificación: TDD RED→GREEN→REFACTOR con efectos observables reales;
+tiers de AGENTS.md; una suite por worktree; timeouts originales; gate de frontend si se toca web/;
+verificación independiente y revisión nativa según riesgo real. Limpieza: preservar ficha y docs,
+eliminar ramas/worktrees propios integrados y archivos temporales propios, no borrar volúmenes
+persistentes ni `docker compose down -v`, contenedores aislados propios pueden detenerse, no
+modificar worktree principal ni trabajo ajeno.
+**L12** — owner (2026-12-30, mensaje de esta sesión, verbatim resumido): ratifica la autorización
+completa del bloque 3 y confirma la decisión de **corregir U9 y abrir una revisión nativa nueva** del
+candidato corregido; el objetivo es terminar el bloque, publicarlo, integrarlo y limpiarlo. Recupera
+Engram 7687/7688/7627/7682, la ficha y el diseño técnico; verifica el estado real de Git, worktrees y
+revisiones antes de continuar; no crea implementación nueva ni descarta commits. El linaje terminal
+`review-5f4df624bbca1520` (`native_stop_required` / `unknown_causality`) se preserva **intacto**: no se
+autoriza desactivar RDD, repair de mantenimiento, alterar recibos, forzar aprobaciones, reutilizar
+autoridad previa ni eludir al proveedor. Investigar `unknown_causality` y
+`R4-normalize-recipient-exception` con evidencia reproducible. Correcciones autorizadas de U9:
+(A) `resolve_customer_reference` debe seguir `merged_into_customer_id` (tombstones fusionados no
+suprimen automatizaciones/notificaciones del superviviente activo), sin desarchivar, sin tocar
+registros históricos, sin migraciones, sin debilitar D-1; (B) guard de identidad/cancelación del
+diálogo de archivo en `ClientFicha.tsx` reutilizando el patrón de U8; (C) N+1 de
+`allowed_transitions` en el listado de clientes, medido y corregido sin cachés globales; (D) resolver
+todo hallazgo corroborado del expediente de U9 dentro del alcance. Autoriza fetch e integración de
+`origin/main` (observado `75d8141ba`), revisando conflictos textuales y semánticos con urgencias y
+otros frentes. Verificación: RED→GREEN→REFACTOR, focalizadas, regresiones S1/S2/U7/U8/U9, `quick`,
+`shape`, integración dirigida, `full`, gate web (`npm ci`/`build`/`test`), verificación independiente
+y revisión nativa del candidato nuevo. Publicación: `Stefan-migo/lumat-agent`, stacked-to-main,
+work-unit-commits/branch-pr/chained-pr, CI `test`+`panel`+GitGuardian verdes, sin `--admin` ni force
+push, retargeteo de hijas antes de borrar ramas base. Limpieza: ramas/worktrees propios integrados,
+temporales propios, contenedores aislados propios detenidos; sin borrar volúmenes ni `down -v`, sin
+tocar trabajo ajeno. Límites: no U10–U13, sin producción/SSH/releases/tags, sin migraciones, sin
+dependencias nuevas, MCP sin ampliar ni escribir, sin cambios funcionales ajenos al bloque 3. Entrega:
+informe consolidado con veredicto `F3 — BLOCK 3 MERGED AND CLEAN` / `PARTIAL` / `BLOCKED`.

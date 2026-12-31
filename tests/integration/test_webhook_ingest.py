@@ -37,6 +37,7 @@ from sqlalchemy import func, select
 from app.db import SessionLocal  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.models import (  # noqa: E402
+    Appointment,
     Case,
     Conversation,
     ConversationEvent,
@@ -49,6 +50,10 @@ from app.models import (  # noqa: E402
     MessageDirection,
     MessageStatus,
     MessageType,
+    NotificationOperation,
+    PanelNotification,
+    User,
+    UserRole,
 )
 from app.services.settings import MESSAGE_DEFAULTS, REPLY_TEXT_DEFAULTS  # noqa: E402
 from app.webhook import ingest  # noqa: E402
@@ -128,7 +133,8 @@ def clean_db(migrated_db):
     """Reset webhook-related tables before every test (shared test DB)."""
     with psycopg.connect(ADMIN_DB_URL, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE audit_log, conversation_events, cases, messages, conversations, customers "
+            "TRUNCATE notification_attempts, panel_notifications, notification_operations, "
+            "audit_log, conversation_events, cases, messages, conversations, customers, users "
             "RESTART IDENTITY CASCADE"
         )
     yield
@@ -1599,3 +1605,400 @@ def test_media_failure_does_not_make_a_burst_answer_twice(
     assert text.status == MessageStatus.PROCESSED
     assert photo.status == MessageStatus.RECEIVED
     assert photo.media_attempts == 1
+
+
+def test_concurrent_inbound_messages_for_same_customer_create_one_open_conversation(
+    migrated_db,
+):
+    """F3 U8 (S2/P-02): concurrent ingest collapses into ONE open conversation.
+
+    A real two-thread race against Postgres: both messages pass the open-
+    conversation SELECT before either INSERT can commit. The advisory lock keyed
+    on the customer id has to serialize the second transaction so it sees the
+    first conversation and both messages persist in that single row.
+    """
+    from app.services.customers import get_or_create_customer
+    from app.webhook.ingest import NormalizedMessage, persist_message
+
+    with SessionLocal() as session:
+        customer = get_or_create_customer(session, "+56912345678")
+        session.commit()
+        customer_id = customer.id
+
+    def normalized(wamid: str, text: str) -> NormalizedMessage:
+        return NormalizedMessage(
+            wamid=wamid,
+            phone_e164="+56912345678",
+            msg_type=MessageType.TEXT,
+            text=text,
+            media_url=None,
+            payload={},
+        )
+
+    thread_errors: list[BaseException] = []
+
+    def send(message: NormalizedMessage) -> None:
+        try:
+            with SessionLocal() as session:
+                persist_message(session, message)
+                session.commit()
+        except BaseException as exc:  # surfaced in the timeout message
+            thread_errors.append(exc)
+
+    locker = psycopg.connect(ADMIN_DB_URL)
+    try:
+        # Block INSERTs on conversations while allowing both transactions to run
+        # their open-conversation SELECT and reach the lock.
+        locker.execute("LOCK TABLE conversations IN SHARE MODE")
+        first = threading.Thread(
+            target=send, args=(normalized("wamid.race.1", "primero"),)
+        )
+        first.start()
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            waiting = locker.execute(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() "
+                "AND pid <> pg_backend_pid() "
+                "AND wait_event_type = 'Lock' "
+                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+            ).fetchone()[0]
+            if waiting >= 1:
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail(
+                "first inbound never blocked on the conversations insert: "
+                f"thread_errors={thread_errors!r}"
+            )
+
+        second = threading.Thread(
+            target=send, args=(normalized("wamid.race.2", "segundo"),)
+        )
+        second.start()
+        # Give the second thread time to leave its SELECT and wait for either the
+        # customer advisory lock (fixed) or the same table lock (raced).
+        time.sleep(0.3)
+        locker.rollback()
+    finally:
+        locker.close()
+
+    first.join(10.0)
+    second.join(10.0)
+    assert not first.is_alive() and not second.is_alive()
+
+    with SessionLocal() as session:
+        open_conversations = list(
+            session.scalars(
+                select(Conversation).where(
+                    Conversation.customer_id == customer_id,
+                    Conversation.state != ConversationState.CLOSED,
+                )
+            )
+        )
+        messages = list(
+            session.scalars(
+                select(Message)
+                .where(Message.wamid.in_(("wamid.race.1", "wamid.race.2")))
+                .order_by(Message.id)
+            )
+        )
+    assert len(open_conversations) == 1
+    assert {message.wamid for message in messages} == {
+        "wamid.race.1",
+        "wamid.race.2",
+    }
+    assert {message.conversation_id for message in messages} == {
+        open_conversations[0].id
+    }
+
+
+# ---------------------------------------------------------------------------
+# F3 U9 — archived customer recontact (S3/P-03, S14/D-1)
+# ---------------------------------------------------------------------------
+
+
+def _seed_archived_customer(phone: str = "+56912345678") -> tuple[int, int]:
+    archived_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with SessionLocal() as session:
+        admin = User(
+            username=f"archived-admin-{time.time_ns()}",
+            password_hash="unused",
+            role=UserRole.ADMIN,
+            active=True,
+        )
+        customer = Customer(
+            phone_e164=phone,
+            name="Cliente Archivado",
+            state=CustomerState.FINALIZADO,
+            archived_at=archived_at,
+        )
+        session.add_all([admin, customer])
+        session.flush()
+        admin_id, customer_id = admin.id, customer.id
+        session.commit()
+        return customer_id, admin_id
+
+
+def test_archived_inbound_stays_archived_hands_off_and_notifies_team(
+    client, migrated_db, mock_openai_chat
+):
+    """D-1 end-to-end through the real webhook ingest path."""
+    customer_id, admin_id = _seed_archived_customer()
+
+    response = _post(client, _payload([_message("wamid.archived.1", text="Hola, necesito ayuda")]))
+
+    assert response.status_code == 200
+    with SessionLocal() as session:
+        customer = session.get(Customer, customer_id)
+        assert customer.archived_at is not None
+        assert customer.state is CustomerState.FINALIZADO
+        assert session.scalar(select(func.count(Customer.id))) == 1
+        conversations = list(
+            session.scalars(
+                select(Conversation).where(Conversation.customer_id == customer_id)
+            )
+        )
+        assert len(conversations) == 1
+        conversation = conversations[0]
+        assert conversation.state == ConversationState.HUMAN
+        assert conversation.responsible_id == admin_id
+        messages = list(
+            session.scalars(
+                select(Message).where(Message.conversation_id == conversation.id)
+            )
+        )
+        inbound = [m for m in messages if m.direction == MessageDirection.INBOUND]
+        assert len(inbound) == 1
+        assert inbound[0].status == MessageStatus.PROCESSED
+        assert inbound[0].text == "Hola, necesito ayuda"
+        assert [m for m in messages if m.direction == MessageDirection.OUTBOUND] == []
+        assert session.scalar(
+            select(func.count(Case.id)).where(Case.customer_id == customer_id)
+        ) == 0
+        assert session.scalar(
+            select(func.count(Appointment.id)).where(
+                Appointment.customer_id == customer_id
+            )
+        ) == 0
+        assert session.scalars(
+            select(AuditLog).where(AuditLog.action == "customer.auto_unarchived")
+        ).all() == []
+        handoff_audits = session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "conversation.handoff",
+                AuditLog.entity_id == str(conversation.id),
+            )
+        ).all()
+        assert len(handoff_audits) == 1
+        assert handoff_audits[0].after["reason"] == "archived_recontact"
+        assert handoff_audits[0].after["responsible_id"] == admin_id
+        assert handoff_audits[0].after["notified"] is True
+        recontact_audits = session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "customer.recontact_on_archived",
+                AuditLog.entity_id == str(customer_id),
+            )
+        ).all()
+        assert len(recontact_audits) == 1
+        assert recontact_audits[0].after["conversation_id"] == conversation.id
+        operations = session.scalars(
+            select(NotificationOperation).where(
+                NotificationOperation.idempotency_key
+                == f"panel:handoff:{conversation.id}:archived_recontact"
+            )
+        ).all()
+        assert len(operations) == 1
+        assert operations[0].status == "sent"
+        notices = session.scalars(
+            select(PanelNotification).where(
+                PanelNotification.operation_id == operations[0].id
+            )
+        ).all()
+        assert admin_id in {notice.user_id for notice in notices}
+        assert all(notice.status == "sent" for notice in notices)
+
+
+def test_archived_recontact_duplicate_and_extra_messages_do_not_duplicate_handoff(
+    client, migrated_db, mock_openai_chat
+):
+    customer_id, admin_id = _seed_archived_customer()
+    first_payload = _payload([_message("wamid.archived.dup", text="Primer mensaje")])
+    assert _post(client, first_payload).status_code == 200
+    assert _post(client, first_payload).status_code == 200
+    assert _post(
+        client, _payload([_message("wamid.archived.extra", text="Segundo mensaje")])
+    ).status_code == 200
+
+    with SessionLocal() as session:
+        assert session.scalar(select(func.count(Customer.id))) == 1
+        conversations = list(
+            session.scalars(
+                select(Conversation).where(Conversation.customer_id == customer_id)
+            )
+        )
+        assert len(conversations) == 1
+        conversation = conversations[0]
+        assert conversation.state == ConversationState.HUMAN
+        assert conversation.responsible_id == admin_id
+        inbound = list(
+            session.scalars(
+                select(Message).where(
+                    Message.conversation_id == conversation.id,
+                    Message.direction == MessageDirection.INBOUND,
+                )
+            )
+        )
+        assert sorted(message.wamid for message in inbound) == [
+            "wamid.archived.dup",
+            "wamid.archived.extra",
+        ]
+        assert all(message.status == MessageStatus.PROCESSED for message in inbound)
+        assert len(session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "conversation.handoff",
+                AuditLog.entity_id == str(conversation.id),
+            )
+        ).all()) == 1
+        assert len(session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "customer.recontact_on_archived",
+                AuditLog.entity_id == str(customer_id),
+            )
+        ).all()) == 1
+        operations = session.scalars(
+            select(NotificationOperation).where(
+                NotificationOperation.idempotency_key
+                == f"panel:handoff:{conversation.id}:archived_recontact"
+            )
+        ).all()
+        assert len(operations) == 1
+        assert len(session.scalars(
+            select(PanelNotification).where(
+                PanelNotification.operation_id == operations[0].id
+            )
+        ).all()) == 1
+
+
+def test_archived_recontact_new_conversation_gets_new_handoff_and_notice(
+    client, migrated_db, mock_openai_chat
+):
+    customer_id, _admin_id = _seed_archived_customer()
+    assert _post(
+        client, _payload([_message("wamid.archived.first", text="Hola")])
+    ).status_code == 200
+    with SessionLocal() as session:
+        first = session.scalar(
+            select(Conversation).where(Conversation.customer_id == customer_id)
+        )
+        first.state = ConversationState.CLOSED
+        first.closed_at = datetime.now(timezone.utc)
+        first_id = first.id
+        session.commit()
+    assert _post(
+        client, _payload([_message("wamid.archived.second", text="Volví a escribir")])
+    ).status_code == 200
+
+    with SessionLocal() as session:
+        assert session.scalar(select(func.count(Customer.id))) == 1
+        conversations = list(
+            session.scalars(
+                select(Conversation)
+                .where(Conversation.customer_id == customer_id)
+                .order_by(Conversation.id)
+            )
+        )
+        assert len(conversations) == 2
+        first, second = conversations
+        assert first.id == first_id
+        assert second.previous_conversation_id == first_id
+        assert second.state == ConversationState.HUMAN
+        assert len(session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "conversation.handoff",
+                AuditLog.entity_id == str(second.id),
+            )
+        ).all()) == 1
+        assert len(session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "customer.recontact_on_archived",
+                AuditLog.entity_id == str(customer_id),
+            )
+        ).all()) == 2
+        operations = session.scalars(
+            select(NotificationOperation).where(
+                NotificationOperation.idempotency_key.in_((
+                    f"panel:handoff:{first.id}:archived_recontact",
+                    f"panel:handoff:{second.id}:archived_recontact",
+                ))
+            )
+        ).all()
+        assert len(operations) == 2
+
+
+def test_archived_recontact_prepares_the_attachment_before_the_human_handoff(
+    client, migrated_db, mock_openai_chat, monkeypatch, tmp_path
+):
+    """R3-001: the archived branch must not consume a message whose media it
+    never downloaded — the team would lose the attachment."""
+    customer_id, _admin_id = _seed_archived_customer()
+    media_url = "https://lookaside.example/archived-photo.jpg"
+    downloaded: list[str] = []
+
+    def _fake_download(url, wamid, token, media_dir):
+        downloaded.append(url)
+        dest = Path(media_dir) / f"{wamid}.jpeg"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"IMG")
+        return ingest.DownloadedMedia(
+            path=dest,
+            content_type="image/jpeg",
+            filename=dest.name,
+            size_bytes=3,
+        )
+
+    monkeypatch.setattr(ingest, "download_media", _fake_download)
+    monkeypatch.setattr(
+        ingest,
+        "get_settings",
+        lambda: SimpleNamespace(
+            media_dir=str(tmp_path),
+            meta_access_token="meta-test-token",
+            burst_idle_seconds=0.0,
+        ),
+    )
+    response = _post(
+        client,
+        _payload([
+            _message(
+                "wamid.archived.media",
+                msg={
+                    "type": "image",
+                    "image": {
+                        "id": "img-archived",
+                        "mime_type": "image/jpeg",
+                        "url": media_url,
+                    },
+                },
+            )
+        ]),
+    )
+
+    assert response.status_code == 200
+    assert downloaded == [media_url]
+    with SessionLocal() as session:
+        message = session.scalar(
+            select(Message).where(Message.wamid == "wamid.archived.media")
+        )
+        assert message is not None
+        assert message.status == MessageStatus.PROCESSED
+        assert message.stored_path is not None
+        assert Path(message.stored_path).exists()
+        assert message.content_type == "image/jpeg"
+        conversation = session.scalar(
+            select(Conversation).where(Conversation.customer_id == customer_id)
+        )
+        assert conversation is not None
+        assert conversation.state is ConversationState.HUMAN
+        customer = session.get(Customer, customer_id)
+        assert customer is not None and customer.archived_at is not None

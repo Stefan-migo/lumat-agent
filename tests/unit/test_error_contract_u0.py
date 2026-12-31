@@ -391,6 +391,19 @@ def test_own_paraphrases_never_enter_the_error_channel(raw):
     assert raw not in json.dumps(body["error"], ensure_ascii=False)
 
 
+def test_conversation_closed_assignment_override_keeps_retry_catalog_status():
+    """F3 U7 decision 2: assignment refuses a CLOSED conversation with 409 while
+    the retry rejection keeps its 422 catalog entry and pin."""
+    from app.services import conversations
+
+    assert ERROR_SPECS[ErrorCode.CONVERSATION_CLOSED].http_status == 422
+    assert conversations.RETRY_REASON_HTTP_STATUS["conversation_closed"] == 422
+    error = conversations.ConversationClosedError()
+    assert error.code is ErrorCode.CONVERSATION_CLOSED
+    assert error.status_code == 409
+    assert error_payload(ErrorCode.CONVERSATION_CLOSED)["code"] == "CONVERSATION_CLOSED"
+
+
 def test_catalog_default_messages_are_static_safe_strings():
     import re
 

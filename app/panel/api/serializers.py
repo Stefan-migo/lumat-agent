@@ -55,7 +55,9 @@ def _iso(value) -> str | None:
 _MISSING = object()
 
 
-def to_customer_dict(customer: Customer) -> dict:
+def to_customer_dict(
+    customer: Customer, *, allowed_transitions: list[str] | None = None
+) -> dict:
     """Customer row -> snake_case service dict (ficha + clients list)."""
     return {
         "id": customer.id,
@@ -67,7 +69,11 @@ def to_customer_dict(customer: Customer) -> dict:
         "direccion_lat": customer.direccion_lat,
         "direccion_lon": customer.direccion_lon,
         "state": customer.state.value,
-        "allowed_transitions": [state.value for state in CUSTOMER_STATE_TRANSITIONS[customer.state]],
+        "allowed_transitions": (
+            allowed_transitions
+            if allowed_transitions is not None
+            else [state.value for state in CUSTOMER_STATE_TRANSITIONS[customer.state]]
+        ),
         "consent_status": customer.consent_status,
         "consent_at": _iso(customer.consent_at),
         "archived_at": _iso(customer.archived_at),

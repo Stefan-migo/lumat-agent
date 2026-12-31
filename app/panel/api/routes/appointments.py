@@ -53,6 +53,7 @@ def _archived_detail(operation: str) -> dict:
     action = {
         "panel.cases.create": "crear un caso nuevo",
         "panel.appointments.create": "agendar una nueva visita",
+        "panel.appointments.reschedule": "reprogramar esta visita",
         "panel.customers.merge": "fusionar clientes",
     }.get(operation, "iniciar trabajo nuevo")
     return {
@@ -221,7 +222,7 @@ def technician_availability(technician_id: int, starts_at: datetime, ends_at: da
 @router.get("/technicians/{technician_id}/schedule")
 def get_technician_schedule(technician_id: int, session: Session = Depends(get_db), current: User = Depends(require_operator_json)) -> dict:
     try:
-        scheduling.validate_technician(session, technician_id)
+        scheduling.validate_technician(session, technician_id, for_update=False)
         entries = technician_schedule.get_schedule(session, technician_id)
     except (scheduling.TechnicianNotFound, scheduling.IneligibleTechnician) as exc:
         raise _technician_identity_error(exc) from exc
@@ -373,6 +374,12 @@ def reschedule_appointment(appointment_id: int, body: RescheduleBody, session: S
         raise CodedDomainError(ErrorCode.TECHNICIAN_NOT_CONFIGURED, str(exc)) from exc
     except (scheduling.ManualExceptionReasonRequired, scheduling.ManualExceptionNotAuthorized) as exc:
         raise _manual_exception_error(exc) from exc
+    except customers.CustomerArchivedError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=_archived_detail("panel.appointments.reschedule"),
+        ) from exc
     except scheduling.Unavailable as exc:
         raise HTTPException(status_code=409, detail={"code": "technician_unavailable", "message": str(exc)}) from exc
     except scheduling.AppointmentConflict as exc:

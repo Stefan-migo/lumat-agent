@@ -263,7 +263,7 @@ export interface CustomerEquipment {
 
 export interface CustomerCreateRequest { phone: string; name?: string; email?: string; comuna?: string; address?: string; }
 export interface CustomerProfileUpdateRequest { name?: string | null; email?: string | null; comuna?: string | null; address?: string | null; }
-export interface CustomerMutationResponse { customer: Customer; }
+export interface CustomerMutationResponse { customer: Customer; impact?: ImpactCounts; }
 export interface ClientMergeCounts { conversations: number; cases: number; customer_notes: number; customer_equipment: number; appointments: number; }
 export interface ClientMergePreview { survivor_id: number; loser_id: number; moved: ClientMergeCounts; memory_conflicts: number; scalar_conflicts: string[]; }
 export interface ClientMergeResponse { survivor: Customer; moved: ClientMergeCounts; }
@@ -524,6 +524,15 @@ export interface ChatbotSignalConversations {
   window_days: number;
   signal: string;
   conversations: ChatbotSignalConversation[];
+}
+
+export interface ImpactCounts {
+  open_cases: number;
+  future_visits: number;
+  active_conversations: number;
+  pending_commitments: number;
+  pending_notifications: number;
+  pending_automations: number;
 }
 
 export interface Conversation {
