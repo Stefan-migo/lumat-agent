@@ -5017,6 +5017,11 @@ def execute_tool(
     had_transaction = has_transaction_api and session.in_transaction()
     if owner_id is not None and callable(getattr(session, "get", None)):
         actor = session.get(User, owner_id)
+        if actor is None:
+            # A user-owned execution must never fall back to actor=None when the
+            # actor row is missing (deleted after the run started). Internal
+            # contexts are represented by owner_id=None, not by a missing row.
+            raise ActorAuthorizationRevoked("actor is not authorized")
     # F3 U6 / D-2: authorization is revalidated fresh at the point of effect, not just
     # at run start. The actor row is NOT locked here: the documented global lock order
     # is Customer -> Case -> User -> Appointment (R4-001), so locking User before a
