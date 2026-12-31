@@ -431,6 +431,8 @@ class Message(Base):
     payload: Mapped[dict | None] = mapped_column(JSONB)
     cost_llm: Mapped[float | None] = mapped_column(Numeric(12, 6))
     cost_meta: Mapped[float | None] = mapped_column(Numeric(12, 6))
+    # 091: first verifiable receipt instant at Lumat's ingress boundary (F1-E1).
+    received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _ts()
 
 
@@ -1220,6 +1222,8 @@ class NotificationOperation(Base):
     provider_status: Mapped[str | None] = mapped_column(Text)
     provider_error: Mapped[str | None] = mapped_column(Text)
     provider_status_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 091: frozen effective vigencia policy captured at the first claim (F1-E1).
+    policy_snapshot: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     attempts_log: Mapped[list["NotificationAttempt"]] = relationship(
@@ -1397,6 +1401,82 @@ class NotificationAttempt(Base):
     created_at: Mapped[datetime] = _ts()
     operation: Mapped[NotificationOperation] = relationship(back_populates="attempts_log")
 
+
+
+class NotificationContext(Base):
+    """One contextual responsibility of an outbound notification (091, F1-E1)."""
+
+    __tablename__ = "notification_contexts"
+    __table_args__ = (
+        UniqueConstraint(
+            "operation_id",
+            "vigencia_id",
+            name="uq_notification_contexts_operation_vigencia",
+        ),
+        Index("idx_notification_contexts_customer_state", "customer_id", "state"),
+        Index(
+            "idx_notification_contexts_expires_at",
+            "expires_at",
+            postgresql_where=text("expires_at IS NOT NULL"),
+        ),
+        CheckConstraint(
+            "state IN ('pending_activation', 'active', 'expired', 'invalidated', 'cancelled')",
+            name="ck_notification_contexts_state",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    operation_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("notification_operations.id", ondelete="CASCADE"), nullable=False
+    )
+    customer_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("customers.id"), nullable=False
+    )
+    vigencia_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="pending_activation", server_default="pending_activation"
+    )
+    anchor_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cap_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    invalidated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    invalidation_reason: Mapped[str | None] = mapped_column(String(120))
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ContextualResolution(Base):
+    """Observation-mode contextual resolution log (091, F1-E1 S3)."""
+
+    __tablename__ = "contextual_resolutions"
+    __table_args__ = (
+        UniqueConstraint("message_id", name="uq_contextual_resolutions_message"),
+        Index("idx_contextual_resolutions_customer_created", "customer_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    message_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("messages.id", ondelete="CASCADE"), nullable=False
+    )
+    conversation_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    customer_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("customers.id"))
+    received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    evaluated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    decision: Mapped[str] = mapped_column(String(40), nullable=False)
+    reason_code: Mapped[str | None] = mapped_column(String(80))
+    evidence_type: Mapped[str | None] = mapped_column(String(40))
+    matched_context_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("notification_contexts.id", ondelete="SET NULL")
+    )
+    details: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
+    created_at: Mapped[datetime] = _ts()
 
 class MetaTemplate(Base):
     """Read-only Meta template metadata snapshot (084_meta_templates.sql, S7)."""
