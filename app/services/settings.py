@@ -594,6 +594,8 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "cost.conversation_limit": 1.50,
     "cost.daily_limit": 5.00,
     "cost.llm_rates": DEFAULT_LLM_RATES,
+    # F4.1: measurement rates are independent of the operational control rates.
+    "cost.measurement_rates": {},
     # SS-1: category -> "bot_resolve" | "always_escalate". Empty = all resolve.
     "scope_rules": {},
     SERVICE_DURATIONS_KEY: {},    # S1: the commercial tariff, resolved by date before the prompt sees it.

@@ -90,6 +90,7 @@ EXPECTED_TABLES = {
     "ops_heartbeats",  # 082_ops_heartbeats.sql (Feature 0 T2 worker/sweep heartbeats)
     "meta_templates",  # 084_meta_templates.sql (S7 read-only Meta template snapshot)
     "notification_recipients",  # 087_notification_recipients.sql (Initiative 1 T1 global recipients)
+    "llm_usage_events",  # 092_llm_usage_events.sql (ISSUES-F4 measurement ledger)
     "schema_migrations",
 }
 
@@ -857,6 +858,7 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("089_backup_owner",),
         ("090_message_recipient_phone",),
         ("091_contextual_engine_core",),
+        ("092_llm_usage_events",),
     ]
 
 
@@ -1960,3 +1962,11 @@ def test_migration_091_is_additive_over_v90(tmp_path):
         assert conn.execute(
             "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"
         ).fetchone() == ("091_contextual_engine_core",)
+
+
+def test_migration_numbers_unique():
+    """F4.1 S15: no two migrations may share the same numeric prefix."""
+    from pathlib import Path
+
+    numbers = sorted(p.name.split("_", 1)[0] for p in Path("db/migrations").glob("*.sql"))
+    assert len(numbers) == len(set(numbers)), numbers

@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
+from app.config import get_settings
 from app.chat.nodes.configured_answers import configuration_reply
 from app.chat.state import ConversationState, conversation_transcript
 from app.chat.service_catalogue import canonical_service
@@ -536,6 +537,9 @@ def _answer_from_kb(
             model=CHAT_MODEL,
             prompt_tokens=response.usage.prompt_tokens,
             completion_tokens=response.usage.completion_tokens,
+            origin="chatbot",
+            purpose="respond",
+            provider=get_settings().chat_provider,
         )
     with session_scope() as session:
         fallback = get_message(session, "cannot_answer", CANNOT_ANSWER_REPLY)

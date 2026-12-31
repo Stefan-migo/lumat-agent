@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import select
 
+from app.config import get_settings
 from app.chat.nodes.replies import render_reply
 from app.chat.slot_window import when_label
 from app.chat.state import ConversationState
@@ -188,6 +189,9 @@ def generate_summary(state: ConversationState, customer: Customer | None) -> str
             model=CHAT_MODEL,
             prompt_tokens=response.usage.prompt_tokens,
             completion_tokens=response.usage.completion_tokens,
+            origin="chatbot",
+            purpose="summary",
+            provider=get_settings().chat_provider,
         )
     return summary_text
 

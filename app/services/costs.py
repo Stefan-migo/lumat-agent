@@ -30,11 +30,19 @@ from __future__ import annotations
 import logging
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
+from uuid import uuid4
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from app.models import AuditLog, InternalChatMessage, Message, NotificationTemplateVersion
+from app.models import (
+    AuditLog,
+    InternalChatMessage,
+    LlmUsageEvent,
+    Message,
+    NotificationTemplateVersion,
+)
 from app.services.audit import record_audit
 from app.services.notification_recipients import CATEGORY_COSTS, resolve_recipients
 from app.services.notify import send_email, send_template
@@ -47,6 +55,181 @@ LLM_RATES: dict[str, tuple[Decimal, Decimal]] = {
     "gpt-4o-mini": (Decimal("0.15"), Decimal("0.60")),
     "deepseek-chat": (Decimal("0.27"), Decimal("1.10")),  # DeepSeek reference, verify
 }
+
+# F4.1: measurement rates for the report ledger. Independent of LLM_RATES /
+# cost.llm_rates (operational control) on purpose — adding the assistant model
+# here must never change guardrails, blocks or owner alerts.
+MEASUREMENT_RATES: dict[str, dict[str, object]] = {
+    "deepseek-chat": {
+        "provider": "deepseek",
+        "input_per_1m": Decimal("0.27"),
+        "output_per_1m": Decimal("1.10"),
+        "rate_effective_date": date(2026, 9, 11),
+        "rate_source": "builtin:2026-09-11",
+    },
+    "gpt-4o-mini": {
+        "provider": "openai",
+        "input_per_1m": Decimal("0.15"),
+        "output_per_1m": Decimal("0.60"),
+        "rate_effective_date": date(2026, 9, 11),
+        "rate_source": "builtin:2026-09-11",
+    },
+    "google/gemini-2.5-flash": {
+        "provider": "openrouter",
+        "input_per_1m": Decimal("0.30"),
+        "output_per_1m": Decimal("2.50"),
+        "rate_effective_date": date(2026, 9, 25),
+        "rate_source": "builtin:2026-09-25",
+    },
+}
+
+
+def _rate_keys(model: str | None, provider: str | None) -> list[str]:
+    keys: list[str] = []
+    if model:
+        keys.append(model)
+        if provider:
+            keys.append(f"{provider}:{model}")
+    return keys
+
+
+def _parse_rate_entry(
+    entry: object,
+    *,
+    default_source: str | None = None,
+    default_effective_date: date | None = None,
+) -> tuple[Decimal, Decimal, str, date | None] | None:
+    in_raw = out_raw = None
+    rate_source = default_source
+    effective = default_effective_date
+    if isinstance(entry, dict):
+        in_raw = entry.get("input_per_1m", entry.get("input"))
+        out_raw = entry.get("output_per_1m", entry.get("output"))
+        raw_source = entry.get("rate_source")
+        if isinstance(raw_source, str) and raw_source:
+            rate_source = raw_source
+        raw_effective = entry.get("rate_effective_date", entry.get("effective_date", entry.get("_effective_date")))
+        if isinstance(raw_effective, date):
+            effective = raw_effective
+        elif isinstance(raw_effective, str):
+            try:
+                effective = date.fromisoformat(raw_effective)
+            except ValueError:
+                effective = default_effective_date
+    elif isinstance(entry, (list, tuple)) and len(entry) == 2:
+        in_raw, out_raw = entry
+    if in_raw is None or out_raw is None:
+        return None
+    try:
+        in_rate = Decimal(str(in_raw))
+        out_rate = Decimal(str(out_raw))
+    except Exception:
+        return None
+    if (
+        not in_rate.is_finite()
+        or not out_rate.is_finite()
+        or in_rate < 0
+        or out_rate < 0
+    ):
+        return None
+    return in_rate, out_rate, rate_source or "setting", effective
+
+
+def resolve_measurement_rate(
+    session: Session, model: str | None, provider: str | None = None
+) -> tuple[Decimal, Decimal, str, date | None] | None:
+    """Resolve the measurement rate; None means unknown (cost_usd NULL)."""
+    configured = get_setting(session, "cost.measurement_rates", default={})
+    if isinstance(configured, dict):
+        for key in _rate_keys(model, provider):
+            if key in configured:
+                parsed = _parse_rate_entry(configured[key], default_source="setting")
+                if parsed is not None:
+                    return parsed
+    for key in _rate_keys(model, provider):
+        entry = MEASUREMENT_RATES.get(key)
+        if entry is not None:
+            parsed = _parse_rate_entry(
+                entry,
+                default_source=str(entry.get("rate_source", "builtin")),
+                default_effective_date=entry.get("rate_effective_date") if isinstance(entry.get("rate_effective_date"), date) else None,
+            )
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _money(value: Decimal) -> Decimal:
+    return value.quantize(Decimal("0.000001"))
+
+
+def record_llm_usage(
+    session: Session | None,
+    *,
+    origin: str,
+    purpose: str | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+    dedupe_key: str | None = None,
+    message_id: int | None = None,
+) -> int | None:
+    """Write one report-ledger row inside a savepoint; never raises.
+
+    The caller may commit (or roll back) the surrounding transaction. Any error
+    is logged and returns None so measurement can never interrupt a customer or
+    assistant flow.
+    """
+    try:
+        if session is None:
+            return None
+        key = dedupe_key or f"{origin}:{purpose or 'call'}:{uuid4()}"
+        resolved = resolve_measurement_rate(session, model, provider)
+        # Usage the provider did not report is unknown, never a real zero: a
+        # call with a known rate but no token counts keeps cost_usd NULL so the
+        # report counts it as unknown instead of free (F4.1 S3/S12).
+        usage_known = prompt_tokens is not None and completion_tokens is not None
+        if resolved is None:
+            in_rate = out_rate = None
+            cost_usd = None
+            rate_source = "unknown"
+            rate_effective_date = None
+        else:
+            in_rate, out_rate, rate_source, rate_effective_date = resolved
+            cost_usd = (
+                _money(
+                    Decimal(prompt_tokens or 0) / Decimal(1_000_000) * in_rate
+                    + Decimal(completion_tokens or 0) / Decimal(1_000_000) * out_rate
+                )
+                if usage_known
+                else None
+            )
+        statement = (
+            pg_insert(LlmUsageEvent)
+            .values(
+                origin=origin,
+                purpose=purpose,
+                provider=provider,
+                model=model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                cost_usd=cost_usd,
+                rate_in_per_1m=in_rate,
+                rate_out_per_1m=out_rate,
+                rate_source=rate_source,
+                rate_effective_date=rate_effective_date,
+                dedupe_key=key,
+                message_id=message_id if message_id and message_id > 0 else None,
+            )
+            .on_conflict_do_nothing(index_elements=["dedupe_key"])
+            .returning(LlmUsageEvent.id)
+        )
+        with session.begin_nested():
+            return session.execute(statement).scalar_one_or_none()
+    except Exception:
+        logger.warning("llm usage ledger write failed", exc_info=True)
+        return None
 
 # SS-3 guardrail defaults (settings keys registered in SETTINGS_DEFAULTS).
 DEFAULT_CONVERSATION_LIMIT = Decimal("1.50")
@@ -64,8 +247,18 @@ def record_llm_cost(
     *,
     target: InternalChatMessage | None = None,
     call_key: str | None = None,
+    origin: str | None = None,
+    purpose: str | None = None,
+    provider: str | None = None,
 ) -> Decimal:
-    """Accumulate one call on a WhatsApp or internal request row."""
+    """Accumulate one call on a WhatsApp or internal request row.
+
+    Operational control keeps its exact existing behaviour/numbers. When
+    origin/purpose/provider are supplied, a measurement-ledger row is also
+    written through `record_llm_usage` (best effort, never breaks control).
+    """
+    original_prompt_tokens = prompt_tokens
+    original_completion_tokens = completion_tokens
     internal = target is not None
     if target is None:
         target = session.get(Message, message_id)
@@ -116,6 +309,40 @@ def record_llm_cost(
                 metadata.setdefault("cost_diagnostics", []).append(diagnostic)
             target.assistant_metadata = metadata
         session.flush()
+    if origin is not None and purpose is not None:
+        try:
+            if origin == "chatbot":
+                if message_id and message_id > 0:
+                    dedupe_key = f"chatbot:{purpose}:{message_id}"
+                    ledger_message_id = message_id
+                else:
+                    dedupe_key = f"chatbot:{purpose}:{uuid4()}"
+                    ledger_message_id = None
+            elif origin == "assistant":
+                request_id = (
+                    target.id
+                    if target is not None
+                    else (message_id if message_id and message_id > 0 else None)
+                )
+                effective_call_key = call_key or uuid4().hex
+                dedupe_key = f"assistant:{purpose}:{request_id}:{effective_call_key}"
+                ledger_message_id = request_id
+            else:
+                dedupe_key = f"{origin}:{purpose}:{uuid4()}"
+                ledger_message_id = message_id if message_id and message_id > 0 else None
+            record_llm_usage(
+                session,
+                origin=origin,
+                purpose=purpose,
+                provider=provider,
+                model=model,
+                prompt_tokens=original_prompt_tokens,
+                completion_tokens=original_completion_tokens,
+                dedupe_key=dedupe_key,
+                message_id=ledger_message_id,
+            )
+        except Exception:
+            logger.warning("llm measurement ledger write failed", exc_info=True)
     return cost
 
 
