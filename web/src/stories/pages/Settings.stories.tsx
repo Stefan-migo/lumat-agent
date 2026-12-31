@@ -164,6 +164,8 @@ export const BackupsLoading: Story = {
 /** Synthetic cost-history payload for the integrated Configuración -> Costos
  *  capture: a complete 30-day month (Sundays without consumption), with totals
  *  and variation derived from the series so every number agrees. */
+const COSTS_STORY_RANGE: CostHistoryRange = "month";
+
 const costsHistoryResponse: CostHistoryResponse = (() => {
   const r6 = (value: number) => Math.round(value * 1_000_000) / 1_000_000;
   const series = Array.from({ length: 30 }, (_, index) => {
@@ -188,7 +190,7 @@ const costsHistoryResponse: CostHistoryResponse = (() => {
   };
   const previousTotal = 9.62;
   return {
-    range: "month" as CostHistoryRange,
+    range: COSTS_STORY_RANGE,
     timezone: "America/Santiago",
     from: "2026-12-01",
     to: "2026-12-30",
