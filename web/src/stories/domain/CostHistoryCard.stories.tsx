@@ -182,11 +182,12 @@ const yearResponse = build(
     bucket: "month",
     previousFrom: "2025-01-01",
     previousTo: "2025-12-30",
-    previousTotal: 96.4,
-    previousAvailable: true,
-    lifetime: baseLifetime,
+    previousTotal: 0,
+    // History starts in January 2026: a 2025 comparison is not available.
+    previousAvailable: false,
+    lifetime: { total_usd: 214.9, llm_usd: 186.4, meta_usd: 28.5, first_recorded_date: "2026-01-01" },
     tokens: baseTokens,
-    coverage: fullCoverage,
+    coverage: { ...fullCoverage, history_start: "2026-01-01" },
   },
   yearSeeds,
 );

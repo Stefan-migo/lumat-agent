@@ -160,11 +160,13 @@ function BreakdownRow({
 function SeriesChart({ data }: { data: CostHistoryResponse }) {
   const max = Math.max(...data.series.map((point) => point.total_usd), 0);
   const dense = data.series.length > 16;
+  // Monthly labels ("ene 2026") never fit inside a per-bar column on narrow
+  // screens, so monthly series use the distributed axis too.
+  const distributedAxis = dense || data.bucket === "month";
   const labelStep = Math.max(1, Math.ceil(data.series.length / 6));
   const showValues = data.series.length <= 14;
-  // Dense series get a distributed axis instead of per-bar labels, which would
-  // be clipped or overlap in narrow columns.
-  const axisTicks = dense
+  const manyValues = data.series.length > 7;
+  const axisTicks = distributedAxis
     ? Array.from(
         new Set([
           0,
@@ -182,7 +184,13 @@ function SeriesChart({ data }: { data: CostHistoryResponse }) {
           {BUCKET_HELP[data.bucket]} Máximo: {formatUsd(max)}
         </span>
       </div>
-      <div className="cost-history__chart" aria-hidden="true" data-dense={dense ? "true" : undefined}>
+      <div
+        className="cost-history__chart"
+        aria-hidden="true"
+        data-dense={dense ? "true" : undefined}
+        data-distributed={distributedAxis ? "true" : undefined}
+        data-many-values={manyValues ? "true" : undefined}
+      >
         <div className="cost-history__bars">
           {data.series.map((point, index) => {
             const height = max > 0 ? (point.total_usd / max) * 100 : 0;
@@ -203,7 +211,7 @@ function SeriesChart({ data }: { data: CostHistoryResponse }) {
                   />
                 </span>
                 <span className="cost-history__bar-label">
-                  {dense
+                  {distributedAxis
                     ? ""
                     : index % labelStep === 0 || index === data.series.length - 1
                       ? formatAxisLabel(point.start, data.bucket)
@@ -213,7 +221,7 @@ function SeriesChart({ data }: { data: CostHistoryResponse }) {
             );
           })}
         </div>
-        {dense ? (
+        {distributedAxis ? (
           <div className="cost-history__axis">
             {axisTicks.map((tick) => (
               <span key={tick.index}>{tick.label}</span>

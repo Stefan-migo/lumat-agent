@@ -196,6 +196,7 @@
   .cost-history__hero-value { font-size: var(--text-xl); }
   .cost-history__secondary { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
   .cost-history__chart { padding: var(--space-2); }
+  .cost-history__chart[data-many-values] .cost-history__bar-value { display: none; }
   .cost-history__breakdown { font-size: var(--text-xs); }
   .cost-history__breakdown th, .cost-history__breakdown td { padding: var(--space-1) var(--space-2); }
   .cost-history__breakdown thead th:first-child { width: 42%; }
