@@ -310,14 +310,18 @@ def _record_usage(state: AssistantState, call_key: str, completion) -> None:
     if session is None or request_id is None:
         return
     usage = getattr(completion, "usage", None)
+    settings = llm.get_settings()
     record_llm_cost(
         session,
         message_id=request_id,
         target=session.get(InternalChatMessage, request_id),
         call_key=f"{state['run_id']}:{call_key}",
-        model=getattr(llm.get_settings(), "assistant_chat_model", llm.CHAT_MODEL),
+        model=getattr(settings, "assistant_chat_model", llm.CHAT_MODEL),
         prompt_tokens=getattr(usage, "prompt_tokens", None),
         completion_tokens=getattr(usage, "completion_tokens", None),
+        origin="assistant",
+        purpose="responder" if call_key == "response" else call_key,
+        provider=getattr(settings, "assistant_chat_provider", None),
     )
 
 
@@ -1402,6 +1406,7 @@ def verify_effects(state: AssistantState) -> AssistantState:
     criterion = (state.get("plan") or {}).get("success_criterion") or (state.get("planner_output") or {}).get("success_criterion")
     result = run_verification(
         criterion=criterion, steps=steps, evidence=state.get("evidence") or [], tool_executor=tool_executor,
+        session=state.get("session"), message_id=state.get("request_message_id"),
     )
     verification = {
         "required": True, "gate_reason": gate_reason,

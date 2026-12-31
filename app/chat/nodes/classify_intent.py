@@ -23,6 +23,7 @@ import logging
 import re
 import unicodedata
 
+from app.config import get_settings
 from app.chat.human_request import is_human_request
 from app.chat.state import ConversationState, conversation_transcript, unknown_streak
 from app.chat.nodes.capture import EXTRACTABLE_FIELDS
@@ -179,6 +180,9 @@ def _llm_classify(
             model=CHAT_MODEL,
             prompt_tokens=response.usage.prompt_tokens,
             completion_tokens=response.usage.completion_tokens,
+            origin="chatbot",
+            purpose="classify_intent",
+            provider=get_settings().chat_provider,
         )
     content = response.choices[0].message.content or "{}"
     parsed = json.loads(content)

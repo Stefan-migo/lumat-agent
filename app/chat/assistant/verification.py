@@ -1,12 +1,17 @@
 """Deterministic verification gate for observable assistant effects."""
 
 import json
+import logging
 from collections.abc import Callable, Iterable
 from typing import Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.services import llm
+from app.services.costs import record_llm_usage
+
+logger = logging.getLogger(__name__)
 
 EFFECT_TOOLS: frozenset[str] = frozenset(
     {
@@ -71,9 +76,29 @@ def _client_text(completion) -> str:
         return ""
 
 
+def _record_verification_usage(session, message_id, completion, model: str, provider) -> None:
+    if session is None:
+        return
+    try:
+        usage = getattr(completion, "usage", None)
+        record_llm_usage(
+            session,
+            origin="assistant",
+            purpose="verification",
+            provider=provider,
+            model=model,
+            prompt_tokens=getattr(usage, "prompt_tokens", None),
+            completion_tokens=getattr(usage, "completion_tokens", None),
+            dedupe_key=f"assistant:verification:{uuid4()}",
+            message_id=message_id,
+        )
+    except Exception:
+        logger.warning("verification usage ledger write failed", exc_info=True)
+
+
 def run_verification(
     *, criterion: str | None, steps: list[dict], evidence: list[dict], client=None,
-    tool_executor: Callable | None = None,
+    tool_executor: Callable | None = None, session=None, message_id: int | None = None,
 ) -> VerificationResult:
     if not isinstance(criterion, str) or not criterion.strip():
         return VerificationResult(status="unverifiable", reason="no-observable-criterion")
@@ -95,10 +120,13 @@ def run_verification(
         for name, definition in TOOL_REGISTRY.items() if name in allowed
     ]
     try:
+        model = getattr(llm.get_settings(), "assistant_chat_model", llm.CHAT_MODEL)
+        provider = getattr(llm.get_settings(), "assistant_chat_provider", None)
         completion = client.chat.completions.create(
-            model=getattr(llm.get_settings(), "assistant_chat_model", llm.CHAT_MODEL),
+            model=model,
             messages=messages, temperature=0, tools=tools, tool_choice="auto",
         )
+        _record_verification_usage(session, message_id, completion, model, provider)
         message = completion.choices[0].message
         calls = list(getattr(message, "tool_calls", None) or [])
         if len(calls) > 2:
@@ -132,9 +160,10 @@ def run_verification(
                 messages.append({"role": "tool", "tool_call_id": call.id,
                                  "content": json.dumps(result, default=str, sort_keys=True)})
             completion = client.chat.completions.create(
-                model=getattr(llm.get_settings(), "assistant_chat_model", llm.CHAT_MODEL),
+                model=model,
                 messages=messages, temperature=0, tools=tools, tool_choice="none",
             )
+            _record_verification_usage(session, message_id, completion, model, provider)
         try:
             data = json.loads(_client_text(completion))
             result = VerificationResult.model_validate(data)

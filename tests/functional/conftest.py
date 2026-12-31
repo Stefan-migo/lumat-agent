@@ -54,7 +54,7 @@ TRUNCATE_TABLES = (
     "notification_contexts, contextual_resolutions, "
     "appointment_history, appointments, technician_availability, technician_weekly_schedule, settings, panel_secrets, audit_log, kb_chunks, kb_documents, conversation_events, "
     "automation_installations, automation_rules, automation_executions, domain_events, "
-    "cases, messages, conversations, customer_notes, users, customers, "
+    "llm_usage_events, cases, messages, conversations, customer_notes, users, customers, "
     "memories, memory_relations, memory_observations"
 )
 

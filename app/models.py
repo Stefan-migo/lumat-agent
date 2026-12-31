@@ -6,13 +6,14 @@ created by the migration (labels must match exactly).
 """
 
 import enum
-from datetime import datetime, time
+from datetime import date, datetime, time
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     Double,
     Enum,
@@ -1285,6 +1286,35 @@ class InternalChatThread(Base):
     active_run_id: Mapped[str | None] = mapped_column(String(100))
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class LlmUsageEvent(Base):
+    """Report-oriented LLM measurement ledger (091_llm_usage_events.sql).
+
+    Separate from the operational control columns (`messages.cost_llm`,
+    `internal_chat_messages.cost_llm`); `cost_usd IS NULL` means the rate was
+    unknown, while 0 is a real zero cost. Never stores prompts or content.
+    """
+
+    __tablename__ = "llm_usage_events"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    origin: Mapped[str] = mapped_column(Text, nullable=False)
+    purpose: Mapped[str | None] = mapped_column(Text)
+    provider: Mapped[str | None] = mapped_column(Text)
+    model: Mapped[str | None] = mapped_column(Text)
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer)
+    cost_usd: Mapped[float | None] = mapped_column(Numeric(12, 6))
+    rate_in_per_1m: Mapped[float | None] = mapped_column(Numeric(12, 6))
+    rate_out_per_1m: Mapped[float | None] = mapped_column(Numeric(12, 6))
+    rate_source: Mapped[str | None] = mapped_column(Text)
+    rate_effective_date: Mapped[date | None] = mapped_column(Date)
+    dedupe_key: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    message_id: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class InternalChatMessage(Base):

@@ -5,8 +5,10 @@ import logging
 import re
 import unicodedata
 from typing import Any
+from uuid import uuid4
 
 from app.services import llm
+from app.services.costs import record_llm_usage
 from app.services.settings import get_conduct
 
 logger = logging.getLogger(__name__)
@@ -167,7 +169,7 @@ def validate(draft: str, *, template: str, facts: dict[str, Any], pending: Any) 
     return True
 
 
-def rewrite(template: str, facts: dict[str, Any]) -> str | None:
+def rewrite(template: str, facts: dict[str, Any], *, session=None) -> str | None:
     """Ask once for a concise rewrite; every provider failure is a fallback.
 
     The pending fields are not sent. The template already asks them in Spanish, and
@@ -187,6 +189,20 @@ def rewrite(template: str, facts: dict[str, Any]) -> str | None:
             temperature=0.1,
             timeout=4.0,
         )
+        try:
+            usage = getattr(response, "usage", None)
+            record_llm_usage(
+                session,
+                origin="chatbot",
+                purpose="phrasing",
+                provider=getattr(llm.get_settings(), "chat_provider", None),
+                model=llm.CHAT_MODEL,
+                prompt_tokens=getattr(usage, "prompt_tokens", None),
+                completion_tokens=getattr(usage, "completion_tokens", None),
+                dedupe_key=f"chatbot:phrasing:{uuid4()}",
+            )
+        except Exception:
+            logger.warning("capture phrasing usage ledger write failed", exc_info=True)
         text = response.choices[0].message.content
         return text.strip() if isinstance(text, str) and text.strip() else None
     except Exception:
@@ -201,7 +217,7 @@ def phrase(session, key: str, rendered: str, *, facts: dict[str, Any], pending: 
         return rendered
     verdict = "fallback"
     try:
-        draft = rewrite(rendered, facts)
+        draft = rewrite(rendered, facts, session=session)
         if draft is not None and validate(draft, template=rendered, facts=facts, pending=pending):
             verdict = "accepted"
             logger.info("capture phrase key=%s mode=%s verdict=%s", key, mode, verdict)

@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import logging
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.models import Memory, MemoryRelation, MemoryStatus
 from app.services import llm
+from app.services.costs import record_llm_usage
 from app.services.tukulpan import DECAYING_TYPES, REL_MIN_SIM
 
 RELATION_VOCAB = frozenset(
@@ -128,6 +130,20 @@ def judge_memory_relations(
             temperature=0,
             response_format={"type": "json_object"},
         )
+        try:
+            usage = getattr(response, "usage", None)
+            record_llm_usage(
+                session,
+                origin="other",
+                purpose="relations_judge",
+                provider=getattr(llm.get_settings(), "chat_provider", None),
+                model=llm.CHAT_MODEL,
+                prompt_tokens=getattr(usage, "prompt_tokens", None),
+                completion_tokens=getattr(usage, "completion_tokens", None),
+                dedupe_key=f"other:relations_judge:{uuid4()}",
+            )
+        except Exception:
+            logger.warning("memory relation usage ledger write failed", exc_info=True)
         content = response.choices[0].message.content
         verdicts = _parse_verdicts(content, {candidate.id for candidate in candidates})
     except Exception:

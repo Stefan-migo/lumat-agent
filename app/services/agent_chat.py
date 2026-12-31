@@ -457,6 +457,9 @@ def _generate_thread_title(
             model=getattr(settings, "assistant_chat_model", llm.CHAT_MODEL),
             prompt_tokens=getattr(usage, "prompt_tokens", None),
             completion_tokens=getattr(usage, "completion_tokens", None),
+            origin="assistant",
+            purpose="title",
+            provider=provider,
         )
     except Exception:
         thread.title = fallback
