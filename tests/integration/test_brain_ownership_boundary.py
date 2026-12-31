@@ -23,7 +23,8 @@ import pytest
 from sqlalchemy import select
 
 from app.chat.graph import run_conversation
-from app.chat.state import get_or_create_conversation, set_conversation_state
+from app.chat.state import get_or_create_conversation
+from app.services.conversations import apply_transition
 from app.db import SessionLocal
 from app.models import (
     Case,
@@ -71,8 +72,8 @@ def _conversation(state: ConvState | None = None) -> int:
         customer = get_or_create_customer(session, "+56912345678")
         conversation = get_or_create_conversation(session, customer, "+56912345678")
         if state is not None:
-            set_conversation_state(
-                session, conversation, state, cause="test_setup", actor="rule"
+            apply_transition(
+                session, conversation.id, state, cause="test_setup", actor="rule"
             )
         session.commit()
         return conversation.id

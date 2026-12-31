@@ -15,7 +15,8 @@ import psycopg
 import pytest
 from sqlalchemy import select
 
-from app.chat.state import get_or_create_conversation, set_conversation_state
+from app.chat.state import get_or_create_conversation
+from app.services.conversations import apply_transition
 from app.db import SessionLocal
 from app.models import (
     Case,
@@ -61,8 +62,8 @@ def _conversation(state: ConvState = ConvState.HUMAN) -> int:
     with SessionLocal() as session:
         customer = get_or_create_customer(session, "+56912340001")
         conversation = get_or_create_conversation(session, customer, "+56912340001")
-        set_conversation_state(
-            session, conversation, state, cause="test_setup", actor="rule"
+        apply_transition(
+            session, conversation.id, state, cause="test_setup", actor="rule"
         )
         session.commit()
         return conversation.id

@@ -6,7 +6,7 @@ import re
 import unicodedata
 from datetime import datetime, timezone
 
-from app.chat.state import ConvState, ConversationState, set_conversation_state
+from app.chat.state import ConvState, ConversationState
 from app.services.settings import (
     MESSAGE_DEFAULTS,
     get_hours_closure_enabled,
@@ -194,8 +194,18 @@ def closure_gate(state: ConversationState) -> dict:
             # answering it again (HH-1) and opens a fresh one on the next message.
             conversation = session.get(Conversation, state.conversation_id)
             if conversation is not None:
-                set_conversation_state(
-                    session, conversation, ConvState.CLOSED, cause="farewell", actor="bot"
+                from app.services.conversations import apply_transition
+
+                # Idempotent close: if another writer already closed the
+                # conversation, the gateway returns the locked CLOSED row
+                # unchanged (same-state no-op) and the farewell reply still goes
+                # out without touching closed_at or the version again.
+                conversation = apply_transition(
+                    session,
+                    conversation.id,
+                    ConvState.CLOSED,
+                    cause="farewell",
+                    actor="bot",
                 )
             return {
                 "replies": [
