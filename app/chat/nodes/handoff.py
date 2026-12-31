@@ -8,8 +8,8 @@ unknown, injection, SS-1 always_escalate, KB miss). On handoff:
   the bundle uses a deterministic captured-data fallback)
 - builds the HH-2 deriva bundle (history + summary + customer + captured)
   onto the case row via app/services/cases.py
-- transitions the conversation bot -> human through the single auditable
-  `set_conversation_state` helper (HH-1 state_change event)
+- transitions the conversation to human through the domain transition gateway
+  (`apply_transition`, HH-1 state_change event + audit/version)
 - records the escalation trigger event (operador-visible) + an audit entry
 - replies that a human will take over; the customer never repeats info (HH-2)
 
@@ -23,15 +23,13 @@ import logging
 from app.chat.nodes.replies import render_reply
 from app.chat.nodes.orchestrate import asks_for_change
 from app.chat.nodes.summary import compose_fallback_summary, generate_summary
-from app.chat.state import ConversationState, set_conversation_state
+from app.chat.state import ConversationState
 from app.db import session_scope
 from app.models import (
     Conversation,
-    ConversationState as ConversationStateEnum,
     Customer,
 )
 from app.services import prompts
-from app.services.audit import record_audit
 from app.services.cases import create_handoff_case
 from app.services.realtime import record_activity
 from app.services.settings import REPLY_TEXT_DEFAULTS, get_reply_texts
@@ -147,12 +145,18 @@ def handoff(state: ConversationState) -> dict:
             session, state, summary_text=summary_text, reason=reason
         )
         if conversation is not None:
-            set_conversation_state(
+            from app.services.conversations import handoff_to_human
+
+            # U7+U8: the domain handoff owns the transition, responsible and notice.
+            # If a concurrent close wins the race, apply_transition keeps the closure
+            # intact (no CLOSED->HUMAN flip, closed_at untouched) and handoff_to_human
+            # records the handoff without assigning or notifying on a closed thread.
+            handoff_to_human(
                 session,
-                conversation,
-                ConversationStateEnum.HUMAN,
-                cause=f"handoff:{reason}",
+                conversation.id,
+                reason=reason,
                 actor="rule",
+                case_id=case.id,
             )
         record_activity(
             session,
@@ -160,14 +164,6 @@ def handoff(state: ConversationState) -> dict:
             "escalation",
             cause=f"handoff:{reason}",
             actor="rule",
-        )
-        record_audit(
-            session,
-            actor="rule",
-            action="conversation.handoff",
-            entity="conversation",
-            entity_id=str(state.conversation_id),
-            after={"reason": reason, "case_id": case.id},
         )
 
     return {

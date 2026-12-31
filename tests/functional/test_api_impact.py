@@ -893,3 +893,143 @@ def test_simulated_children_do_not_leak_into_linked_notifications_or_automations
     user_body = client.get(f"/panel/api/impact?entity=user&id={technician_id}").json()
     assert user_body["pending_notifications"] == 0
     assert user_body["pending_automations"] == 0
+
+
+def test_simulated_child_payload_events_do_not_leak_into_customer_impact(
+    client, make_user
+):
+    """A1: a child event cannot link to a customer through payload when simulated."""
+    _login(client, make_user, "impact-a1-admin", "admin-pass", "admin")
+    technician_id = make_user("impact-a1-tech", "tech-pass", role="tecnico")
+    customer_id = _seed_customer("+56911118881", "A1 Customer")
+    simulated_conversation = _seed_conversation(
+        customer_id, state=ConversationState.BOT, simulated=True
+    )
+    simulated_case = _seed_case(
+        customer_id,
+        status="abierto",
+        conversation_id=simulated_conversation,
+        simulated=True,
+    )
+    simulated_appointment = _seed_appointment(
+        customer_id, simulated_case, technician_id
+    )
+    leaked_events = [
+        _seed_event(
+            "impact-a1-customer-case",
+            entity_type="case",
+            entity_id=str(simulated_case),
+            payload={"customer_id": str(customer_id)},
+        ),
+        _seed_event(
+            "impact-a1-customer-appt",
+            entity_type="appointment",
+            entity_id=str(simulated_appointment),
+            payload={"customer_id": str(customer_id)},
+        ),
+        _seed_event(
+            "impact-a1-customer-conv",
+            entity_type="conversation",
+            entity_id=str(simulated_conversation),
+            payload={"customer_id": str(customer_id)},
+        ),
+    ]
+    for index, event_id in enumerate(leaked_events):
+        _seed_operation(
+            f"impact-a1-customer-leak-{index}",
+            source_entity="panel",
+            source_id=f"panel:a1:{index}",
+            event_id=event_id,
+        )
+    legitimate_event = _seed_event(
+        "impact-a1-customer-nonchild",
+        entity_type="customer",
+        entity_id="999999",
+        payload={"customer_id": str(customer_id)},
+    )
+    _seed_operation(
+        "impact-a1-customer-nonchild-op",
+        source_entity="panel",
+        source_id="panel:a1:legit",
+        event_id=legitimate_event,
+    )
+
+    response = client.get(f"/panel/api/impact?entity=customer&id={customer_id}")
+
+    assert response.status_code == 200
+    assert response.json() == _impact(
+        pending_notifications=1,
+        pending_automations=1,
+    )
+
+
+def test_simulated_child_payload_events_do_not_leak_into_conversation_impact(
+    client, make_user
+):
+    """A1: a child event cannot link to a conversation through payload when simulated."""
+    _login(client, make_user, "impact-a1-conv-admin", "admin-pass", "admin")
+    technician_id = make_user("impact-a1-conv-tech", "tech-pass", role="tecnico")
+    customer_id = _seed_customer("+56911118882", "A1 Conversation")
+    conversation_id = _seed_conversation(customer_id, state=ConversationState.BOT)
+    simulated_conversation = _seed_conversation(
+        customer_id, state=ConversationState.BOT, simulated=True
+    )
+    simulated_case = _seed_case(
+        customer_id,
+        status="abierto",
+        conversation_id=conversation_id,
+        simulated=True,
+    )
+    simulated_appointment = _seed_appointment(
+        customer_id, simulated_case, technician_id
+    )
+    leaked_events = [
+        _seed_event(
+            "impact-a1-conv-case",
+            entity_type="case",
+            entity_id=str(simulated_case),
+            payload={"conversation_id": str(conversation_id)},
+        ),
+        _seed_event(
+            "impact-a1-conv-appt",
+            entity_type="appointment",
+            entity_id=str(simulated_appointment),
+            payload={"conversation_id": str(conversation_id)},
+        ),
+        _seed_event(
+            "impact-a1-conv-simconv",
+            entity_type="conversation",
+            entity_id=str(simulated_conversation),
+            payload={"conversation_id": str(conversation_id)},
+        ),
+    ]
+    for index, event_id in enumerate(leaked_events):
+        _seed_operation(
+            f"impact-a1-conv-leak-{index}",
+            source_entity="panel",
+            source_id=f"panel:a1-conv:{index}",
+            event_id=event_id,
+        )
+    legitimate_event = _seed_event(
+        "impact-a1-conv-nonchild",
+        entity_type="customer",
+        entity_id=str(customer_id),
+        payload={"conversation_id": str(conversation_id)},
+    )
+    _seed_operation(
+        "impact-a1-conv-nonchild-op",
+        source_entity="panel",
+        source_id="panel:a1-conv:legit",
+        event_id=legitimate_event,
+    )
+
+    response = client.get(
+        f"/panel/api/impact?entity=conversation&id={conversation_id}"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == _impact(
+        active_conversations=1,
+        pending_notifications=1,
+        pending_automations=1,
+    )

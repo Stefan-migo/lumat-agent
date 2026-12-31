@@ -90,6 +90,7 @@ def _review_due(session: Session, installation: AutomationInstallation, recipe: 
             Appointment.status == AppointmentStatus.COMPLETED,
             Appointment.ends_at >= lower,
             Appointment.ends_at <= upper,
+            Customer.archived_at.is_(None),
         )
     )
     for appointment, customer in rows:
@@ -114,7 +115,10 @@ def _maintenance_due(session: Session, installation: AutomationInstallation, rec
     rows = session.execute(
         select(latest.c.customer_id, latest.c.ends_at, Customer)
         .join(Customer, Customer.id == latest.c.customer_id)
-        .where(latest.c.ends_at >= _shift(floor, months=-offset))
+        .where(
+            latest.c.ends_at >= _shift(floor, months=-offset),
+            Customer.archived_at.is_(None),
+        )
     )
     for customer_id, last_ends_at, customer in rows:
         due_at = _shift(last_ends_at, months=offset)
@@ -140,6 +144,7 @@ def _reminder_due(session: Session, installation: AutomationInstallation, recipe
             Appointment.starts_at <= horizon,
             Appointment.created_at <= Appointment.starts_at - timedelta(hours=24),
             Appointment.starts_at >= floor + timedelta(hours=24),
+            Customer.archived_at.is_(None),
         )
     )
     for appointment, customer in rows:

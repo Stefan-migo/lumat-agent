@@ -10,7 +10,7 @@ from app.db import SessionLocal
 from app.models import Appointment, AppointmentHistory, AppointmentStatus, AuditLog, AutomationRule, Case, Conversation, Customer, CustomerState, DomainEvent, TechnicianAvailability, User, UserRole
 from app.chat import slot_window
 from app.chat.slot_window import SlotWindow
-from app.services import scheduling
+from app.services import customers, scheduling
 
 
 def _linked_rows(session, technician_id=1, *, with_availability=True):
@@ -42,6 +42,30 @@ def _linked_rows(session, technician_id=1, *, with_availability=True):
     session.add(case)
     session.flush()
     return customer, case, technician
+
+
+def test_availability_read_path_takes_no_exclusive_user_lock():
+    with SessionLocal() as setup:
+        _, _, technician = _linked_rows(setup, with_availability=True)
+        technician_id = technician.id
+        setup.commit()
+
+    with SessionLocal() as session:
+        assert scheduling.availability(
+            session,
+            technician_id,
+            datetime(2030, 1, 1, 0, tzinfo=timezone.utc),
+            datetime(2030, 1, 2, 0, tzinfo=timezone.utc),
+        ) is True
+        with SessionLocal() as observer:
+            locked = observer.scalar(
+                select(User)
+                .where(User.id == technician_id)
+                .with_for_update(nowait=True)
+            )
+            assert locked is not None
+            observer.rollback()
+        session.rollback()
 
 
 def test_overdue_booked_visit_still_blocks_manual_finalization():
@@ -1206,3 +1230,56 @@ def test_book_idempotency_rejects_replayed_request_id_with_different_manual_exce
         ).all()
         assert [audit.after["reason"] for audit in exception_audits] == ["primer motivo"]
         assert session.get(Appointment, first.id) is not None
+
+
+def test_reschedule_rejects_archived_customer_without_mutation():
+    """F3 U9 / S3: archived reschedule is refused with the shared 409 contract."""
+    with SessionLocal() as session:
+        customer, case, technician = _linked_rows(session)
+        case.status = "abierto"
+        start = datetime.now(timezone.utc) + timedelta(days=3)
+        visit = scheduling.book(
+            session,
+            service="calefont",
+            customer_id=customer.id,
+            case_id=case.id,
+            technician_id=technician.id,
+            local_date=start.date(),
+            local_time=start.time().replace(second=0, microsecond=0),
+            timezone_name="UTC",
+            duration_minutes=60,
+            actor="oper",
+        )
+        customer.archived_at = datetime.now(timezone.utc)
+        before = (
+            visit.local_start,
+            visit.starts_at,
+            visit.ends_at,
+            visit.technician_id,
+            visit.duration_minutes,
+        )
+
+        with pytest.raises(customers.CustomerArchivedError) as raised:
+            scheduling.reschedule(
+                session,
+                visit,
+                local_date=(start + timedelta(days=1)).date(),
+                local_time=(start + timedelta(days=1)).time().replace(
+                    second=0, microsecond=0
+                ),
+                timezone_name="UTC",
+                duration_minutes=90,
+                technician_id=technician.id,
+                actor="oper",
+            )
+        assert raised.value.code == "customer_archived"
+        assert (
+            visit.local_start,
+            visit.starts_at,
+            visit.ends_at,
+            visit.technician_id,
+            visit.duration_minutes,
+        ) == before
+        assert session.query(AuditLog).filter_by(
+            action="appointment.rescheduled"
+        ).count() == 0

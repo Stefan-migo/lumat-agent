@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Archive, ArrowLeftRight, BriefcaseBusiness, CalendarDays, CalendarX, CircleAlert, Clock3, Copy, Check, ChevronDown, ChevronRight, FileText, Home, Mail, MapPin, MessageSquare, NotebookPen, Pencil, Phone, ShieldCheck, Smartphone, Thermometer, UserRound, Trash2, X, Bot, ArrowDownLeft, ArrowUpRight } from "lucide-react";
-import { acknowledgeCase as acknowledgeEmergencyCase, addClientNote, ApiError, apiFetch, archiveCase, archiveCustomer, cancelAppointment, changeClientState, closeAppointment, createClientEquipment, confirmClientEquipment, deleteClientNote, fetchClients, getConversation, listClientEquipment, listLinkedEquipmentMentions, linkClientEquipment, mergeClient, postJson, previewClientMerge, requestId, resolveMemoryRelation, unarchiveCase, unarchiveCustomer, updateCaseAmount, updateClientEquipment, updateClientNote, updateCustomerConsent, updateCustomerProfile, type CustomerEquipmentUpdate } from "../../api";
+import { acknowledgeCase as acknowledgeEmergencyCase, addClientNote, ApiError, apiFetch, archiveCase, archiveCustomer, cancelAppointment, changeClientState, closeAppointment, createClientEquipment, confirmClientEquipment, deleteClientNote, fetchClients, getConversation, getCustomerImpact, listClientEquipment, listLinkedEquipmentMentions, linkClientEquipment, mergeClient, postJson, previewClientMerge, requestId, resolveMemoryRelation, unarchiveCase, unarchiveCustomer, updateCaseAmount, updateClientEquipment, updateClientNote, updateCustomerConsent, updateCustomerProfile, type CustomerEquipmentUpdate } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
-import type { Appointment, ClientFichaResponse, ClientMergePreview, Customer, CustomerEquipment, CustomerProfileUpdateRequest, CustomerState, Memory, MemoryRelation, MemoryRelationKind, MemoriesResponse, PendingMemoryRelationsResponse } from "../../types";
+import type { Appointment, ClientFichaResponse, ClientMergePreview, Customer, CustomerEquipment, CustomerProfileUpdateRequest, CustomerState, ImpactCounts, Memory, MemoryRelation, MemoryRelationKind, MemoriesResponse, PendingMemoryRelationsResponse } from "../../types";
 import { ClientMemories } from "../domain/ClientMemories";
 import { pathForRoute } from "../domain/panelRoutes";
 import { Badge, type BadgeTone } from "../primitives/Badge";
@@ -280,6 +280,12 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const [evaluationMutation, setEvaluationMutation] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(false);
+  const [archiveCustomerId, setArchiveCustomerId] = useState<number | null>(null);
+  const [archiveImpact, setArchiveImpact] = useState<ImpactCounts | null>(null);
+  const archiveRequestRef = useRef(0);
+  // R3-003: a pending archive-impact check must never resolve onto another customer.
+  const activeCustomerIdRef = useRef<number | undefined>(customerId);
+  activeCustomerIdRef.current = customerId;
   const [profile, setProfile] = useState({ name: "", email: "", comuna: "", address: "" });
   const [caseEdit, setCaseEdit] = useState({ status: "", responsibleId: "", amount: "" });
   const [caseEditBusy, setCaseEditBusy] = useState(false);
@@ -389,6 +395,15 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     activeConversationId ?? 0,
   );
   useEffect(() => { setPreviewGateDismissed(false); setPreviewGateError(null); setPreviewGateBusy(false); }, [activeConversationId]);
+  // F3 U9 (S3/S14, R3-003): the archive dialog and its in-flight impact belong to one customer;
+  // navigating to another customer invalidates the request and closes the stale dialog.
+  useEffect(() => {
+    archiveRequestRef.current += 1;
+    setArchiveOpen(false);
+    setArchiveCustomerId(null);
+    setArchiveImpact(null);
+    setArchiveFeedback(null);
+  }, [customerId]);
 
   if (!data) {
     return <PageFrame className="client-ficha-page" title="Ficha de cliente" subtitle="Datos, memoria y actividad del cliente" state={stateMessage(state)}><EmptyState title="Cargando ficha" /></PageFrame>;
@@ -413,6 +428,17 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
   const conversationsRangeEnd = Math.min(conversationsPage * HISTORY_PAGE_SIZE, conversationsTotal);
   const openCaseCount = history.cases.filter((row) => row.is_open).length;
   const futureAppointmentCount = upcomingAppointments.length;
+  // F3 U9 / U3: the archival warning uses the shared impact projection; until it
+  // loads (or if it fails) the locally loaded open work keeps the warning useful.
+  const archiveImpactCounts: ImpactCounts = archiveImpact ?? {
+    open_cases: openCaseCount,
+    future_visits: futureAppointmentCount,
+    active_conversations: 0,
+    pending_commitments: 0,
+    pending_notifications: 0,
+    pending_automations: 0,
+  };
+  const archiveStatLabel = (count: number, singular: string, plural: string) => count === 1 ? singular : plural;
   const finishedAppointments = appointments;
   // "Turno" = the 1-based order of the message within the selected conversation. We load the
   // last `MESSAGE_PREVIEW` messages, so the first shown turn is offset by the thread length.
@@ -1022,19 +1048,51 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
     } catch (error) { setConsentFeedback({ tone: "danger", ...safeError(error, "consentimiento") }); }
     finally { setCustomerMutation(null); }
   };
+  const closeArchiveDialog = () => {
+    archiveRequestRef.current += 1;
+    setArchiveOpen(false);
+    setArchiveCustomerId(null);
+    setArchiveImpact(null);
+    setArchiveFeedback(null);
+  };
+  const openArchiveDialog = () => {
+    if (customerId === undefined) return;
+    const requestedId = customerId;
+    const request = ++archiveRequestRef.current;
+    setArchiveCustomerId(requestedId);
+    setArchiveOpen(true);
+    setArchiveImpact(null);
+    setArchiveFeedback(null);
+    void Promise.resolve(getCustomerImpact(requestedId))
+      .then((impact) => {
+        if (archiveRequestRef.current !== request || activeCustomerIdRef.current !== requestedId) return;
+        setArchiveImpact(impact);
+      })
+      .catch(() => {
+        if (archiveRequestRef.current !== request || activeCustomerIdRef.current !== requestedId) return;
+        setArchiveImpact(null);
+      });
+  };
+
   const saveArchive = async () => {
     if (customerId === undefined || customerMutation) return;
+    // R3-003: an open dialog only confirms the customer it was bound to, never another one.
+    if (archiveOpen && archiveCustomerId !== customerId) {
+      closeArchiveDialog();
+      return;
+    }
+    const targetCustomerId = customerId;
     setArchiveFeedback(null);
     setCustomerMutation("archive");
     try {
-      if (customer.archived_at) await unarchiveCustomer(customerId);
-      else await archiveCustomer(customerId);
+      if (customer.archived_at) await unarchiveCustomer(targetCustomerId);
+      else await archiveCustomer(targetCustomerId);
       await refresh();
-      setArchiveOpen(false);
+      if (activeCustomerIdRef.current === targetCustomerId) setArchiveOpen(false);
       toast.show(customer.archived_at ? "Cliente restaurado" : "Cliente archivado");
     } catch (error) {
       const feedback = { tone: "danger" as const, ...safeError(error, "archivo") };
-      if (archiveOpen) setArchiveFeedback(feedback);
+      if (archiveOpen && activeCustomerIdRef.current === targetCustomerId) setArchiveFeedback(feedback);
       else toast.show(feedback.title, "danger");
     }
     finally { setCustomerMutation(null); }
@@ -1261,7 +1319,7 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
           ]}
           onSelect={(value) => {
             if (value === "merge") void openMerge();
-            if (value === "archive") customer.archived_at ? void saveArchive() : setArchiveOpen(true);
+            if (value === "archive") customer.archived_at ? void saveArchive() : openArchiveDialog();
           }}
         />
       </div></header>
@@ -1316,13 +1374,13 @@ export function ClientFicha({ customerId, initialTab, data: controlledData, memo
         <footer><Button type="button" variant="secondary" onClick={() => setProfileOpen(false)}>Cancelar</Button><Button type="submit" disabled={customerMutation !== null}>{customerMutation === "profile" ? "Guardando…" : "Guardar cambios"}</Button></footer>
       </form>
     </Dialog>
-    <Dialog open={archiveOpen} onClose={() => setArchiveOpen(false)} title="Archivar cliente" icon={Archive} description="El cliente dejará de aparecer en la lista habitual.">
+    <Dialog open={archiveOpen && archiveCustomerId === customerId} onClose={closeArchiveDialog} title="Archivar cliente" icon={Archive} description="El cliente dejará de aparecer en la lista habitual.">
       <div className="client-ficha-dialog">
         <div className="client-ficha-dialog__context"><Avatar name={customer.name ?? customer.phone_e164 ?? "Cliente"} /><div><strong>{customer.name ?? customer.phone_e164 ?? "Cliente"}</strong><span>Cliente desde el {formatIdentityDate(customer.created_at)}</span></div></div>
-        <section className="client-ficha-dialog__archive-info" aria-label="Información del cliente"><strong>Información del cliente</strong><div className="client-ficha-dialog__archive-stats"><div><FileText /><strong>{openCaseCount}</strong><span>{openCaseCount === 1 ? "caso abierto" : "casos abiertos"}</span></div><div><CalendarDays /><strong>{futureAppointmentCount}</strong><span>{futureAppointmentCount === 1 ? "visita futura" : "visitas futuras"}</span></div></div></section>
+        <section className="client-ficha-dialog__archive-info" aria-label="Información del cliente"><strong>Información del cliente</strong><div className="client-ficha-dialog__archive-stats"><div><FileText /><strong>{archiveImpactCounts.open_cases}</strong><span>{archiveStatLabel(archiveImpactCounts.open_cases, "caso abierto", "casos abiertos")}</span></div><div><CalendarDays /><strong>{archiveImpactCounts.future_visits}</strong><span>{archiveStatLabel(archiveImpactCounts.future_visits, "visita futura", "visitas futuras")}</span></div><div><MessageSquare /><strong>{archiveImpactCounts.active_conversations}</strong><span>{archiveStatLabel(archiveImpactCounts.active_conversations, "conversación activa", "conversaciones activas")}</span></div><div><NotebookPen /><strong>{archiveImpactCounts.pending_commitments}</strong><span>{archiveStatLabel(archiveImpactCounts.pending_commitments, "compromiso pendiente", "compromisos pendientes")}</span></div><div><Clock3 /><strong>{archiveImpactCounts.pending_notifications}</strong><span>{archiveStatLabel(archiveImpactCounts.pending_notifications, "notificación pendiente", "notificaciones pendientes")}</span></div><div><Bot /><strong>{archiveImpactCounts.pending_automations}</strong><span>{archiveStatLabel(archiveImpactCounts.pending_automations, "automatización pendiente", "automatizaciones pendientes")}</span></div></div></section>
         <p className="client-ficha-dialog__warning"><CircleAlert aria-hidden="true" />Estos trabajos seguirán registrados.</p>
         <LocalFeedback feedback={archiveFeedback} />
-        <footer><Button variant="secondary" onClick={() => setArchiveOpen(false)}>Cancelar</Button><Button variant="danger" disabled={customerMutation !== null} onClick={() => void saveArchive()}>{customerMutation === "archive" ? "Guardando…" : "Archivar cliente"}</Button></footer>
+        <footer><Button variant="secondary" onClick={closeArchiveDialog}>Cancelar</Button><Button variant="danger" disabled={customerMutation !== null} onClick={() => void saveArchive()}>{customerMutation === "archive" ? "Guardando…" : "Archivar cliente"}</Button></footer>
       </div>
     </Dialog>
     <Dialog open={mergeOpen} onClose={closeMergeDialog} title="Fusionar clientes" icon={ArrowLeftRight} description="Revisa las fichas antes de confirmar.">

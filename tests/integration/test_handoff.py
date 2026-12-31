@@ -5,8 +5,8 @@ Scenarios mapped 1:1 from openspec/changes/hito-1-setup-whatsapp/specs/human-han
 - HH-1 "Bot to human": an escalation trigger -> state `human` + transition
   recorded (conversation_events row with timestamp + cause + actor)
 - HH-1 "Close conversation": a close -> state `closed` + closure recorded
-  (the panel owns the close action in T5.3; `set_conversation_state` is the
-  single auditable transition helper both paths use)
+  (the panel owns the close action in T5.3; `apply_transition` is the single
+  domain gateway both paths use)
 - HH-2 "Handoff bundle complete": the case contains full history, summary,
   customer data and captured fields
 - HH-3 "Customer requests a person" / "Two failed comprehension attempts":
@@ -29,8 +29,8 @@ from app.chat.nodes.handoff_gate import handoff_gate  # noqa: E402
 from app.chat.state import (  # noqa: E402
     ConversationState,
     get_or_create_conversation,
-    set_conversation_state,
 )
+from app.services.conversations import apply_transition  # noqa: E402
 from app.db import SessionLocal  # noqa: E402
 from app.models import (  # noqa: E402
     Case,
@@ -59,7 +59,8 @@ def clean_db(migrated_db):
     """Reset chat + settings tables before every test (shared test DB)."""
     with psycopg.connect(ADMIN_DB_URL, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE settings, audit_log, conversation_events, cases, messages, "
+            "TRUNCATE notification_attempts, panel_notifications, notification_operations, "
+            "settings, audit_log, conversation_events, cases, messages, "
             "conversations, customer_notes, customers RESTART IDENTITY CASCADE"
         )
     yield
@@ -125,9 +126,8 @@ def test_state_transition_bot_to_human_records_event():
     """HH-1 "Bot to human": transition + timestamp + cause + actor recorded."""
     conv_id = _start_conversation()
     with SessionLocal() as session:
-        conv = session.get(Conversation, conv_id)
-        set_conversation_state(
-            session, conv, ConvState.HUMAN, cause="escalation:persona", actor="rule"
+        apply_transition(
+            session, conv_id, ConvState.HUMAN, cause="escalation:persona", actor="rule"
         )
         session.commit()
 
@@ -144,8 +144,7 @@ def test_state_transition_close_records_closure():
     """HH-1 "Close conversation": human -> closed recorded with closed_at."""
     conv_id = _start_conversation()
     with SessionLocal() as session:
-        conv = session.get(Conversation, conv_id)
-        set_conversation_state(session, conv, ConvState.CLOSED, cause="resolved")
+        apply_transition(session, conv_id, ConvState.CLOSED, cause="resolved")
         session.commit()
 
     events = _events(conv_id)
@@ -160,8 +159,7 @@ def test_state_transition_same_state_is_noop():
     """A no-op transition (bot -> bot) writes no event row."""
     conv_id = _start_conversation()
     with SessionLocal() as session:
-        conv = session.get(Conversation, conv_id)
-        set_conversation_state(session, conv, ConvState.BOT, cause="nothing")
+        apply_transition(session, conv_id, ConvState.BOT, cause="nothing")
         session.commit()
     assert _events(conv_id) == []
 
@@ -946,7 +944,7 @@ def test_cr5_closed_opens_new_conversation_through_ingest():
     with SessionLocal() as session:
         customer = get_or_create_customer(session, "+56912345678")
         first = get_or_create_conversation(session, customer, "+56912345678")
-        set_conversation_state(session, first, ConvState.CLOSED, cause="resolved")
+        apply_transition(session, first.id, ConvState.CLOSED, cause="resolved")
         session.commit()
         customer_id = customer.id
         first_id = first.id

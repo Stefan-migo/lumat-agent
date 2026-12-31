@@ -77,6 +77,10 @@ PENDING_COMMITMENT_STATUS = "pendiente"
 # cancellation use: both "pending" and "retryable" are outstanding work.
 PENDING_NOTIFICATION_STATUSES = ("pending", "retryable")
 PENDING_AUTOMATION_STATUS = "pending"
+# Entity kinds whose events are resolved by the id-filtered branches below, which
+# apply the canonical simulated filters. Payload references on these kinds must
+# never bypass that filter.
+_CHILD_EVENT_ENTITY_TYPES = ("case", "appointment", "conversation")
 
 _ENTITY_ERROR_MESSAGE = "entity must be one of: customer, user, conversation"
 
@@ -286,7 +290,10 @@ def impact_for_customer(
             DomainEvent.entity_type == "conversation",
             DomainEvent.entity_id.in_(conversation_ids),
         ),
-        DomainEvent.payload["customer_id"].as_string() == str(customer_id),
+        and_(
+            DomainEvent.payload["customer_id"].as_string() == str(customer_id),
+            DomainEvent.entity_type.notin_(_CHILD_EVENT_ENTITY_TYPES),
+        ),
     )
     event_for_customer = select(DomainEvent.id).where(customer_events)
     notification_link = or_(
@@ -421,7 +428,10 @@ def impact_for_conversation(
             DomainEvent.entity_type == "appointment",
             DomainEvent.entity_id.in_(appointment_id_strings),
         ),
-        DomainEvent.payload["conversation_id"].as_string() == str(conversation_id),
+        and_(
+            DomainEvent.payload["conversation_id"].as_string() == str(conversation_id),
+            DomainEvent.entity_type.notin_(_CHILD_EVENT_ENTITY_TYPES),
+        ),
     )
     event_for_conversation = select(DomainEvent.id).where(conversation_events)
     notification_link = or_(

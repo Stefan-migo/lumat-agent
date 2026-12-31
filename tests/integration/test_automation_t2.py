@@ -621,3 +621,122 @@ def test_same_time_technician_reschedule_keeps_pending_reminder(migrated_db):
         session.flush()
 
         assert reminder_operation.status in ("pending", "retryable")
+
+
+def test_event_automation_skips_archived_customer_and_keeps_admin_notice(migrated_db):
+    """F3 U9 / S3: customer automations skip archived targets; team notices stay."""
+    from app.models import AutomationRule
+
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        customer = _customer(session)
+        customer.archived_at = now - timedelta(days=1)
+        session.flush()
+        customer_rule = AutomationRule(
+            name="Archived customer notice",
+            event_type="case.created",
+            conditions={},
+            channel="whatsapp",
+            content="Mensaje automático al cliente",
+            cooldown_seconds=0,
+            enabled=True,
+            created_by="admin",
+        )
+        session.add(customer_rule)
+        installation = install(
+            session,
+            "case_new_request",
+            {"channel": "whatsapp", "recipient_whatsapps": ["+56900000123"]},
+            actor="admin",
+        )
+        set_enabled(session, installation, True, actor="admin")
+        event = publish_event(
+            session,
+            event_type="case.created",
+            entity_type="case",
+            entity_id="999",
+            payload={"customer_id": customer.id, "recipient": customer.phone_e164},
+            dedupe_key="archived:case:event",
+        )
+        session.flush()
+
+        assert evaluate_event(session, event) != []
+        session.flush()
+
+        operations = session.scalars(select(NotificationOperation)).all()
+        assert [operation.recipient for operation in operations] == ["+56900000123"]
+        execution = session.scalar(
+            select(AutomationExecution).where(
+                AutomationExecution.rule_id == customer_rule.id
+            )
+        )
+        assert (execution.outcome, execution.reason) == (
+            "skipped",
+            "customer_archived",
+        )
+        skipped = session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "automation.skipped",
+                AuditLog.entity_id == str(customer_rule.id),
+            )
+        ).all()
+        assert any(
+            (entry.after or {}).get("reason") == "customer_archived"
+            for entry in skipped
+        )
+
+
+def test_time_triggers_never_publish_for_archived_customer(migrated_db):
+    """F3 U9 / S3: review, maintenance and reminder scans exclude archived customers."""
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        customer = _customer(session)
+        customer.archived_at = now - timedelta(days=1)
+        session.flush()
+        completed = _completed_appointment(session, customer, now - timedelta(days=5))
+        booked = Appointment(
+            service="calefont",
+            customer_id=customer.id,
+            case_id=completed.case_id,
+            technician_id=completed.technician_id,
+            local_start=(now + timedelta(hours=12)).replace(tzinfo=None),
+            timezone="UTC",
+            starts_at=now + timedelta(hours=12),
+            ends_at=now + timedelta(hours=13),
+            duration_minutes=60,
+            status=AppointmentStatus.BOOKED,
+        )
+        booked.created_at = now - timedelta(days=2)
+        session.add(booked)
+        session.flush()
+        review = install(
+            session,
+            "appointment_review_request",
+            {"channel": "whatsapp", "days_after": 3},
+            actor="test",
+        )
+        review.created_at = now - timedelta(days=10)
+        set_enabled(session, review, True, actor="test")
+        review.activated_at = now - timedelta(days=2)
+        reminder = install(
+            session,
+            "appointment_reminder",
+            {"channel": "whatsapp"},
+            actor="test",
+        )
+        reminder.created_at = now - timedelta(days=10)
+        set_enabled(session, reminder, True, actor="test")
+        reminder.activated_at = now - timedelta(days=3)
+        session.flush()
+
+        assert evaluate_time_triggers(session, now) == 0
+        assert session.scalar(
+            select(func.count()).select_from(DomainEvent).where(
+                DomainEvent.event_type.in_(
+                    ("appointment.review_due", "appointment.reminder_due")
+                )
+            )
+        ) == 0
+        assert session.scalar(
+            select(func.count()).select_from(NotificationOperation)
+        ) == 0
