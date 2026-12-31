@@ -174,6 +174,20 @@ const CARD_STATES = [
       if (bars !== 12) fail(`${label}: expected 12 monthly bars for the year, got ${bars}`);
       const text = await page.locator(".cost-history__summary").innerText();
       if (!text.includes("Del 1 ene 2026 al 30 dic 2026")) fail(`${label}: year range context missing`);
+      // The year window and the accumulated total cover the same span
+      // (2026-01-01..2026-12-30), so both figures must be equal.
+      const hero = (await page.locator(".cost-history__hero-value").innerText()).trim();
+      const accumulated = (
+        await page
+          .locator(".cost-history__secondary-item")
+          .nth(1)
+          .locator(".cost-history__secondary-value")
+          .innerText()
+      ).trim();
+      if (hero !== "USD 179.4500") fail(`${label}: expected the year period total USD 179.4500, got ${hero}`);
+      if (accumulated !== hero) {
+        fail(`${label}: accumulated ${accumulated} does not match the period total ${hero}`);
+      }
     },
   },
   {

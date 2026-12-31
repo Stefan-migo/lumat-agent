@@ -185,7 +185,7 @@ const yearResponse = build(
     previousTotal: 0,
     // History starts in January 2026: a 2025 comparison is not available.
     previousAvailable: false,
-    lifetime: { total_usd: 214.9, llm_usd: 186.4, meta_usd: 28.5, first_recorded_date: "2026-01-01" },
+    lifetime: { total_usd: 179.45, llm_usd: 162.05, meta_usd: 17.4, first_recorded_date: "2026-01-01" },
     tokens: baseTokens,
     coverage: { ...fullCoverage, history_start: "2026-01-01" },
   },
