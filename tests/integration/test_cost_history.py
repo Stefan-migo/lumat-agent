@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.db import SessionLocal
 from app.models import (
@@ -683,6 +683,13 @@ def test_missing_usage_is_unknown_not_zero():
             origin="assistant",
             purpose="responder",
             provider="openrouter",
+        )
+        session.flush()
+        # Pin the ledger row to the test clock: created_at defaults to now().
+        session.execute(
+            update(LlmUsageEvent)
+            .where(LlmUsageEvent.message_id == target.id)
+            .values(created_at=NOW)
         )
         session.commit()
     with SessionLocal() as session:
