@@ -705,9 +705,14 @@ def cancel_stale_reminder_operations(
         )
         .with_for_update()
     ).all()
+    from app.services import contextual_contexts
+
     for operation in operations:
         operation.status = "cancelled"
         operation.error = reason
+        contextual_contexts.cancel_pending_contexts_for_operation(
+            session, operation.id, reason=reason
+        )
     session.flush()
     return len(operations)
 
@@ -1420,11 +1425,19 @@ def _claim_operation(
                 },
             )
             session.flush()
+            from app.services import contextual_contexts
+            contextual_contexts.cancel_pending_contexts_for_operation(
+                session, operation.id, reason="test_send_blocked"
+            )
             return _ClaimResult(False, operation=operation, cancelled=True)
     if installation is not None and (installation.removed_at is not None or not installation.enabled):
         operation.status = "cancelled"
         operation.error = "Automation is no longer active"
         session.flush()
+        from app.services import contextual_contexts
+        contextual_contexts.cancel_pending_contexts_for_operation(
+            session, operation.id, reason="Automation is no longer active"
+        )
         return _ClaimResult(False, operation=operation, cancelled=True)
     claimed = session.execute(update(NotificationOperation).where(
         NotificationOperation.id == operation_id,
@@ -1437,6 +1450,9 @@ def _claim_operation(
     attempt = NotificationAttempt(operation_id=operation.id, attempt_number=operation.attempts, status="sending")
     session.add(attempt)
     session.flush()
+    from app.services import contextual_contexts
+
+    contextual_contexts.snapshot_policy_for_claim(session, operation, now)
     return _ClaimResult(
         True,
         operation=operation,
@@ -1567,6 +1583,11 @@ def _finalize_operation_failure(
                 now=now,
             )
         session.flush()
+        from app.services import contextual_contexts
+
+        contextual_contexts.cancel_pending_contexts_for_operation(
+            session, operation.id, reason="missing_reminder_email"
+        )
         return None
     if operation.channel == "push":
         record_audit(session, actor="system", action="notification.push_failed", entity="notification_operation", entity_id=str(operation.id), after={"error": error, "fallback": "whatsapp_or_email"})
@@ -1668,6 +1689,12 @@ def _finalize_operation_failure(
                         now=now,
                     )
     record_audit(session, actor="system", action="notification.attempt_failed", entity="notification_operation", entity_id=str(operation.id), after={"attempt": operation.attempts, "error": error, "status": operation.status})
+    if operation.status in ("cancelled", "permanently_failed") and attempt.status != "unknown":
+        from app.services import contextual_contexts
+
+        contextual_contexts.cancel_pending_contexts_for_operation(
+            session, operation.id, reason=operation.error or operation.status
+        )
     for panel_row in session.scalars(select(PanelNotification).where(PanelNotification.operation_id == operation.id)):
         panel_row.status = operation.status
     return deferred_fallback_id
@@ -1690,6 +1717,11 @@ def _finalize_operation_success(
     record_audit(session, actor="system", action="notification.operation_sent", entity="notification_operation", entity_id=str(operation.id), after={"channel": operation.channel, "recipient": operation.recipient, "attempt": operation.attempts})
     if is_emergency_operation(operation):
         _record_emergency_success(session, operation, external_id, now)
+    from app.services import contextual_contexts
+
+    contextual_contexts.activate_contexts_for_operation(
+        session, operation, accepted_at=now
+    )
 
 
 def _start_sending_heartbeat(
