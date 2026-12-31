@@ -44,6 +44,30 @@ def _linked_rows(session, technician_id=1, *, with_availability=True):
     return customer, case, technician
 
 
+def test_availability_read_path_takes_no_exclusive_user_lock():
+    with SessionLocal() as setup:
+        _, _, technician = _linked_rows(setup, with_availability=True)
+        technician_id = technician.id
+        setup.commit()
+
+    with SessionLocal() as session:
+        assert scheduling.availability(
+            session,
+            technician_id,
+            datetime(2030, 1, 1, 0, tzinfo=timezone.utc),
+            datetime(2030, 1, 2, 0, tzinfo=timezone.utc),
+        ) is True
+        with SessionLocal() as observer:
+            locked = observer.scalar(
+                select(User)
+                .where(User.id == technician_id)
+                .with_for_update(nowait=True)
+            )
+            assert locked is not None
+            observer.rollback()
+        session.rollback()
+
+
 def test_overdue_booked_visit_still_blocks_manual_finalization():
     from app.services.customers import InvalidStateTransition, set_customer_state
 

@@ -1351,3 +1351,38 @@ def test_client_ficha_users_projection_matches_assignable_cases_domain(
     usernames = {user["username"] for user in body["users"]}
     assert {"actor", "admin_two", "tech_two"} <= usernames
     assert usernames.isdisjoint({"off_admin", "off_oper", "off_tech"})
+
+
+def test_client_ficha_users_projection_is_not_truncated_past_twenty(
+    client, make_user
+):
+    """A2: the assignable projection contains every eligible user, not just 20."""
+    customer_id = _seed_customer()
+    make_user("bulk-clients-actor", "actor-pass", role="operador")
+    with SessionLocal() as session:
+        session.add_all([
+            User(
+                username=f"bulk-clients-{index:02d}",
+                password_hash="unused",
+                role=UserRole.OPERADOR if index % 2 else UserRole.TECNICO,
+                active=True,
+            )
+            for index in range(21)
+        ])
+        session.add(User(
+            username="bulk-clients-inactive",
+            password_hash="unused",
+            role=UserRole.TECNICO,
+            active=False,
+        ))
+        session.commit()
+    _login(client, "bulk-clients-actor", "actor-pass")
+
+    response = client.get(f"/panel/api/clients/{customer_id}")
+
+    assert response.status_code == 200
+    usernames = {row["username"] for row in response.json()["users"]}
+    expected = {f"bulk-clients-{index:02d}" for index in range(21)} | {"bulk-clients-actor"}
+    assert usernames == expected
+    assert "bulk-clients-inactive" not in usernames
+    assert len(response.json()["users"]) == len(expected)

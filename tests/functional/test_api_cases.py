@@ -1306,6 +1306,41 @@ def test_cases_list_users_projection_matches_assignable_cases_domain(
     assert usernames.isdisjoint({"off_admin", "off_oper"})
 
 
+def test_cases_list_users_projection_is_not_truncated_past_twenty(
+    client, make_user
+):
+    """A2: the assignable projection contains every eligible user, not just 20."""
+    make_user("bulk-cases-actor", "actor-pass", role="operador")
+    with SessionLocal() as session:
+        session.add_all([
+            User(
+                username=f"bulk-cases-{index:02d}",
+                password_hash="unused",
+                role=UserRole.OPERADOR if index % 2 else UserRole.TECNICO,
+                active=True,
+            )
+            for index in range(21)
+        ])
+        session.add(User(
+            username="bulk-cases-inactive",
+            password_hash="unused",
+            role=UserRole.ADMIN,
+            active=False,
+        ))
+        session.commit()
+    _seed_case(status="escalado")
+    _login(client, "bulk-cases-actor", "actor-pass")
+
+    response = client.get("/panel/api/cases")
+
+    assert response.status_code == 200
+    usernames = {row["username"] for row in response.json()["users"]}
+    expected = {f"bulk-cases-{index:02d}" for index in range(21)} | {"bulk-cases-actor"}
+    assert usernames == expected
+    assert "bulk-cases-inactive" not in usernames
+    assert len(response.json()["users"]) == len(expected)
+
+
 def test_panel_update_rejects_ineligible_responsible_without_persisting(
     client, make_user
 ):
