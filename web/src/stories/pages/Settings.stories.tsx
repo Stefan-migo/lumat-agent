@@ -1,4 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react";
+import { useEffect } from "react";
 import { Settings, type SettingsState } from "../../components/pages/Settings";
 import { PushSettings } from "../../components/pages/PushSettings";
 import { BackupsPanel, type BackupsPanelProps } from "../../components/pages/BackupsPanel";
@@ -13,7 +14,7 @@ import {
   backupsUnavailableStatus,
   backupsUnconfiguredStatus,
 } from "./_shared/mockData/backups";
-import type { AssistantCapabilities } from "../../types";
+import type { AssistantCapabilities, CostHistoryRange, CostHistoryResponse } from "../../types";
 
 const capabilities: AssistantCapabilities = {
   tools: [
@@ -157,4 +158,59 @@ export const BackupsLocked: Story = {
 
 export const BackupsLoading: Story = {
   render: () => <BackupsView state="loading" />,
+};
+
+
+/** Synthetic cost-history payload for the integrated Configuración -> Costos capture. */
+const costsHistoryResponse: CostHistoryResponse = {
+  range: "month",
+  timezone: "America/Santiago",
+  from: "2026-12-01",
+  to: "2026-12-30",
+  bucket: "day",
+  series: [
+    { start: "2026-12-01", chatbot_usd: 0.3, assistant_usd: 0.1, other_usd: 0.05, llm_usd: 0.45, meta_usd: 0.05, total_usd: 0.5, unknown_events: 0 },
+    { start: "2026-12-02", chatbot_usd: 0.6, assistant_usd: 0.2, other_usd: 0.0, llm_usd: 0.8, meta_usd: 0.1, total_usd: 0.9, unknown_events: 0 },
+    { start: "2026-12-03", chatbot_usd: 0.45, assistant_usd: 0.15, other_usd: 0.02, llm_usd: 0.62, meta_usd: 0.08, total_usd: 0.7, unknown_events: 0 },
+  ],
+  totals: { chatbot_usd: 1.35, assistant_usd: 0.45, other_usd: 0.07, llm_usd: 1.87, meta_usd: 0.23, total_usd: 2.1, unknown_events: 0 },
+  previous: { from: "2026-11-01", to: "2026-11-30", total_usd: 1.5, delta_percent: 40.0, available: true },
+  lifetime: { total_usd: 12.5, llm_usd: 10.0, meta_usd: 2.5, first_recorded_date: "2026-09-11" },
+  tokens: { prompt: 12000, completion: 4500, partial: true },
+  coverage: { history_start: "2026-09-11", partial: false, unknown_rate_events: 0, reconstructed_events: 0, includes_legacy: false },
+};
+
+/** Stubs only the cost-history endpoint so the integrated page renders real data. */
+function CostsHistoryApiStub() {
+  useEffect(() => {
+    const original = window.fetch;
+    window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/panel/api/costs/history")) {
+        const query = new URLSearchParams(url.split("?")[1] ?? "");
+        const range = (query.get("range") ?? "month") as CostHistoryRange;
+        const body: CostHistoryResponse = {
+          ...costsHistoryResponse,
+          range,
+          from: range === "custom" ? query.get("from") ?? costsHistoryResponse.from : costsHistoryResponse.from,
+          to: range === "custom" ? query.get("to") ?? costsHistoryResponse.to : costsHistoryResponse.to,
+        };
+        return Promise.resolve(
+          new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } }),
+        );
+      }
+      return original(input, init);
+    };
+    return () => { window.fetch = original; };
+  }, []);
+  return null;
+}
+
+export const Costs: Story = {
+  render: () => (
+    <>
+      <CostsHistoryApiStub />
+      <SettingsView />
+    </>
+  ),
 };
