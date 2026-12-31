@@ -51,7 +51,15 @@ from app.chat.nodes.capture import CAPTURE_FIELD_LABELS, CAPTURE_FIELDS, CAPTURE
 from app.models import Settings, User
 from app.panel.api.deps import require_admin_json
 from app.panel.deps import get_db
-from app.services import costs, model_secrets, prompts, settings as settings_service, smtp
+from app.services import (
+    costs,
+    model_secrets,
+    prompts,
+    settings as settings_service,
+    smtp,
+    vigencia_catalog,
+    vigencias as vigencias_service,
+)
 from app.services.deepseek_key import (
     InvalidApiKeyError,
     KeyValidationUnavailableError,
@@ -98,6 +106,16 @@ def _keywords(body: "KeywordsBody") -> list[str]:
 
 class ScopeBody(BaseModel):
     rules: dict[str, str]
+
+
+class VigenciasBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    values: dict[str, object]
+
+
+class VigenciasResetBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ids: list[str] | None = None
 
 
 class KeywordsBody(BaseModel):
@@ -355,7 +373,17 @@ def _emergency_payload(session: Session) -> dict:
     }
 
 
+def _vigencia_spec_for_scope(scope: str):
+    """Catalog spec for a per-vigencia version scope (`vigencias.<id>`)."""
+    if not isinstance(scope, str) or not scope.startswith("vigencias."):
+        return None
+    return vigencia_catalog.get_spec(scope[len("vigencias.") :])
+
+
 def _scope_key(scope: str) -> str:
+    spec = _vigencia_spec_for_scope(scope)
+    if spec is not None:
+        return vigencia_catalog.settings_key_for(spec.id)
     key = _VERSION_SCOPES.get(scope)
     if key is None:
         raise HTTPException(status_code=404, detail=f"unknown version scope: {scope}")
@@ -375,11 +403,21 @@ def _default_content(scope: str) -> dict:
     """Version 0: what the build ships (the files / the built-in protocol)."""
     if scope == "persona":
         return {key: prompts.load(key) for key in settings_service.PERSONA_PROMPT_KEYS}
+    spec = _vigencia_spec_for_scope(scope)
+    if spec is not None:
+        return {"value": spec.default}
     return settings_service.SETTINGS_DEFAULTS[settings_service.EMERGENCY_PROTOCOL_KEY]
 
 
 def _public_content(scope: str, content: Any) -> dict:
     """A stored/default state in the same shape `GET /settings` exposes."""
+    spec = _vigencia_spec_for_scope(scope)
+    if spec is not None:
+        if content is None:
+            return _default_content(scope)
+        if isinstance(content, dict):
+            return dict(content)
+        return {"value": content}
     resolved = content if isinstance(content, dict) else _default_content(scope)
     if scope != "persona":
         return dict(resolved)
@@ -464,6 +502,7 @@ def settings_get(
     meta = settings_service.get_setting(session, "meta_pricing", default={})
     return {
         "scope_rules": scope_rules,
+        "vigencias": vigencias_service.list_vigencias_admin(session),
         "keywords": settings_service.get_emergency_keywords(session),
         "tone": settings_service.get_tone(session),
         "options": {
@@ -511,6 +550,40 @@ def settings_get(
         "model_api_key": model_secrets.model_api_key_status(session),
         "email": _email_payload(session),
     }
+
+
+@router.post("/settings/vigencias")
+def settings_vigencias_update(
+    body: VigenciasBody,
+    session: Session = Depends(get_db),
+    current: User = Depends(require_admin_json),
+) -> dict:
+    """Save one or more contextual vigencias atomically (admin only)."""
+    try:
+        vigencias_service.apply_vigencia_updates(
+            session, body.values, actor=current.username, updated_by=current.id
+        )
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
+    session.commit()
+    return {"ok": True, "vigencias": vigencias_service.list_vigencias_admin(session)}
+
+
+@router.post("/settings/vigencias/reset")
+def settings_vigencias_reset(
+    body: VigenciasResetBody,
+    session: Session = Depends(get_db),
+    current: User = Depends(require_admin_json),
+) -> dict:
+    """Reset selected vigencia overrides (or all when `ids` is omitted)."""
+    try:
+        vigencias_service.reset_vigencias(session, body.ids, actor=current.username)
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
+    session.commit()
+    return {"ok": True, "vigencias": vigencias_service.list_vigencias_admin(session)}
 
 
 @router.post("/settings/model_api_key")
@@ -957,15 +1030,19 @@ def settings_version_restore(
         content = settings_service.setting_version_content(session, key, body.version)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"unknown version: {body.version}")
+    vigencia_spec = _vigencia_spec_for_scope(scope)
     if content is None:
         settings_service.delete_setting(session, key, actor=current.username)
     else:
         try:
-            validated = (
-                settings_service.validate_persona_texts(content)
-                if scope == "persona"
-                else settings_service.validate_emergency_protocol(content)
-            )
+            if vigencia_spec is not None:
+                validated = vigencia_catalog.validate_vigencia_value(
+                    vigencia_spec, content
+                )
+            elif scope == "persona":
+                validated = settings_service.validate_persona_texts(content)
+            else:
+                validated = settings_service.validate_emergency_protocol(content)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         _save(session, key, validated, current)
@@ -978,6 +1055,7 @@ def settings_version_restore(
 # literal sections win and anything else is an unknown section (PDW-API-3).
 _KNOWN_SECTIONS = {
     "scope",
+    "vigencias",
     "keywords",
     "tone",
     "messages",
