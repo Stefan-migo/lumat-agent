@@ -232,6 +232,82 @@ def test_patch_active_deactivates_revokes_sessions_and_audits(client, make_user)
     assert client.patch(f"/panel/api/users/{admin_id}", json={"active": False}).status_code == 403
 
 
+def test_patch_and_toggle_reject_explicit_null_active_without_side_effects(
+    client, make_user
+):
+    """A7: explicit active=null is invalid; omitted active keeps its behavior."""
+    _admin(client, make_user)
+    target_id = make_user("null-active-target", "password1", role="operador")
+    with SessionLocal() as session:
+        panel_sessions.issue(session, target_id, "device-null")
+        panel_sessions.issue_browser_session(session, target_id, "browser-null")
+        session.commit()
+
+    def assert_untouched():
+        with SessionLocal() as session:
+            user = session.get(User, target_id)
+            assert user.active is True
+            assert user.name is None
+            rows = list(
+                session.scalars(
+                    select(PanelSession).where(PanelSession.user_id == target_id)
+                )
+            )
+            assert rows
+            assert all(row.revoked_at is None for row in rows)
+            assert (
+                session.query(AuditLog)
+                .filter(
+                    AuditLog.action.in_(("user.toggle_active", "user.profile_update"))
+                )
+                .count()
+                == 0
+            )
+
+    patched = client.patch(
+        f"/panel/api/users/{target_id}",
+        json={"active": None, "name": "Should Not Apply"},
+    )
+    assert patched.status_code == 422
+    detail = patched.json()["detail"]
+    assert isinstance(detail, list)
+    assert any(entry["loc"] == ["body", "active"] for entry in detail)
+    assert_untouched()
+
+    toggled = client.post(
+        f"/panel/api/users/{target_id}/toggle-active",
+        json={"active": None},
+    )
+    assert toggled.status_code == 422
+    detail = toggled.json()["detail"]
+    assert isinstance(detail, list)
+    assert any(entry["loc"] == ["body", "active"] for entry in detail)
+    assert_untouched()
+
+    # Omitted active keeps current semantics: PATCH only updates other fields.
+    renamed = client.patch(f"/panel/api/users/{target_id}", json={"name": "Renamed"})
+    assert renamed.status_code == 200
+    assert renamed.json()["user"]["name"] == "Renamed"
+    assert renamed.json()["user"]["active"] is True
+    with SessionLocal() as session:
+        assert session.query(AuditLog).filter_by(action="user.toggle_active").count() == 0
+        assert session.query(AuditLog).filter_by(action="user.profile_update").count() == 1
+        rows = list(
+            session.scalars(
+                select(PanelSession).where(PanelSession.user_id == target_id)
+            )
+        )
+        assert all(row.revoked_at is None for row in rows)
+
+    # Omitted active on toggle-active still flips the current state.
+    flipped = client.post(f"/panel/api/users/{target_id}/toggle-active")
+    assert flipped.status_code == 200
+    assert flipped.json()["user"]["active"] is False
+    with SessionLocal() as session:
+        assert session.get(User, target_id).active is False
+        assert session.query(AuditLog).filter_by(action="user.toggle_active").count() == 1
+
+
 def test_last_active_admin_cannot_be_deactivated_via_toggle_or_patch(client, make_user, monkeypatch):
     from app.services import users as user_service
 

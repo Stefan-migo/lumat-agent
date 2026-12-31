@@ -925,7 +925,7 @@ def reschedule(session: Session, appointment: Appointment, *, local_date: date, 
 
 
 def availability(session: Session, technician_id: int, starts_at: datetime, ends_at: datetime) -> bool:
-    validate_technician(session, technician_id)
+    validate_technician(session, technician_id, for_update=False)
     if ends_at <= starts_at:
         raise ValueError("availability interval must be positive")
     return _interval_available(session, technician_id, starts_at, ends_at)
