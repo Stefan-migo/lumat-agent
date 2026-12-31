@@ -35,6 +35,7 @@ def build_api_router() -> APIRouter:
         conversations,
         dashboard,
         analytics,
+        costs,
         kb,
         settings,
         chat,
@@ -67,6 +68,7 @@ def build_api_router() -> APIRouter:
     router.include_router(kb.router)
     router.include_router(settings.router)
     router.include_router(analytics.router)
+    router.include_router(costs.router)
     router.include_router(chat.router)
     router.include_router(advanced_dashboard.router)
     router.include_router(automation_rules.router)
