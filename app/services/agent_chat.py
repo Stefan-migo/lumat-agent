@@ -46,6 +46,7 @@ from app.models import AssistantAttachment, InternalChatMessage, InternalChatThr
 from app.panel.api.routes.realtime import publish_sidebar_change, stage_sidebar_change
 from app.services.audit import record_audit
 from app.services.realtime import stage_event
+from app.services.users import lock_actor_authorization
 from app.services import tukulpan
 from app.services import projects
 from app.services import costs, llm
@@ -486,12 +487,37 @@ def create_run_message(
     thread.active_run_id = run_id
     thread.assistant_state = merge_assistant_state(thread.assistant_state or {}, {
         "execution_status": "pending",
+        "actor_role": _role_value(getattr(user, "role", None)),
         "live": {
             "run_id": run_id, "stage": "planning", "preview": "", "status": "running",
             "updated_at": _now_iso(),
         },
     })
     return message
+
+
+def _authorize_thread_owner(session, thread):
+    """Fail closed when the thread owner is missing or no longer authorized.
+
+    Legacy/unit callers may pass thread doubles without a positive user_id; real
+    InternalChatThread rows always carry one and are re-read from current state.
+    """
+    owner_id = getattr(thread, "user_id", None)
+    if isinstance(owner_id, bool) or not isinstance(owner_id, int) or owner_id <= 0:
+        return None
+    getter = getattr(session, "get", None)
+    if not callable(getter):
+        return None
+    owner = getter(User, owner_id)
+    if owner is None:
+        raise ActorAuthorizationRevoked("actor is not authorized")
+    state = getattr(thread, "assistant_state", None) or {}
+    expected_role = state.get("actor_role") if isinstance(state, dict) else None
+    if not isinstance(expected_role, str) or not expected_role:
+        expected_role = None
+    return revalidate_actor_authorization(
+        session, owner, expected_role=expected_role, for_update=False
+    )
 
 
 def publish_live(session_factory, thread_id: int, run_id: str, *, stage=None, preview=None, status=None) -> None:
@@ -507,6 +533,9 @@ def publish_live(session_factory, thread_id: int, run_id: str, *, stage=None, pr
         live = dict(state.get("live") or {})
         if live.get("run_id") != run_id:
             return
+        # A10: revalidate at the persistence/delivery boundary so a revocation
+        # between the caller's check and this transaction never stores preview.
+        _authorize_thread_owner(session, thread)
         live["run_id"] = run_id
         live["updated_at"] = _now_iso()
         for key, value in (("stage", stage), ("preview", preview), ("status", status)):
@@ -514,6 +543,9 @@ def publish_live(session_factory, thread_id: int, run_id: str, *, stage=None, pr
                 live[key] = value
         thread.assistant_state = {**state, "live": live}
         session.commit()
+    except ActorAuthorizationRevoked:
+        session.rollback()
+        raise
     except OperationalError as exc:
         session.rollback()
         if getattr(getattr(exc, "orig", None), "sqlstate", None) != "55P03":
@@ -807,9 +839,14 @@ def run_agent_turn(*, thread_id: int, run_id: str, user_id: int,
         operator_id = getattr(thread, "user_id", user.id)
         session.commit()
         _announce_sidebar_changes(changes, operator_id)
-        publish_live(_session_factory(), thread_id, run_id,
-                     status=(thread.assistant_state or {}).get("live", {}).get("status"),
-                     preview=(thread.assistant_state or {}).get("live", {}).get("preview"))
+        try:
+            publish_live(_session_factory(), thread_id, run_id,
+                         status=(thread.assistant_state or {}).get("live", {}).get("status"),
+                         preview=(thread.assistant_state or {}).get("live", {}).get("preview"))
+        except ActorAuthorizationRevoked:
+            # The run already committed its result before a later revocation;
+            # preserve that fact and let the stream's own revalidation withhold it.
+            pass
     except Exception as exc:
         session.rollback()
         logger.exception("Unable to complete background assistant run")
@@ -960,6 +997,12 @@ def _poll_once(session_factory, thread_id: int, run_id: str) -> tuple[list[dict]
         thread = session.get(InternalChatThread, thread_id)
         if thread is None:
             return None
+        try:
+            _authorize_thread_owner(session, thread)
+        except ActorAuthorizationRevoked:
+            # A10: stop delivery once the owner is revoked/missing; any bytes
+            # already sent over the network cannot be recalled.
+            return None
         events = [_public_event(event) for event in recover_events(thread, run_id)]
         return events, dict((thread.assistant_state or {}).get("live") or {})
     finally:
@@ -1043,7 +1086,7 @@ def _run_approved_plan(session: Session, thread: InternalChatThread, user: User,
         session, user, expected_role=actor_role, for_update=True
     )
     if plan.get("tool"):
-        return run_assistant(
+        result = run_assistant(
             thread_id=thread.id,
             user_id=user.id,
             content=message.content,
@@ -1063,17 +1106,26 @@ def _run_approved_plan(session: Session, thread: InternalChatThread, user: User,
             resume_tool_results=(thread.assistant_state or {}).get("tool_results") or [],
             resume_tool_steps=(thread.assistant_state or {}).get("tool_steps") or 0,
         )
-    return execute({
-        "thread_id": thread.id,
-        "run_id": run_id,
-        "content": message.content,
-        "plan": plan,
-        "approval": approval,
-        "session": session,
-        "actor": user.username,
-        "actor_role": actor_role,
-        "request_message_id": message.id,
-    })
+    else:
+        result = execute({
+            "thread_id": thread.id,
+            "run_id": run_id,
+            "content": message.content,
+            "plan": plan,
+            "approval": approval,
+            "session": session,
+            "actor": user.username,
+            "actor_role": actor_role,
+            "request_message_id": message.id,
+        })
+    # A3: an external-I/O write handler can commit mid-plan and release the
+    # transaction (and its advisory actor lock). Revalidate fresh and re-acquire
+    # the lock immediately after the plan returns, before the caller persists or
+    # delivers any response; committed facts stay, sensitive output does not.
+    revalidate_actor_authorization(
+        session, user, expected_role=actor_role, for_update=True
+    )
+    return result
 
 
 def _persist_resumed_result(thread: InternalChatThread, result: dict, run_id: str) -> str:
@@ -1196,6 +1248,8 @@ def approve_plan(session: Session, thread: InternalChatThread, user: User, run_i
     into the approved payload together with the digest that proves it. The whole thing lands in the
     same UPDATE that flips the status, so an approval can never be consumed unanswered.
     """
+    # A9 lock order: actor advisory lock -> User rows -> InternalChatThread rows.
+    lock_actor_authorization(session, getattr(user, "id", None))
     plan = thread.current_plan or {}
     state = thread.assistant_state or {}
     approval = state.get("approval") or {}
@@ -1588,6 +1642,8 @@ def reap_orphaned_runs(session_factory, *, limit: int = 50) -> int:
 
 def resume_thread(session: Session, thread: InternalChatThread, user: User) -> bool:
     """Resume a persisted execution after interruption, with an atomic claim."""
+    # A9 lock order: actor advisory lock -> User rows -> InternalChatThread rows.
+    lock_actor_authorization(session, getattr(user, "id", None))
     state = thread.assistant_state or {}
     if state.get("stage") != "executing":
         return False
@@ -1619,6 +1675,9 @@ def resume_thread(session: Session, thread: InternalChatThread, user: User) -> b
     try:
         result = _run_approved_plan(session, thread, user, message, run_id, thread.current_plan or {}, actor_role)
     except ActorAuthorizationRevoked:
+        # A3: do not leave post-commit plan writes (or a sensitive result) for
+        # the caller's request commit after authorization was revoked.
+        session.rollback()
         return False
     status = _persist_resumed_result(thread, result, run_id)
     resumed_changes = sidebar_changes((result.get("tool_results") or [])[already_reported:], thread.proyecto)
