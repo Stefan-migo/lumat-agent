@@ -62,6 +62,8 @@ EXPECTED_TABLES = {
     "notification_template_versions",
     "notification_operations",
     "notification_attempts",
+    "notification_contexts",
+    "contextual_resolutions",
     "domain_events",
     "automation_rules",
     "automation_executions",
@@ -854,6 +856,7 @@ def test_schema_migrations_records_version(migrated_db, admin_conn):
         ("088_automation_multichannel",),
         ("089_backup_owner",),
         ("090_message_recipient_phone",),
+        ("091_contextual_engine_core",),
     ]
 
 
@@ -1671,3 +1674,289 @@ def test_h2_outbound_request_key_is_unique_only_for_outbound(migrated_db, admin_
         "INSERT INTO messages (conversation_id, direction, msg_type, request_id) "
         "VALUES (%s, 'inbound', 'text', %s)", (conversation_id, "request-1")
     )
+
+
+# --- 091 contextual engine core -------------------------------------------
+
+def test_migration_091_contextual_engine_core_contract(
+    migrated_db, admin_conn, app_conn
+):
+    received_at = admin_conn.execute(
+        "SELECT data_type, is_nullable, column_default "
+        "FROM information_schema.columns "
+        "WHERE table_name = 'messages' AND column_name = 'received_at'"
+    ).fetchone()
+    assert received_at == ("timestamp with time zone", "YES", None)
+    policy_snapshot = admin_conn.execute(
+        "SELECT data_type, is_nullable, column_default "
+        "FROM information_schema.columns "
+        "WHERE table_name = 'notification_operations' "
+        "AND column_name = 'policy_snapshot'"
+    ).fetchone()
+    assert policy_snapshot == ("jsonb", "YES", None)
+
+    def columns(table: str):
+        return admin_conn.execute(
+            "SELECT column_name, data_type, character_maximum_length, is_nullable, "
+            "column_default FROM information_schema.columns "
+            "WHERE table_name = %s ORDER BY ordinal_position",
+            (table,),
+        ).fetchall()
+
+    assert columns("notification_contexts") == [
+        ("id", "bigint", None, "NO", "nextval('notification_contexts_id_seq'::regclass)"),
+        ("operation_id", "bigint", None, "NO", None),
+        ("customer_id", "bigint", None, "NO", None),
+        ("vigencia_id", "character varying", 64, "NO", None),
+        ("state", "character varying", 30, "NO", "'pending_activation'::character varying"),
+        ("anchor_at", "timestamp with time zone", None, "YES", None),
+        ("cap_at", "timestamp with time zone", None, "YES", None),
+        ("activated_at", "timestamp with time zone", None, "YES", None),
+        ("expires_at", "timestamp with time zone", None, "YES", None),
+        ("invalidated_at", "timestamp with time zone", None, "YES", None),
+        ("invalidation_reason", "character varying", 120, "YES", None),
+        ("created_at", "timestamp with time zone", None, "NO", "now()"),
+        ("updated_at", "timestamp with time zone", None, "NO", "now()"),
+    ]
+    assert columns("contextual_resolutions") == [
+        ("id", "bigint", None, "NO", "nextval('contextual_resolutions_id_seq'::regclass)"),
+        ("message_id", "bigint", None, "NO", None),
+        ("conversation_id", "bigint", None, "NO", None),
+        ("customer_id", "bigint", None, "YES", None),
+        ("received_at", "timestamp with time zone", None, "YES", None),
+        ("evaluated_at", "timestamp with time zone", None, "NO", "now()"),
+        ("decision", "character varying", 40, "NO", None),
+        ("reason_code", "character varying", 80, "YES", None),
+        ("evidence_type", "character varying", 40, "YES", None),
+        ("matched_context_id", "bigint", None, "YES", None),
+        ("details", "jsonb", None, "NO", "'{}'::jsonb"),
+        ("created_at", "timestamp with time zone", None, "NO", "now()"),
+    ]
+
+    assert admin_conn.execute(
+        "SELECT conname, contype FROM pg_constraint "
+        "WHERE conrelid = 'notification_contexts'::regclass "
+        "AND conname IN ('ck_notification_contexts_state', "
+        "'uq_notification_contexts_operation_vigencia') ORDER BY conname"
+    ).fetchall() == [
+        ("ck_notification_contexts_state", "c"),
+        ("uq_notification_contexts_operation_vigencia", "u"),
+    ]
+    assert admin_conn.execute(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+        "WHERE conname = 'uq_notification_contexts_operation_vigencia'"
+    ).fetchone() == ("UNIQUE (operation_id, vigencia_id)",)
+    assert admin_conn.execute(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+        "WHERE conname = 'uq_contextual_resolutions_message'"
+    ).fetchone() == ("UNIQUE (message_id)",)
+
+    customer_state_index = admin_conn.execute(
+        "SELECT indexdef FROM pg_indexes "
+        "WHERE indexname = 'idx_notification_contexts_customer_state'"
+    ).fetchone()
+    assert customer_state_index is not None
+    assert (
+        "ON public.notification_contexts USING btree (customer_id, state)"
+        in customer_state_index[0]
+    )
+    expires_row = admin_conn.execute(
+        "SELECT pg_get_expr(i.indpred, i.indrelid), pg_get_indexdef(i.indexrelid) "
+        "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+        "WHERE c.relname = 'idx_notification_contexts_expires_at'"
+    ).fetchone()
+    assert expires_row is not None
+    predicate, expires_indexdef = expires_row
+    assert predicate == "(expires_at IS NOT NULL)"
+    assert (
+        "ON public.notification_contexts USING btree (expires_at)"
+        in expires_indexdef
+    )
+    assert "WHERE (expires_at IS NOT NULL)" in expires_indexdef
+    resolution_index = admin_conn.execute(
+        "SELECT indexdef FROM pg_indexes "
+        "WHERE indexname = 'idx_contextual_resolutions_customer_created'"
+    ).fetchone()
+    assert resolution_index is not None
+    assert (
+        "ON public.contextual_resolutions USING btree (customer_id, created_at)"
+        in resolution_index[0]
+    )
+
+    foreign_keys = admin_conn.execute(
+        "SELECT t.relname, a.attname, cf.relname, af.attname, c.confdeltype "
+        "FROM pg_constraint c "
+        "JOIN pg_class t ON t.oid = c.conrelid "
+        "JOIN pg_class cf ON cf.oid = c.confrelid "
+        "JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1] "
+        "JOIN pg_attribute af ON af.attrelid = c.confrelid AND af.attnum = c.confkey[1] "
+        "WHERE c.contype = 'f' "
+        "AND t.relname IN ('notification_contexts', 'contextual_resolutions') "
+        "ORDER BY t.relname, a.attname"
+    ).fetchall()
+    assert foreign_keys == [
+        ("contextual_resolutions", "conversation_id", "conversations", "id", "c"),
+        ("contextual_resolutions", "customer_id", "customers", "id", "a"),
+        ("contextual_resolutions", "matched_context_id", "notification_contexts", "id", "n"),
+        ("contextual_resolutions", "message_id", "messages", "id", "c"),
+        ("notification_contexts", "customer_id", "customers", "id", "a"),
+        ("notification_contexts", "operation_id", "notification_operations", "id", "c"),
+    ]
+
+    for table in ("notification_contexts", "contextual_resolutions"):
+        assert app_conn.execute(
+            "SELECT has_table_privilege('app', %s, 'SELECT'), "
+            "has_table_privilege('app', %s, 'INSERT'), "
+            "has_table_privilege('app', %s, 'UPDATE'), "
+            "has_table_privilege('app', %s, 'DELETE')",
+            (table, table, table, table),
+        ).fetchone() == (True, True, True, True)
+    for sequence in ("notification_contexts_id_seq", "contextual_resolutions_id_seq"):
+        assert app_conn.execute(
+            "SELECT has_sequence_privilege('app', %s, 'USAGE'), "
+            "has_sequence_privilege('app', %s, 'SELECT')",
+            (sequence, sequence),
+        ).fetchone() == (True, True)
+
+    conn = psycopg.connect(ADMIN_DB_URL)
+    try:
+        customer_id = conn.execute(
+            "INSERT INTO customers (phone_e164) VALUES ('+56909100001') RETURNING id"
+        ).fetchone()[0]
+        conversation_id = conn.execute(
+            "INSERT INTO conversations (customer_id, wa_phone) "
+            "VALUES (%s, '+56909100001') RETURNING id",
+            (customer_id,),
+        ).fetchone()[0]
+        message_id = conn.execute(
+            "INSERT INTO messages (conversation_id, direction, msg_type, status) "
+            "VALUES (%s, 'inbound', 'text', 'received') RETURNING id",
+            (conversation_id,),
+        ).fetchone()[0]
+        operation_id = conn.execute(
+            "INSERT INTO notification_operations "
+            "(recipient, channel, content, source_entity, source_id, idempotency_key) "
+            "VALUES ('+56909100001', 'whatsapp', 'contract', 'customer', %s, "
+            "'mig091-contract') RETURNING id",
+            (str(customer_id),),
+        ).fetchone()[0]
+
+        for state in (
+            "pending_activation",
+            "active",
+            "expired",
+            "invalidated",
+            "cancelled",
+        ):
+            conn.execute(
+                "INSERT INTO notification_contexts "
+                "(operation_id, customer_id, vigencia_id, state) "
+                "VALUES (%s, %s, %s, %s)",
+                (operation_id, customer_id, f"state_{state}", state),
+            )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            with conn.transaction():
+                conn.execute(
+                    "INSERT INTO notification_contexts "
+                    "(operation_id, customer_id, vigencia_id, state) "
+                    "VALUES (%s, %s, 'state_invalid', 'unknown')",
+                    (operation_id, customer_id),
+                )
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            with conn.transaction():
+                conn.execute(
+                    "INSERT INTO notification_contexts "
+                    "(operation_id, customer_id, vigencia_id) "
+                    "VALUES (%s, %s, 'state_active')",
+                    (operation_id, customer_id),
+                )
+        default_context = conn.execute(
+            "INSERT INTO notification_contexts "
+            "(operation_id, customer_id, vigencia_id) "
+            "VALUES (%s, %s, 'defaults') "
+            "RETURNING state, anchor_at, invalidated_at, invalidation_reason, "
+            "created_at IS NOT NULL, updated_at IS NOT NULL",
+            (operation_id, customer_id),
+        ).fetchone()
+        assert default_context == (
+            "pending_activation",
+            None,
+            None,
+            None,
+            True,
+            True,
+        )
+        matched_context_id = conn.execute(
+            "SELECT id FROM notification_contexts "
+            "WHERE operation_id = %s AND vigencia_id = 'defaults'",
+            (operation_id,),
+        ).fetchone()[0]
+        resolution = conn.execute(
+            "INSERT INTO contextual_resolutions "
+            "(message_id, conversation_id, decision, matched_context_id) "
+            "VALUES (%s, %s, 'no_context', %s) "
+            "RETURNING details, received_at, evaluated_at IS NOT NULL, "
+            "created_at IS NOT NULL",
+            (message_id, conversation_id, matched_context_id),
+        ).fetchone()
+        assert resolution == ({}, None, True, True)
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            with conn.transaction():
+                conn.execute(
+                    "INSERT INTO contextual_resolutions "
+                    "(message_id, conversation_id, decision) "
+                    "VALUES (%s, %s, 'no_context')",
+                    (message_id, conversation_id),
+                )
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_migration_091_is_additive_over_v90(tmp_path):
+    with _scratch_migration_db(tmp_path, 90, 91) as (conn, apply_091, _):
+        customer_id = conn.execute(
+            "INSERT INTO customers (phone_e164) VALUES ('+56909100002') RETURNING id"
+        ).fetchone()[0]
+        conversation_id = conn.execute(
+            "INSERT INTO conversations (customer_id, wa_phone) "
+            "VALUES (%s, '+56909100002') RETURNING id",
+            (customer_id,),
+        ).fetchone()[0]
+        message_id = conn.execute(
+            "INSERT INTO messages (conversation_id, direction, msg_type, text, status) "
+            "VALUES (%s, 'inbound', 'text', 'legacy', 'received') RETURNING id",
+            (conversation_id,),
+        ).fetchone()[0]
+        operation_id = conn.execute(
+            "INSERT INTO notification_operations "
+            "(recipient, channel, content, source_entity, source_id, idempotency_key) "
+            "VALUES ('+56909100002', 'whatsapp', 'legacy', 'customer', %s, "
+            "'mig091-legacy') RETURNING id",
+            (str(customer_id),),
+        ).fetchone()[0]
+
+        result = apply_091()
+        assert result.returncode == 0, (
+            f"091 failed:\nstdout={result.stdout}\nstderr={result.stderr}"
+        )
+        assert conn.execute(
+            "SELECT text, received_at FROM messages WHERE id = %s", (message_id,)
+        ).fetchone() == ("legacy", None)
+        assert conn.execute(
+            "SELECT content, policy_snapshot FROM notification_operations WHERE id = %s",
+            (operation_id,),
+        ).fetchone() == ("legacy", None)
+        assert conn.execute("SELECT count(*) FROM messages").fetchone() == (1,)
+        assert conn.execute(
+            "SELECT count(*) FROM notification_operations"
+        ).fetchone() == (1,)
+        assert conn.execute(
+            "SELECT count(*) FROM notification_contexts"
+        ).fetchone() == (0,)
+        assert conn.execute(
+            "SELECT count(*) FROM contextual_resolutions"
+        ).fetchone() == (0,)
+        assert conn.execute(
+            "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"
+        ).fetchone() == ("091_contextual_engine_core",)
