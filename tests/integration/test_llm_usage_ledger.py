@@ -698,3 +698,42 @@ def test_ledger_usage_does_not_change_operational_control_numbers():
                 ("chatbot", "assistant", "other")
             ))
         ) == 4
+
+
+def test_measurement_rate_failure_does_not_abort_operational_transaction(monkeypatch):
+    """R3-001/R4-003: a DB error while resolving the measurement rate must be
+    absorbed inside the ledger savepoint, so the caller's operational
+    transaction stays usable and the control column is still written."""
+    from sqlalchemy import text
+
+    def _aborting_resolve(session, model, provider=None):
+        session.execute(text("SELECT 1 / 0"))
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(costs, "resolve_measurement_rate", _aborting_resolve)
+    with SessionLocal() as session:
+        conv = _conversation(session)
+        message = _message(session, conv)
+        message_id = message.id
+        session.commit()
+    with SessionLocal() as session:
+        message = session.get(Message, message_id)
+        cost = costs.record_llm_cost(
+            session,
+            message_id=message_id,
+            model="deepseek-chat",
+            prompt_tokens=1_000_000,
+            completion_tokens=1_000_000,
+            origin="chatbot",
+            purpose="respond",
+            provider="deepseek",
+        )
+        # The operational transaction is still usable after the failed ledger write.
+        assert session.execute(text("SELECT 1")).scalar() == 1
+        session.commit()
+        assert float(cost) == pytest.approx(1.37)
+    with SessionLocal() as session:
+        assert float(session.get(Message, message_id).cost_llm) == pytest.approx(1.37)
+        assert session.scalar(
+            select(func.count(LlmUsageEvent.id)).where(LlmUsageEvent.message_id == message_id)
+        ) == 0

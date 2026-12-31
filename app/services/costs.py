@@ -185,47 +185,50 @@ def record_llm_usage(
         if session is None:
             return None
         key = dedupe_key or f"{origin}:{purpose or 'call'}:{uuid4()}"
-        resolved = resolve_measurement_rate(session, model, provider)
-        # Usage the provider did not report is unknown, never a real zero: a
-        # call with a known rate but no token counts keeps cost_usd NULL so the
-        # report counts it as unknown instead of free (F4.1 S3/S12).
-        usage_known = prompt_tokens is not None and completion_tokens is not None
-        if resolved is None:
-            in_rate = out_rate = None
-            cost_usd = None
-            rate_source = "unknown"
-            rate_effective_date = None
-        else:
-            in_rate, out_rate, rate_source, rate_effective_date = resolved
-            cost_usd = (
-                _money(
-                    Decimal(prompt_tokens or 0) / Decimal(1_000_000) * in_rate
-                    + Decimal(completion_tokens or 0) / Decimal(1_000_000) * out_rate
-                )
-                if usage_known
-                else None
-            )
-        statement = (
-            pg_insert(LlmUsageEvent)
-            .values(
-                origin=origin,
-                purpose=purpose,
-                provider=provider,
-                model=model,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                cost_usd=cost_usd,
-                rate_in_per_1m=in_rate,
-                rate_out_per_1m=out_rate,
-                rate_source=rate_source,
-                rate_effective_date=rate_effective_date,
-                dedupe_key=key,
-                message_id=message_id if message_id and message_id > 0 else None,
-            )
-            .on_conflict_do_nothing(index_elements=["dedupe_key"])
-            .returning(LlmUsageEvent.id)
-        )
+        # The savepoint covers rate resolution too: a settings lookup that fails
+        # at the database level must not leave the caller's operational
+        # transaction aborted (R3-001/R4-003, F4.1 S5).
         with session.begin_nested():
+            resolved = resolve_measurement_rate(session, model, provider)
+            # Usage the provider did not report is unknown, never a real zero: a
+            # call with a known rate but no token counts keeps cost_usd NULL so the
+            # report counts it as unknown instead of free (F4.1 S3/S12).
+            usage_known = prompt_tokens is not None and completion_tokens is not None
+            if resolved is None:
+                in_rate = out_rate = None
+                cost_usd = None
+                rate_source = "unknown"
+                rate_effective_date = None
+            else:
+                in_rate, out_rate, rate_source, rate_effective_date = resolved
+                cost_usd = (
+                    _money(
+                        Decimal(prompt_tokens or 0) / Decimal(1_000_000) * in_rate
+                        + Decimal(completion_tokens or 0) / Decimal(1_000_000) * out_rate
+                    )
+                    if usage_known
+                    else None
+                )
+            statement = (
+                pg_insert(LlmUsageEvent)
+                .values(
+                    origin=origin,
+                    purpose=purpose,
+                    provider=provider,
+                    model=model,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cost_usd=cost_usd,
+                    rate_in_per_1m=in_rate,
+                    rate_out_per_1m=out_rate,
+                    rate_source=rate_source,
+                    rate_effective_date=rate_effective_date,
+                    dedupe_key=key,
+                    message_id=message_id if message_id and message_id > 0 else None,
+                )
+                .on_conflict_do_nothing(index_elements=["dedupe_key"])
+                .returning(LlmUsageEvent.id)
+            )
             return session.execute(statement).scalar_one_or_none()
     except Exception:
         logger.warning("llm usage ledger write failed", exc_info=True)
