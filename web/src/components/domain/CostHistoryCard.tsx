@@ -181,7 +181,7 @@ function SeriesChart({ data }: { data: CostHistoryResponse }) {
       <div className="cost-history__section-head">
         <h3 id="cost-history-chart-title">Evolución del gasto estimado</h3>
         <span className="cost-history__chart-meta">
-          {BUCKET_HELP[data.bucket]} Máximo: {formatUsd(max)}
+          {BUCKET_HELP[data.bucket]} Máximo: {max > 0 || data.totals.unknown_events === 0 ? formatUsd(max) : "Sin tarifa"}
         </span>
       </div>
       <div
@@ -195,11 +195,15 @@ function SeriesChart({ data }: { data: CostHistoryResponse }) {
           {data.series.map((point, index) => {
             const height = max > 0 ? (point.total_usd / max) * 100 : 0;
             const visibleValue = point.total_usd > 0 && showValues;
+            // S12: an amount that is only unknown-rate events must never be
+            // presented as a $0 cost.
+            const unknownOnly = point.total_usd === 0 && point.unknown_events > 0;
+            const pointAmount = unknownOnly ? "Sin tarifa" : formatUsd(point.total_usd);
             return (
               <div
                 className="cost-history__bar-column"
                 key={point.start}
-                title={`${formatBucketLabel(point.start, data.bucket)}: ${formatUsd(point.total_usd)}`}
+                title={`${formatBucketLabel(point.start, data.bucket)}: ${pointAmount}`}
               >
                 <span className="cost-history__bar-value">
                   {visibleValue ? formatCompactUsd(point.total_usd) : ""}
@@ -256,7 +260,9 @@ function SeriesChart({ data }: { data: CostHistoryResponse }) {
               <td>{formatUsd(point.other_usd)}</td>
               <td>{formatUsd(point.llm_usd)}</td>
               <td>{formatUsd(point.meta_usd)}</td>
-              <td>{formatUsd(point.total_usd)}</td>
+              <td>
+                {point.total_usd === 0 && point.unknown_events > 0 ? "Sin tarifa" : formatUsd(point.total_usd)}
+              </td>
               <td>{point.unknown_events}</td>
             </tr>
           ))}

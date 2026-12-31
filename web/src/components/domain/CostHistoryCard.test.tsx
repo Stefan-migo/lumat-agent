@@ -239,6 +239,40 @@ describe("CostHistoryCard", () => {
     expect(table).toHaveTextContent("USD 0.5000");
     expect(table).toHaveTextContent("USD 0.9000");
   });
+
+  it("labels an unknown-rate-only bucket instead of rendering it as USD 0", async () => {
+    mockFetch(() =>
+      json(
+        history({
+          series: [
+            {
+              start: "2026-12-01", chatbot_usd: 0, assistant_usd: 0, other_usd: 0,
+              llm_usd: 0, meta_usd: 0, total_usd: 0, unknown_events: 3,
+            },
+            {
+              start: "2026-12-02", chatbot_usd: 0.6, assistant_usd: 0.2, other_usd: 0.0,
+              llm_usd: 0.8, meta_usd: 0.1, total_usd: 0.9, unknown_events: 0,
+            },
+          ],
+          totals: {
+            chatbot_usd: 0.6, assistant_usd: 0.2, other_usd: 0,
+            llm_usd: 0.8, meta_usd: 0.1, total_usd: 0.9, unknown_events: 3,
+          },
+        }),
+      ),
+    );
+    render(<CostHistoryCard />);
+
+    const table = await screen.findByRole("table", { name: /serie diaria del gasto estimado/i });
+    const unknownRow = within(table).getByRole("row", { name: /1 dic 2026/ });
+    const unknownCells = within(unknownRow).getAllByRole("cell");
+    // The bucket total is unknown, never $0; the unknown-event count stays visible.
+    expect(unknownCells[unknownCells.length - 2]).toHaveTextContent("Sin tarifa");
+    expect(unknownCells[unknownCells.length - 1]).toHaveTextContent("3");
+    expect(screen.getByTitle("1 dic 2026: Sin tarifa")).toBeInTheDocument();
+    const knownRow = within(table).getByRole("row", { name: /2 dic 2026/ });
+    expect(knownRow).toHaveTextContent("USD 0.9000");
+  });
 });
 
 describe("CostHistoryCard coverage disclosure (F4 refinement)", () => {
