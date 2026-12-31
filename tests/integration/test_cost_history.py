@@ -786,3 +786,18 @@ def test_ledger_anti_join_is_scoped_by_message_family():
         )
     assert data["totals"]["chatbot_usd"] == pytest.approx(0.10 + 0.03)
     assert data["totals"]["assistant_usd"] == pytest.approx(0.07 + 0.05)
+
+
+def test_previous_comparison_requires_history_covering_the_previous_window():
+    """F4.2: a period whose previous window predates the available history must
+    not present a comparison, even when the current period has data."""
+    with SessionLocal() as session:
+        _message(session, datetime(2026, 10, 15, 12, 0, tzinfo=timezone.utc), cost_llm=0.20)
+        session.commit()
+    with SessionLocal() as session:
+        data = cost_history.get_cost_history(session, range_name="year", now=NOW)
+    assert data["totals"]["total_usd"] > 0
+    assert data["coverage"]["history_start"] == "2026-10-15"
+    assert data["previous"]["from"] == "2025-01-01"
+    assert data["previous"]["available"] is False
+    assert data["previous"]["delta_percent"] is None
