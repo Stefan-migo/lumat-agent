@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from app.chat.state import _apply_conversation_state
 from app.config import get_settings
 from app.errors import DomainError, ErrorCode
-from app.models import AuditLog, Conversation, ConversationEvent, ConversationState, Customer, DeliveryStatus, Message, MessageDirection, MessageStatus, MessageType, NotificationTemplateVersion, User
+from app.models import AuditLog, Case, Conversation, ConversationEvent, ConversationState, Customer, DeliveryStatus, Message, MessageDirection, MessageStatus, MessageType, NotificationTemplateVersion, PanelNotification, User, UserRole
 from app.services.audit import record_audit
 from app.services.commitments import record_from_message
 from app.services.audio_format import AUDIO_SUFFIXES, normalize_audio
@@ -332,6 +332,21 @@ def _lock_conversation(session: Session, conversation_id: int) -> Conversation |
     )
 
 
+def _open_case_count_for_conversation(session: Session, conversation_id: int) -> int:
+    """Open cases attached to one conversation, using the canonical U3 predicate."""
+    from app.services import impact
+
+    return int(
+        session.scalar(
+            select(func.count(Case.id)).where(
+                Case.conversation_id == conversation_id,
+                *impact.open_case_conditions(),
+            )
+        )
+        or 0
+    )
+
+
 def _run_precondition_check(session, conversation, precondition_check, actor, action, request_id, payload, *, commit):
     if precondition_check is None:
         return
@@ -373,6 +388,10 @@ def _apply_transition_locked(
     }
     if audit_after:
         after.update(audit_after)
+    if state == ConversationState.CLOSED:
+        after["open_cases"] = _open_case_count_for_conversation(
+            session, conversation.id
+        )
     record_audit(
         session,
         actor=audit_actor or actor,
@@ -393,6 +412,7 @@ def apply_transition(
     *,
     cause: str,
     actor: str = "rule",
+    on_applied=None,
 ) -> Conversation:
     """Single domain gateway for node-driven conversation state transitions.
 
@@ -409,12 +429,18 @@ def apply_transition(
     the emergency exception still lets `any -> HUMAN` with cause
     `emergency_strong_hit`, clearing closed_at coherently. Strict panel commands
     keep their rejection path through `change_state`/`assert_legal_transition`.
+    A same-state call also supports `on_applied` to attach an idempotent side
+    effect (the handoff domain uses it to resolve the responsible on the same
+    write).
     """
     state = validate_conversation_state(state)
     conversation = _lock_conversation(session, conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="conversation not found")
     if conversation.state == state:
+        if on_applied is not None:
+            on_applied(conversation)
+            session.flush()
         return conversation
     try:
         assert_legal_transition(conversation, state, cause=cause)
@@ -429,7 +455,233 @@ def apply_transition(
         )
         return conversation
     return _apply_transition_locked(
-        session, conversation, state, cause=cause, actor=actor
+        session,
+        conversation,
+        state,
+        cause=cause,
+        actor=actor,
+        on_applied=on_applied,
+    )
+
+
+@dataclass(frozen=True)
+class HandoffOutcome:
+    """Result of one domain handoff to human attention."""
+
+    conversation: Conversation
+    responsible_id: int | None
+    notified: bool
+    unassigned: bool
+
+
+def _eligible_conversation_responsible(
+    session: Session, user_id: int | None, *, lock: bool = False
+) -> User | None:
+    if user_id is None:
+        return None
+    from app.services import users
+
+    roles = users.ASSIGNABLE_ROLES_BY_DOMAIN["conversations"]
+    statement = select(User).where(User.id == user_id)
+    if lock:
+        statement = statement.with_for_update().execution_options(
+            populate_existing=True
+        )
+    user = session.scalar(statement)
+    if user is None or user.active is not True or user.role not in roles:
+        return None
+    return user
+
+
+def _resolve_handoff_responsible(
+    session: Session,
+    conversation: Conversation,
+    human_actor: User | None,
+) -> int | None:
+    """Deterministic responsible for a handoff, preserving every U4 invariant.
+
+    A human actor owns the handoff; a rule/system handoff keeps an existing
+    valid eligible responsible; otherwise the first active ADMIN by lowest id.
+    No eligible candidate leaves the conversation unassigned (never invents a
+    responsible and never silently reassigns a valid one).
+    """
+    if human_actor is not None:
+        target = _eligible_conversation_responsible(
+            session, human_actor.id, lock=True
+        )
+        return target.id if target is not None else None
+    current = _eligible_conversation_responsible(
+        session, conversation.responsible_id, lock=True
+    )
+    if current is not None:
+        return current.id
+    candidate = session.scalar(
+        select(User)
+        .where(User.role == UserRole.ADMIN, User.active.is_(True))
+        .order_by(User.id.asc())
+        .limit(1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        candidate is None
+        or candidate.active is not True
+        or candidate.role != UserRole.ADMIN
+    ):
+        return None
+    return candidate.id
+
+
+def _notify_handoff(
+    session: Session,
+    conversation: Conversation,
+    *,
+    reason: str,
+    responsible_id: int | None,
+) -> bool:
+    """Send one durable panel notice per (conversation, reason), never duplicated."""
+    from app.services.notifications import notify_admins
+
+    dedupe_key = f"handoff:{conversation.id}:{reason}"
+    notified = False
+    try:
+        with session.begin_nested():
+            operation = notify_admins(
+                session,
+                title="Conversación requiere atención humana",
+                content=(
+                    f"Se derivó la conversación #{conversation.id} a atención "
+                    f"humana ({reason})."
+                ),
+                source="handoff",
+                event="conversation.handoff",
+                source_id=conversation.id,
+                dedupe_key=dedupe_key,
+                recipient_user_ids=(
+                    [responsible_id] if responsible_id is not None else None
+                ),
+                destination_entity="conversation",
+                destination_id=conversation.id,
+            )
+            if operation is not None:
+                notified = (
+                    int(
+                        session.scalar(
+                            select(func.count(PanelNotification.id)).where(
+                                PanelNotification.operation_id == operation.id
+                            )
+                        )
+                        or 0
+                    )
+                    > 0
+                )
+    except Exception:
+        logger.exception(
+            "handoff notification failed for conversation %s", conversation.id
+        )
+    return notified
+
+
+def handoff_to_human(
+    session: Session,
+    conversation_id: int,
+    *,
+    reason: str,
+    actor: User | str = "rule",
+    case_id: int | None = None,
+) -> HandoffOutcome:
+    """Domain human handoff: transition, responsible, team notice and audit.
+
+    Reused by the chatbot handoff node and future archived-recontact flows.
+    """
+    if isinstance(actor, User):
+        human_actor: User | None = actor
+        actor_username = actor.username
+    else:
+        human_actor = None
+        actor_username = actor or "rule"
+
+    def _assign_responsible(target: Conversation) -> None:
+        target.responsible_id = _resolve_handoff_responsible(
+            session, target, human_actor
+        )
+
+    conversation = apply_transition(
+        session,
+        conversation_id,
+        ConversationState.HUMAN,
+        cause=f"handoff:{reason}",
+        actor=actor_username,
+        on_applied=_assign_responsible,
+    )
+    session.flush()
+    if conversation.state is not ConversationState.HUMAN:
+        # U7 race: a concurrent panel close or farewell won before the handoff
+        # transition. Closure stays intact (never CLOSED -> HUMAN here): no
+        # responsible assignment and no team notice on a closed conversation; the
+        # handoff attempt is still audited so the event stays traceable.
+        record_audit(
+            session,
+            actor=actor_username,
+            action="conversation.handoff",
+            entity="conversation",
+            entity_id=str(conversation.id),
+            after={
+                "reason": reason,
+                "case_id": case_id,
+                "responsible_id": conversation.responsible_id,
+                "notified": False,
+                "state": conversation.state.value,
+            },
+        )
+        session.flush()
+        return HandoffOutcome(
+            conversation=conversation,
+            responsible_id=conversation.responsible_id,
+            notified=False,
+            unassigned=conversation.responsible_id is None,
+        )
+    responsible_id = conversation.responsible_id
+    notified = _notify_handoff(
+        session,
+        conversation,
+        reason=reason,
+        responsible_id=responsible_id,
+    )
+    record_audit(
+        session,
+        actor=actor_username,
+        action="conversation.handoff",
+        entity="conversation",
+        entity_id=str(conversation.id),
+        after={
+            "reason": reason,
+            "case_id": case_id,
+            "responsible_id": responsible_id,
+            "notified": notified,
+        },
+    )
+    unassigned = responsible_id is None
+    if unassigned:
+        record_audit(
+            session,
+            actor=actor_username,
+            action="conversation.human_unassigned",
+            entity="conversation",
+            entity_id=str(conversation.id),
+            after={
+                "reason": reason,
+                "case_id": case_id,
+                "responsible_id": None,
+                "notified": notified,
+            },
+        )
+    session.flush()
+    return HandoffOutcome(
+        conversation=conversation,
+        responsible_id=responsible_id,
+        notified=notified,
+        unassigned=unassigned,
     )
 
 

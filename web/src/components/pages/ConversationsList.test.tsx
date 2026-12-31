@@ -304,7 +304,10 @@ describe('production conversations list', () => {
   });
 
   it('offers human conversation state actions and posts the selected transition', async () => {
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).includes('/panel/api/impact?')) return new Response(JSON.stringify({ open_cases: 0, future_visits: 0, active_conversations: 1, pending_commitments: 0, pending_notifications: 0, pending_automations: 0 }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
     render(<ConversationsList data={queue([row(12, 'human', 7)])} />);
     const user = userEvent.setup();
     const desktop = document.querySelector('.table-card__desktop') as HTMLElement;
@@ -314,12 +317,36 @@ describe('production conversations list', () => {
     expect(screen.getByRole('menuitem', { name: 'Cerrar conversación' })).toBeInTheDocument();
     await user.click(screen.getByRole('menuitem', { name: 'Cerrar conversación' }));
 
+    expect(fetchMock).toHaveBeenCalledWith('/panel/api/impact?entity=conversation&id=12', expect.anything());
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/conversations/12/state', expect.objectContaining({
       method: 'POST',
       body: expect.stringContaining('"state":"closed"'),
     })));
     const request = fetchMock.mock.calls.find(([url]) => url === '/panel/api/conversations/12/state')?.[1];
     expect(JSON.parse(request?.body as string)).toEqual(expect.objectContaining({ state: 'closed', expected_version: 2 }));
+  });
+
+  it('warns before closing a conversation with open cases and closes only after confirmation', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).includes('/panel/api/impact?')) return new Response(JSON.stringify({ open_cases: 1, future_visits: 0, active_conversations: 1, pending_commitments: 0, pending_notifications: 0, pending_automations: 0 }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    render(<ConversationsList data={queue([row(12, 'human', 7)])} />);
+    const user = userEvent.setup();
+    const desktop = document.querySelector('.table-card__desktop') as HTMLElement;
+
+    await user.click(within(desktop).getByRole('button', { name: /acciones para cliente 12/i }));
+    await user.click(screen.getByRole('menuitem', { name: 'Cerrar conversación' }));
+
+    const dialog = await screen.findByRole('dialog', { name: /Cerrar conversación #12/i });
+    expect(within(dialog).getByText(/1 caso abierto/i)).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/state'))).toBe(false);
+
+    await user.click(within(dialog).getByRole('button', { name: 'Confirmar cierre' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/panel/api/conversations/12/state', expect.objectContaining({
+      method: 'POST',
+      body: expect.stringContaining('"state":"closed"'),
+    })));
   });
 });
 

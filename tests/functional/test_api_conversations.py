@@ -1345,3 +1345,52 @@ def test_historical_ineligible_conversation_responsible_stays_readable(client, m
             select(User).where(User.id == technician_id)
         ).one()
         assert active_users.role is UserRole.TECNICO
+
+
+def test_close_with_open_case_succeeds_and_reports_impact(client, make_user):
+    """F3 U8 (S2/P-02): closing with open cases is warned, never blocked."""
+    customer_id, conversation_id = _seed_conversation(state=ConversationState.BOT)
+    with SessionLocal() as session:
+        case = Case(
+            customer_id=customer_id,
+            conversation_id=conversation_id,
+            service="calefont",
+            status="abierto",
+        )
+        session.add(case)
+        session.flush()
+        case_id = case.id
+        session.commit()
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    impact = client.get(
+        f"/panel/api/impact?entity=conversation&id={conversation_id}"
+    )
+    assert impact.status_code == 200
+    assert impact.json()["open_cases"] == 1
+
+    closed = client.post(
+        f"/panel/api/conversations/{conversation_id}/state",
+        json={
+            "state": "closed",
+            "expected_version": 0,
+            "request_id": "close-with-open-case",
+        },
+    )
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["conversation"]["state"] == "closed"
+    assert closed.json()["conversation"]["closed_at"] is not None
+
+    with SessionLocal() as session:
+        case = session.get(Case, case_id)
+        assert case.status == "abierto"
+        assert case.closed_at is None
+        audit = session.scalar(
+            select(AuditLog).where(
+                AuditLog.action == "conversation.state_changed",
+                AuditLog.entity_id == str(conversation_id),
+            )
+        )
+        assert audit is not None
+        assert audit.after["open_cases"] == 1

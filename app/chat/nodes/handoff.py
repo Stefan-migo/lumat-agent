@@ -27,11 +27,9 @@ from app.chat.state import ConversationState
 from app.db import session_scope
 from app.models import (
     Conversation,
-    ConversationState as ConversationStateEnum,
     Customer,
 )
 from app.services import prompts
-from app.services.audit import record_audit
 from app.services.cases import create_handoff_case
 from app.services.realtime import record_activity
 from app.services.settings import REPLY_TEXT_DEFAULTS, get_reply_texts
@@ -147,21 +145,18 @@ def handoff(state: ConversationState) -> dict:
             session, state, summary_text=summary_text, reason=reason
         )
         if conversation is not None:
-            from app.services.conversations import apply_transition
+            from app.services.conversations import handoff_to_human
 
-            # Chosen safe behavior when a concurrent close (panel/farewell) won
-            # the race and left the conversation CLOSED: the gateway keeps that
-            # closure and closed_at intact and returns the locked row without
-            # raising. The handoff still completes for this valid incoming
-            # message (case bundle, activity, audit and reply) instead of
-            # aborting the turn; no new state is invented and CLOSED is never
-            # flipped back to HUMAN here.
-            conversation = apply_transition(
+            # U7+U8: the domain handoff owns the transition, responsible and notice.
+            # If a concurrent close wins the race, apply_transition keeps the closure
+            # intact (no CLOSED->HUMAN flip, closed_at untouched) and handoff_to_human
+            # records the handoff without assigning or notifying on a closed thread.
+            handoff_to_human(
                 session,
                 conversation.id,
-                ConversationStateEnum.HUMAN,
-                cause=f"handoff:{reason}",
+                reason=reason,
                 actor="rule",
+                case_id=case.id,
             )
         record_activity(
             session,
@@ -169,14 +164,6 @@ def handoff(state: ConversationState) -> dict:
             "escalation",
             cause=f"handoff:{reason}",
             actor="rule",
-        )
-        record_audit(
-            session,
-            actor="rule",
-            action="conversation.handoff",
-            entity="conversation",
-            entity_id=str(state.conversation_id),
-            after={"reason": reason, "case_id": case.id},
         )
 
     return {

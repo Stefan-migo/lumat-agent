@@ -1,7 +1,7 @@
 import { useStickToBottom } from "../domain/useStickToBottom";
 import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowLeft, Bot, CheckCheck, CircleCheck, Clock, Copy, Info, Lock, Paperclip, SendHorizonal, ShieldAlert, UserRound, UserRoundPlus, WifiOff, Mic, Square, X } from "lucide-react";
-import { ApiError, acknowledgeCase, apiErrorMessage, changeConversationState, getConversation, listActiveConversations, listConversations, listConversationTemplates, retryMessage, sendMedia, sendMessage, sendTemplateMessage } from "../../api";
+import { ApiError, acknowledgeCase, apiErrorMessage, changeConversationState, getConversation, getConversationImpact, listActiveConversations, listConversations, listConversationTemplates, retryMessage, sendMedia, sendMessage, sendTemplateMessage } from "../../api";
 import { useAsyncData, type AsyncDataState } from "../../hooks/useAsyncData";
 import type { ConversationTemplate, ConversationThread as ThreadData, Message, PendingEmergency } from "../../types";
 import { Avatar } from "../primitives/Avatar";
@@ -328,6 +328,7 @@ export function ConversationThread({ conversationId, data: controlledData, state
   const inputRef = useRef<HTMLInputElement>(null);
   const [messagesExpanded, setMessagesExpanded] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
+  const [closeError, setCloseError] = useState<string | null>(null);
   const [retryPendingId, setRetryPendingId] = useState<number | null>(null);
   const [retryFeedback, setRetryFeedback] = useState<string | null>(null);
   const retryInFlightRef = useRef<Set<number>>(new Set());
@@ -344,6 +345,7 @@ export function ConversationThread({ conversationId, data: controlledData, state
   const [ackedCaseIds, setAckedCaseIds] = useState<number[]>([]);
   const [gateDismissed, setGateDismissed] = useState(false);
   const ackInFlightRef = useRef(false);
+  const [closeConfirm, setCloseConfirm] = useState<{ conversationId: number; openCases: number } | null>(null);
   // Tier gates for the header band and its single overflow menu (S9). The CSS handles the layout;
   // these decide which actions live inside the menu at each tier.
   const wideThread = useMediaMatch(WIDE_QUERY);
@@ -355,6 +357,9 @@ export function ConversationThread({ conversationId, data: controlledData, state
   const data = controlledData ?? fetched.data;
   const state = controlledState ?? (controlledData !== undefined ? "ready" : fetched.state);
   const conversation = data?.conversation;
+  // R3-001: a pending impact check must never confirm on the conversation that replaced it.
+  const activeConversationIdRef = useRef<number | undefined>(conversation?.id ?? conversationId);
+  activeConversationIdRef.current = conversation?.id ?? conversationId;
   const messages = data?.messages ?? [];
   const pendingEmergencies = (data?.pending_emergencies ?? []).filter((item) => !ackedCaseIds.includes(item.id));
   const gateEmergency = pendingEmergencies[0] ?? null;
@@ -418,6 +423,45 @@ export function ConversationThread({ conversationId, data: controlledData, state
   const recordingExtension = (mime: string) => ["audio/ogg", "audio/mp4", "audio/webm", "audio/aac"]
     .find((container) => mime.startsWith(container))?.split("/")[1] ?? "ogg";
   const mutate = async (action: () => Promise<unknown>) => { setBusy(true); setMutationError(null); setRetryFeedback(null); try { await action(); setText(""); onMutate?.(); refresh(); } catch (error) { setMutationError(mutationFailure(error, "No se pudo completar la acción")); const status = error instanceof ApiError ? error.status : undefined; if (status === 409 || status === 422) refresh(); } finally { setBusy(false); } };
+  /** F3 U8 (S2/P-02): closing is never blocked by open cases, but when the impact
+   *  reports them the operator confirms first; the dialog names the count. */
+  const requestClose = async () => {
+    if (!conversation || busy) return;
+    const requestedId = conversation.id;
+    const requestedVersion = conversation.version ?? 0;
+    setBusy(true);
+    setCloseError(null);
+    setMutationError(null);
+    setRetryFeedback(null);
+    let openCases = 0;
+    try {
+      const impact = await getConversationImpact(requestedId);
+      openCases = impact.open_cases;
+    } catch (error) {
+      if (activeConversationIdRef.current === requestedId) {
+        setCloseError(apiErrorMessage(error, "No pudimos comprobar el impacto antes de cerrar."));
+      }
+      setBusy(false);
+      return;
+    }
+    setBusy(false);
+    if (activeConversationIdRef.current !== requestedId) return;
+    if (openCases > 0) {
+      setCloseConfirm({ conversationId: requestedId, openCases });
+      return;
+    }
+    await mutate(() => changeConversationState(requestedId, "closed", requestedVersion));
+  };
+  const confirmClose = () => {
+    if (!conversation || !closeConfirm || closeConfirm.conversationId !== conversation.id) {
+      setCloseConfirm(null);
+      return;
+    }
+    const id = closeConfirm.conversationId;
+    const version = conversation.version ?? 0;
+    setCloseConfirm(null);
+    void mutate(() => changeConversationState(id, "closed", version));
+  };
   /** One retry in flight per message: the ref stops a double click that beats React's pending state,
    *  and the pending state disables the control for pointer and keyboard alike (S11). */
   const retryDelivery = async (message: Message) => {
@@ -490,7 +534,7 @@ export function ConversationThread({ conversationId, data: controlledData, state
     if (value === "client") { openClientRecord(conversation.customer_id); return; }
     if (value === "human") void mutate(() => changeConversationState(conversation.id, "human", conversation.version ?? 0));
     else if (value === "bot") void mutate(() => changeConversationState(conversation.id, "bot", conversation.version ?? 0));
-    else if (value === "closed") void mutate(() => changeConversationState(conversation.id, "closed", conversation.version ?? 0));
+    else if (value === "closed") void requestClose();
     else if (value === "acknowledge" && conversation.case_id != null) void mutate(() => acknowledgeCase(conversation.case_id!));
     // Any other value is deliberately ignored: an unknown menu action must never mutate state
     // (previously anything unexpected fell through to emergency acknowledgement).
@@ -534,7 +578,7 @@ export function ConversationThread({ conversationId, data: controlledData, state
   };
   // Opening another conversation is a fresh start: the details collapse again instead of staying
   // open from the previous customer, and a pending template dialog/feedback never carries over.
-  useEffect(() => { setDetailOpen(false); setTemplatePickerOpen(false); setTemplateFeedback(null); setRetryFeedback(null); setMutationError(null); setAckBusy(false); setAckError(null); setAckedCaseIds([]); setGateDismissed(false); ackInFlightRef.current = false; }, [conversationId]);
+  useEffect(() => { setDetailOpen(false); setTemplatePickerOpen(false); setTemplateFeedback(null); setRetryFeedback(null); setMutationError(null); setCloseError(null); setCloseConfirm(null); setAckBusy(false); setAckError(null); setAckedCaseIds([]); setGateDismissed(false); ackInFlightRef.current = false; }, [conversationId]);
   return <PageFrame className="conversations-page conversation-thread-page" title="" state={state === "loading" ? <StateMessage tone="info" role="status" spinner title="Cargando conversación" /> : state === "error" ? <><StateMessage tone="danger" role="alert" title={loadTitle} /><Button variant="secondary" onClick={refresh}>Reintentar</Button></> : state === "stale" ? <StateMessage tone="warning" role="status" title="Datos posiblemente desactualizados" detail="Mostramos la información disponible." /> : null}>
       {showContent ? <header className="conversation-thread__header">
         {onBack ? <Button variant="tertiary" className="conversation-thread__back" aria-label="Volver a conversaciones" onClick={onBack}><ArrowLeft aria-hidden="true" /></Button> : null}
@@ -612,7 +656,8 @@ export function ConversationThread({ conversationId, data: controlledData, state
            </div>}
            {templateFeedback ? <p className="conversation-thread__template-feedback" role="status">{templateFeedback}</p> : null}
            {retryFeedback ? <StateMessage tone="success" role="status" title="Reintento enviado" detail={retryFeedback} /> : null}
-           {mutationError ? <StateMessage tone="danger" role="alert" title="La entrega falló" detail={mutationError} /> : null}
+           {closeError ? <StateMessage tone="danger" role="alert" title="No pudimos comprobar el impacto antes de cerrar" detail={closeError} /> : null}
+          {mutationError ? <StateMessage tone="danger" role="alert" title="La entrega falló" detail={mutationError} /> : null}
          </div> : null}
            </main>{conversation ? <>
              {detailOpen ? <div className="conversation-thread__detail" role="dialog" aria-label="Detalles del cliente">
@@ -630,6 +675,13 @@ export function ConversationThread({ conversationId, data: controlledData, state
         onAcknowledge={() => void acknowledgeEmergency(gateEmergency)}
       /> : null}
       {showContent && interactive && conversation && infoOpen ? <Dialog open onClose={() => setInfoOpen(false)} title="Información del chat" variant="sheet"><ConversationContext conversation={conversation} /></Dialog> : null}
+      {showContent && interactive && conversation && closeConfirm && closeConfirm.conversationId === conversation.id ? <Dialog open onClose={() => setCloseConfirm(null)} title={`Cerrar conversación #${closeConfirm.conversationId}`} description="La conversación se cerrará. Los casos y visitas asociados no se modifican." icon={ShieldAlert} variant="sheet">
+        <p className="dialog__message" role="status">Esta conversación tiene {closeConfirm.openCases} {closeConfirm.openCases === 1 ? "caso abierto" : "casos abiertos"}. Cerrarla no cierra ni modifica esos casos ni sus visitas.</p>
+        <div className="dialog__actions">
+          <Button variant="secondary" disabled={busy} onClick={() => setCloseConfirm(null)}>Cancelar</Button>
+          <Button disabled={busy} onClick={confirmClose}>{busy ? "Cerrando…" : "Confirmar cierre"}</Button>
+        </div>
+      </Dialog> : null}
       {showContent && interactive && conversation && conversation.state === "human" && (!windowOpen || templatePickerOpen) ? <TemplatePicker conversationId={conversation.id} open={templatePickerOpen} onClose={() => setTemplatePickerOpen(false)} onSent={(templateName) => { setTemplatePickerOpen(false); setTemplateFeedback(`Plantilla enviada: ${templateName}.`); onMutate?.(); refresh(); }} /> : null}
     </PageFrame>;
 }

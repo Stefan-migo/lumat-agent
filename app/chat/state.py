@@ -155,7 +155,15 @@ def get_or_create_conversation(session: Session, customer: Customer, phone_e164:
 
     Closed conversations are never reopened: a new inbound after close opens a
     new conversation on the same customer (CR-5), keeping history linked.
+
+    S2/P-02: the lookup/creation runs under a transaction-scoped advisory lock
+    keyed on the customer id, so concurrent inbound messages, retries or
+    repeated deliveries cannot create two open conversations for one customer.
     """
+    from app.services.idempotency import acquire_conversation_creation_lock
+
+    if customer.id is not None:
+        acquire_conversation_creation_lock(session, customer_id=customer.id)
     conversation = session.scalar(
         select(Conversation)
         .where(
