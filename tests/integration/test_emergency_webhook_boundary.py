@@ -15,7 +15,8 @@ from app.models import (
     MessageType,
 )
 from app.services.customers import get_or_create_customer
-from app.chat.state import get_or_create_conversation, set_conversation_state
+from app.chat.state import get_or_create_conversation
+from app.services.conversations import apply_transition
 from app.webhook import ingest
 from _testdb import admin_database_url
 
@@ -49,8 +50,8 @@ def _human_conversation() -> int:
     with SessionLocal() as session:
         customer = get_or_create_customer(session, "+56912345678")
         conversation = get_or_create_conversation(session, customer, "+56912345678")
-        set_conversation_state(
-            session, conversation, ConversationState.HUMAN, cause="test_setup", actor="rule"
+        apply_transition(
+            session, conversation.id, ConversationState.HUMAN, cause="test_setup", actor="rule"
         )
         session.commit()
         return conversation.id

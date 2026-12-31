@@ -37,7 +37,7 @@ from app.models import (
     MessageType,
 )
 from app.services import memory as memory_service
-from app.services.conversations import reply_window
+from app.services.conversations import apply_transition, reply_window
 from app.services.customers import get_or_create_customer
 from app.services.settings import MESSAGE_DEFAULTS
 
@@ -663,7 +663,6 @@ def test_t4_previous_context_reaches_respond_prompt_for_new_conversation_only(
 
 def test_t5_human_to_bot_drops_pending_keeps_captured_fields_skipped_turn_count_and_summary():
     from app.chat.nodes.capture import CAPTURE_FIELD_ORDER, _missing_fields
-    from app.chat.state import set_conversation_state
 
     captured = {
         "failure": "no enciende",
@@ -684,10 +683,7 @@ def test_t5_human_to_bot_drops_pending_keeps_captured_fields_skipped_turn_count_
     )
 
     with SessionLocal() as session:
-        conversation = session.get(Conversation, conv_id)
-        set_conversation_state(
-            session, conversation, ConvState.BOT, cause="panel:return"
-        )
+        apply_transition(session, conv_id, ConvState.BOT, cause="panel:return")
         session.commit()
 
     with SessionLocal() as session:
@@ -719,7 +715,6 @@ def test_t5_return_to_bot_next_inbound_keeps_operator_context_and_prompt_carries
 ):
     from app.chat.nodes.capture import CAPTURE_FIELD_ORDER, _missing_fields
     from app.chat.nodes.respond import respond
-    from app.chat.state import set_conversation_state
 
     summary = "Resumen del operador: cliente espera respuesta sobre su calefont."
     captured = {
@@ -755,10 +750,7 @@ def test_t5_return_to_bot_next_inbound_keeps_operator_context_and_prompt_carries
     )
 
     with SessionLocal() as session:
-        conversation = session.get(Conversation, conv_id)
-        set_conversation_state(
-            session, conversation, ConvState.BOT, cause="panel:return"
-        )
+        apply_transition(session, conv_id, ConvState.BOT, cause="panel:return")
         session.commit()
 
     current_id = _add_message(
@@ -815,7 +807,6 @@ def test_t5_handoff_fallback_summary_is_shared_and_reaches_prompt_after_return(
 ):
     from app.chat.nodes.handoff import handoff
     from app.chat.nodes.respond import respond
-    from app.chat.state import set_conversation_state
 
     def fail_summary(state, customer):
         raise RuntimeError("model unavailable")
@@ -863,10 +854,7 @@ def test_t5_handoff_fallback_summary_is_shared_and_reaches_prompt_after_return(
         assert case.bundle["summary"] == expected
 
     with SessionLocal() as session:
-        conversation = session.get(Conversation, conv_id)
-        set_conversation_state(
-            session, conversation, ConvState.BOT, cause="panel:return"
-        )
+        apply_transition(session, conv_id, ConvState.BOT, cause="panel:return")
         session.commit()
     with SessionLocal() as session:
         conversation = session.get(Conversation, conv_id)
@@ -922,7 +910,6 @@ def test_t5_handoff_fallback_summary_is_shared_and_reaches_prompt_after_return(
 
 def test_t5_handoff_summary_survives_24h_inactivity_reset(monkeypatch):
     from app.chat.nodes.handoff import handoff
-    from app.chat.state import set_conversation_state
 
     def fail_summary(state, customer):
         raise RuntimeError("model unavailable")
@@ -958,10 +945,7 @@ def test_t5_handoff_summary_survives_24h_inactivity_reset(monkeypatch):
     assert result["summary"] == expected
 
     with SessionLocal() as session:
-        conversation = session.get(Conversation, conv_id)
-        set_conversation_state(
-            session, conversation, ConvState.BOT, cause="panel:return"
-        )
+        apply_transition(session, conv_id, ConvState.BOT, cause="panel:return")
         session.commit()
 
     seen: list[ConversationState] = []
@@ -1002,8 +986,6 @@ def test_t5_handoff_summary_survives_24h_inactivity_reset(monkeypatch):
 
 
 def test_s6_state_transitions_never_change_reply_window_open():
-    from app.chat.state import set_conversation_state
-
     now = datetime.now(timezone.utc)
     for index, (inbound_age, expected_open) in enumerate(
         (
@@ -1026,8 +1008,8 @@ def test_s6_state_transitions_never_change_reply_window_open():
             assert before["open"] is expected_open
 
             for target in (ConvState.HUMAN, ConvState.CLOSED):
-                set_conversation_state(
-                    session, conversation, target, cause="s6-independence"
+                apply_transition(
+                    session, conversation.id, target, cause="s6-independence"
                 )
                 session.flush()
                 after = reply_window(session, conversation, now=now)

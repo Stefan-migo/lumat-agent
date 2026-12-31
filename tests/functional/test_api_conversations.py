@@ -1032,13 +1032,14 @@ def test_command_contract_rejects_missing_preconditions_as_json_422(client, make
 
 
 def test_illegal_transition_is_rejected_and_audited(client, make_user):
-    _, conversation_id = _seed_conversation(state=ConversationState.BOT)
+    # S1/U7: closed -> human stays illegal without the emergency cause.
+    _, conversation_id = _seed_conversation(state=ConversationState.CLOSED)
     make_user("oper", "oper-pass", role="operador")
     _login(client)
 
     response = client.post(
         f"/panel/api/conversations/{conversation_id}/state",
-        json={"state": "closed", "expected_version": 0, "request_id": "illegal"},
+        json={"state": "human", "expected_version": 0, "request_id": "illegal"},
     )
 
     assert response.status_code == 409
@@ -1048,9 +1049,110 @@ def test_illegal_transition_is_rejected_and_audited(client, make_user):
         audit = session.scalar(
             select(AuditLog).where(AuditLog.after["request_id"].as_string() == "illegal")
         )
-        assert conversation.state == ConversationState.BOT
+        assert conversation.state == ConversationState.CLOSED
         assert conversation.version == 0
         assert audit.action == "conversation.state_rejected"
+
+
+def test_bot_to_closed_panel_command_is_legal_and_audited(client, make_user):
+    _, conversation_id = _seed_conversation(state=ConversationState.BOT)
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    response = client.post(
+        f"/panel/api/conversations/{conversation_id}/state",
+        json={"state": "closed", "expected_version": 0, "request_id": "close-bot"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["conversation"]["state"] == "closed"
+    assert response.json()["conversation"]["version"] == 1
+    with SessionLocal() as session:
+        conversation = session.get(Conversation, conversation_id)
+        assert conversation.state == ConversationState.CLOSED
+        assert conversation.closed_at is not None
+        assert conversation.version == 1
+        audits = session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "conversation.state_changed",
+                AuditLog.entity_id == str(conversation_id),
+            )
+        ).all()
+        assert len(audits) == 1
+        assert audits[0].after["cause"] == "panel:close-bot"
+        assert audits[0].after["actor"] == "oper"
+        assert audits[0].after["from"] == "bot"
+        assert audits[0].after["to"] == "closed"
+
+
+def test_reopen_closed_panel_command_clears_closed_at(client, make_user):
+    _, conversation_id = _seed_conversation(state=ConversationState.CLOSED)
+    with SessionLocal() as session:
+        session.get(Conversation, conversation_id).closed_at = datetime.now(timezone.utc)
+        session.commit()
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    response = client.post(
+        f"/panel/api/conversations/{conversation_id}/state",
+        json={"state": "bot", "expected_version": 0, "request_id": "reopen"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["conversation"]["state"] == "bot"
+    assert response.json()["conversation"]["closed_at"] is None
+    with SessionLocal() as session:
+        conversation = session.get(Conversation, conversation_id)
+        assert conversation.state == ConversationState.BOT
+        assert conversation.closed_at is None
+        assert conversation.version == 1
+        audit = session.scalar(
+            select(AuditLog).where(AuditLog.after["request_id"].as_string() == "reopen")
+        )
+        assert audit.action == "conversation.state_changed"
+        assert audit.after["from"] == "closed"
+        assert audit.after["to"] == "bot"
+
+
+def test_assignment_on_closed_conversation_returns_409_conversation_closed(client, make_user):
+    _, conversation_id = _seed_conversation(state=ConversationState.CLOSED)
+    operator_id = make_user("oper", "oper-pass", role="operador")
+    make_user("admin", "admin-pass", role="admin")
+    _login(client, "admin", "admin-pass")
+
+    response = client.post(
+        f"/panel/api/conversations/{conversation_id}/assignment",
+        json={
+            "responsible_id": operator_id,
+            "expected_version": 0,
+            "request_id": "assign-closed",
+        },
+    )
+
+    assert response.status_code == 409
+    body = response.json()
+    assert body["detail"] == "conversation is closed"
+    assert body["error"]["code"] == "CONVERSATION_CLOSED"
+    assert body["error"]["message"] == "conversation closed"
+    assert body["error"]["category"] == "state"
+    with SessionLocal() as session:
+        conversation = session.get(Conversation, conversation_id)
+        assert conversation.responsible_id is None
+        assert conversation.version == 0
+        rejected = session.scalar(
+            select(AuditLog).where(
+                AuditLog.action == "conversation.assignment_rejected",
+                AuditLog.after["request_id"].as_string() == "assign-closed",
+            )
+        )
+        assert rejected is not None
+        changed = session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "conversation.assignment_changed",
+                AuditLog.entity_id == str(conversation_id),
+            )
+        ).all()
+        assert changed == []
 
 
 def test_nonexistent_assignment_target_is_rejected_and_audited(client, make_user):

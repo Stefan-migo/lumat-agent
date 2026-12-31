@@ -3,7 +3,7 @@
 Scenarios mapped 1:1 from openspec/specs:
 
 - MEM-4 "Close writes memo": a conversation that transitions to CLOSED via
-  `set_conversation_state` upserts a customer_memo under the customer, reusing
+  the domain transition gateway upserts a customer_memo under the customer, reusing
   the CM-5 acta content (conversation.summary) verbatim.
 - CM-9 "Close triggers memo": the close handler consumes the acta, it does not
   rewrite it.
@@ -20,8 +20,8 @@ flagged for product sanity before S3 is merged (open design question).
 
 Runs against the migrated pgvector test DB with the deterministic fake
 embedder (autouse in tests/integration/conftest.py). Most tests call
-`set_conversation_state` directly — the panel owns the close action in T5.3 and
-the close hook lives in that helper, so we exercise the same production path.
+`apply_transition` directly — the panel owns the close action in T5.3 and the
+close hook lives behind that gateway, so we exercise the same production path.
 """
 
 from types import SimpleNamespace
@@ -30,10 +30,8 @@ import psycopg
 import pytest
 from sqlalchemy import select
 
-from app.chat.state import (  # noqa: E402
-    get_or_create_conversation,
-    set_conversation_state,
-)
+from app.chat.state import get_or_create_conversation  # noqa: E402
+from app.services.conversations import apply_transition  # noqa: E402
 from app.db import SessionLocal  # noqa: E402
 from app.models import (  # noqa: E402
     Case,
@@ -90,8 +88,7 @@ def _start_conversation(
 def _close(conv_id: int, cause: str = "resolved") -> None:
     """Transition the conversation to CLOSED through the production helper."""
     with SessionLocal() as session:
-        conv = session.get(Conversation, conv_id)
-        set_conversation_state(session, conv, ConvState.CLOSED, cause=cause)
+        apply_transition(session, conv_id, ConvState.CLOSED, cause=cause)
         session.commit()
 
 

@@ -61,6 +61,7 @@ def test_validate_conversation_state_rejects_noncanonical_values_naming_the_fiel
     ("current", "target"),
     [
         (ConversationState.BOT, ConversationState.HUMAN),
+        (ConversationState.BOT, ConversationState.CLOSED),
         (ConversationState.HUMAN, ConversationState.BOT),
         (ConversationState.HUMAN, ConversationState.CLOSED),
         (ConversationState.CLOSED, ConversationState.BOT),
@@ -74,7 +75,6 @@ def test_assert_legal_transition_accepts_the_documented_edges(current, target):
     ("current", "target"),
     [
         (ConversationState.BOT, ConversationState.BOT),
-        (ConversationState.BOT, ConversationState.CLOSED),
         (ConversationState.HUMAN, ConversationState.HUMAN),
         (ConversationState.CLOSED, ConversationState.HUMAN),
         (ConversationState.CLOSED, ConversationState.CLOSED),

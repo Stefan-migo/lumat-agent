@@ -8,8 +8,8 @@ unknown, injection, SS-1 always_escalate, KB miss). On handoff:
   the bundle uses a deterministic captured-data fallback)
 - builds the HH-2 deriva bundle (history + summary + customer + captured)
   onto the case row via app/services/cases.py
-- transitions the conversation bot -> human through the single auditable
-  `set_conversation_state` helper (HH-1 state_change event)
+- transitions the conversation to human through the domain transition gateway
+  (`apply_transition`, HH-1 state_change event + audit/version)
 - records the escalation trigger event (operador-visible) + an audit entry
 - replies that a human will take over; the customer never repeats info (HH-2)
 
@@ -23,7 +23,7 @@ import logging
 from app.chat.nodes.replies import render_reply
 from app.chat.nodes.orchestrate import asks_for_change
 from app.chat.nodes.summary import compose_fallback_summary, generate_summary
-from app.chat.state import ConversationState, set_conversation_state
+from app.chat.state import ConversationState
 from app.db import session_scope
 from app.models import (
     Conversation,
@@ -147,9 +147,18 @@ def handoff(state: ConversationState) -> dict:
             session, state, summary_text=summary_text, reason=reason
         )
         if conversation is not None:
-            set_conversation_state(
+            from app.services.conversations import apply_transition
+
+            # Chosen safe behavior when a concurrent close (panel/farewell) won
+            # the race and left the conversation CLOSED: the gateway keeps that
+            # closure and closed_at intact and returns the locked row without
+            # raising. The handoff still completes for this valid incoming
+            # message (case bundle, activity, audit and reply) instead of
+            # aborting the turn; no new state is invented and CLOSED is never
+            # flipped back to HUMAN here.
+            conversation = apply_transition(
                 session,
-                conversation,
+                conversation.id,
                 ConversationStateEnum.HUMAN,
                 cause=f"handoff:{reason}",
                 actor="rule",

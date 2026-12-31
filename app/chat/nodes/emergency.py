@@ -16,8 +16,8 @@ Strong hit (EM-3):
   strong hit fires from `emergency.keywords` before any of this is read.
 - flags the case row (emergency, status=escalado, escalated_at) through the
   cases service (T4.4)
-- conversation.state -> human through `set_conversation_state` (HH-1:
-  transition recorded with actor=system)
+- conversation.state -> human through the domain transition gateway
+  (`apply_transition`, cause=emergency_strong_hit, actor=system; HH-1)
 - audit entry (SH-5) + operador-visible conversation_event
 """
 
@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 
-from app.chat.state import ConversationState, set_conversation_state
+from app.chat.state import ConversationState
 from app.db import session_scope
 from app.models import (
     Conversation,
@@ -77,9 +77,15 @@ def emergency(state: ConversationState) -> dict:
         )
         conversation = session.get(Conversation, state.conversation_id)
         if conversation is not None:
-            set_conversation_state(
+            from app.services.conversations import apply_transition
+
+            # Use the locked, refreshed instance returned by the gateway: a
+            # concurrent state change is resolved under the row lock (the
+            # emergency exception still reaches HUMAN from CLOSED and clears
+            # closed_at; an already-HUMAN state is an idempotent no-op).
+            conversation = apply_transition(
                 session,
-                conversation,
+                conversation.id,
                 ConversationStateEnum.HUMAN,
                 cause="emergency_strong_hit",
                 actor="system",
