@@ -25,6 +25,8 @@ from app.models import (
     Conversation,
     ConversationState,
     Customer,
+    Commitment,
+    DomainEvent,
     Message,
     MessageDirection,
     MessageStatus,
@@ -34,7 +36,7 @@ from app.models import (
     User,
     UserRole,
 )
-from app.services import conversations
+from app.services import conversations, customers
 from _testdb import admin_database_url
 
 ADMIN_DB_URL = admin_database_url()
@@ -535,3 +537,99 @@ def test_handoff_on_a_concurrently_closed_conversation_keeps_closure_and_skips_n
         assert handoff_audits[0].after["state"] == "closed"
         assert session.scalars(select(NotificationOperation)).all() == []
         assert session.scalars(select(PanelNotification)).all() == []
+
+
+def test_archive_customer_exposes_impact_and_never_blocks_open_work():
+    """F3 U9 / S3 / U3: archiving warns with the full impact and preserves every
+    existing commitment (no automatic cancellation or reassignment)."""
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        customer = Customer(phone_e164="+56912345001", name="Cliente Impacto")
+        session.add(customer)
+        session.flush()
+        conversation = Conversation(
+            customer_id=customer.id,
+            wa_phone=customer.phone_e164,
+            state=ConversationState.HUMAN,
+        )
+        session.add(conversation)
+        session.flush()
+        case = Case(
+            customer_id=customer.id,
+            conversation_id=conversation.id,
+            service="calefont",
+            status="abierto",
+        )
+        technician = User(
+            username="impact-tech",
+            password_hash="unused",
+            role=UserRole.TECNICO,
+        )
+        session.add_all([case, technician])
+        session.flush()
+        appointment = Appointment(
+            service="calefont",
+            customer_id=customer.id,
+            case_id=case.id,
+            technician_id=technician.id,
+            local_start=(now + timedelta(days=2)).replace(tzinfo=None),
+            timezone="UTC",
+            starts_at=now + timedelta(days=2),
+            ends_at=now + timedelta(days=2, hours=1),
+            duration_minutes=60,
+            status=AppointmentStatus.BOOKED,
+        )
+        session.add(appointment)
+        session.add(Commitment(
+            customer_id=customer.id,
+            conversation_id=conversation.id,
+            promise_text="Te confirmo",
+            actor="operador",
+            due_at=now,
+            status="pendiente",
+        ))
+        session.add(DomainEvent(
+            event_type="message.received",
+            entity_type="customer",
+            entity_id=str(customer.id),
+            payload={"customer_id": customer.id},
+            dedupe_key="impact:archived:event",
+            status="pending",
+        ))
+        session.add(NotificationOperation(
+            recipient=customer.phone_e164,
+            channel="whatsapp",
+            content="Recordatorio",
+            source_entity="customer",
+            source_id=str(customer.id),
+            idempotency_key="impact:archived:operation",
+            status="pending",
+        ))
+        session.flush()
+        customer_id = customer.id
+        case_id = case.id
+        appointment_id = appointment.id
+        conversation_id = conversation.id
+        session.commit()
+
+    with SessionLocal() as session:
+        counts = customers.archive_customer_impact(session, customer_id)
+        assert counts == {
+            "open_cases": 1,
+            "future_visits": 1,
+            "active_conversations": 1,
+            "pending_commitments": 1,
+            "pending_notifications": 1,
+            "pending_automations": 1,
+        }
+        archived = customers.archive_customer(
+            session, session.get(Customer, customer_id), actor="oper"
+        )
+        assert archived.archived_at is not None
+        session.commit()
+
+    with SessionLocal() as reader:
+        assert reader.get(Customer, customer_id).archived_at is not None
+        assert reader.get(Case, case_id).status == "abierto"
+        assert reader.get(Appointment, appointment_id).status == AppointmentStatus.BOOKED
+        assert reader.get(Conversation, conversation_id).state == ConversationState.HUMAN

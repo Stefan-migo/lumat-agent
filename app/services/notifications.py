@@ -1279,6 +1279,85 @@ class _ClaimResult:
     cancelled: bool = False
 
 
+def _customer_for_operation(
+    session: Session, operation: NotificationOperation
+) -> Customer | None:
+    from app.services.customers import resolve_customer_reference
+
+    payload = _operation_payload(session, operation)
+    customer = None
+    if operation.event_id is not None:
+        event = session.get(DomainEvent, operation.event_id)
+        if event is not None:
+            customer = resolve_customer_reference(
+                session,
+                entity_type=event.entity_type,
+                entity_id=event.entity_id,
+                payload=event.payload,
+            )
+    if customer is None:
+        customer = resolve_customer_reference(
+            session,
+            entity_type=operation.source_entity,
+            entity_id=operation.source_id,
+            payload=payload,
+        )
+    return customer
+
+
+def _archived_customer_target(
+    session: Session, operation: NotificationOperation
+) -> Customer | None:
+    """The archived customer an automated/commercial operation would reach.
+
+    Panel notices, push audience notices, emergency team notifications and admin
+    automation recipients are internal and never filtered here, preserving the
+    D-1 condition that archived exclusions never hide the recontact notice.
+    """
+    if operation.channel not in {"whatsapp", "email"}:
+        return None
+    if is_emergency_operation(operation):
+        return None
+    if operation.source_entity in {
+        TEST_SEND_SOURCE_ENTITY,
+        OPERATIONAL_ALERT_SOURCE_ENTITY,
+        "notification_failure",
+        "panel",
+    }:
+        return None
+    row = session.execute(
+        select(AutomationRule.recipient_target, AutomationInstallation.recipe_id)
+        .join(AutomationExecution, AutomationExecution.rule_id == AutomationRule.id)
+        .outerjoin(
+            AutomationInstallation,
+            AutomationRule.installation_id == AutomationInstallation.id,
+        )
+        .where(AutomationExecution.operation_id == operation.id)
+        .order_by(AutomationExecution.id)
+        .limit(1)
+    ).first()
+    if row is not None:
+        from app.services.recipes import get_recipe
+
+        rule_target, recipe_id = row
+        recipe = get_recipe(recipe_id) if recipe_id else None
+        effective_target = (
+            recipe.recipient_target if recipe is not None else rule_target
+        )
+        if effective_target == "admin":
+            return None
+        customer = _customer_for_operation(session, operation)
+        if customer is not None and customer.archived_at is not None:
+            return customer
+        return None
+    key = operation.idempotency_key or ""
+    if operation.source_entity == "customer" and ":reminder:" in key:
+        customer = _customer_for_operation(session, operation)
+        if customer is not None and customer.archived_at is not None:
+            return customer
+    return None
+
+
 def _claim_operation(
     session: Session, operation_id: int, now: datetime
 ) -> _ClaimResult:
@@ -1302,6 +1381,25 @@ def _claim_operation(
         return _ClaimResult(False)
     if operation.next_attempt_at and operation.next_attempt_at > now:
         return _ClaimResult(False)
+    archived_customer = _archived_customer_target(session, operation)
+    if archived_customer is not None:
+        operation.status = "cancelled"
+        operation.error = "customer is archived"
+        record_audit(
+            session,
+            actor="system",
+            action="notification.skipped",
+            entity="notification_operation",
+            entity_id=str(operation.id),
+            after={
+                "reason": "customer_archived",
+                "customer_id": archived_customer.id,
+                "channel": operation.channel,
+                "recipient": operation.recipient,
+            },
+        )
+        session.flush()
+        return _ClaimResult(False, operation=operation, cancelled=True)
     if operation.source_entity == TEST_SEND_SOURCE_ENTITY:
         from app.services.settings import test_send_block_reason
 

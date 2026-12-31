@@ -1,16 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { acknowledgeCase as acknowledgeEmergencyCase, ApiError, apiFetch, addClientNote, archiveCase, cancelAppointment, changeClientState, closeAppointment, deleteClientNote, postJson, resolveMemoryRelation, unarchiveCase, updateCaseAmount, updateCustomerProfile, updateCustomerConsent, archiveCustomer, unarchiveCustomer, createClientEquipment, updateClientEquipment, updateClientNote, listClientEquipment, confirmClientEquipment, linkClientEquipment, listLinkedEquipmentMentions, fetchClients, getConversation, previewClientMerge, mergeClient } from "../../api";
+import { acknowledgeCase as acknowledgeEmergencyCase, ApiError, apiFetch, addClientNote, archiveCase, cancelAppointment, changeClientState, closeAppointment, deleteClientNote, postJson, resolveMemoryRelation, unarchiveCase, updateCaseAmount, updateCustomerProfile, updateCustomerConsent, archiveCustomer, unarchiveCustomer, createClientEquipment, updateClientEquipment, updateClientNote, listClientEquipment, confirmClientEquipment, linkClientEquipment, listLinkedEquipmentMentions, fetchClients, getConversation, getCustomerImpact, previewClientMerge, mergeClient } from "../../api";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { ClientFicha } from "./ClientFicha";
 import { ToastProvider } from "../primitives/Toast";
-import type { ClientFichaResponse, ConversationThread, Memory } from "../../types";
+import type { ClientFichaResponse, ConversationThread, ImpactCounts, Memory } from "../../types";
 
 vi.mock("../../api", async () => {
   const actual = await vi.importActual<typeof import("../../api")>("../../api");
-  return { ...actual, acknowledgeCase: vi.fn(), apiFetch: vi.fn(), addClientNote: vi.fn(), archiveCase: vi.fn(), cancelAppointment: vi.fn(), changeClientState: vi.fn(), closeAppointment: vi.fn(), deleteClientNote: vi.fn(), postJson: vi.fn(), resolveMemoryRelation: vi.fn(), unarchiveCase: vi.fn(), updateCaseAmount: vi.fn(), updateCustomerProfile: vi.fn(), updateCustomerConsent: vi.fn(), archiveCustomer: vi.fn(), unarchiveCustomer: vi.fn(), createClientEquipment: vi.fn(), updateClientEquipment: vi.fn(), updateClientNote: vi.fn(), listClientEquipment: vi.fn(), confirmClientEquipment: vi.fn(), linkClientEquipment: vi.fn(), listLinkedEquipmentMentions: vi.fn(), fetchClients: vi.fn(), getConversation: vi.fn(), previewClientMerge: vi.fn(), mergeClient: vi.fn() };
+  return { ...actual, acknowledgeCase: vi.fn(), apiFetch: vi.fn(), addClientNote: vi.fn(), archiveCase: vi.fn(), cancelAppointment: vi.fn(), changeClientState: vi.fn(), closeAppointment: vi.fn(), deleteClientNote: vi.fn(), postJson: vi.fn(), resolveMemoryRelation: vi.fn(), unarchiveCase: vi.fn(), updateCaseAmount: vi.fn(), updateCustomerProfile: vi.fn(), updateCustomerConsent: vi.fn(), archiveCustomer: vi.fn(), unarchiveCustomer: vi.fn(), createClientEquipment: vi.fn(), updateClientEquipment: vi.fn(), updateClientNote: vi.fn(), listClientEquipment: vi.fn(), confirmClientEquipment: vi.fn(), linkClientEquipment: vi.fn(), listLinkedEquipmentMentions: vi.fn(), fetchClients: vi.fn(), getConversation: vi.fn(), getCustomerImpact: vi.fn(), previewClientMerge: vi.fn(), mergeClient: vi.fn() };
 });
 
 // The Mensajes card loads the selected conversation thread through `getConversation`.
@@ -213,8 +213,25 @@ const memories: Memory[] = [{
   updated_at: null,
 }];
 
+const otherFicha: ClientFichaResponse = {
+  ...ficha,
+  customer: { ...ficha.customer, id: 8, name: "José Soto" },
+  history: {
+    ...ficha.history,
+    cases: [
+      ...ficha.history.cases,
+      { ...ficha.history.cases[0], id: 12, service: "Otro caso", is_open: true, closed_at: null },
+    ],
+  },
+};
+
 async function clickCustomerMenuItem(user: ReturnType<typeof userEvent.setup>, label: string) {
   await user.click(screen.getByRole("button", { name: `Acciones para ${ficha.customer.name}` }));
+  await user.click(await screen.findByRole("menuitem", { name: label }));
+}
+
+async function clickCustomerMenuItemFor(user: ReturnType<typeof userEvent.setup>, customerName: string, label: string) {
+  await user.click(screen.getByRole("button", { name: `Acciones para ${customerName}` }));
   await user.click(await screen.findByRole("menuitem", { name: label }));
 }
 
@@ -1119,12 +1136,13 @@ describe("ClientFicha customer controls", () => {
     const user = userEvent.setup();
     const futureStart = new Date(Date.now() + 86_400_000).toISOString();
     const futureAppointment = { id: 44, service: "Reparación", customer_id: 7, case_id: 2, technician_id: 3, local_start: futureStart, timezone: "UTC", starts_at: futureStart, ends_at: futureStart, duration_minutes: 60, status: "booked" };
-    vi.mocked(archiveCustomer).mockResolvedValue({ customer: ficha.customer });
+    vi.mocked(getCustomerImpact).mockResolvedValue({ open_cases: 1, future_visits: 1, active_conversations: 0, pending_commitments: 0, pending_notifications: 0, pending_automations: 0 });
+    vi.mocked(archiveCustomer).mockResolvedValue({ customer: ficha.customer, impact: { open_cases: 1, future_visits: 1, active_conversations: 0, pending_commitments: 0, pending_notifications: 0, pending_automations: 0 } });
     vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : ficha);
     render(<ToastProvider><ClientFicha customerId={7} data={{ ...ficha, history: { ...ficha.history, appointments: [futureAppointment], appointments_total: 1, upcoming_appointments: [futureAppointment] } }} memories={memories} /></ToastProvider>);
     await clickCustomerMenuItem(user, "Archivar");
     const dialog = screen.getByRole("dialog");
-    expect(within(dialog).getByText("caso abierto")).toBeInTheDocument();
+    expect(await within(dialog).findByText("caso abierto")).toBeInTheDocument();
     expect(within(dialog).getByText("visita futura")).toBeInTheDocument();
     expect(within(dialog).getByText("Información del cliente")).toBeInTheDocument();
     expect(within(dialog).getByText("Estos trabajos seguirán registrados.")).toBeInTheDocument();
@@ -1132,6 +1150,27 @@ describe("ClientFicha customer controls", () => {
     await user.click(within(dialog).getByRole("button", { name: "Archivar cliente" }));
     expect(archiveCustomer).toHaveBeenCalledWith(7);
     expect(await screen.findByText("Cliente archivado", { selector: ".toast__message" })).toBeInTheDocument();
+  });
+
+  it("loads the shared impact before archiving and never blocks the confirmation", async () => {
+    const user = userEvent.setup();
+    const impact = { open_cases: 2, future_visits: 1, active_conversations: 3, pending_commitments: 4, pending_notifications: 5, pending_automations: 6 };
+    vi.mocked(getCustomerImpact).mockResolvedValue(impact);
+    vi.mocked(archiveCustomer).mockResolvedValue({ customer: ficha.customer, impact });
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+    await clickCustomerMenuItem(user, "Archivar");
+    const dialog = screen.getByRole("dialog");
+    await waitFor(() => expect(getCustomerImpact).toHaveBeenCalledWith(7));
+    expect(await within(dialog).findByText("conversaciones activas")).toBeInTheDocument();
+    expect(within(dialog).getByText("compromisos pendientes")).toBeInTheDocument();
+    expect(within(dialog).getByText("notificaciones pendientes")).toBeInTheDocument();
+    expect(within(dialog).getByText("automatizaciones pendientes")).toBeInTheDocument();
+    const conversationStat = within(dialog).getByText("conversaciones activas").closest("div");
+    expect(within(conversationStat as HTMLElement).getByText("3")).toBeInTheDocument();
+    const confirm = within(dialog).getByRole("button", { name: "Archivar cliente" });
+    expect(confirm).toBeEnabled();
+    await user.click(confirm);
+    expect(archiveCustomer).toHaveBeenCalledWith(7);
   });
 
   it("shows an archive failure once, with a readable label", async () => {
@@ -1152,6 +1191,104 @@ describe("ClientFicha customer controls", () => {
     await clickCustomerMenuItem(user, "Restaurar");
     expect(unarchiveCustomer).toHaveBeenCalledWith(7);
     expect(await screen.findByText("No pudimos guardar el archivo", { selector: ".toast__message" })).toBeInTheDocument();
+  });
+
+  it("closes the archive dialog and binds confirmation to the current customer after a customer switch", async () => {
+    const user = userEvent.setup();
+    let resolveOldImpact!: (value: ImpactCounts) => void;
+    const oldImpact = new Promise<ImpactCounts>((resolve) => { resolveOldImpact = resolve; });
+    const freshImpact: ImpactCounts = { open_cases: 4, future_visits: 5, active_conversations: 6, pending_commitments: 7, pending_notifications: 8, pending_automations: 3 };
+    vi.mocked(getCustomerImpact).mockReturnValueOnce(oldImpact).mockResolvedValueOnce(freshImpact);
+    vi.mocked(archiveCustomer).mockResolvedValue({ customer: otherFicha.customer, impact: freshImpact });
+    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/memories") ? { memories } : path.endsWith("/pending") ? { relations: [] } : otherFicha);
+    const { rerender } = render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+    await clickCustomerMenuItem(user, "Archivar");
+    expect(within(screen.getByRole("dialog")).getByText("caso abierto")).toBeInTheDocument();
+
+    rerender(<ClientFicha customerId={8} data={otherFicha} memories={memories} />);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Archivar cliente" })).not.toBeInTheDocument();
+    expect(archiveCustomer).not.toHaveBeenCalled();
+
+    resolveOldImpact({ open_cases: 9, future_visits: 9, active_conversations: 9, pending_commitments: 9, pending_notifications: 9, pending_automations: 9 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    await clickCustomerMenuItemFor(user, "José Soto", "Archivar");
+    const dialog = screen.getByRole("dialog");
+    const openCasesStat = () => within(within(dialog).getByText("casos abiertos").closest("div") as HTMLElement);
+    await waitFor(() => expect(openCasesStat().getByText("4")).toBeInTheDocument());
+    expect(within(dialog).queryByText("9")).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Archivar cliente" }));
+    expect(archiveCustomer).toHaveBeenCalledWith(8);
+    expect(archiveCustomer).not.toHaveBeenCalledWith(7);
+  });
+
+  it("keeps the archive dialog closed on a late impact and starts a fresh request on reopen", async () => {
+    const user = userEvent.setup();
+    const requests: Array<{ resolve: (value: ImpactCounts) => void }> = [];
+    vi.mocked(getCustomerImpact).mockImplementation(() => new Promise<ImpactCounts>((resolve) => { requests.push({ resolve }); }));
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+    await clickCustomerMenuItem(user, "Archivar");
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancelar" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    requests[0].resolve({ open_cases: 9, future_visits: 9, active_conversations: 9, pending_commitments: 9, pending_notifications: 9, pending_automations: 9 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    await clickCustomerMenuItem(user, "Archivar");
+    expect(getCustomerImpact).toHaveBeenCalledTimes(2);
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByText("caso abierto")).toBeInTheDocument();
+    expect(within(dialog).queryByText("9")).not.toBeInTheDocument();
+    requests[1].resolve({ open_cases: 2, future_visits: 3, active_conversations: 4, pending_commitments: 5, pending_notifications: 6, pending_automations: 7 });
+    const openCasesStat = () => within(within(dialog).getByText("casos abiertos").closest("div") as HTMLElement);
+    await waitFor(() => expect(openCasesStat().getByText("2")).toBeInTheDocument());
+  });
+
+  it("keeps the newer impact when responses arrive out of order", async () => {
+    const user = userEvent.setup();
+    const requests: Array<{ resolve: (value: ImpactCounts) => void }> = [];
+    vi.mocked(getCustomerImpact).mockImplementation(() => new Promise<ImpactCounts>((resolve) => { requests.push({ resolve }); }));
+    render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+    await clickCustomerMenuItem(user, "Archivar");
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancelar" }));
+    await clickCustomerMenuItem(user, "Archivar");
+    const dialog = () => screen.getByRole("dialog");
+    const openCasesStat = () => within(within(dialog()).getByText("casos abiertos").closest("div") as HTMLElement);
+
+    requests[1].resolve({ open_cases: 2, future_visits: 3, active_conversations: 4, pending_commitments: 5, pending_notifications: 6, pending_automations: 7 });
+    await waitFor(() => expect(openCasesStat().getByText("2")).toBeInTheDocument());
+
+    requests[0].resolve({ open_cases: 9, future_visits: 9, active_conversations: 9, pending_commitments: 9, pending_notifications: 9, pending_automations: 9 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(openCasesStat().getByText("2")).toBeInTheDocument();
+    expect(within(dialog()).queryByText("9")).not.toBeInTheDocument();
+  });
+
+  it("falls back to the current customer local counts when an impact query fails", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listClientEquipment).mockResolvedValue({ equipment: [] });
+    let rejectOldImpact!: (error: unknown) => void;
+    const oldImpact = new Promise<ImpactCounts>((_, reject) => { rejectOldImpact = reject; });
+    vi.mocked(getCustomerImpact).mockReturnValueOnce(oldImpact).mockRejectedValueOnce(new ApiError(500, "impact unavailable"));
+    const { rerender } = render(<ClientFicha customerId={7} data={ficha} memories={memories} />);
+    await clickCustomerMenuItem(user, "Archivar");
+
+    rerender(<ClientFicha customerId={8} data={otherFicha} memories={memories} />);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    rejectOldImpact(new ApiError(500, "impact unavailable"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await clickCustomerMenuItemFor(user, "José Soto", "Archivar");
+    await waitFor(() => expect(getCustomerImpact).toHaveBeenCalledWith(8));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const dialog = screen.getByRole("dialog");
+    const openCasesStat = within(within(dialog).getByText("casos abiertos").closest("div") as HTMLElement);
+    expect(openCasesStat.getByText("2")).toBeInTheDocument();
   });
 });
 

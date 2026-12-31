@@ -578,8 +578,10 @@ def test_clients_list_includes_archived_only_when_requested(client, make_user):
     archived = next(row for row in included.json()["clients"] if row["id"] == archived_id)
     assert datetime.fromisoformat(archived["archived_at"])
     assert [row["id"] for row in only_archived.json()["clients"]] == [archived_id]
+    # F3 U9 / G.3: closing transitions are filtered out while open work exists
+    # (the seeded customer has an open case and an active conversation).
     assert set(archived["allowed_transitions"]) == {
-        "contactado", "pendiente", "agendado", "en_evaluacion", "finalizado", "cancelado"
+        "contactado", "pendiente", "agendado", "en_evaluacion"
     }
     assert "allowed_transitions" in next(
         row for row in default.json()["clients"] if row["id"] == active_id
@@ -608,6 +610,72 @@ def test_archive_and_unarchive_routes_audit_actor_and_return_ficha(client, make_
             select(AuditLog).where(AuditLog.action == "customer.unarchived")
         )
     assert unarchive_audit.actor == "oper"
+
+
+def test_archive_route_returns_impact_warning_and_never_blocks(client, make_user):
+    customer_id = _seed_customer()
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    response = client.post(f"/panel/api/clients/{customer_id}/archive")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["customer"]["archived_at"] is not None
+    impact = body["impact"]
+    assert set(impact) == {
+        "open_cases",
+        "future_visits",
+        "active_conversations",
+        "pending_commitments",
+        "pending_notifications",
+        "pending_automations",
+    }
+    assert impact["open_cases"] == 1
+    assert impact["active_conversations"] == 1
+    with SessionLocal() as session:
+        customer = session.get(Customer, customer_id)
+        assert customer.archived_at is not None
+        assert session.scalar(
+            select(func.count(Case.id)).where(
+                Case.customer_id == customer_id, Case.status == "escalado"
+            )
+        ) == 1
+        conversation = session.scalar(
+            select(Conversation).where(Conversation.customer_id == customer_id)
+        )
+        assert conversation.state is ConversationState.BOT
+
+
+def test_client_ficha_filters_closing_transitions_when_open_work_exists(
+    client, make_user
+):
+    customer_id = _seed_customer()
+    make_user("oper", "oper-pass", role="operador")
+    _login(client)
+
+    with_open_work = client.get(f"/panel/api/clients/{customer_id}")
+    assert with_open_work.status_code == 200
+    assert set(with_open_work.json()["customer"]["allowed_transitions"]) == {
+        "contactado",
+        "pendiente",
+        "agendado",
+        "en_evaluacion",
+    }
+
+    with SessionLocal() as session:
+        session.query(Case).filter_by(customer_id=customer_id).update(
+            {"status": "cerrado"}
+        )
+        session.commit()
+
+    without_open_work = client.get(f"/panel/api/clients/{customer_id}")
+    assert without_open_work.status_code == 200
+    allowed = set(
+        without_open_work.json()["customer"]["allowed_transitions"]
+    )
+    assert "finalizado" in allowed
+    assert "cancelado" in allowed
 
 
 def test_archive_route_missing_customer_returns_404(client, make_user):
@@ -1386,3 +1454,71 @@ def test_client_ficha_users_projection_is_not_truncated_past_twenty(
     assert usernames == expected
     assert "bulk-clients-inactive" not in usernames
     assert len(response.json()["users"]) == len(expected)
+
+
+def test_clients_list_resolves_allowed_transitions_without_per_row_queries(
+    client, make_user
+):
+    """R4-client-list-per-row-query: the list resolves open work for the whole
+    page in a constant number of statements, and keeps the transition contract."""
+    from sqlalchemy import event
+
+    from app.db import engine
+
+    make_user("bulk-transitions-actor", "actor-pass", role="operador")
+    with SessionLocal() as session:
+        with_case = []
+        without_case = []
+        for index in range(4):
+            customer = Customer(
+                phone_e164=f"+5691600{index:04d}",
+                name=f"Cliente {chr(ord('A') + index)}",
+                state=CustomerState.NUEVO,
+            )
+            session.add(customer)
+            session.flush()
+            (with_case if index % 2 == 0 else without_case).append(customer.id)
+        conversation = Conversation(
+            customer_id=with_case[0], wa_phone="+56916000000", state=ConversationState.BOT
+        )
+        session.add(conversation)
+        session.flush()
+        for customer_id in with_case:
+            session.add(
+                Case(
+                    conversation_id=conversation.id,
+                    customer_id=customer_id,
+                    service="calefont",
+                    status="escalado",
+                    summary="open work",
+                )
+            )
+        session.commit()
+    _login(client, "bulk-transitions-actor", "actor-pass")
+
+    statements: list[str] = []
+
+    def _record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        small = client.get("/panel/api/clients?q=Cliente A")
+        small_count = len(statements)
+        statements.clear()
+        large = client.get("/panel/api/clients")
+        large_count = len(statements)
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+
+    assert small.status_code == 200, small.text
+    assert large.status_code == 200, large.text
+    assert len(small.json()["clients"]) == 1
+    assert len(large.json()["clients"]) == 4
+    assert large_count == small_count, (small_count, large_count, statements)
+
+    rows = {row["id"]: row for row in large.json()["clients"]}
+    for customer_id in with_case:
+        assert "finalizado" not in rows[customer_id]["allowed_transitions"]
+    for customer_id in without_case:
+        assert "finalizado" in rows[customer_id]["allowed_transitions"]

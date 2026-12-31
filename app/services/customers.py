@@ -17,6 +17,7 @@ app/services/audit.py style).
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
@@ -66,6 +67,38 @@ CLOSED_CUSTOMER_STATES = frozenset({
     CustomerState.FINALIZADO,
     CustomerState.POSTVENTA,
     CustomerState.CANCELADO,
+})
+
+# F3 U9 (S3/P-03, D-1): explicit archived-operation catalog. Services enforce
+# these rules at the write point; panel/assistant adapters only serialize the
+# refusal. Archive never deletes history, cancels commitments or reactivates
+# the customer implicitly.
+ARCHIVED_BLOCKED_OPERATIONS = frozenset({
+    "create_case",
+    "reopen_case",
+    "book_appointment",
+    "reschedule_appointment",
+    "send_operator_message",
+    "send_operator_reply",
+    "send_operator_template",
+    "retry_message",
+    "merge_as_survivor",
+    "commercial_automation",
+    "commercial_notification",
+})
+ARCHIVED_ALLOWED_OPERATIONS = frozenset({
+    "read_customer",
+    "read_history",
+    "notes",
+    "equipment",
+    "consent",
+    "memory",
+    # Administrative state changes keep their current CR-3 validation; archiving
+    # does not freeze the ficha's administrative lifecycle.
+    "set_customer_state",
+    # Conversation state transitions stay subject to the U7 gateway matrix.
+    "conversation_state",
+    "unarchive_customer",
 })
 
 
@@ -379,27 +412,182 @@ def get_or_create_customer(session: Session, phone: str) -> Customer:
             after={"phone_e164": phone_e164, "channel": "whatsapp"},
         )
     elif customer.merged_into_customer_id is not None:
-        seen = set()
-        while customer.merged_into_customer_id is not None:
-            if customer.id in seen:
-                raise ValueError("merged customer chain contains a cycle")
-            seen.add(customer.id)
-            customer = session.get(Customer, customer.merged_into_customer_id)
-            if customer is None:
-                raise ValueError("merged customer target not found")
-    elif customer.archived_at is not None:
-        archived_at = customer.archived_at
-        customer.archived_at = None
-        record_audit(
-            session,
-            actor="system",
-            action="customer.auto_unarchived",
-            entity="customer",
-            entity_id=str(customer.id),
-            before={"archived_at": archived_at.isoformat()},
-            after={"archived_at": None},
-        )
+        customer = canonical_customer(session, customer)
+    # D-1: inbound identity resolution preserves the archive. Reactivation is
+    # exclusively explicit through `unarchive_customer`.
     return customer
+
+
+def canonical_customer(session: Session, customer: Customer | None) -> Customer | None:
+    """Follow `merged_into_customer_id` to the surviving customer.
+
+    Canonical identity resolution shared by inbound phone lookup and by the
+    domain-event/operation reference resolver: a merged-away row is an archived
+    tombstone that keeps the historical attribution, never the live target.
+    """
+    seen: set[int] = set()
+    while customer is not None and customer.merged_into_customer_id is not None:
+        if customer.id in seen:
+            raise ValueError("merged customer chain contains a cycle")
+        seen.add(customer.id)
+        customer = session.get(Customer, customer.merged_into_customer_id)
+        if customer is None:
+            raise ValueError("merged customer target not found")
+    return customer
+
+
+def resolve_customer_phone(session: Session, raw_phone: object) -> Customer | None:
+    """Resolve one caller-supplied phone value to its surviving customer.
+
+    Non-phone recipients (emails) and values that do not normalize to a phone are
+    skipped instead of guessed: notification payloads carry email recipients on
+    the `recipient` key, and `"cliente1@example.com"` must not be normalized into
+    a phone that matches an unrelated customer. `normalize_phone_e164` is total
+    for strings, so a malformed value returns "" and never raises.
+    """
+    if not isinstance(raw_phone, str):
+        return None
+    raw_phone = raw_phone.strip()
+    if not raw_phone or "@" in raw_phone:
+        return None
+    phone_e164 = normalize_phone_e164(raw_phone)
+    if not phone_e164:
+        return None
+    customer = session.scalar(
+        select(Customer).where(Customer.phone_e164 == phone_e164)
+    )
+    if customer is None:
+        return None
+    try:
+        return canonical_customer(session, customer)
+    except ValueError:
+        return None
+
+
+def resolve_customer_reference(
+    session: Session,
+    *,
+    entity_type: str | None = None,
+    entity_id: str | int | None = None,
+    payload: dict | None = None,
+) -> Customer | None:
+    """Resolve the customer a domain event/operation refers to, if any.
+
+    Every reference — payload id, entity row, or phone — is canonicalized through
+    the merge chain first (R1-001/R3-002): a merged tombstone is archived, and
+    returning it would suppress the active survivor's automations and
+    notifications. A broken chain leaves the reference unresolved instead of
+    raising inside automation evaluation or notification claiming.
+    """
+    values = payload or {}
+    raw_customer_id = values.get("customer_id")
+    if raw_customer_id is not None and not isinstance(raw_customer_id, bool):
+        try:
+            customer = session.get(Customer, int(raw_customer_id))
+        except (TypeError, ValueError):
+            customer = None
+        if customer is not None:
+            return _canonical_reference(session, customer)
+
+    numeric_id: int | None = None
+    if entity_id is not None:
+        try:
+            numeric_id = int(entity_id)
+        except (TypeError, ValueError):
+            numeric_id = None
+
+    customer = None
+    if entity_type == "customer" and numeric_id is not None:
+        customer = session.get(Customer, numeric_id)
+    elif entity_type == "appointment" and numeric_id is not None:
+        appointment = session.get(Appointment, numeric_id)
+        if appointment is not None:
+            customer = session.get(Customer, appointment.customer_id)
+    elif entity_type == "case" and numeric_id is not None:
+        case = session.get(Case, numeric_id)
+        if case is not None:
+            customer = session.get(Customer, case.customer_id)
+    elif entity_type == "conversation" and numeric_id is not None:
+        conversation = session.get(Conversation, numeric_id)
+        if conversation is not None:
+            customer = session.get(Customer, conversation.customer_id)
+    elif entity_type == "message" and entity_id is not None:
+        message = session.scalar(
+            select(Message).where(Message.wamid == str(entity_id))
+        )
+        if message is None and numeric_id is not None:
+            message = session.get(Message, numeric_id)
+        if message is not None:
+            conversation = session.get(Conversation, message.conversation_id)
+            if conversation is not None:
+                customer = session.get(Customer, conversation.customer_id)
+    if customer is not None:
+        return _canonical_reference(session, customer)
+
+    for key in ("phone_e164", "phone", "recipient"):
+        customer = resolve_customer_phone(session, values.get(key))
+        if customer is not None:
+            return customer
+    return None
+
+
+def _canonical_reference(session: Session, customer: Customer) -> Customer | None:
+    """Resolve one reference to its survivor; a broken chain stays unresolved."""
+    try:
+        return canonical_customer(session, customer)
+    except ValueError:
+        return None
+
+
+def archived_customer_for_event(session: Session, event) -> Customer | None:
+    """The archived customer an event targets, or None when active/unknown."""
+    customer = resolve_customer_reference(
+        session,
+        entity_type=getattr(event, "entity_type", None),
+        entity_id=getattr(event, "entity_id", None),
+        payload=getattr(event, "payload", None),
+    )
+    if customer is not None and customer.archived_at is not None:
+        return customer
+    return None
+
+
+def record_archived_recontact(
+    session: Session,
+    customer: Customer,
+    *,
+    conversation_id: int,
+    message_id: int | None = None,
+) -> bool:
+    """Audit one archived recontact per conversation, never duplicated."""
+    if customer.archived_at is None:
+        return False
+    existing = session.scalar(
+        select(AuditLog.id)
+        .where(
+            AuditLog.action == "customer.recontact_on_archived",
+            AuditLog.entity == "customer",
+            AuditLog.entity_id == str(customer.id),
+            AuditLog.after["conversation_id"].as_string() == str(conversation_id),
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        return False
+    record_audit(
+        session,
+        actor="system",
+        action="customer.recontact_on_archived",
+        entity="customer",
+        entity_id=str(customer.id),
+        after={
+            "customer_id": customer.id,
+            "conversation_id": conversation_id,
+            "archived_at": customer.archived_at.isoformat(),
+            **({"message_id": message_id} if message_id is not None else {}),
+        },
+    )
+    return True
 
 
 def create_customer(
@@ -489,6 +677,65 @@ def validate_customer_transition(
             "No se puede cerrar el cliente mientras existan casos abiertos o visitas reservadas sin resolver."
         )
     return new_state
+
+
+def customers_with_unresolved_work(
+    session: Session, customer_ids: Iterable[int]
+) -> set[int]:
+    """Which of these customers have open work blocking a close (two queries)."""
+    from app.services.cases import case_is_open_expr
+
+    ids = [customer_id for customer_id in customer_ids if customer_id is not None]
+    if not ids:
+        return set()
+    open_cases = session.scalars(
+        select(Case.customer_id)
+        .where(Case.customer_id.in_(ids), case_is_open_expr())
+        .distinct()
+    )
+    booked_visits = session.scalars(
+        select(Appointment.customer_id)
+        .where(
+            Appointment.customer_id.in_(ids),
+            Appointment.status == AppointmentStatus.BOOKED,
+        )
+        .distinct()
+    )
+    return set(open_cases) | set(booked_visits)
+
+
+def _filtered_transitions(customer: Customer, blocking: bool) -> list[str]:
+    transitions = [
+        state.value for state in CUSTOMER_STATE_TRANSITIONS[customer.state]
+    ]
+    if blocking:
+        closing = {state.value for state in CLOSED_CUSTOMER_STATES}
+        transitions = [value for value in transitions if value not in closing]
+    return transitions
+
+
+def customer_allowed_transitions(session: Session, customer: Customer) -> list[str]:
+    """Allowed CR-3 transitions, filtered by unresolved work (F3 U9 / G.3).
+
+    Closing transitions stay unavailable while open cases or booked visits exist,
+    matching `validate_customer_transition`, so the panel never offers a state the
+    write path deterministically rejects.
+    """
+    blocking = customer.id is not None and customer_has_unresolved_work(
+        session, customer.id
+    )
+    return _filtered_transitions(customer, blocking)
+
+
+def customer_allowed_transitions_bulk(
+    session: Session, customers: Iterable[Customer]
+) -> dict[int, list[str]]:
+    """`customer_allowed_transitions` for a whole page in a constant query count."""
+    rows = list(customers)
+    blocking = customers_with_unresolved_work(session, [row.id for row in rows])
+    return {
+        row.id: _filtered_transitions(row, row.id in blocking) for row in rows
+    }
 
 
 def new_cycle_authorization_identity(
@@ -1537,6 +1784,18 @@ def search_customers(
         else:
             statement = statement.where(name_clause)
     return list(session.scalars(statement.limit(limit)))
+
+
+def archive_customer_impact(session: Session, customer_id: int) -> dict[str, int]:
+    """Informational impact exposed with archiving (F3 U9 / U3, P-05).
+
+    Read-only: warns about open cases, future visits, active conversations and
+    pending commitments/notifications/automations. It never blocks the archive
+    and never cancels or reassigns those commitments.
+    """
+    from app.services.impact import impact_for_customer
+
+    return impact_for_customer(session, customer_id)
 
 
 def archive_customer(session: Session, customer: Customer, *, actor: str) -> Customer:
