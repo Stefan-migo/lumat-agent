@@ -18,6 +18,8 @@ coordination. The reference catalog is explicit:
 
 from __future__ import annotations
 
+import asyncio
+import json
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -32,6 +34,7 @@ from sqlalchemy import event, func, select, text
 from app.chat.assistant.approval import (
     ActorAuthorizationRevoked,
     ApprovalStaleError,
+    consume_approval,
     execution_context_inputs,
     issue_approval,
 )
@@ -80,7 +83,16 @@ from app.models import (
     UserRole,
 )
 from app.services import assistant_artifacts, mcp_connections, panel_sessions, users
-from app.services.agent_chat import approve_plan, create_run_message, run_agent_turn
+from app.services import agent_chat
+from app.services.agent_chat import (
+    approve_plan,
+    create_run_message,
+    publish_live,
+    resume_thread,
+    run_agent_turn,
+    stream_events,
+    stream_events_async,
+)
 from app.services.audit import record_audit
 from app.services.users import (
     LastActiveAdminProtected,
@@ -1152,3 +1164,561 @@ def test_execute_tool_write_keeps_case_then_user_lock_order_without_deadlock(mon
     assert "tool" not in errors, errors.get("tool")
     with SessionLocal() as session:
         assert session.get(Case, case_id).responsible_id == target_id
+
+
+# ---------------------------------------------------------------------------
+# A3/A4/A9/A10 block-3 advisories (D-2 / authorization / concurrency)
+# ---------------------------------------------------------------------------
+
+
+def test_execute_tool_refuses_deleted_actor_before_handler_and_persists_nothing(monkeypatch):
+    called: list = []
+
+    def handler(session, args, *, actor=None):
+        called.append(getattr(actor, "id", None))
+        record_audit(
+            session, actor="assistant", action="lifecycle.should_not_run",
+            entity="customer", entity_id="1",
+        )
+        return {"ok": True}
+
+    _install_write_tool(monkeypatch, called, handler=handler)
+    with SessionLocal() as session:
+        target = _user(session, role="operador")
+        session.commit()
+        target_id = target.id
+
+    with SessionLocal() as session:
+        delete_user(session, session.get(User, target_id))
+        session.commit()
+
+    with SessionLocal() as session:
+        with pytest.raises(ActorAuthorizationRevoked):
+            execute_tool(
+                session, "lifecycle.write", {}, role="operador", owner_id=target_id
+            )
+        session.rollback()
+
+    assert called == []
+    with SessionLocal() as session:
+        assert session.scalars(
+            select(AuditLog).where(AuditLog.action == "lifecycle.should_not_run")
+        ).all() == []
+
+
+def test_execute_tool_allows_internal_context_without_owner(monkeypatch):
+    called: list = []
+    _install_write_tool(monkeypatch, called)
+    with SessionLocal() as session:
+        result = execute_tool(session, "lifecycle.write", {}, role="operador", owner_id=None)
+        session.commit()
+        assert result["status"] == "completed"
+    assert called == [None]
+
+
+def _seed_custom_approval(
+    actor_id: int, *, consumed: bool = False, stage: str = "approval_pending",
+):
+    run_id = f"life-custom-{uuid4().hex[:10]}"
+    plan = {
+        "kind": "tool", "tool": "lifecycle.write", "arguments": {},
+        "summary": "custom write", "requires_approval": not consumed, "follow_up": False,
+    }
+    with SessionLocal() as session:
+        actor = session.get(User, actor_id)
+        thread = InternalChatThread(
+            user_id=actor.id, proyecto="default", active_run_id=run_id, current_plan=plan
+        )
+        session.add(thread)
+        session.flush()
+        scope = {"thread_id": thread.id, "proyecto": "default"}
+        inputs = execution_context_inputs(
+            session, "lifecycle.write", {}, actor=actor, actor_role="admin", scope=scope
+        )
+        approval = issue_approval(plan, context=inputs)
+        if consumed:
+            assert consume_approval(approval, approval["token"]) is True
+        thread.assistant_state = {
+            "stage": stage,
+            "execution_status": "pending",
+            "approval": approval,
+            "actor_role": "admin",
+            "tool_results": [],
+            "tool_steps": 0,
+            "live": {
+                "run_id": run_id, "stage": stage,
+                "status": "running" if consumed else "approval_pending",
+            },
+        }
+        session.add(InternalChatMessage(
+            thread_id=thread.id, author="admin", content="do the write",
+            status="processing" if consumed else "approval_pending",
+            assistant_metadata={"run_id": run_id, "approval": approval},
+        ))
+        session.commit()
+        return thread.id, approval, run_id
+
+
+def _seed_committing_approval_fixture(monkeypatch):
+    effect_committed = threading.Event()
+    allow_finish = threading.Event()
+    called: list = []
+    with SessionLocal() as session:
+        _user(session, role="admin")
+        actor = _user(session, role="admin")
+        customer = _customer(session)
+        session.commit()
+        actor_id, customer_id = actor.id, customer.id
+
+    def handler(session, args, *, actor=None):
+        called.append(getattr(actor, "id", None))
+        session.add(CustomerNote(
+            customer_id=customer_id, note="COMMITTED-EFFECT", author="assistant"
+        ))
+        record_audit(
+            session, actor="assistant", action="lifecycle.effect",
+            entity="customer", entity_id=str(customer_id), after={"committed": True},
+        )
+        session.commit()
+        effect_committed.set()
+        if not allow_finish.wait(timeout=15):
+            raise RuntimeError("timed out waiting to finish the approved tool")
+        return {"ok": True}
+
+    _install_write_tool(monkeypatch, called, approved=True, handler=handler)
+    monkeypatch.setattr(
+        "app.services.agent_chat.is_tool_allowed_for_role", lambda _name, _role: True
+    )
+
+    def fake_run_assistant(**kwargs):
+        tool_registry.execute_tool(
+            kwargs["session"], "lifecycle.write", {},
+            approval=kwargs["resume_approval"], role="admin",
+            owner_id=actor_id, trusted_thread_id=kwargs["thread_id"],
+        )
+        return {
+            "status": "completed", "response": "SENSITIVE-RESULT",
+            "tool_results": [{"tool": "lifecycle.write", "status": "completed"}],
+            "evidence": [],
+        }
+
+    monkeypatch.setattr("app.services.agent_chat.run_assistant", fake_run_assistant)
+    return actor_id, customer_id, called, effect_committed, allow_finish
+
+
+def _assert_committed_facts_and_no_sensitive_response(thread_id, actor_id, customer_id):
+    with SessionLocal() as session:
+        assert session.get(User, actor_id).active is False
+        notes = session.scalars(
+            select(CustomerNote).where(
+                CustomerNote.customer_id == customer_id,
+                CustomerNote.note == "COMMITTED-EFFECT",
+            )
+        ).all()
+        assert len(notes) == 1
+        assert session.scalars(
+            select(AuditLog).where(AuditLog.action == "lifecycle.effect")
+        ).all() != []
+        agent_rows = session.scalars(
+            select(InternalChatMessage).where(
+                InternalChatMessage.thread_id == thread_id,
+                InternalChatMessage.author == "agent",
+            )
+        ).all()
+        assert agent_rows == []
+        assert all("SENSITIVE-RESULT" not in (row.content or "") for row in agent_rows)
+        thread = session.get(InternalChatThread, thread_id)
+        assert "SENSITIVE-RESULT" not in str(thread.assistant_state)
+
+
+def test_approve_plan_deactivation_after_committing_tool_blocks_sensitive_response(monkeypatch):
+    actor_id, customer_id, called, effect_committed, allow_finish = (
+        _seed_committing_approval_fixture(monkeypatch)
+    )
+    thread_id, approval, run_id = _seed_custom_approval(actor_id)
+    errors: dict[str, BaseException] = {}
+    outcome: dict = {}
+
+    def approve():
+        with SessionLocal() as session:
+            try:
+                actor = session.get(User, actor_id)
+                thread = session.get(InternalChatThread, thread_id)
+                message = approve_plan(session, thread, actor, run_id, approval["token"])
+                session.commit()
+                outcome["status"] = getattr(message, "status", None)
+            except BaseException as exc:
+                session.rollback()
+                errors["approve"] = exc
+
+    worker = threading.Thread(target=approve)
+    worker.start()
+    committed = effect_committed.wait(timeout=10)
+    if not committed:
+        allow_finish.set()
+        _join(worker)
+        raise AssertionError(f"approved tool did not commit its effect: {errors}")
+    try:
+        with SessionLocal() as session:
+            set_user_active(session, session.get(User, actor_id), False)
+            session.commit()
+    finally:
+        allow_finish.set()
+    _join(worker)
+
+    assert isinstance(errors.get("approve"), ApprovalStaleError), errors
+    assert "status" not in outcome
+    assert called == [actor_id]
+    _assert_committed_facts_and_no_sensitive_response(thread_id, actor_id, customer_id)
+
+
+def test_resume_thread_deactivation_after_committing_tool_blocks_sensitive_response(monkeypatch):
+    actor_id, customer_id, called, effect_committed, allow_finish = (
+        _seed_committing_approval_fixture(monkeypatch)
+    )
+    thread_id, _approval, _run_id = _seed_custom_approval(
+        actor_id, consumed=True, stage="executing"
+    )
+    errors: dict[str, BaseException] = {}
+    outcome: dict = {}
+
+    def resume():
+        with SessionLocal() as session:
+            try:
+                actor = session.get(User, actor_id)
+                thread = session.get(InternalChatThread, thread_id)
+                outcome["resumed"] = resume_thread(session, thread, actor)
+                session.commit()
+            except BaseException as exc:
+                session.rollback()
+                errors["resume"] = exc
+
+    worker = threading.Thread(target=resume)
+    worker.start()
+    committed = effect_committed.wait(timeout=10)
+    if not committed:
+        allow_finish.set()
+        _join(worker)
+        raise AssertionError(f"resumed tool did not commit its effect: {errors}")
+    try:
+        with SessionLocal() as session:
+            set_user_active(session, session.get(User, actor_id), False)
+            session.commit()
+    finally:
+        allow_finish.set()
+    _join(worker)
+
+    assert errors == {}
+    assert outcome.get("resumed") is False
+    assert called == [actor_id]
+    _assert_committed_facts_and_no_sensitive_response(thread_id, actor_id, customer_id)
+
+
+def test_delete_user_serializes_with_approval_starting_before_thread_lock(monkeypatch):
+    with SessionLocal() as session:
+        _user(session, role="admin")
+        actor = _user(session, role="admin")
+        session.commit()
+        actor_id = actor.id
+    thread_id, token, run_id = _seed_pending_approval(actor_id)
+
+    validate_paused = threading.Event()
+    allow_validate = threading.Event()
+    plan_paused = threading.Event()
+    allow_plan = threading.Event()
+    original_validate = agent_chat.validate_approval
+
+    def parked_validate(*args, **kwargs):
+        result = original_validate(*args, **kwargs)
+        validate_paused.set()
+        if not allow_validate.wait(timeout=15):
+            raise RuntimeError("timed out waiting to continue approval validation")
+        return result
+
+    monkeypatch.setattr(agent_chat, "validate_approval", parked_validate)
+
+    def fake_run_approved_plan(*args, **kwargs):
+        plan_paused.set()
+        if not allow_plan.wait(timeout=15):
+            raise RuntimeError("timed out waiting to continue approved plan")
+        return {"status": "completed", "response": "ok", "tool_results": [], "evidence": []}
+
+    monkeypatch.setattr(agent_chat, "_run_approved_plan", fake_run_approved_plan)
+    errors: dict[str, BaseException] = {}
+    outcome: dict = {}
+
+    def approve():
+        with SessionLocal() as session:
+            try:
+                actor = session.get(User, actor_id)
+                thread = session.get(InternalChatThread, thread_id)
+                message = approve_plan(session, thread, actor, run_id, token)
+                session.commit()
+                outcome["status"] = getattr(message, "status", None)
+            except BaseException as exc:
+                session.rollback()
+                errors["approve"] = exc
+
+    delete_done = threading.Event()
+    delete_ready = threading.Event()
+    delete_pid: dict[str, int] = {}
+
+    def run_delete():
+        with SessionLocal() as session:
+            try:
+                session.execute(text("SET LOCAL statement_timeout = '15s'"))
+                delete_pid["pid"] = session.execute(text("SELECT pg_backend_pid()")).scalar_one()
+                delete_ready.set()
+                delete_user(session, session.get(User, actor_id))
+                session.commit()
+            except BaseException as exc:
+                errors["delete"] = exc
+                session.rollback()
+            finally:
+                delete_done.set()
+
+    thread_approve = threading.Thread(target=approve)
+    thread_approve.start()
+    assert validate_paused.wait(timeout=10), "approval did not reach validation"
+    thread_delete = threading.Thread(target=run_delete)
+    thread_delete.start()
+    assert delete_ready.wait(timeout=10), "delete thread did not start"
+    early_outcome = None
+    plan_reached = False
+    mid_outcome = None
+    try:
+        early_outcome = _wait_for_lock_wait_or_completion(
+            delete_pid["pid"], delete_done, timeout=10
+        )
+        allow_validate.set()
+        plan_reached = plan_paused.wait(timeout=10)
+        if plan_reached:
+            mid_outcome = _wait_for_lock_wait_or_completion(
+                delete_pid["pid"], delete_done, timeout=10
+            )
+    finally:
+        allow_validate.set()
+        allow_plan.set()
+    _join(thread_approve)
+    _join(thread_delete)
+
+    assert early_outcome == "blocked", "delete_user did not wait for the approval's actor lock"
+    assert plan_reached, "approval did not reach plan execution"
+    assert mid_outcome == "blocked", "delete_user did not wait while approval held the thread"
+    assert errors == {}
+    assert outcome.get("status") == "processed"
+    with SessionLocal() as session:
+        assert session.get(User, actor_id) is None
+        assert session.get(InternalChatThread, thread_id) is None
+
+
+def test_delete_user_serializes_with_resume_holding_thread(monkeypatch):
+    with SessionLocal() as session:
+        _user(session, role="admin")
+        actor = _user(session, role="admin")
+        session.commit()
+        actor_id = actor.id
+    _install_write_tool(monkeypatch, [], approved=True)
+    thread_id, _approval, _run_id = _seed_custom_approval(
+        actor_id, consumed=True, stage="executing"
+    )
+
+    expected_paused = threading.Event()
+    allow_expected = threading.Event()
+    plan_paused = threading.Event()
+    allow_plan = threading.Event()
+    original_expected = agent_chat._approval_expected_role
+
+    def parked_expected(*args, **kwargs):
+        result = original_expected(*args, **kwargs)
+        expected_paused.set()
+        if not allow_expected.wait(timeout=15):
+            raise RuntimeError("timed out waiting to continue resume role lookup")
+        return result
+
+    monkeypatch.setattr(agent_chat, "_approval_expected_role", parked_expected)
+
+    def fake_run_approved_plan(*args, **kwargs):
+        plan_paused.set()
+        if not allow_plan.wait(timeout=15):
+            raise RuntimeError("timed out waiting to continue resume plan")
+        return {"status": "completed", "response": "ok", "tool_results": [], "evidence": []}
+
+    monkeypatch.setattr(agent_chat, "_run_approved_plan", fake_run_approved_plan)
+    errors: dict[str, BaseException] = {}
+    outcome: dict = {}
+
+    def resume():
+        with SessionLocal() as session:
+            try:
+                actor = session.get(User, actor_id)
+                thread = session.get(InternalChatThread, thread_id)
+                outcome["resumed"] = resume_thread(session, thread, actor)
+                session.commit()
+            except BaseException as exc:
+                session.rollback()
+                errors["resume"] = exc
+
+    delete_done = threading.Event()
+    delete_ready = threading.Event()
+    delete_pid: dict[str, int] = {}
+
+    def run_delete():
+        with SessionLocal() as session:
+            try:
+                session.execute(text("SET LOCAL statement_timeout = '15s'"))
+                delete_pid["pid"] = session.execute(text("SELECT pg_backend_pid()")).scalar_one()
+                delete_ready.set()
+                delete_user(session, session.get(User, actor_id))
+                session.commit()
+            except BaseException as exc:
+                errors["delete"] = exc
+                session.rollback()
+            finally:
+                delete_done.set()
+
+    thread_resume = threading.Thread(target=resume)
+    thread_resume.start()
+    assert expected_paused.wait(timeout=10), "resume did not reach its role lookup"
+    thread_delete = threading.Thread(target=run_delete)
+    thread_delete.start()
+    assert delete_ready.wait(timeout=10), "delete thread did not start"
+    early_outcome = None
+    plan_reached = False
+    mid_outcome = None
+    try:
+        early_outcome = _wait_for_lock_wait_or_completion(
+            delete_pid["pid"], delete_done, timeout=10
+        )
+        allow_expected.set()
+        plan_reached = plan_paused.wait(timeout=10)
+        if plan_reached:
+            mid_outcome = _wait_for_lock_wait_or_completion(
+                delete_pid["pid"], delete_done, timeout=10
+            )
+    finally:
+        allow_expected.set()
+        allow_plan.set()
+    _join(thread_resume)
+    _join(thread_delete)
+
+    assert early_outcome == "blocked", "delete_user did not wait for resume's actor lock"
+    assert plan_reached, "resume did not reach plan execution"
+    assert mid_outcome == "blocked", "delete_user did not wait while resume held the thread"
+    assert errors == {}
+    assert outcome.get("resumed") is True
+    with SessionLocal() as session:
+        assert session.get(User, actor_id) is None
+        assert session.get(InternalChatThread, thread_id) is None
+
+
+def _seed_stream_thread(actor_id: int, *, preview: str, content: str, status: str = "completed"):
+    run_id = f"stream-{uuid4().hex[:10]}"
+    with SessionLocal() as session:
+        thread = InternalChatThread(
+            user_id=actor_id, proyecto="default", active_run_id=run_id,
+        )
+        session.add(thread)
+        session.flush()
+        thread.assistant_state = {
+            "stage": status,
+            "live": {
+                "run_id": run_id, "stage": status, "preview": preview, "status": status,
+            },
+            "events": [{
+                "type": "response", "thread_id": thread.id, "run_id": run_id,
+                "sequence": 0, "content": content,
+            }],
+        }
+        session.commit()
+        return thread.id, run_id
+
+
+def test_stream_events_delivers_content_for_authorized_owner():
+    with SessionLocal() as session:
+        actor = _user(session, role="operador")
+        session.commit()
+        actor_id = actor.id
+    thread_id, run_id = _seed_stream_thread(
+        actor_id, preview="NORMAL-PREVIEW", content="NORMAL-RESULT"
+    )
+
+    sync_events = list(stream_events(SessionLocal, thread_id, run_id, timeout=1, interval=0))
+    sync_text = json.dumps(sync_events)
+    assert "NORMAL-PREVIEW" in sync_text
+    assert "NORMAL-RESULT" in sync_text
+
+    async def collect():
+        return [
+            event
+            async for event in stream_events_async(
+                SessionLocal, thread_id, run_id, timeout=1, interval=0
+            )
+        ]
+
+    async_text = json.dumps(asyncio.run(collect()))
+    assert "NORMAL-PREVIEW" in async_text
+    assert "NORMAL-RESULT" in async_text
+
+
+def test_publish_live_refuses_preview_after_revocation_and_preserves_last_state():
+    with SessionLocal() as session:
+        actor = _user(session, role="operador")
+        session.commit()
+        actor_id = actor.id
+    thread_id, run_id = _seed_stream_thread(
+        actor_id, preview="BEFORE-REVOCATION", content="BEFORE-RESULT", status="running"
+    )
+    with SessionLocal() as session:
+        set_user_active(session, session.get(User, actor_id), False)
+        session.commit()
+
+    with pytest.raises(ActorAuthorizationRevoked):
+        publish_live(
+            SessionLocal, thread_id, run_id, preview="POST-REVOCATION-PERSISTED"
+        )
+
+    with SessionLocal() as session:
+        thread = session.get(InternalChatThread, thread_id)
+        assert thread.assistant_state["live"]["preview"] == "BEFORE-REVOCATION"
+        assert "POST-REVOCATION-PERSISTED" not in str(thread.assistant_state)
+
+
+def test_stream_events_withholds_stored_preview_and_result_after_revocation():
+    with SessionLocal() as session:
+        actor = _user(session, role="operador")
+        session.commit()
+        actor_id = actor.id
+    thread_id, run_id = _seed_stream_thread(
+        actor_id, preview="BEFORE-REVOCATION", content="BEFORE-RESULT", status="running"
+    )
+    with SessionLocal() as session:
+        set_user_active(session, session.get(User, actor_id), False)
+        session.commit()
+    # Simulate content already stored in the race window (or written before revocation).
+    with SessionLocal() as session:
+        thread = session.get(InternalChatThread, thread_id)
+        thread.assistant_state = {
+            "stage": "completed",
+            "live": {
+                "run_id": run_id, "stage": "completed",
+                "preview": "POST-REVOCATION-PREVIEW", "status": "completed",
+            },
+            "events": [{
+                "type": "response", "thread_id": thread_id, "run_id": run_id,
+                "sequence": 0, "content": "POST-REVOCATION-RESULT",
+            }],
+        }
+        session.commit()
+
+    assert list(stream_events(SessionLocal, thread_id, run_id, timeout=1, interval=0)) == []
+
+    async def collect():
+        return [
+            event
+            async for event in stream_events_async(
+                SessionLocal, thread_id, run_id, timeout=1, interval=0
+            )
+        ]
+
+    assert asyncio.run(collect()) == []

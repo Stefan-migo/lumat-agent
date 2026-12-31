@@ -18,7 +18,7 @@ from app.chat.assistant.nodes import (
 )
 from app.chat.assistant.tools.registry import ToolValidationError, execute_tool
 from app.db import SessionLocal
-from app.models import AuditLog, Memory, MemoryProducer, MemoryType, MemoryVisibility
+from app.models import AuditLog, Memory, MemoryProducer, MemoryType, MemoryVisibility, User, UserRole
 from app.services.prompts import load_assistant_config
 from sqlalchemy import select
 
@@ -125,6 +125,13 @@ def test_execution_audits_before_evidence(monkeypatch):
     assert order == ["internal_chat.execution_started", "handler", "internal_chat.execution"]
     assert result["evidence"][0]["status"] == "completed"
     assert result["status"] == "completed"
+
+
+def _ensure_actor(session, user_id: int = 7, role: str = "admin"):
+    """F3 A4: a user-owned execution needs a real active actor row (fail closed otherwise)."""
+    if session.get(User, user_id) is None:
+        session.add(User(id=user_id, username=f"harness-actor-{user_id}", password_hash="test", role=UserRole(role), active=True))
+        session.flush()
 
 
 def _tool_loop_state(*, actor_role: str, **overrides):
@@ -362,6 +369,7 @@ def test_memory_read_orm_result_is_readable_tool_evidence(monkeypatch, migrated_
     monkeypatch.setattr("app.chat.assistant.nodes._assistant_client", lambda: _streaming_client(calls))
 
     with SessionLocal() as session:
+        _ensure_actor(session)
         session.add(
             Memory(
                 proyecto="default",
@@ -686,6 +694,7 @@ def test_memory_read_plan_derived_from_the_advertised_schema_survives_guardrails
 @pytest.mark.parametrize("tool", ["memory.update", "memory.delete"])
 def test_execute_forwards_trusted_thread_to_memory_correction(migrated_db, tool):
     with SessionLocal() as session:
+        _ensure_actor(session)
         row = Memory(
             proyecto="default",
             scope="agent",
@@ -723,6 +732,7 @@ def test_execute_forwards_trusted_thread_to_memory_correction(migrated_db, tool)
 def test_memory_write_is_idempotent_in_db(migrated_db):
     first = _memory_plan()
     with SessionLocal() as session:
+        _ensure_actor(session)
         execute({"actor_role": "admin", "thread_id": 7, "user_id": 7, "run_id": "run-memory-first", "plan": first, "session": session, "evidence": []})
         second = {
             **first,
