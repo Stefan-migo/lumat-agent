@@ -41,7 +41,8 @@ PHONE = "+56912345678"
 def clean_db(migrated_db):
     with psycopg.connect(ADMIN_DB_URL, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE settings, audit_log, conversation_events, cases, messages, "
+            "TRUNCATE notification_attempts, panel_notifications, notification_operations, "
+            "settings, audit_log, conversation_events, cases, messages, "
             "conversations, customer_notes, customers, users RESTART IDENTITY CASCADE"
         )
     yield

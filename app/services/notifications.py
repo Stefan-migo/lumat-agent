@@ -741,7 +741,7 @@ def notify_admins(
     recipient_user_ids: list[int] | None = None,
     destination_entity: str | None = None,
     destination_id: str | int | None = None,
-) -> None:
+) -> NotificationOperation:
     """Fan one panel notice out to the admins plus any explicit recipients.
 
     `source` and `source_id` describe the *category* the panel renders (an icon and a label); they
@@ -796,6 +796,7 @@ def notify_admins(
         type="notification",
         data={"source": source, "source_id": str(source_id), "dedupe_key": dedupe_key},
     )
+    return operation
 
 
 def list_panel_notifications(session: Session, *, user_id: int, unread: bool | None = None, status: str | None = None, source: str | None = None) -> list[PanelNotification]:
