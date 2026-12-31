@@ -838,6 +838,16 @@ def close(session: Session, appointment: Appointment, *, outcome: AppointmentSta
 def reschedule(session: Session, appointment: Appointment, *, local_date: date, local_time: time, timezone_name: str, duration_minutes: int, technician_id: int, actor: str, allow_unconfigured_technician: bool = False, reason: str | None = None, actor_user: User | None = None) -> Appointment:
     if appointment.status is not AppointmentStatus.BOOKED:
         raise ValueError("only booked appointments can be rescheduled")
+    from app.services import customers as customers_service
+
+    customer = customers_service.lock_customer(session, appointment.customer_id)
+    if customer is not None and customer.archived_at is not None:
+        raise customers_service.CustomerArchivedError(
+            customer_id=customer.id,
+            state=customer.state,
+            operation="appointments.reschedule",
+            archived_at=customer.archived_at,
+        )
     manual_exception_reason = _validate_manual_exception(
         session,
         allow_unconfigured_technician=allow_unconfigured_technician,
@@ -897,7 +907,6 @@ def reschedule(session: Session, appointment: Appointment, *, local_date: date, 
             },
         )
     _sync_existing_calendar(session, appointment, actor=actor)
-    customer = session.get(Customer, appointment.customer_id)
     dedupe_key = f"appointment:{appointment.id}:rescheduled:{appointment.starts_at.isoformat()}"
     publish_event(
         session,

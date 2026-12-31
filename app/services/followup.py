@@ -79,10 +79,12 @@ def detect_pending(session: Session, *, now: datetime) -> list[PendingFollowup]:
         select(Message.conversation_id, Message.id, Message.created_at)
         .join(latest, Message.id == latest.c.last_id)
         .join(Conversation, Conversation.id == Message.conversation_id)
+        .join(Customer, Customer.id == Conversation.customer_id)
         .where(
             Conversation.state != ConversationState.CLOSED,
             Message.direction == MessageDirection.INBOUND,
             Message.created_at < threshold,
+            Customer.archived_at.is_(None),
         )
     ).all()
     for conversation_id, message_id, created_at in idle_rows:
@@ -97,11 +99,14 @@ def detect_pending(session: Session, *, now: datetime) -> list[PendingFollowup]:
         ))
 
     commitments = session.scalars(
-        select(Commitment).where(
+        select(Commitment)
+        .join(Customer, Customer.id == Commitment.customer_id)
+        .where(
             Commitment.status == "pendiente",
             Commitment.due_at.is_not(None),
             Commitment.due_at < now,
             Commitment.conversation_id.is_not(None),
+            Customer.archived_at.is_(None),
         )
     ).all()
     for commitment in commitments:
@@ -164,6 +169,8 @@ def _send_idle_followup(session: Session, conversation_id: int) -> bool:
         customer = session.get(Customer, conversation.customer_id) if conversation else None
         if customer is None:
             logger.warning("idle follow-up conversation %s has no customer", conversation_id)
+            return False
+        if customer.archived_at is not None:
             return False
         notify.send_template(customer.phone_e164, [], template_name=template_name)
     except Exception:

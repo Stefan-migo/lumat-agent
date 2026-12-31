@@ -665,7 +665,8 @@ def test_chat_booking_on_closed_customer_does_not_leave_closed_with_booked_visit
         assert len(_audits(reader, "customer.state_derived", str(customer_id))) == 1
 
 
-def test_pinned_inbound_contact_auto_unarchives_without_reopening_closed_cycle(migrated_db):
+def test_pinned_inbound_contact_keeps_archived_without_reopening_closed_cycle(migrated_db):
+    """F3 U9 / D-1 replaces the F2 auto-unarchive pin: no implicit reactivation."""
     archived_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
     with SessionLocal() as session:
         customer = _seed_customer(
@@ -681,9 +682,9 @@ def test_pinned_inbound_contact_auto_unarchives_without_reopening_closed_cycle(m
 
     with SessionLocal() as reader:
         customer = reader.get(Customer, customer_id)
-        assert customer.archived_at is None
+        assert customer.archived_at == archived_at
         assert customer.state is CustomerState.FINALIZADO
-        assert len(_audits(reader, "customer.auto_unarchived", str(customer_id))) == 1
+        assert _audits(reader, "customer.auto_unarchived", str(customer_id)) == []
         assert _audits(reader, "customer.state_change", str(customer_id)) == []
         assert _audits(reader, "customer.state_derived", str(customer_id)) == []
 

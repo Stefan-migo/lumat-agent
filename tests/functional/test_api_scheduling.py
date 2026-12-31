@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.db import SessionLocal
@@ -1167,3 +1168,45 @@ def test_operator_exception_is_allowed_and_legacy_availability_detail_is_preserv
     )
     assert legacy.status_code == 400
     assert legacy.json() == {"detail": "availability interval must be positive"}
+
+
+def test_reschedule_rejects_archived_customer_with_customer_archived_409(
+    client, make_user
+):
+    appointment_id, technician_id = _reschedule_setup(client, make_user)
+    with SessionLocal() as session:
+        appointment = session.get(Appointment, appointment_id)
+        customer = session.get(Customer, appointment.customer_id)
+        customer.archived_at = datetime.now(timezone.utc)
+        before = (
+            appointment.local_start,
+            appointment.starts_at,
+            appointment.technician_id,
+            appointment.duration_minutes,
+        )
+        session.commit()
+
+    response = client.patch(
+        f"/panel/api/appointments/{appointment_id}",
+        json=_reschedule_body(
+            technician_id, local_date="2026-07-17", local_time="12:00"
+        ),
+    )
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "customer_archived"
+    assert "archivado" in detail["message"].lower()
+    with SessionLocal() as session:
+        appointment = session.get(Appointment, appointment_id)
+        assert (
+            appointment.local_start,
+            appointment.starts_at,
+            appointment.technician_id,
+            appointment.duration_minutes,
+        ) == before
+        assert session.scalar(
+            select(func.count(AuditLog.id)).where(
+                AuditLog.action == "appointment.rescheduled"
+            )
+        ) == 0
