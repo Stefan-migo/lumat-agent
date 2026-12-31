@@ -14,7 +14,6 @@ import { Card } from "../primitives/Card";
 import { Input } from "../primitives/Input";
 import { Skeleton } from "../primitives/Skeleton";
 import { EmptyState } from "../shared/EmptyState";
-import { StatCard } from "../shared/StatCard";
 import { StateMessage } from "../shared/StateMessage";
 
 export interface CostHistoryCardProps {
@@ -112,7 +111,11 @@ function formatUsd(value: number): string {
 }
 
 function formatCompactUsd(value: number): string {
-  return value.toFixed(2);
+  if (value === 0) return "0";
+  if (value < 0.01) return value.toFixed(4);
+  if (value < 1) return value.toFixed(3);
+  if (value < 10) return value.toFixed(2);
+  return value.toFixed(1);
 }
 
 function formatDelta(delta: number): string {
@@ -156,7 +159,21 @@ function BreakdownRow({
 
 function SeriesChart({ data }: { data: CostHistoryResponse }) {
   const max = Math.max(...data.series.map((point) => point.total_usd), 0);
-  const labelStep = Math.max(1, Math.ceil(data.series.length / 8));
+  const dense = data.series.length > 16;
+  const labelStep = Math.max(1, Math.ceil(data.series.length / 6));
+  const showValues = data.series.length <= 14;
+  // Dense series get a distributed axis instead of per-bar labels, which would
+  // be clipped or overlap in narrow columns.
+  const axisTicks = dense
+    ? Array.from(
+        new Set([
+          0,
+          Math.floor((data.series.length - 1) / 3),
+          Math.floor(((data.series.length - 1) * 2) / 3),
+          data.series.length - 1,
+        ]),
+      ).map((index) => ({ index, label: formatAxisLabel(data.series[index].start, data.bucket) }))
+    : [];
   return (
     <section className="cost-history__chart-section" aria-labelledby="cost-history-chart-title">
       <div className="cost-history__section-head">
@@ -165,11 +182,11 @@ function SeriesChart({ data }: { data: CostHistoryResponse }) {
           {BUCKET_HELP[data.bucket]} Máximo: {formatUsd(max)}
         </span>
       </div>
-      <div className="cost-history__chart" aria-hidden="true">
+      <div className="cost-history__chart" aria-hidden="true" data-dense={dense ? "true" : undefined}>
         <div className="cost-history__bars">
           {data.series.map((point, index) => {
             const height = max > 0 ? (point.total_usd / max) * 100 : 0;
-            const visibleValue = point.total_usd > 0 && data.series.length <= 16;
+            const visibleValue = point.total_usd > 0 && showValues;
             return (
               <div
                 className="cost-history__bar-column"
@@ -186,16 +203,29 @@ function SeriesChart({ data }: { data: CostHistoryResponse }) {
                   />
                 </span>
                 <span className="cost-history__bar-label">
-                  {index % labelStep === 0 || index === data.series.length - 1
-                    ? formatAxisLabel(point.start, data.bucket)
-                    : ""}
+                  {dense
+                    ? ""
+                    : index % labelStep === 0 || index === data.series.length - 1
+                      ? formatAxisLabel(point.start, data.bucket)
+                      : ""}
                 </span>
               </div>
             );
           })}
         </div>
+        {dense ? (
+          <div className="cost-history__axis">
+            {axisTicks.map((tick) => (
+              <span key={tick.index}>{tick.label}</span>
+            ))}
+          </div>
+        ) : null}
       </div>
-      <table className="cost-history__series-table visually-hidden">
+      {/* The accessible table is wrapped in a visually-hidden block box: a
+          <table> carrying .visually-hidden expands to its min-content width
+          and creates page-level horizontal overflow (F4 refinement). */}
+      <div className="visually-hidden">
+      <table className="cost-history__series-table">
         <caption>{`${BUCKET_CAPTION[data.bucket]} (del ${formatDate(data.from)} al ${formatDate(data.to)})`}</caption>
         <thead>
           <tr>
@@ -224,6 +254,7 @@ function SeriesChart({ data }: { data: CostHistoryResponse }) {
           ))}
         </tbody>
       </table>
+      </div>
     </section>
   );
 }
@@ -263,46 +294,62 @@ function Breakdown({ data, unknownEvents }: { data: CostHistoryResponse; unknown
 function CoverageNotes({ data }: { data: CostHistoryResponse }) {
   const unknownEvents = Math.max(data.totals.unknown_events ?? 0, data.coverage.unknown_rate_events ?? 0);
   const historyStart = data.coverage.history_start ?? data.lifetime.first_recorded_date;
-  const notes: string[] = [
+  // Always visible: everything that changes how the amounts must be read.
+  const critical: string[] = [
     "Los valores son estimaciones internas y no corresponden a un cobro del proveedor.",
-    historyStart
-      ? `Información disponible desde el ${formatDate(historyStart)}.`
-      : "Aún no hay historial de gasto disponible.",
-    "No incluye el consumo externo a Lumat con una API key compartida.",
   ];
   if (data.coverage.partial) {
-    notes.push(
+    critical.push(
       historyStart
         ? `Cobertura parcial: el periodo consultado comienza antes del ${formatDate(historyStart)}, cuando empieza el historial disponible.`
         : "Cobertura parcial: no hay historial suficiente para todo el periodo consultado.",
     );
   }
   if (unknownEvents > 0) {
-    notes.push(
+    critical.push(
       `Hay ${unknownEvents} ${unknownEvents === 1 ? "evento" : "eventos"} sin tarifa conocida o sin consumo informado; no se incluyen en el monto estimado.`,
     );
   }
+  // Method and limitations live behind the disclosure.
+  const method: string[] = [
+    "El gasto se estima con los tokens informados por el proveedor multiplicados por una tarifa de referencia registrada al momento de la llamada; un cambio de tarifa no reescribe importes ya registrados.",
+    "No es un cobro del proveedor: no incluye descuentos, tokens en caché ni mínimos de cobro.",
+    "Los periodos usan la zona horaria del negocio; los límites operativos usan el corte diario UTC.",
+    historyStart
+      ? `Información disponible desde el ${formatDate(historyStart)}.`
+      : "Aún no hay historial de gasto disponible.",
+    "No incluye el consumo externo a Lumat con una API key compartida.",
+  ];
   if (data.coverage.reconstructed_events > 0) {
-    notes.push(
+    method.push(
       `Incluye ${data.coverage.reconstructed_events} ${data.coverage.reconstructed_events === 1 ? "monto reconstruido" : "montos reconstruidos"} con tarifas de referencia; no corresponden a tarifas históricas verificadas.`,
     );
   }
   if (data.coverage.includes_legacy) {
-    notes.push("Incluye montos derivados de registros históricos anteriores al detalle por llamada.");
+    method.push("Incluye montos derivados de registros históricos anteriores al detalle por llamada.");
   }
+  method.push("Las llamadas sin tarifa conocida o sin consumo informado no se incluyen en el monto estimado.");
   return (
     <section className="cost-history__coverage" aria-label="Notas de cobertura">
-      <div className="cost-history__section-head">
-        <h3>Notas de cobertura</h3>
-      </div>
       <ul className="cost-history__notes">
-        {notes.map((note) => (
+        {critical.map((note) => (
           <li key={note}>
             <Info aria-hidden="true" />
             <span>{note}</span>
           </li>
         ))}
       </ul>
+      <details className="cost-history__method">
+        <summary>Cómo calculamos estos costos</summary>
+        <ul className="cost-history__notes">
+          {method.map((note) => (
+            <li key={note}>
+              <Info aria-hidden="true" />
+              <span>{note}</span>
+            </li>
+          ))}
+        </ul>
+      </details>
     </section>
   );
 }
@@ -324,23 +371,29 @@ function HistoryData({ data }: { data: CostHistoryResponse }) {
   return (
     <>
       <section className="cost-history__summary" aria-label="Resumen del periodo">
-        <StatCard metrics={[
-          {
-            label: "Gasto estimado del periodo",
-            value: unknownWithoutKnown ? "No disponible" : formatUsd(totals.total_usd),
-            context: `Del ${formatDate(data.from)} al ${formatDate(data.to)} · ${data.timezone}`,
-          },
-          {
-            label: "Periodo anterior",
-            value: previousValue,
-            context: previousContext,
-          },
-          {
-            label: "Acumulado total",
-            value: formatUsd(data.lifetime.total_usd),
-            context: historyStart ? `Desde ${formatDate(historyStart)}` : "Sin historial disponible",
-          },
-        ]} />
+        <div className="cost-history__hero">
+          <p className="cost-history__hero-label">Gasto estimado del periodo</p>
+          <p className="cost-history__hero-value">
+            {unknownWithoutKnown ? "No disponible" : formatUsd(totals.total_usd)}
+          </p>
+          <p className="cost-history__hero-context">
+            Del {formatDate(data.from)} al {formatDate(data.to)} · {data.timezone}
+          </p>
+        </div>
+        <dl className="cost-history__secondary">
+          <div className="cost-history__secondary-item">
+            <dt>Periodo anterior</dt>
+            <dd className="cost-history__secondary-value">{previousValue}</dd>
+            <dd className="cost-history__secondary-context">{previousContext}</dd>
+          </div>
+          <div className="cost-history__secondary-item">
+            <dt>Acumulado total</dt>
+            <dd className="cost-history__secondary-value">{formatUsd(data.lifetime.total_usd)}</dd>
+            <dd className="cost-history__secondary-context">
+              {historyStart ? `Desde ${formatDate(historyStart)}` : "Sin historial disponible"}
+            </dd>
+          </div>
+        </dl>
       </section>
 
       <SeriesChart data={data} />
@@ -449,9 +502,7 @@ export function CostHistoryCard({ fetchHistory }: CostHistoryCardProps) {
             />
           </div>
         ) : null}
-        <p className="cost-history__range-help">
-          {RANGE_HELP[range]} El histórico usa el corte por zona horaria del negocio, no el corte operativo UTC de los límites de gasto.
-        </p>
+        <p className="cost-history__range-help">{RANGE_HELP[range]}</p>
       </div>
 
       {range === "custom" && !customComplete ? (

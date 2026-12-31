@@ -161,24 +161,50 @@ export const BackupsLoading: Story = {
 };
 
 
-/** Synthetic cost-history payload for the integrated Configuración -> Costos capture. */
-const costsHistoryResponse: CostHistoryResponse = {
-  range: "month",
-  timezone: "America/Santiago",
-  from: "2026-12-01",
-  to: "2026-12-30",
-  bucket: "day",
-  series: [
-    { start: "2026-12-01", chatbot_usd: 0.3, assistant_usd: 0.1, other_usd: 0.05, llm_usd: 0.45, meta_usd: 0.05, total_usd: 0.5, unknown_events: 0 },
-    { start: "2026-12-02", chatbot_usd: 0.6, assistant_usd: 0.2, other_usd: 0.0, llm_usd: 0.8, meta_usd: 0.1, total_usd: 0.9, unknown_events: 0 },
-    { start: "2026-12-03", chatbot_usd: 0.45, assistant_usd: 0.15, other_usd: 0.02, llm_usd: 0.62, meta_usd: 0.08, total_usd: 0.7, unknown_events: 0 },
-  ],
-  totals: { chatbot_usd: 1.35, assistant_usd: 0.45, other_usd: 0.07, llm_usd: 1.87, meta_usd: 0.23, total_usd: 2.1, unknown_events: 0 },
-  previous: { from: "2026-11-01", to: "2026-11-30", total_usd: 1.5, delta_percent: 40.0, available: true },
-  lifetime: { total_usd: 12.5, llm_usd: 10.0, meta_usd: 2.5, first_recorded_date: "2026-09-11" },
-  tokens: { prompt: 12000, completion: 4500, partial: true },
-  coverage: { history_start: "2026-09-11", partial: false, unknown_rate_events: 0, reconstructed_events: 0, includes_legacy: false },
-};
+/** Synthetic cost-history payload for the integrated Configuración -> Costos
+ *  capture: a complete 30-day month (Sundays without consumption), with totals
+ *  and variation derived from the series so every number agrees. */
+const costsHistoryResponse: CostHistoryResponse = (() => {
+  const r6 = (value: number) => Math.round(value * 1_000_000) / 1_000_000;
+  const series = Array.from({ length: 30 }, (_, index) => {
+    const day = index + 1;
+    const start = `2026-12-${String(day).padStart(2, "0")}`;
+    if ([6, 13, 20, 27].includes(day)) {
+      return { start, chatbot_usd: 0, assistant_usd: 0, other_usd: 0, llm_usd: 0, meta_usd: 0, total_usd: 0, unknown_events: 0 };
+    }
+    const wave = 0.9 + ((day % 7) * 0.12);
+    const chatbot = r6(0.34 * wave);
+    const assistant = r6(0.11 * wave);
+    const other = day % 5 === 0 ? 0.03 : 0;
+    const meta = r6(0.02 + (day % 4) * 0.01);
+    const llm = r6(chatbot + assistant + other);
+    return { start, chatbot_usd: chatbot, assistant_usd: assistant, other_usd: other, llm_usd: llm, meta_usd: meta, total_usd: r6(llm + meta), unknown_events: 0 };
+  });
+  const sum = (key: "chatbot_usd" | "assistant_usd" | "other_usd" | "llm_usd" | "meta_usd" | "total_usd") =>
+    r6(series.reduce((acc, point) => acc + point[key], 0));
+  const totals = {
+    chatbot_usd: sum("chatbot_usd"), assistant_usd: sum("assistant_usd"), other_usd: sum("other_usd"),
+    llm_usd: sum("llm_usd"), meta_usd: sum("meta_usd"), total_usd: sum("total_usd"), unknown_events: 0,
+  };
+  const previousTotal = 9.62;
+  return {
+    range: "month" as CostHistoryRange,
+    timezone: "America/Santiago",
+    from: "2026-12-01",
+    to: "2026-12-30",
+    bucket: "day" as const,
+    series,
+    totals,
+    previous: {
+      from: "2026-11-01", to: "2026-11-30", total_usd: previousTotal,
+      delta_percent: Math.round(((totals.total_usd - previousTotal) / previousTotal) * 1000) / 10,
+      available: true,
+    },
+    lifetime: { total_usd: 42.75, llm_usd: 36.4, meta_usd: 6.35, first_recorded_date: "2026-09-11" },
+    tokens: { prompt: 12000, completion: 4500, partial: true },
+    coverage: { history_start: "2026-09-11", partial: false, unknown_rate_events: 0, reconstructed_events: 0, includes_legacy: false },
+  };
+})();
 
 /** Stubs only the cost-history endpoint so the integrated page renders real data. */
 function CostsHistoryApiStub() {

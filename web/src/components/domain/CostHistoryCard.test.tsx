@@ -169,7 +169,7 @@ describe("CostHistoryCard", () => {
     render(<CostHistoryCard />);
 
     const summary = await screen.findByRole("region", { name: "Resumen del periodo" });
-    const previous = within(summary).getByText("Periodo anterior").closest(".stat-card__metric") as HTMLElement;
+    const previous = within(summary).getByText("Periodo anterior").closest(".cost-history__secondary-item") as HTMLElement;
     expect(previous).toHaveTextContent("USD 0.0000");
     expect(previous).toHaveTextContent(/Sin comparación/i);
     expect(previous).not.toHaveTextContent(/NaN|Infinity|%/);
@@ -238,5 +238,26 @@ describe("CostHistoryCard", () => {
     expect(within(table).getByText("2 dic 2026")).toBeInTheDocument();
     expect(table).toHaveTextContent("USD 0.5000");
     expect(table).toHaveTextContent("USD 0.9000");
+  });
+});
+
+describe("CostHistoryCard coverage disclosure (F4 refinement)", () => {
+  it("keeps critical notes visible and folds method notes into the disclosure", async () => {
+    mockFetch(() => json(history({ coverage: { history_start: "2026-08-15", partial: true, unknown_rate_events: 3, reconstructed_events: 2, includes_legacy: true }, totals: { chatbot_usd: 0.5, assistant_usd: 0.15, other_usd: 0, llm_usd: 0.65, meta_usd: 0.05, total_usd: 0.7, unknown_events: 3 } })));
+    render(<CostHistoryCard />);
+    const coverage = await screen.findByRole("region", { name: "Notas de cobertura" });
+    // Visible list: estimate identification + partial coverage + unknown-rate note.
+    const visible = coverage.querySelector(":scope > ul") as HTMLElement;
+    expect(visible).toHaveTextContent(/estimaciones internas/i);
+    expect(visible).toHaveTextContent(/cobertura parcial/i);
+    expect(visible).toHaveTextContent(/sin tarifa conocida/i);
+    // Disclosure: method and limitations.
+    const details = coverage.querySelector("details") as HTMLElement;
+    expect(details).not.toBeNull();
+    expect(details).not.toHaveAttribute("open");
+    expect(details.querySelector("summary")).toHaveTextContent("Cómo calculamos estos costos");
+    expect(details).toHaveTextContent(/zona horaria del negocio/i);
+    expect(details).toHaveTextContent(/consumo externo a Lumat/i);
+    expect(details).toHaveTextContent(/montos reconstruidos/i);
   });
 });

@@ -2,9 +2,9 @@
 //
 // It resolves every story id from the built Storybook index (never from a
 // guessed slug), asserts that the expected component and functional state are
-// actually rendered, rejects Storybook error pages and console/render errors,
-// and only then writes the PNG. Any failed check aborts with exit code 1, so
-// invalid evidence can never be produced silently.
+// actually rendered, rejects Storybook error pages, console/render errors and
+// any horizontal overflow, and only then writes the PNG. Any failed check
+// aborts with exit code 1, so invalid evidence can never be produced silently.
 //
 // Usage (from web/):  node scripts/capture-cost-history.mjs
 // Requires:           npm run build-storybook   (writes storybook-static/)
@@ -38,6 +38,8 @@ const VIEWPORTS = {
   desktop: { width: 1280, height: 900 },
   mobile: { width: 390, height: 844 },
 };
+/** Widths where the page must never scroll horizontally. */
+const OVERFLOW_CHECK_WIDTHS = [320, 375, 390, 768, 1280];
 
 /** Storybook error page markers (story missing, render crash, docs error). */
 const STORYBOOK_ERROR_SELECTORS = [
@@ -106,6 +108,25 @@ async function assertNoRenderErrors(page, label, consoleErrors) {
   await assertNoStorybookError(page, label);
 }
 
+/** Horizontal overflow is a failure: the page must fit its viewport. */
+async function assertNoHorizontalOverflow(page, label) {
+  const metrics = await page.evaluate(() => ({
+    clientWidth: document.documentElement.clientWidth,
+    scrollWidth: document.documentElement.scrollWidth,
+    scrollHeight: document.documentElement.scrollHeight,
+  }));
+  if (metrics.scrollWidth > metrics.clientWidth) {
+    fail(`${label}: horizontal overflow ${metrics.scrollWidth}px > ${metrics.clientWidth}px viewport`);
+  }
+  return metrics;
+}
+
+const goToStory = (page, entry) =>
+  page.goto(
+    `http://127.0.0.1:${STORYBOOK_PORT}/iframe.html?id=${encodeURIComponent(entry.id)}&viewMode=story`,
+    { waitUntil: "networkidle" },
+  );
+
 /** Per-state functional assertions: the component must show the requested state. */
 const CARD_STATES = [
   {
@@ -120,6 +141,39 @@ const CARD_STATES = [
       const text = await page.locator(".cost-history").innerText();
       if (!text.includes("Gasto estimado del periodo")) fail(`${label}: summary metric missing`);
       if (!text.includes("Total estimado")) fail(`${label}: breakdown total missing`);
+      // A full month: 30 daily bars, not a three-bar sample.
+      const bars = await page.locator(".cost-history__bar-column").count();
+      if (bars !== 30) fail(`${label}: expected 30 daily bars for the month, got ${bars}`);
+    },
+  },
+  {
+    key: "week",
+    storyId: "domain-costhistorycard--week",
+    async prepare(page, label) {
+      await page.getByRole("button", { name: "Semana" }).click();
+      await page.waitForSelector(".cost-history__chart", { timeout: 15000 });
+    },
+    async assert(page, label) {
+      await page.waitForSelector(".cost-history__chart", { timeout: 15000 });
+      const bars = await page.locator(".cost-history__bar-column").count();
+      if (bars !== 7) fail(`${label}: expected 7 daily bars for the week, got ${bars}`);
+      const text = await page.locator(".cost-history__summary").innerText();
+      if (!text.includes("Del 24 dic 2026 al 30 dic 2026")) fail(`${label}: week range context missing`);
+    },
+  },
+  {
+    key: "year",
+    storyId: "domain-costhistorycard--year",
+    async prepare(page, label) {
+      await page.getByRole("button", { name: "Año" }).click();
+      await page.waitForSelector(".cost-history__chart", { timeout: 15000 });
+    },
+    async assert(page, label) {
+      await page.waitForSelector(".cost-history__chart", { timeout: 15000 });
+      const bars = await page.locator(".cost-history__bar-column").count();
+      if (bars !== 12) fail(`${label}: expected 12 monthly bars for the year, got ${bars}`);
+      const text = await page.locator(".cost-history__summary").innerText();
+      if (!text.includes("Del 1 ene 2026 al 30 dic 2026")) fail(`${label}: year range context missing`);
     },
   },
   {
@@ -166,9 +220,28 @@ const CARD_STATES = [
   },
 ];
 
+const METHOD_OPEN = {
+  key: "method-open",
+  storyId: "domain-costhistorycard--data",
+  async prepare(page, label) {
+    await page.waitForSelector(".cost-history__chart", { timeout: 15000 });
+    const summary = page.locator(".cost-history__method > summary");
+    if (!(await summary.count())) fail(`${label}: disclosure summary missing`);
+    if (!((await summary.innerText()) ?? "").includes("Cómo calculamos estos costos")) {
+      fail(`${label}: disclosure title is not "Cómo calculamos estos costos"`);
+    }
+    await summary.click();
+    const open = await page.locator(".cost-history__method").evaluate((el) => el.hasAttribute("open"));
+    if (!open) fail(`${label}: disclosure did not open`);
+    const text = await page.locator(".cost-history__method").innerText();
+    if (!text.includes("zona horaria del negocio")) fail(`${label}: method notes not rendered`);
+    if (!text.includes("consumo externo a Lumat")) fail(`${label}: external-usage note not rendered`);
+  },
+};
+
 const SECTION_STORY_ID = "pages-settings--costs";
 
-async function assertIntegratedSection(page, label) {
+async function openCostsSection(page, label) {
   // Desktop uses the group tab rail; mobile replaces it with the group Menu
   // selector (DESIGN_SYSTEM.md: mobile keeps the two Menu selectors).
   const groupTab = page.getByRole("tab", { name: "Costos" }).first();
@@ -183,6 +256,9 @@ async function assertIntegratedSection(page, label) {
   }
   await page.waitForSelector(".settings-costs .cost-history", { timeout: 15000 });
   await page.waitForSelector(".settings-costs .cost-history__chart", { timeout: 15000 });
+}
+
+async function assertIntegratedSection(page, label) {
   const text = await page.locator(".settings-costs").innerText();
   if (!text.includes("Histórico de gasto")) fail(`${label}: history card title missing`);
   if (!text.includes("Gasto actual")) fail(`${label}: existing Gasto actual card missing`);
@@ -193,27 +269,33 @@ async function assertIntegratedSection(page, label) {
   if (text.includes("Sin consumo registrado")) fail(`${label}: history card rendered the empty state`);
 }
 
-/** Capture the page at the viewport width; mobile clips to 390 px so the PNG
- *  reflects what the user actually sees, and records any horizontal overflow. */
+/** Capture the page at the viewport width, full height, never wider than the viewport. */
 async function capture(page, viewport, file) {
-  const metrics = await page.evaluate(() => ({
-    clientWidth: document.documentElement.clientWidth,
-    scrollWidth: document.documentElement.scrollWidth,
-    scrollHeight: document.documentElement.scrollHeight,
-  }));
-  if (metrics.scrollWidth > metrics.clientWidth) {
-    console.warn(
-      `  WARN ${path.basename(file)}: horizontal overflow ${metrics.scrollWidth}px > ${metrics.clientWidth}px viewport`,
-    );
-  }
-  // Grow the viewport vertically only: the PNG keeps the exact viewport width,
-  // so a horizontal-overflow defect never leaks into the evidence as a wide strip.
+  const metrics = await assertNoHorizontalOverflow(page, path.basename(file));
   await page.setViewportSize({
     width: viewport.width,
-    height: Math.max(metrics.scrollHeight, viewport.height),
+    height: Math.max(metrics.scrollHeight ?? 0, viewport.height),
   });
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.mouse.move(0, 0);
   await page.screenshot({ path: file });
-  return metrics;
+}
+
+async function checkOverflowWidths(browser, index) {
+  const cardEntry = resolveStoryId(index, CARD_STATES[0].storyId);
+  const sectionEntry = resolveStoryId(index, SECTION_STORY_ID);
+  for (const width of OVERFLOW_CHECK_WIDTHS) {
+    const context = await browser.newContext({ viewport: { width, height: 900 }, deviceScaleFactor: 1 });
+    const page = await context.newPage();
+    console.log(`overflow check width ${width}`);
+    await goToStory(page, cardEntry);
+    await page.waitForSelector(".cost-history__chart", { timeout: 15000 });
+    await assertNoHorizontalOverflow(page, `card@${width}`);
+    await goToStory(page, sectionEntry);
+    await openCostsSection(page, `section@${width}`);
+    await assertNoHorizontalOverflow(page, `section@${width}`);
+    await context.close();
+  }
 }
 
 async function main() {
@@ -222,6 +304,7 @@ async function main() {
   const browser = await chromium.launch();
   const written = [];
   try {
+    await checkOverflowWidths(browser, index);
     for (const [viewportName, viewport] of Object.entries(VIEWPORTS)) {
       const context = await browser.newContext({ viewport, deviceScaleFactor: 1 });
       const page = await context.newPage();
@@ -234,14 +317,13 @@ async function main() {
       for (const state of CARD_STATES) {
         const entry = resolveStoryId(index, state.storyId);
         const label = `${state.key}/${viewportName}`;
+        console.log(`checking ${label}`);
         consoleErrors.length = 0;
-        await page.goto(
-          `http://127.0.0.1:${STORYBOOK_PORT}/iframe.html?id=${encodeURIComponent(entry.id)}&viewMode=story`,
-          { waitUntil: "networkidle" },
-        );
+        await goToStory(page, entry);
         await page.waitForSelector(".cost-history", { timeout: 15000 }).catch(() => {
           fail(`${label}: component root .cost-history was not rendered`);
         });
+        if (state.prepare) await state.prepare(page, label);
         await state.assert(page, label);
         await assertNoRenderErrors(page, label, consoleErrors);
         const file = path.join(OUT_DIR, `cost-history-${state.key}-${viewportName}.png`);
@@ -249,13 +331,23 @@ async function main() {
         written.push(file);
       }
 
+      const methodEntry = resolveStoryId(index, METHOD_OPEN.storyId);
+      const methodLabel = `${METHOD_OPEN.key}/${viewportName}`;
+      console.log(`checking ${methodLabel}`);
+      consoleErrors.length = 0;
+      await goToStory(page, methodEntry);
+      await METHOD_OPEN.prepare(page, methodLabel);
+      await assertNoRenderErrors(page, methodLabel, consoleErrors);
+      const methodFile = path.join(OUT_DIR, `cost-history-${METHOD_OPEN.key}-${viewportName}.png`);
+      await capture(page, viewport, methodFile);
+      written.push(methodFile);
+
       const sectionEntry = resolveStoryId(index, SECTION_STORY_ID);
       const sectionLabel = `settings-costs/${viewportName}`;
+      console.log(`checking ${sectionLabel}`);
       consoleErrors.length = 0;
-      await page.goto(
-        `http://127.0.0.1:${STORYBOOK_PORT}/iframe.html?id=${encodeURIComponent(sectionEntry.id)}&viewMode=story`,
-        { waitUntil: "networkidle" },
-      );
+      await goToStory(page, sectionEntry);
+      await openCostsSection(page, sectionLabel);
       await assertIntegratedSection(page, sectionLabel);
       await assertNoRenderErrors(page, sectionLabel, consoleErrors);
       const sectionFile = path.join(OUT_DIR, `settings-costs-${viewportName}.png`);
